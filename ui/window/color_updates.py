@@ -30,6 +30,7 @@ from ui.color_conversions import (
     vhsv_to_rgb,
 )
 from ui.color_history import ColorHistoryWidget
+from ui.color_mixer import ColorMixerWidget
 from ui.color_model import Color
 from ui.color_wheel import hsv_to_rgb, rgb_to_hsv
 from ui.widgets import GradientSlider, SliderValueLabel
@@ -186,6 +187,32 @@ class ColorUpdatesMixin:
             self.color_history.set_colors(initial_colors)
         history_lay.addWidget(self.color_history)
         self.sliders_layout.addWidget(self.slider_containers["History"])
+
+        # 8. Intermediate Color Mixer (SAI-style two-color interpolation bars)
+        self.slider_containers["Mixer"] = QWidget()
+        mixer_lay = QVBoxLayout(self.slider_containers["Mixer"])
+        mixer_lay.setContentsMargins(0, 0, 0, 0)
+        mixer_lay.setSpacing(0)
+        mixer_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.color_mixer = ColorMixerWidget(self.slider_containers["Mixer"])
+        self.color_mixer.configure(
+            rows=self.cfg.get("mixerRows", 4),
+            row_height=self.cfg.get("mixerRowHeight", 16),
+            row_spacing=self.cfg.get("mixerRowSpacing", 2),
+            color_space=self.cfg.get("mixerColorSpace", "srgb"),
+            steps=(self.cfg.get("mixerSteps", 5)
+                   if self.cfg.get("mixerStepped", False) else 0),
+            pairs=self.cfg.get("mixerColors", []),
+        )
+        self.color_mixer.color_picked.connect(self.on_mixer_color_picked)
+        self.color_mixer.endpoint_fill_requested.connect(self.on_mixer_endpoint_fill)
+        self.color_mixer.interactionFinished.connect(self.on_interaction_finished)
+        session = getattr(self, "color_session", None)
+        if session is not None:
+            self.color_mixer.interactionStarted.connect(session.begin_interaction)
+            self.color_mixer.interactionFinished.connect(session.end_interaction)
+        mixer_lay.addWidget(self.color_mixer)
+        self.sliders_layout.addWidget(self.slider_containers["Mixer"])
 
     def create_group_sliders(self, group, channels, layout):
         for chan in channels:
@@ -1169,6 +1196,11 @@ class ColorUpdatesMixin:
             else:
                 self._bg_source_space = self._source_space
                 self._bg_source_values = self._source_values
+
+        # Clear the intermediate mixer's active ring marker when another source
+        # sets a color that no longer matches it.
+        if source != "mixer" and hasattr(self, "color_mixer"):
+            self.color_mixer.sync_external_color(r_i, g_i, b_i)
 
         # 2) Sync Color Wheel (Only if visible or during init)
         if source == "init" or (source != "wheel" and self.color_wheel.isVisible()):

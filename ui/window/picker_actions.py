@@ -927,8 +927,8 @@ class PickerActionsMixin:
             host.set_tree(mounted)
         desired_visibility: dict[str, bool] = {}
         for g in groups:
-            if g == "History":
-                visible = self.cfg.get("showSlidersHistory", True)
+            if g in ("History", "Mixer"):
+                visible = self.cfg.get(f"showSliders{g}", True)
             elif g not in allowed:
                 visible = False  # force-hide: not in this module's set
             else:
@@ -1001,16 +1001,15 @@ class PickerActionsMixin:
         tabs = bool(self.cfg.get("slidersTabs", False))
         ids = []
         for group in groups:
-            panel_id = (registry.HISTORY if group == "History"
-                        else registry.slider_panel_id(group))
+            panel_id = registry.panel_id_for_group(group)
             if self.panel_widget(panel_id) is None:
                 continue
             # In tabs mode a hidden group must not become a tab page at all —
             # it would show an empty/ghost tab for a slider set the user never
             # turned on (or the current module does not provide).
             if tabs:
-                if group == "History":
-                    if not self.cfg.get("showSlidersHistory", True):
+                if group in ("History", "Mixer"):
+                    if not self.cfg.get(f"showSliders{group}", True):
                         continue
                 elif (group not in allowed
                       or not self.cfg.get(f"showSliders{group}", True)):
@@ -1054,8 +1053,7 @@ class PickerActionsMixin:
         placed = list(tree().panels())
         by_panel = {}
         for group in config.SLIDER_GROUPS:
-            panel_id = (registry.HISTORY if group == "History"
-                        else registry.slider_panel_id(group))
+            panel_id = registry.panel_id_for_group(group)
             by_panel[panel_id] = group
         ordered = [by_panel[pid] for pid in placed if pid in by_panel]
         # Anything the tree did not mention keeps its config position.

@@ -19,12 +19,16 @@ SETTINGS_EXPORT_FORMAT = "colorink-settings"
 # reasons about slider order (main window layout, settings sidebar moves,
 # config normalization) must go through this list and the helpers below so
 # the default values and tie-breaks can never drift apart.
-SLIDER_GROUPS = ["RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh", "History"]
+SLIDER_GROUPS = ["RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh", "History", "Mixer"]
 
 
 def slider_order_key(group: str) -> str:
     """Config key holding a slider group's display order."""
-    return "orderSlidersHistory" if group == "History" else f"orderSliders{group}"
+    if group == "History":
+        return "orderSlidersHistory"
+    if group == "Mixer":
+        return "orderSlidersMixer"
+    return f"orderSliders{group}"
 
 
 def get_slider_order(cfg, group: str) -> int:
@@ -162,6 +166,20 @@ def default_hotkey_config():
         "historyColumns": 8,
         "historyRows": 2,
         "historyColors": [],
+        "showSlidersMixer": True,
+        "orderSlidersMixer": 9,
+        "mixerRows": 4,
+        "mixerRowHeight": 16,
+        "mixerRowSpacing": 2,
+        "mixerColorSpace": "srgb",
+        "mixerStepped": False,
+        "mixerSteps": 5,
+        "mixerColors": [
+            [[230, 65, 65], [25, 165, 25]],
+            [[255, 255, 255], [40, 185, 175]],
+            [[80, 95, 75], [255, 255, 255]],
+            [[85, 105, 105], [85, 235, 210]],
+        ],
         "sliderStyle": "default",
         # 边框主题（窗口外框 / 分组框 / 数值框）。"auto" = 跟随滑块样式配对，
         # 其余取值见 ui/border_themes.py 的 BORDER_THEMES。
@@ -197,7 +215,7 @@ def default_hotkey_config():
 
 
 def normalize_slider_orders(cfg):
-    """Make the eight slider-order keys unique 1..8 values.
+    """Make the slider-order keys unique 1..N values.
 
     Legacy configs could carry duplicate order values (for example the old
     History default collided with RGB). The move up/down controls in the
@@ -347,7 +365,8 @@ def _merge_with_defaults(loaded: dict) -> dict:
 # dropped so _merge_with_defaults re-fills the default.
 _BOOL_KEYS = frozenset({
     "showSlidersRGB", "showSlidersHSV", "showSlidersVHSV", "showSlidersHSL", "showSlidersLAB",
-    "showSlidersOKLab", "showSlidersOKLCh", "showSlidersHistory",
+    "showSlidersOKLab", "showSlidersOKLCh", "showSlidersHistory", "showSlidersMixer",
+    "mixerStepped",
     "showTitleBar", "showWindowBorder", "showTaskbarIcon", "lockWindowSize", "lockWindowPosition",
     "onlyShowInCsp", "hideOnPopupMenu", "openAtLogin", "checkUpdatesOnStartup",
     "followMouseEnabled", "noFocusMode", "showLabLightnessSlider",
@@ -360,11 +379,15 @@ _BOOL_KEYS = frozenset({
 })
 _INT_KEYS = frozenset({
     "uiScale", "fontSize", "pickerZoom", "historyColumns", "historyRows",
+    "mixerRows", "mixerRowHeight", "mixerRowSpacing", "mixerSteps",
     "sliderScrollStep", "sliderSameSpace",
     "sliderDiffSpace", "panelTopGap", "backgroundOpacity",
 })
 _VALID_READOUT_MODES = frozenset({
     "rgb", "hsv", "hls", "lab", "oklab", "oklch", "hex",
+})
+_VALID_MIXER_SPACES = frozenset({
+    "srgb", "oklab", "lab", "oklch",
 })
 
 
@@ -395,6 +418,25 @@ def _sanitize_types(cfg: dict) -> dict:
             cfg["colorValueReadoutMode"] = mode.lower()
         else:
             cfg.pop("colorValueReadoutMode", None)
+    if "mixerColorSpace" in cfg:
+        space = cfg.get("mixerColorSpace")
+        if isinstance(space, str) and space.lower() in _VALID_MIXER_SPACES:
+            cfg["mixerColorSpace"] = space.lower()
+        else:
+            cfg.pop("mixerColorSpace", None)
+    if "mixerRows" in cfg:
+        cfg["mixerRows"] = max(1, min(20, int(cfg["mixerRows"])))
+    if "mixerRowHeight" in cfg:
+        cfg["mixerRowHeight"] = max(12, min(28, int(cfg["mixerRowHeight"])))
+    if "mixerRowSpacing" in cfg:
+        cfg["mixerRowSpacing"] = max(0, min(16, int(cfg["mixerRowSpacing"])))
+    if "mixerSteps" in cfg:
+        raw_steps = int(cfg["mixerSteps"])
+        if "mixerStepped" not in cfg:
+            cfg["mixerStepped"] = raw_steps >= 2
+        cfg["mixerSteps"] = 5 if raw_steps <= 1 else min(32, raw_steps)
+    if "mixerColors" in cfg and not isinstance(cfg.get("mixerColors"), list):
+        cfg.pop("mixerColors", None)
     if "grayscaleFilterBackend" in cfg:
         if cfg.get("grayscaleFilterBackend") not in ("dcomp", "mag"):
             cfg["grayscaleFilterBackend"] = "dcomp"

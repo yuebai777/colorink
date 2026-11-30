@@ -36,6 +36,7 @@ from ui.settings.settings_helpers import (
     _CHECKBOX_CHECK_ICON,
     NonScrollComboBox,
     NonScrollSlider,
+    NonScrollSpinBox,
 )
 from ui.settings.tooltips import SLIDER_SHOW_TIPS
 from ui.slider_themes import list_slider_theme_names
@@ -824,6 +825,27 @@ class AppearancePanelMixin:
             QSlider::handle:horizontal:hover {{
                 border-color: {accent};
             }}
+            QSlider::groove:horizontal:disabled {{
+                opacity: 0.5;
+            }}
+            QSlider::handle:horizontal:disabled {{
+                background: {disabled_color};
+            }}
+            QSpinBox {{
+                background-color: {bg};
+                border: 1px solid {borderColor};
+                color: {text};
+                border-radius: 3px;
+                padding: 2px 4px;
+                min-height: 22px;
+                font-size: {font_size}px;
+            }}
+            QSpinBox:hover, QSpinBox:focus {{
+                border-color: {accent};
+            }}
+            QSpinBox:disabled {{
+                color: {disabled_color};
+            }}
             QScrollBar:vertical {{
                 border: none;
                 background: transparent;
@@ -1220,6 +1242,120 @@ class AppearancePanelMixin:
 
         cl_hist.addLayout(grid_hist)
         page_sliders.addWidget(card_hist)
+
+        # ── Card 4: 中间色 ──
+        card_mix, cl_mix = self._begin_card(page_sliders, i18n.tr("中间色"))
+
+        self.cb_mixer = QCheckBox(i18n.tr("显示中间色"))
+        self.cb_mixer.stateChanged.connect(self.save_settings)
+        cl_mix.addWidget(self._make_setting_row(
+            i18n.tr("显示中间色"),
+            i18n.tr("在主界面显示类似 SAI 的双色中间色混色条"),
+            self.cb_mixer,
+        ))
+
+        grid_mix = QGridLayout()
+        grid_mix.setSpacing(8)
+        grid_mix.setColumnMinimumWidth(0, 110)
+        grid_mix.setColumnStretch(1, 1)
+
+        grid_mix.addWidget(QLabel(i18n.tr("中间色行数")), 0, 0)
+        row_mix_rows = QHBoxLayout()
+        row_mix_rows.setSpacing(8)
+        self.slider_mixer_rows = NonScrollSlider(Qt.Orientation.Horizontal)
+        self.slider_mixer_rows.setRange(1, 20)
+        self.spin_mixer_rows = NonScrollSpinBox()
+        self.spin_mixer_rows.setRange(1, 20)
+        self.spin_mixer_rows.setFixedWidth(56)
+        self.slider_mixer_rows.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.spin_mixer_rows, v)
+        )
+        self.spin_mixer_rows.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.slider_mixer_rows, v)
+        )
+        row_mix_rows.addWidget(self.slider_mixer_rows, 1)
+        row_mix_rows.addWidget(self.spin_mixer_rows)
+        grid_mix.addLayout(row_mix_rows, 0, 1)
+
+        grid_mix.addWidget(QLabel(i18n.tr("混色条粗细")), 1, 0)
+        row_mix_height = QHBoxLayout()
+        row_mix_height.setSpacing(8)
+        self.slider_mixer_height = NonScrollSlider(Qt.Orientation.Horizontal)
+        self.slider_mixer_height.setRange(12, 28)
+        self.spin_mixer_height = NonScrollSpinBox()
+        self.spin_mixer_height.setRange(12, 28)
+        self.spin_mixer_height.setFixedWidth(56)
+        self.slider_mixer_height.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.spin_mixer_height, v)
+        )
+        self.spin_mixer_height.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.slider_mixer_height, v)
+        )
+        row_mix_height.addWidget(self.slider_mixer_height, 1)
+        row_mix_height.addWidget(self.spin_mixer_height)
+        grid_mix.addLayout(row_mix_height, 1, 1)
+
+        grid_mix.addWidget(QLabel(i18n.tr("混色条间距")), 2, 0)
+        row_mix_spacing = QHBoxLayout()
+        row_mix_spacing.setSpacing(8)
+        self.slider_mixer_spacing = NonScrollSlider(Qt.Orientation.Horizontal)
+        self.slider_mixer_spacing.setRange(0, 16)
+        self.spin_mixer_spacing = NonScrollSpinBox()
+        self.spin_mixer_spacing.setRange(0, 16)
+        self.spin_mixer_spacing.setFixedWidth(56)
+        self.slider_mixer_spacing.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.spin_mixer_spacing, v)
+        )
+        self.spin_mixer_spacing.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.slider_mixer_spacing, v)
+        )
+        row_mix_spacing.addWidget(self.slider_mixer_spacing, 1)
+        row_mix_spacing.addWidget(self.spin_mixer_spacing)
+        grid_mix.addLayout(row_mix_spacing, 2, 1)
+
+        grid_mix.addWidget(QLabel(i18n.tr("混色色彩空间")), 3, 0)
+        self.combo_mixer_space = NonScrollComboBox()
+        for label, key in [("sRGB", "srgb"), ("OKLab", "oklab"), ("LAB", "lab"), ("OKLCh", "oklch")]:
+            self.combo_mixer_space.addItem(label, key)
+        self.combo_mixer_space.currentIndexChanged.connect(self.save_settings)
+        self.combo_mixer_space.setFixedWidth(96)
+        grid_mix.addWidget(self.combo_mixer_space, 3, 1)
+
+        cl_mix.addLayout(grid_mix)
+
+        self.cb_mixer_stepped = QCheckBox(i18n.tr("阶梯分段"))
+        self.cb_mixer_stepped.stateChanged.connect(self._on_mixer_stepped_toggled)
+        cl_mix.addWidget(self._make_setting_row(
+            i18n.tr("阶梯分段"),
+            i18n.tr("关闭时为连续平滑渐变；开启后按下方阶梯数等距分段"),
+            self.cb_mixer_stepped,
+        ))
+
+        grid_mix_steps = QGridLayout()
+        grid_mix_steps.setSpacing(8)
+        grid_mix_steps.setColumnMinimumWidth(0, 110)
+        grid_mix_steps.setColumnStretch(1, 1)
+
+        grid_mix_steps.addWidget(QLabel(i18n.tr("渐变阶梯数")), 0, 0)
+        row_mix_steps = QHBoxLayout()
+        row_mix_steps.setSpacing(8)
+        self.slider_mixer_steps = NonScrollSlider(Qt.Orientation.Horizontal)
+        self.slider_mixer_steps.setRange(2, 32)
+        self.spin_mixer_steps = NonScrollSpinBox()
+        self.spin_mixer_steps.setRange(2, 32)
+        self.spin_mixer_steps.setFixedWidth(56)
+        self.slider_mixer_steps.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.spin_mixer_steps, v)
+        )
+        self.spin_mixer_steps.valueChanged.connect(
+            lambda v: self._sync_slider_spin(self.slider_mixer_steps, v)
+        )
+        row_mix_steps.addWidget(self.slider_mixer_steps, 1)
+        row_mix_steps.addWidget(self.spin_mixer_steps)
+        grid_mix_steps.addLayout(row_mix_steps, 0, 1)
+
+        cl_mix.addLayout(grid_mix_steps)
+        page_sliders.addWidget(card_mix)
 
     def _build_panels_page(self, page_panels):
         # ═══════════════════ Page: 面板 ═══════════════════

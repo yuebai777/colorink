@@ -37,6 +37,11 @@ class PanelProviderMixin:
             if containers and "History" in containers:
                 return containers["History"]
             return getattr(self, "color_history", None)
+        if panel_id == registry.MIXER:
+            containers = getattr(self, "slider_containers", None)
+            if containers and "Mixer" in containers:
+                return containers["Mixer"]
+            return getattr(self, "color_mixer", None)
         if panel_id.startswith(registry.SLIDER_PREFIX):
             containers = getattr(self, "slider_containers", None)
             if not containers:
@@ -65,8 +70,7 @@ class PanelProviderMixin:
 
         ids = []
         for group in _config.sorted_slider_groups(self.cfg):
-            panel_id = (registry.HISTORY if group == "History"
-                        else registry.slider_panel_id(group))
+            panel_id = registry.panel_id_for_group(group)
             if self.panel_widget(panel_id) is not None:
                 ids.append(panel_id)
         return dock.Split(dock.VERTICAL, tuple(dock.Leaf(pid) for pid in ids),

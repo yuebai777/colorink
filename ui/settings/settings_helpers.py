@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -65,6 +66,15 @@ class NonScrollSlider(QSlider):
         if handle_slider_jump_press(self, event):
             return
         super().mousePressEvent(event)
+
+
+class NonScrollSpinBox(QSpinBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setKeyboardTracking(False)
+
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class SettingsHelpersMixin:

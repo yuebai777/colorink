@@ -3,6 +3,7 @@
 from ui.panels.registry import (
     HISTORY,
     LIGHTNESS,
+    MIXER,
     PANELS,
     PICKER,
     SWATCHES,
@@ -15,7 +16,7 @@ from ui.panels.registry import (
 from ui.panels.spec import PanelSpec
 
 __all__ = [
-    "PANELS", "PICKER", "LIGHTNESS", "SWATCHES", "HISTORY",
+    "PANELS", "PICKER", "LIGHTNESS", "SWATCHES", "HISTORY", "MIXER",
     "PanelSpec", "panel", "panel_ids", "satellites_of", "is_satellite",
     "slider_panel_id",
 ]

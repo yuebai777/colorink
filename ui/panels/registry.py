@@ -14,6 +14,7 @@ PICKER = "picker"
 LIGHTNESS = "lightness"
 SWATCHES = "swatches"
 HISTORY = "history"
+MIXER = "mixer"
 SLIDER_PREFIX = "sliders."
 
 # Slider groups keep the config casing used by core.config.SLIDER_GROUPS.
@@ -108,6 +109,11 @@ PANELS: dict[str, PanelSpec] = {
         title="历史颜色",
         min_size=(180, 40),
     ),
+    MIXER: PanelSpec(
+        id=MIXER,
+        title="中间色",
+        min_size=(180, 28),
+    ),
     **_slider_panels(),
 }
 
@@ -132,6 +138,17 @@ def satellites_of(panel_id: str) -> tuple[str, ...]:
     return spec.satellites if spec else ()
 
 
+_GROUP_TO_PANEL = {
+    "History": HISTORY,
+    "Mixer": MIXER,
+}
+
+
+def panel_id_for_group(group: str) -> str:
+    """Return the canonical panel id for a config group name."""
+    return _GROUP_TO_PANEL.get(group, slider_panel_id(group))
+
+
 def group_of(panel_id: str) -> str | None:
     """The config group name behind a panel id ("RGB", "History"), or None.
 
@@ -140,6 +157,8 @@ def group_of(panel_id: str) -> str | None:
     """
     if panel_id == HISTORY:
         return "History"
+    if panel_id == MIXER:
+        return "Mixer"
     if not panel_id.startswith(SLIDER_PREFIX):
         return None
     wanted = panel_id[len(SLIDER_PREFIX):]

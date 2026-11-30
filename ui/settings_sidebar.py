@@ -497,6 +497,36 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.combo_history_rows.blockSignals(True)
         self.combo_history_rows.setCurrentText(str(self.cfg.get("historyRows", 2)))
         self.combo_history_rows.blockSignals(False)
+
+        # Intermediate color mixer
+        self.cb_mixer.blockSignals(True)
+        self.cb_mixer.setChecked(self.cfg.get("showSlidersMixer", True))
+        self.cb_mixer.blockSignals(False)
+
+        mixer_rows = max(1, min(20, int(self.cfg.get("mixerRows", 4))))
+        self._set_slider_spin_pair(self.slider_mixer_rows, self.spin_mixer_rows, mixer_rows)
+
+        mixer_height = max(12, min(28, int(self.cfg.get("mixerRowHeight", 16))))
+        self._set_slider_spin_pair(self.slider_mixer_height, self.spin_mixer_height, mixer_height)
+
+        mixer_spacing = max(0, min(16, int(self.cfg.get("mixerRowSpacing", 2))))
+        self._set_slider_spin_pair(self.slider_mixer_spacing, self.spin_mixer_spacing, mixer_spacing)
+
+        self.combo_mixer_space.blockSignals(True)
+        mix_sp_idx = self.combo_mixer_space.findData(self.cfg.get("mixerColorSpace", "srgb"))
+        self.combo_mixer_space.setCurrentIndex(mix_sp_idx if mix_sp_idx >= 0 else 0)
+        self.combo_mixer_space.blockSignals(False)
+
+        mixer_stepped = bool(self.cfg.get("mixerStepped", False))
+        self.cb_mixer_stepped.blockSignals(True)
+        self.cb_mixer_stepped.setChecked(mixer_stepped)
+        self.cb_mixer_stepped.blockSignals(False)
+
+        raw_steps = int(self.cfg.get("mixerSteps", 5))
+        mixer_steps = 5 if raw_steps <= 1 else min(32, raw_steps)
+        self._set_slider_spin_pair(self.slider_mixer_steps, self.spin_mixer_steps, mixer_steps)
+        self.slider_mixer_steps.setEnabled(mixer_stepped)
+        self.spin_mixer_steps.setEnabled(mixer_stepped)
             
         module_map = {"hsv": "HSV", "vhsv": "VHSV", "hls": "HLS", "rgb": "RGB", "lch": "LCH"}
         self.combo_module.blockSignals(True)
@@ -933,6 +963,16 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             self.cfg["historyRows"] = 2
         # historySwatchSize is intentionally NOT stored here — the swatch
         # size auto-fits the parent width via ColorHistoryWidget._relayout.
+
+        # Intermediate color mixer
+        self.cfg["showSlidersMixer"] = self.cb_mixer.isChecked()
+        self.cfg["mixerRows"] = max(1, min(20, int(self.spin_mixer_rows.value())))
+        self.cfg["mixerRowHeight"] = max(12, min(28, int(self.spin_mixer_height.value())))
+        self.cfg["mixerRowSpacing"] = max(0, min(16, int(self.spin_mixer_spacing.value())))
+        mix_space = self.combo_mixer_space.currentData()
+        self.cfg["mixerColorSpace"] = str(mix_space or "srgb")
+        self.cfg["mixerStepped"] = self.cb_mixer_stepped.isChecked()
+        self.cfg["mixerSteps"] = max(2, min(32, int(self.spin_mixer_steps.value())))
             
         module_val_map = {"HSV": "hsv", "VHSV": "vhsv", "HLS": "hls", "RGB": "rgb", "LCH": "lch"}
         self.cfg["colorSpaceModule"] = module_val_map.get(self.combo_module.currentText(), "hsv")
@@ -1153,6 +1193,27 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         val = self.cfg.get("panelTopGap", 6)
         val = min(30, val + 1)
         self.lbl_top_gap.setText(str(val))
+        self.save_settings()
+
+    @staticmethod
+    def _set_slider_spin_pair(slider, spin, val: int) -> None:
+        slider.blockSignals(True)
+        slider.setValue(val)
+        slider.blockSignals(False)
+        spin.blockSignals(True)
+        spin.setValue(val)
+        spin.blockSignals(False)
+
+    def _sync_slider_spin(self, partner, val: int) -> None:
+        partner.blockSignals(True)
+        partner.setValue(val)
+        partner.blockSignals(False)
+        self.save_settings()
+
+    def _on_mixer_stepped_toggled(self, _state=None):
+        stepped = self.cb_mixer_stepped.isChecked()
+        self.slider_mixer_steps.setEnabled(stepped)
+        self.spin_mixer_steps.setEnabled(stepped)
         self.save_settings()
 
     def on_no_focus_clicked(self, checked):

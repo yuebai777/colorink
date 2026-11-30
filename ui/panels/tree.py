@@ -156,8 +156,8 @@ def tabbed_tree(panel_ids, tab_size=2):
 
 def default_tree() -> Split:
     """Todays layout: picker on top (satellites ride inside it), then the
-    history grid, then the slider blocks — one column."""
-    children: list[Node] = [Leaf(registry.PICKER), Leaf(registry.HISTORY)]
+    history grid, mixer bars, and the slider blocks — one column."""
+    children: list[Node] = [Leaf(registry.PICKER), Leaf(registry.HISTORY), Leaf(registry.MIXER)]
     children.extend(Leaf(registry.slider_panel_id(group))
                     for group in registry.SLIDER_GROUPS)
     return Split(VERTICAL, tuple(children))

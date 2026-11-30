@@ -150,6 +150,20 @@ class ColorSlotsMixin:
             self.cfg["historyColors"] = self._build_history_entries(updated)
             config.save_hotkey_config(self.cfg)
 
+    def on_mixer_color_picked(self, rf: float, gf: float, bf: float):
+        """User clicked or dragged inside an intermediate mixer bar."""
+        color = self.color_state.set_from("rgb", (rf, gf, bf))
+        self._project_color(color, source="mixer")
+
+    def on_mixer_endpoint_fill(self, row_idx: int, side: str):
+        """User left-clicked a mixer endpoint swatch → fill with current color."""
+        if not hasattr(self, "color_mixer"):
+            return
+        r, g, b = self.current_rgb
+        updated = self.color_mixer.set_endpoint_color(row_idx, side, QColor(r, g, b))
+        self.cfg["mixerColors"] = updated
+        config.save_hotkey_config(self.cfg)
+
     def _record_color_history(self):
         """Persist the latest RGB into the history widget and into config.
         Called when an interaction finishes (slider/wheel/lab release)."""

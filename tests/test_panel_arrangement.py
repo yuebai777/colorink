@@ -35,8 +35,7 @@ def host(qapp):
 def test_tree_lists_every_slider_group_in_config_order(host):
     tree = host.slider_column_tree()
     ids = list(tree.panels())
-    expected = [registry.HISTORY if group == "History"
-                else registry.slider_panel_id(group)
+    expected = [registry.panel_id_for_group(group)
                 for group in config.sorted_slider_groups(host.cfg)]
     assert ids == expected
 

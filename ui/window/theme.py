@@ -301,7 +301,7 @@ class ThemeMixin:
         )
         
         # Update spacing within each color space block (including VHSV)
-        for group in [g for g in config.SLIDER_GROUPS if g != "History"]:
+        for group in [g for g in config.SLIDER_GROUPS if g not in ("History", "Mixer")]:
             if hasattr(self, "slider_containers") and group in self.slider_containers:
                 container = self.slider_containers[group]
                 lay = container.layout()
@@ -670,7 +670,7 @@ class ThemeMixin:
         if frame_mode == "line":
             shown = []
             for group in config.sorted_slider_groups(self.cfg):
-                if group == "History":
+                if group in ("History", "Mixer"):
                     continue
                 candidate = getattr(self, "slider_containers", {}).get(group)
                 if candidate is None:
@@ -683,7 +683,7 @@ class ThemeMixin:
                 if visible:
                     shown.append(group)
             last_line_group = shown[-1] if shown else None
-        for group in [g for g in config.SLIDER_GROUPS if g != "History"]:
+        for group in [g for g in config.SLIDER_GROUPS if g not in ("History", "Mixer")]:
             container = getattr(self, "slider_containers", {}).get(group)
             if container is None:
                 continue
@@ -823,6 +823,27 @@ class ThemeMixin:
             self.color_history.apply_theme(
                 history_bg, border["history_border_color"], text,
             )
+
+        if hasattr(self, "color_mixer"):
+            size_changed = self.color_mixer.configure(
+                rows=self.cfg.get("mixerRows", 4),
+                row_height=self.cfg.get("mixerRowHeight", 16),
+                row_spacing=self.cfg.get("mixerRowSpacing", 2),
+                color_space=self.cfg.get("mixerColorSpace", "srgb"),
+                steps=(self.cfg.get("mixerSteps", 5)
+                       if self.cfg.get("mixerStepped", False) else 0),
+                pairs=self.cfg.get("mixerColors", []),
+            )
+            mixer_bg = QColor(bg)
+            if chrome_opacity < CHROME_OPACITY_MAX:
+                mixer_bg.setAlpha(0)
+            self.color_mixer.apply_theme(
+                mixer_bg, border["history_border_color"], text, scale=scale,
+            )
+            if size_changed:
+                cont = getattr(self, "slider_containers", {}).get("Mixer")
+                if cont is not None:
+                    cont.updateGeometry()
 
     def _place_floating_chrome(self, scale):
         """Place the floating swatch cluster and keep the sidebar on top."""
