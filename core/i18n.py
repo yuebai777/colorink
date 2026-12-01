@@ -715,6 +715,48 @@ _EN: dict[str, str] = {
     ),
     "已检测到 CSP「连接智能手机」窗口，准备自动扫描...": "Detected CSP \"Connect to smartphone\" dialog, preparing auto-scan...",
     "✓ CSP 智能手机已连接": "✓ CSP Smartphone connected",
+    "笔尖弹出面板 (CSP 模式)": "Pop-up Panels at Pen Tip (CSP Style)",
+    "按下快捷键将面板居中弹出到笔尖位置；取色后再次按快捷键或点击面板外区域瞬间弹回原位": (
+        "Press a shortcut to pop the panel centered at the pen tip; press it again or click outside to snap back"
+    ),
+    "主窗口": "Main Window",
+    "浮窗 · {title}": "Float · {title}",
+    "将任意面板拖出主窗口成为独立浮窗后，可在此为各浮窗分别绑定笔尖弹出快捷键": (
+        "Tear any panel out into a floating window to bind its own pen-tip pop-up shortcut here"
+    ),
+    "CSP 式笔尖弹出：按下后将主窗口居中弹出到当前笔尖位置；取色后再次按快捷键或点击窗口外区域瞬间弹回原位": (
+        "CSP-style pop-up: summon the main window centered at the pen tip; press again or click outside to snap back"
+    ),
+    "解绑「主窗口笔尖弹出」快捷键（设为「无」），让该键位不再被占用": (
+        "Unbind the \"Main Window Pen-Tip Pop-up\" shortcut (set to None)"
+    ),
+    "主窗口笔尖弹出": "Main Window Pen-Tip Pop-up",
+    "标签切换": "Tab Switch",
+    "LAB 切换": "LAB Toggle",
+    "笔尖弹出": "Pen-Tip Pop-up",
+    "快捷键冲突：{key} 同时绑定给了 {slots}，后一项不会生效（请解绑其中一项或更换按键）": (
+        "Hotkey conflict: {key} is bound to {slots}; the later binding will not fire "
+        "(unbind one of them or choose another key)"
+    ),
+    "快捷键冲突": "Hotkey Conflict",
+    "快捷键「{key}」已被「{owner}」占用。\n\n是否解绑「{owner}」并将此快捷键改绑到「{current}」？": (
+        "Shortcut \"{key}\" is already assigned to \"{owner}\".\n\n"
+        "Unbind \"{owner}\" and reassign it to \"{current}\"?"
+    ),
+    "当前功能": "Current Action",
+    "替换绑定": "Replace Binding",
+    "保留冲突": "Keep Conflict",
+    "显示明度/饱和度锁定按钮": "Show Value/Saturation lock button",
+    "在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮": (
+        "Show the sun lock button beside the transparent swatch (or in the control bar when ringless)"
+    ),
+    "锁定色彩空间": "Lock color space",
+    "选择开启太阳锁定时保持明度与饱和度不变的色彩空间（OKLCh / CIE LCh / HSV / VHSV / HSL）": (
+        "Choose the color space used to lock lightness/value and saturation/chroma (OKLCh / CIE LCh / HSV / VHSV / HSL)"
+    ),
+    "锁定明度与饱和度 ({space})：{state}": "Lock Value & Saturation ({space}): {state}",
+    "已开启": "On",
+    "已关闭": "Off",
 }
 
 

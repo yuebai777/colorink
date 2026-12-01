@@ -1,0 +1,496 @@
+"""Tests for CSP-style pen-tip pop-up panels and snap-back behavior."""
+
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import pytest
+from PyQt6.QtCore import QPoint, QRect
+from PyQt6.QtGui import QCursor
+from PyQt6.QtWidgets import QApplication, QLabel, QWidget
+
+from core import config, global_hotkeys, i18n
+from ui.panels.floating import FloatingPanelWindow
+from ui.panels.tree import Leaf
+from ui.settings_sidebar import SettingsSidebar
+from ui.window.floating_mixin import FloatingPanelsMixin
+from ui.window.hotkey_mixin import FLOAT_POPUP_HOTKEY_PREFIX, HotkeyMixin
+from ui.window.picker_actions import PickerActionsMixin
+from ui.window.popup_mixin import PopupPanelMixin
+from ui.window.tray_mixin import TrayMixin
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    i18n.set_language(i18n.LANG_ZH)
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+
+class _DummyLabPage(QWidget):
+    is_floating_wheel_page = False
+    is_floating_lab_page = True
+    show_swatches = True
+
+
+class _PopupHarness(
+    PopupPanelMixin,
+    FloatingPanelsMixin,
+    PickerActionsMixin,
+    TrayMixin,
+    HotkeyMixin,
+    QWidget,
+):
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+        self._hotkeys_ready = True
+        self._floating_windows_map = {}
+        self._float_widgets: dict[str, QWidget] = {}
+        self.settings_sidebar = None
+        self.picker_overlay = SimpleNamespace(is_active=False)
+        self.resize(220, 320)
+
+    def panel_provider(self):
+        return lambda pid: self._float_widgets.get(pid)
+
+    def zoom_ui(self, *args, **kwargs):
+        pass
+
+    def update_window_flags(self):
+        pass
+
+    def update_no_focus_policies(self):
+        pass
+
+    def on_settings_saved(self):
+        self.cfg = config.load_hotkey_config()
+        self.update_hotkey_bindings()
+
+
+def _make_floating(harness: _PopupHarness, panel_id: str, widget: QWidget,
+                   pos: QPoint, size=(200, 180)) -> FloatingPanelWindow:
+    harness._float_widgets[panel_id] = widget
+    win = FloatingPanelWindow(panel_id, panel_id, harness, no_focus=True)
+    win._panels[panel_id] = widget
+    win.set_tree(Leaf(panel_id))
+    win.resize(*size)
+    win.move(pos)
+    harness.floating_windows()[panel_id] = win
+    return win
+
+
+def test_popup_main_window_centers_clamps_and_snaps_back(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    watch_calls: list[bool] = []
+    monkeypatch.setattr(
+        global_hotkeys, "set_outside_click_watch_enabled", watch_calls.append
+    )
+
+    cfg = config.load_hotkey_config()
+    cfg["popupMainWindowKey"] = "F5"
+    win = _PopupHarness(cfg)
+    home = QPoint(60, 80)
+    win.move(home)
+    win.show()
+    qapp.processEvents()
+
+    screen = QApplication.primaryScreen()
+    geom = screen.availableGeometry()
+    center_pt = QPoint(geom.x() + geom.width() // 2, geom.y() + geom.height() // 2)
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: center_pt))
+
+    # 1st press: centers on cursor
+    HotkeyMixin.on_hotkey_triggered(win, "popupMainWindowKey")
+    assert watch_calls[-1] is True
+    expected_x = center_pt.x() - win.width() // 2
+    expected_y = center_pt.y() - win.height() // 2
+    assert win.pos() == QPoint(expected_x, expected_y)
+
+    # 2nd press: snaps back to exact home position
+    HotkeyMixin.on_hotkey_triggered(win, "popupMainWindowKey")
+    assert watch_calls[-1] is False
+    assert win.pos() == home
+    assert win.isVisible()
+
+    # Screen edge clamping near top-left and bottom-right
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: QPoint(geom.x() + 2, geom.y() + 2)))
+    HotkeyMixin.on_hotkey_triggered(win, "popupMainWindowKey")
+    assert win.pos() == QPoint(geom.x(), geom.y())
+    win.dismiss_active_popup()
+
+    monkeypatch.setattr(
+        QCursor,
+        "pos",
+        staticmethod(lambda: QPoint(geom.x() + geom.width() - 2, geom.y() + geom.height() - 2)),
+    )
+    HotkeyMixin.on_hotkey_triggered(win, "popupMainWindowKey")
+    assert win.x() == geom.x() + geom.width() - win.width()
+    assert win.y() == geom.y() + geom.height() - win.height()
+
+
+def test_multiple_floating_panels_popup_inside_stay_outside_snap_and_switch(
+    qapp, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    watch_calls: list[bool] = []
+    monkeypatch.setattr(
+        global_hotkeys, "set_outside_click_watch_enabled", watch_calls.append
+    )
+
+    cfg = config.load_hotkey_config()
+    config.set_floating_window_hotkey_field(cfg, "wheel.hsv", "popup_key", "F6")
+    config.set_floating_window_hotkey_field(cfg, "sliders.rgb", "popup_key", "F7")
+    config.set_floating_window_hotkey_field(cfg, "lab.visualizer", "popup_key", "F8")
+
+    host = _PopupHarness(cfg)
+    host.show()
+
+    home_wheel = QPoint(40, 50)
+    home_slider = QPoint(40, 300)
+    home_lab = QPoint(420, 60)
+
+    w_wheel = _make_floating(host, "wheel.hsv", QLabel("Wheel"), home_wheel)
+    w_slider = _make_floating(host, "sliders.rgb", QLabel("Sliders"), home_slider)
+    w_lab = _make_floating(host, "lab.visualizer", _DummyLabPage(), home_lab)
+    w_wheel.show()
+    w_slider.show()
+    w_lab.show()
+    qapp.processEvents()
+
+    screen = QApplication.primaryScreen()
+    geom = screen.availableGeometry()
+    cursor = QPoint(geom.x() + geom.width() // 2, geom.y() + geom.height() // 2)
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: cursor))
+
+    # Pop up wheel.hsv
+    HotkeyMixin.on_hotkey_triggered(host, f"{FLOAT_POPUP_HOTKEY_PREFIX}wheel.hsv")
+    assert w_wheel.pos() == QPoint(
+        cursor.x() - w_wheel.width() // 2, cursor.y() - w_wheel.height() // 2
+    )
+    assert watch_calls[-1] is True
+
+    # Clicking INSIDE wheel.hsv keeps it open at cursor
+    inside = QPoint(w_wheel.x() + 20, w_wheel.y() + 20)
+    host._on_global_mouse_clicked("LeftButton", cursor_pos=inside)
+    assert host._active_popup is not None
+    assert w_wheel.pos() != home_wheel
+
+    # Clicking OUTSIDE wheel.hsv snaps it back immediately
+    outside = QPoint(w_wheel.x() + w_wheel.width() + 30, w_wheel.y() + 10)
+    host._on_global_mouse_clicked("LeftButton", cursor_pos=outside)
+    assert host._active_popup is None
+    assert w_wheel.pos() == home_wheel
+    assert watch_calls[-1] is False
+
+    # Switching directly from sliders.rgb popup to lab.visualizer snaps sliders back first
+    HotkeyMixin.on_hotkey_triggered(host, f"{FLOAT_POPUP_HOTKEY_PREFIX}sliders.rgb")
+    assert w_slider.pos() != home_slider
+    HotkeyMixin.on_hotkey_triggered(host, f"{FLOAT_POPUP_HOTKEY_PREFIX}lab.visualizer")
+    assert w_slider.pos() == home_slider
+    assert w_lab.pos() == QPoint(
+        cursor.x() - w_lab.width() // 2, cursor.y() - w_lab.height() // 2
+    )
+
+    # Active eyedropper suppresses outside-click dismissal
+    host.picker_overlay.is_active = True
+    host._on_global_mouse_clicked("LeftButton", cursor_pos=QPoint(0, 0))
+    assert host._active_popup is not None
+    host.picker_overlay.is_active = False
+
+    # Active QMenu under cursor suppresses outside-click dismissal
+    menu = QWidget()
+    menu.setWindowFlags(menu.windowFlags())
+    menu.setGeometry(QRect(outside.x() - 10, outside.y() - 10, 80, 80))
+    monkeypatch.setattr(QApplication, "activePopupWidget", staticmethod(lambda: menu))
+    menu.show()
+    host._on_global_mouse_clicked("LeftButton", cursor_pos=outside)
+    assert host._active_popup is not None
+    menu.hide()
+    monkeypatch.setattr(QApplication, "activePopupWidget", staticmethod(lambda: None))
+
+    # Outside click now dismisses lab.visualizer back to home_lab
+    host._on_global_mouse_clicked("LeftButton", cursor_pos=outside)
+    assert w_lab.pos() == home_lab
+    assert host._active_popup is None
+
+
+def test_popup_saves_home_geometry_and_skips_during_capture(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(global_hotkeys, "set_outside_click_watch_enabled", lambda _v: None)
+
+    cfg = config.load_hotkey_config()
+    cfg["popupMainWindowKey"] = "F5"
+    config.set_floating_window_hotkey_field(cfg, "wheel.hsv", "popup_key", "F6")
+
+    host = _PopupHarness(cfg)
+    main_home = QPoint(70, 90)
+    host.move(main_home)
+    host.show()
+
+    float_home = QPoint(110, 130)
+    w_wheel = _make_floating(host, "wheel.hsv", QLabel("Wheel"), float_home)
+    w_wheel.show()
+    qapp.processEvents()
+
+    cursor = QPoint(500, 400)
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: cursor))
+
+    # While capture_active() is True, popup hotkey does not fire
+    monkeypatch.setattr("ui.window.hotkey_mixin.capture_active", lambda: True)
+    HotkeyMixin.on_hotkey_triggered(host, "popupMainWindowKey")
+    assert getattr(host, "_active_popup", None) is None
+    assert host.pos() == main_home
+
+    monkeypatch.setattr("ui.window.hotkey_mixin.capture_active", lambda: False)
+
+    # MainWindow popped -> save_window_geometry records home pos, not cursor pos
+    saved_win_cfgs: list[dict] = []
+    monkeypatch.setattr(config, "save_window_config", saved_win_cfgs.append)
+    HotkeyMixin.on_hotkey_triggered(host, "popupMainWindowKey")
+    assert host.pos() != main_home
+    host.save_window_geometry()
+    assert saved_win_cfgs[-1]["x"] == main_home.x()
+    assert saved_win_cfgs[-1]["y"] == main_home.y()
+    host.dismiss_active_popup()
+
+    # Floating window popped -> _save_floating_state records float_home, not cursor pos
+    HotkeyMixin.on_hotkey_triggered(host, f"{FLOAT_POPUP_HOTKEY_PREFIX}wheel.hsv")
+    assert w_wheel.pos() != float_home
+    host._save_floating_state()
+    from ui.panels import store
+    loaded = store.load_floating_from(host.cfg)
+    assert loaded["wheel.hsv"].rect[0] == float_home.x()
+    assert loaded["wheel.hsv"].rect[1] == float_home.y()
+
+    # Retiring popped floating window clears active popup state cleanly
+    host.floating_windows().pop("wheel.hsv", None)
+    host._retire_floating_window(w_wheel)
+    assert host._active_popup is None
+
+
+def test_outside_click_hook_ignores_bound_mouse_hotkeys(monkeypatch):
+    import mouse as _mouse
+
+    hooks = []
+    monkeypatch.setattr(_mouse, "hook", lambda fn: hooks.append(fn) or fn)
+    monkeypatch.setattr(_mouse, "unhook", lambda fn: hooks.remove(fn) if fn in hooks else None)
+    monkeypatch.setattr(global_hotkeys, "_outside_click_handler", None)
+    monkeypatch.setattr(global_hotkeys, "_bound_mouse_names", {"__float_popup__:wheel.hsv": "RightButton"})
+
+    emitted: list[str] = []
+    monkeypatch.setattr(
+        global_hotkeys,
+        "get_hotkey_signals",
+        lambda: SimpleNamespace(mouseClicked=SimpleNamespace(emit=emitted.append)),
+    )
+
+    global_hotkeys.set_outside_click_watch_enabled(True)
+    assert len(hooks) == 1
+    cb = hooks[0]
+
+    # RightButton is bound to a mouse hotkey -> must NOT emit mouseClicked
+    cb(SimpleNamespace(event_type=_mouse.DOWN, button=_mouse.RIGHT))
+    assert emitted == []
+
+    # LeftButton DOWN and DOUBLE (pen tip tap) -> emit LeftButton
+    cb(SimpleNamespace(event_type=_mouse.DOWN, button=_mouse.LEFT))
+    cb(SimpleNamespace(event_type=_mouse.DOUBLE, button=_mouse.LEFT))
+    assert emitted == ["LeftButton", "LeftButton"]
+
+    # Side button X1 -> ignored by outside-click watcher
+    cb(SimpleNamespace(event_type=_mouse.DOWN, button=_mouse.X))
+    assert emitted == ["LeftButton", "LeftButton"]
+
+    global_hotkeys.set_outside_click_watch_enabled(False)
+    assert hooks == []
+
+
+def test_settings_sidebar_popup_hotkeys_binding_and_persistence(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    kb_binds: list[tuple[str, str]] = []
+    monkeypatch.setattr("core.global_hotkeys.unbind_all", lambda: None)
+    monkeypatch.setattr(
+        "core.global_hotkeys.bind_hotkey",
+        lambda htype, val, **kw: (kb_binds.append((htype, val)) or True) if val else False,
+    )
+    monkeypatch.setattr("core.global_hotkeys.bind_mouse_hotkey", lambda *a: True)
+
+    cfg = config.load_hotkey_config()
+    host = _PopupHarness(cfg)
+    sidebar = SettingsSidebar(host)
+    sidebar.setVisible(False)
+    sidebar.settingChanged.connect(host.on_settings_saved)
+    host.settings_sidebar = sidebar
+
+    # Initially 0 floating windows: main popup button is present, empty hint visible
+    sidebar.refresh_floating_hotkeys_ui()
+    assert not sidebar._lbl_popup_empty_hint.isHidden()
+    assert sidebar._popup_hotkey_entries == {}
+
+    # Bind main window popup hotkey
+    sidebar.btn_popup_main._finish_capture("F5")
+    assert host.cfg["popupMainWindowKey"] == "F5"
+    assert ("popupMainWindowKey", "F5") in kb_binds
+
+    # Open wheel + standalone LAB floats -> both appear in _popup_hotkey_entries
+    w_wheel = _make_floating(host, "wheel.hsv", QLabel("Wheel"), QPoint(20, 20))
+    w_lab = _make_floating(host, "lab.visualizer", _DummyLabPage(), QPoint(240, 20))
+    w_wheel.show()
+    w_lab.show()
+    sidebar.refresh_floating_hotkeys_ui()
+    assert sidebar._lbl_popup_empty_hint.isHidden()
+    assert set(sidebar._popup_hotkey_entries) == {"wheel.hsv", "lab.visualizer"}
+
+    # Bind & unbind popup_key for lab.visualizer
+    kb_binds.clear()
+    sidebar._popup_hotkey_entries["lab.visualizer"]["btn_popup"]._finish_capture("F8")
+    assert config.get_floating_window_hotkeys(host.cfg, "lab.visualizer")["popup_key"] == "F8"
+    assert (f"{FLOAT_POPUP_HOTKEY_PREFIX}lab.visualizer", "F8") in kb_binds
+
+    sidebar._popup_hotkey_entries["lab.visualizer"]["btn_popup_none"].click()
+    assert config.get_floating_window_hotkeys(host.cfg, "lab.visualizer")["popup_key"] == ""
+    assert config.load_hotkey_config().get("floatingWindowHotkeys", {}).get("lab.visualizer") is None
+
+
+def test_hidden_content_floating_window_is_excluded_from_hotkeys_and_popup(
+    qapp, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    kb_binds: list[tuple[str, str]] = []
+    monkeypatch.setattr("core.global_hotkeys.unbind_all", lambda: None)
+    monkeypatch.setattr(
+        "core.global_hotkeys.bind_hotkey",
+        lambda htype, val, **kw: (kb_binds.append((htype, val)) or True) if val else False,
+    )
+    monkeypatch.setattr("core.global_hotkeys.bind_mouse_hotkey", lambda *a: True)
+
+    cfg = config.load_hotkey_config()
+    config.set_floating_window_hotkey_field(cfg, "sliders.rgb", "popup_key", "F9")
+    host = _PopupHarness(cfg)
+    sidebar = SettingsSidebar(host)
+    sidebar.setVisible(False)
+    host.settings_sidebar = sidebar
+
+    rgb_widget = QLabel("RGB")
+    w_rgb = _make_floating(host, "sliders.rgb", rgb_widget, QPoint(20, 20))
+    # Simulate showSlidersRGB=False hiding the panel content inside the float
+    rgb_widget.setVisible(False)
+    w_rgb._resync_visibility()
+
+    sidebar.refresh_floating_hotkeys_ui()
+    assert sidebar.card_floating_hotkeys.isHidden()
+    assert sidebar._popup_hotkey_entries == {}
+    assert not sidebar._lbl_popup_empty_hint.isHidden()
+
+    kb_binds.clear()
+    host.update_hotkey_bindings()
+    assert f"{FLOAT_POPUP_HOTKEY_PREFIX}sliders.rgb" not in dict(kb_binds)
+    assert host.toggle_popup_target("sliders.rgb", cursor_pos=QPoint(300, 300)) is False
+
+    # Re-enabling RGB makes it visible and eligible again
+    rgb_widget.setVisible(True)
+    w_rgb._resync_visibility()
+    host.refresh_floating_panels_settings()
+    assert not sidebar.card_floating_hotkeys.isHidden()
+    assert "sliders.rgb" in sidebar._popup_hotkey_entries
+    assert f"{FLOAT_POPUP_HOTKEY_PREFIX}sliders.rgb" in dict(kb_binds)
+
+
+def test_settings_sidebar_flags_duplicate_hotkey_conflict(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("core.global_hotkeys.unbind_all", lambda: None)
+    monkeypatch.setattr("core.global_hotkeys.bind_hotkey", lambda *a, **kw: True)
+    monkeypatch.setattr("core.global_hotkeys.bind_mouse_hotkey", lambda *a: True)
+
+    cfg = config.load_hotkey_config()
+    host = _PopupHarness(cfg)
+    sidebar = SettingsSidebar(host)
+    sidebar.setVisible(False)
+    sidebar.settingChanged.connect(host.on_settings_saved)
+    host.settings_sidebar = sidebar
+
+    assert sidebar._lbl_hotkey_conflict.isHidden()
+    assert sidebar._conflict_banner.isHidden()
+
+    # Binding popupMainWindowKey to followMouseKey's default surfaces top banner + button highlight
+    sidebar.btn_popup_main._finish_capture(cfg["followMouseKey"])
+    assert not sidebar._lbl_hotkey_conflict.isHidden()
+    assert not sidebar._conflict_banner.isHidden()
+    assert cfg["followMouseKey"] in sidebar._lbl_hotkey_conflict.text()
+    assert sidebar.btn_popup_main.property("hotkeyConflict") is True
+    assert sidebar.btn_follow.property("hotkeyConflict") is True
+
+    # Unbinding followMouseKey resolves the conflict and clears highlights
+    sidebar.btn_follow_none.click()
+    assert sidebar._lbl_hotkey_conflict.isHidden()
+    assert sidebar._conflict_banner.isHidden()
+    assert sidebar.btn_popup_main.property("hotkeyConflict") is False
+    assert sidebar.btn_follow.property("hotkeyConflict") is False
+
+
+def test_settings_sidebar_prompts_and_replaces_conflict_when_visible(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("core.global_hotkeys.unbind_all", lambda: None)
+    monkeypatch.setattr("core.global_hotkeys.bind_hotkey", lambda *a, **kw: True)
+    monkeypatch.setattr("core.global_hotkeys.bind_mouse_hotkey", lambda *a: True)
+
+    cfg = config.load_hotkey_config()
+    host = _PopupHarness(cfg)
+    host.show()
+    sidebar = SettingsSidebar(host)
+    sidebar.settingChanged.connect(host.on_settings_saved)
+    host.settings_sidebar = sidebar
+    sidebar.show()
+    qapp.processEvents()
+
+    replaced_calls: list[str] = []
+
+    class _FakeBox:
+        Icon = QMessageBox.Icon
+        ButtonRole = QMessageBox.ButtonRole
+
+        def __init__(self, *_args, **_kwargs):
+            self._buttons = []
+            self._clicked = None
+
+        def setIcon(self, *_args):
+            pass
+
+        def setWindowTitle(self, title):
+            replaced_calls.append(title)
+
+        def setText(self, text):
+            replaced_calls.append(text)
+
+        def addButton(self, label, _role):
+            btn = SimpleNamespace(label=label)
+            self._buttons.append(btn)
+            return btn
+
+        def exec(self):
+            # Click "替换绑定" (first button)
+            self._clicked = self._buttons[0]
+            return 0
+
+        def clickedButton(self):
+            return self._clicked
+
+    monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", _FakeBox)
+    sidebar.btn_popup_main._finish_capture("Ctrl+Alt+J")
+
+    assert replaced_calls and "快捷键冲突" in replaced_calls[0]
+    assert host.cfg["popupMainWindowKey"] == "Ctrl+Alt+J"
+    assert host.cfg["followMouseKey"] == ""
+    assert sidebar.btn_follow.val == ""
+    assert sidebar._conflict_banner.isHidden()
+    sidebar.hide()
+    host.hide()
+
+

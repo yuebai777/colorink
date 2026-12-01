@@ -65,6 +65,8 @@ class PaneWithModeButton(QWidget):
         self._mode_btn = None
         self._module_btn = None       # optional second button (left of mode)
         self._extra_btn = None        # optional third button (left of module)
+        self._ringless_extra_btn = None  # optional button packed only in ringless mode
+        self._ringless_extra_enabled = True
         self._btn_size = 28           # px, updated by MainWindow from uiScale
         self._btn_margin = 6
         self._btn_gap = 4
@@ -129,6 +131,18 @@ class PaneWithModeButton(QWidget):
         self._extra_btn = btn
         self._reposition_mode_button()
 
+    def set_ringless_extra_button(self, btn):
+        """Optional button packed into the control bar only in ringless mode."""
+        self._ringless_extra_btn = btn
+        self._reposition_mode_button()
+
+    def set_ringless_extra_visible(self, visible: bool) -> None:
+        """Record whether the ringless-only extra button wants to be shown."""
+        self._ringless_extra_enabled = bool(visible)
+        if self._ringless_extra_btn is not None:
+            self._ringless_extra_btn.setVisible(self._ringless_extra_enabled)
+        self._reposition_mode_button()
+
     def set_module_slot_reserved(self, reserved: bool) -> None:
         self._reserve_module_slot = reserved
         self._reposition_mode_button()
@@ -182,19 +196,25 @@ class PaneWithModeButton(QWidget):
         right at the edge (corner / control-bar edge).
         """
         visible = [b for b in order if b is not None and not b.isHidden()]
+        def _place(btn, bx: int) -> None:
+            btn.setFixedSize(bw, bh)
+            bp = btn.parentWidget()
+            if bp is not None and bp is not self and bp.isAncestorOf(self):
+                mapped = self.mapTo(bp, QPoint(bx, y))
+                btn.setGeometry(mapped.x(), mapped.y(), bw, bh)
+            else:
+                btn.setGeometry(bx, y, bw, bh)
+            btn.raise_()
+
         if anchor_left:
             x = edge
             for btn in visible:
-                btn.setFixedSize(bw, bh)
-                btn.setGeometry(x, y, bw, bh)
-                btn.raise_()
+                _place(btn, x)
                 x += bw + gap
         else:
             x = edge
             for btn in reversed(visible):
-                btn.setFixedSize(bw, bh)
-                btn.setGeometry(x - bw, y, bw, bh)
-                btn.raise_()
+                _place(btn, x - bw)
                 x -= bw + gap
 
     # ── Legacy bottom-right ───────────────────────────────────────────────
@@ -226,15 +246,43 @@ class PaneWithModeButton(QWidget):
         positions = ringless_button_positions(
             self.width(), bw, layout, self.height(),
         )
+        extra = self._ringless_extra_btn
+        if extra is not None:
+            extra.setVisible(self._ringless_extra_enabled)
+            # If the numeric readout is active in the same bar and cannot fit
+            # alongside the extra button (e.g. narrow width or wide fallback
+            # font), let the readout keep its slot and yield the extra button.
+            if (self._ringless_extra_enabled
+                    and self._readout_enabled
+                    and self._readout is not None
+                    and self._is_readout_pane_active(self._readout)):
+                swatches_w = (
+                    2 * layout.swatch_padding
+                    + 3 * layout.swatch_width
+                    + 2 * layout.swatch_gap
+                )
+                base_btns = [
+                    b for b in (self._extra_btn, self._module_btn, self._mode_btn)
+                    if b is not None and not b.isHidden()
+                ]
+                base_w = len(base_btns) * bw + max(0, len(base_btns) - 1) * layout.button_gap
+                with_extra_w = (len(base_btns) + 1) * bw + len(base_btns) * layout.button_gap
+                bar_span = self.width() - 2 * layout.margin - swatches_w - 2 * layout.button_gap
+                avail_with = max(0, bar_span - with_extra_w)
+                avail_without = max(0, bar_span - base_w)
+                min_ro = self._readout.minimumSizeHint().width()
+                if avail_with < min_ro <= avail_without:
+                    extra.hide()
+
         if layout.controls_side == "right":
             # Swatches on the right → button cluster anchored at the left edge.
-            # Full cluster, left→right: [module, mode, extra].
-            order = [self._module_btn, self._mode_btn, self._extra_btn]
+            # Full cluster, left→right: [module, mode, extra, ringless_extra].
+            order = [self._module_btn, self._mode_btn, self._extra_btn, extra]
             edge = layout.margin
         else:
             # Swatches on the left → button cluster anchored at the right edge.
-            # Full cluster, left→right: [extra, module, mode].
-            order = [self._extra_btn, self._module_btn, self._mode_btn]
+            # Full cluster, left→right: [ringless_extra, extra, module, mode].
+            order = [extra, self._extra_btn, self._module_btn, self._mode_btn]
             edge = self.width() - layout.margin
         self._pack_visible_buttons(
             order, edge, positions.y, bw, bw, layout.button_gap,
@@ -303,15 +351,21 @@ class PaneWithModeButton(QWidget):
             + 2 * layout.swatch_gap
         )
         visible = [b for b in order if b is not None and not b.isHidden()]
+        def _local_x(btn) -> int:
+            bp = btn.parentWidget()
+            if bp is not None and bp is not self and bp.isAncestorOf(self):
+                return btn.x() - self.mapTo(bp, QPoint(0, 0)).x()
+            return btn.x()
+
         if layout.controls_side == "right":
             left_bound = (
-                max(b.x() + b.width() for b in visible) if visible else layout.margin
+                max(_local_x(b) + b.width() for b in visible) if visible else layout.margin
             )
             right_bound = pw - layout.margin - swatches_w
         else:
             left_bound = layout.margin + swatches_w
             right_bound = (
-                min(b.x() for b in visible) if visible else (pw - layout.margin)
+                min(_local_x(b) for b in visible) if visible else (pw - layout.margin)
             )
         avail_left = left_bound + layout.button_gap
         avail_right = right_bound - layout.button_gap

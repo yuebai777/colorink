@@ -288,9 +288,13 @@ class TrayMixin:
         saved_h = (getattr(self, "_user_manual_height", self.height())
                    if getattr(self, "_manual_height_override", False)
                    else self.height())
+        home_pos_fn = getattr(self, "_popup_home_pos_for", None)
+        home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
+        pos_x = home_pos.x() if home_pos is not None else self.x()
+        pos_y = home_pos.y() if home_pos is not None else self.y()
         cfg = {
-            "x": self.x(),
-            "y": self.y(),
+            "x": pos_x,
+            "y": pos_y,
             "width": saved_w,
             "height": saved_h,
             "dpr": dpr,  # Store DPR so we can restore correctly
@@ -300,11 +304,18 @@ class TrayMixin:
 
     def close_application(self):
         # Flush coalesced module state before writing the final window config.
+        dismiss = getattr(self, "dismiss_active_popup", None)
+        if callable(dismiss):
+            dismiss(restore_pos=True)
         self._flush_module_config_save()
         self.save_window_geometry()
 
-        # Clean up hotkeys and thread
+        # Clean up hotkeys, OS resume notifications, and hook threads
+        teardown_recovery = getattr(self, "_teardown_hotkey_recovery", None)
+        if callable(teardown_recovery):
+            teardown_recovery()
         global_hotkeys.unbind_all()
+        global_hotkeys.shutdown_hooks()
         if hasattr(self, 'picker_overlay'):
             self.picker_overlay.stop()
             self.picker_overlay.close()

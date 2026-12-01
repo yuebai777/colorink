@@ -138,3 +138,61 @@ def avoid_circles(box, circles, bounds=None) -> float:
     if (box.x(), box.y()) != start:
         apply_preview_mouse_mask(box)
     return max(0.0, deepest)
+
+
+def place_sv_lock_beside_preview(
+    btn,
+    preview,
+    *,
+    scale: float = 1.0,
+    bounds=None,
+    circles=(),
+    max_bottom: float | None = None,
+) -> None:
+    """Position the SV-lock sun button right beside *preview*'s transparent tile.
+
+    Keeps the button aligned with the transparent capsule in both top-left and
+    bottom-left preview positions while nudging clear of the hue ring if a
+    compact window brings the ring close.
+    """
+    if btn is None or preview is None:
+        return
+    tile = preview._trans_tile.geometry()
+    p_scale = max(0.35, (preview.width() / 60.0) if preview.width() > 0 else float(scale))
+    btn_size = max(18, min(int(round(26 * scale)), max(18, int(round(tile.height() * 1.45)))))
+    btn_size += btn_size % 2
+    gap = max(4, int(round(5 * p_scale)))
+    if tile.isValid() and not tile.isEmpty():
+        bx = float(preview.x() + tile.x() + tile.width() + gap)
+        by = float(preview.y() + tile.y() + (tile.height() - btn_size) / 2.0)
+    else:
+        bx = float(preview.x() + preview.width() + gap)
+        by = float(preview.y() + max(0, preview.height() - btn_size))
+
+    # Keep clear of picker circles (nudge vertically away from the ring centre).
+    valid_circles = [c for c in circles if c[2] > 0.0]
+    if valid_circles:
+        r_btn = btn_size / 2.0
+        clearance = max(1.5, 2.0 * p_scale)
+        dir_y = -1.0 if getattr(preview, "position_mode", "top-left") == "top-left" else 1.0
+        for _ in range(3):
+            cx_b, cy_b = bx + r_btn, by + r_btn
+            deepest = 0.0
+            for cx, cy, cr in valid_circles:
+                gap_px = math.hypot(cx_b - cx, cy_b - cy) - (cr + r_btn + clearance)
+                deepest = max(deepest, -gap_px)
+            if deepest <= 0.25:
+                break
+            by += deepest * dir_y
+
+    if bounds is not None:
+        x0, y0, x1, y1 = bounds
+        bx = max(float(x0), min(bx, float(x1) - btn_size))
+        by = max(float(y0), min(by, float(y1) - btn_size))
+    if max_bottom is not None:
+        by = min(by, float(max_bottom) - btn_size)
+        if bounds is not None:
+            by = max(float(bounds[1]), by)
+
+    btn.setFixedSize(btn_size, btn_size)
+    btn.move(int(round(bx)), int(round(by)))

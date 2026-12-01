@@ -1,12 +1,16 @@
 """Global-hotkey binding and dispatch for the main window."""
 
+import os
+import sys
+import time
 from typing import cast
 
-from PyQt6.QtCore import pyqtSlot
+from PyQt6.QtCore import QTimer, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 
-from core import config, global_hotkeys
-from ui.hotkey_button import is_mouse_hotkey
+from core import config, global_hotkeys, win_hotkey_hooks
+from ui.hotkey_button import capture_active, is_mouse_hotkey
+from ui.window.popup_mixin import MAIN_POPUP_TARGET
 
 # Zone gate for pickKey: the picker hook DLL really swallows clicks, so
 # arming it over shell UI must be blocked even for keyboard-bound hotkeys.
@@ -18,14 +22,124 @@ except Exception:
 
 FLOAT_TAB_HOTKEY_PREFIX = "__float_tab__:"
 FLOAT_LAB_HOTKEY_PREFIX = "__float_lab__:"
+FLOAT_POPUP_HOTKEY_PREFIX = "__float_popup__:"
 
 
 class HotkeyMixin:
+    # Minimum monotonic-vs-unbiased delta (seconds) that proves the OS was
+    # suspended or hibernated since the last watchdog tick.
+    _SLEEP_GAP_THRESHOLD_SEC = 2.0
+    # Delay for the post-resume settled rehook (catches wake-storm evictions).
+    _RESUME_SETTLE_DELAY_MS = 1500
+    # Watchdog polling interval (2 timestamp reads + 2 bool checks; ~0 CPU).
+    _HOOK_WATCHDOG_INTERVAL_MS = 5000
+
     def init_hotkeys(self):
         # Register global hotkeys from config
-        global_hotkeys.get_hotkey_signals().triggered.connect(self.on_hotkey_triggered)
+        signals = global_hotkeys.get_hotkey_signals()
+        signals.triggered.connect(self.on_hotkey_triggered)
+        on_mouse = getattr(self, "_on_global_mouse_clicked", None)
+        if callable(on_mouse) and hasattr(signals, "mouseClicked"):
+            signals.mouseClicked.connect(on_mouse)
         self.update_hotkey_bindings()
+        self._init_hotkey_recovery()
         self._hotkeys_ready = True
+
+    def _init_hotkey_recovery(self) -> None:
+        """Set up OS power/session resume notifications and sleep-gap watchdog."""
+        self._os_resume_handles = None
+        self._hotkey_resume_reason = ""
+        self._last_watchdog_mono = time.monotonic()
+        self._last_watchdog_unbiased = win_hotkey_hooks.query_unbiased_interrupt_seconds()
+
+        settle_timer = getattr(self, "_hotkey_resume_settle_timer", None)
+        if settle_timer is None:
+            settle_timer = QTimer(self)
+            settle_timer.setSingleShot(True)
+            settle_timer.timeout.connect(self._on_resume_settle_timeout)
+            self._hotkey_resume_settle_timer = settle_timer
+
+        if sys.platform == "win32" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._ensure_os_resume_notifications()
+            watchdog = getattr(self, "_hotkey_watchdog_timer", None)
+            if watchdog is None:
+                watchdog = QTimer(self)
+                watchdog.setInterval(self._HOOK_WATCHDOG_INTERVAL_MS)
+                watchdog.timeout.connect(self._check_hotkey_health)
+                self._hotkey_watchdog_timer = watchdog
+            if not watchdog.isActive():
+                watchdog.start()
+
+    def _ensure_os_resume_notifications(self) -> None:
+        """Bind WTS session + Modern Standby power notifications to the live HWND."""
+        if sys.platform != "win32":
+            return
+        win_id_fn = getattr(self, "winId", None)
+        if not callable(win_id_fn):
+            return
+        try:
+            hwnd = int(win_id_fn())
+        except Exception:
+            return
+        if not hwnd:
+            return
+        prev = getattr(self, "_os_resume_handles", None)
+        if isinstance(prev, dict) and prev.get("hwnd") == hwnd:
+            return
+        if prev is not None:
+            win_hotkey_hooks.unregister_window_resume_notifications(prev)
+        self._os_resume_handles = win_hotkey_hooks.register_window_resume_notifications(hwnd)
+
+    def _teardown_hotkey_recovery(self) -> None:
+        """Stop recovery timers and release OS notification registrations."""
+        for attr in ("_hotkey_resume_settle_timer", "_hotkey_watchdog_timer"):
+            timer = getattr(self, attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+        prev = getattr(self, "_os_resume_handles", None)
+        if prev is not None:
+            self._os_resume_handles = None
+            win_hotkey_hooks.unregister_window_resume_notifications(prev)
+
+    def _on_system_suspend_or_lock(self) -> None:
+        """Clear shadow pressed-key state before entering sleep/hibernate/lock."""
+        global_hotkeys.reset_input_state()
+
+    def _on_system_resume_or_unlock(self, reason: str = "resume") -> None:
+        """Recover global keyboard/mouse hooks immediately and again once settled."""
+        self._hotkey_resume_reason = reason
+        self._last_watchdog_mono = time.monotonic()
+        self._last_watchdog_unbiased = win_hotkey_hooks.query_unbiased_interrupt_seconds()
+        global_hotkeys.recover_hooks(reason=reason)
+        settle_timer = getattr(self, "_hotkey_resume_settle_timer", None)
+        if settle_timer is not None:
+            settle_timer.start(self._RESUME_SETTLE_DELAY_MS)
+
+    def _on_resume_settle_timeout(self) -> None:
+        reason = getattr(self, "_hotkey_resume_reason", "") or "resume"
+        global_hotkeys.recover_hooks(reason=f"{reason}:settled")
+
+    def _check_hotkey_health(self) -> None:
+        """Detect missed sleep/hibernation gaps or dead hook threads."""
+        mono_now = time.monotonic()
+        unbiased_now = win_hotkey_hooks.query_unbiased_interrupt_seconds()
+        prev_mono = getattr(self, "_last_watchdog_mono", mono_now)
+        prev_unbiased = getattr(self, "_last_watchdog_unbiased", unbiased_now)
+
+        self._last_watchdog_mono = mono_now
+        self._last_watchdog_unbiased = unbiased_now
+
+        if prev_unbiased is not None and unbiased_now is not None:
+            sleep_gap = (mono_now - prev_mono) - (unbiased_now - prev_unbiased)
+            if sleep_gap >= self._SLEEP_GAP_THRESHOLD_SEC:
+                self._on_system_resume_or_unlock(f"sleep_gap:{sleep_gap:.1f}s")
+                return
+
+        if not global_hotkeys.are_hooks_alive():
+            global_hotkeys.recover_hooks(reason="watchdog_dead_hook")
 
     @staticmethod
     def _bind_global_slot(hotkey_type: str, value: str) -> None:
@@ -44,7 +158,8 @@ class HotkeyMixin:
         # route each value to the matching system hook (mouse hotkeys are
         # not suppressed, so the app under the cursor still gets the click).
         for hotkey_type in ("pickKey", "hideWindowKey", "toggleTitleBarKey",
-                            "followMouseKey", "grayscaleFilterKey",
+                            "followMouseKey", "popupMainWindowKey",
+                            "grayscaleFilterKey",
                             "regionGrayscaleKey", "toggleLabGlobalKey",
                             "toggleWheelTabGlobalKey", "toggleSliderTabGlobalKey"):
             value = cast(str, self.cfg.get(hotkey_type) or "")
@@ -60,8 +175,11 @@ class HotkeyMixin:
         # Per-floating-window dedicated global hotkeys (only for open floats).
         unique_fn = getattr(self, "_unique_floating_windows", None)
         classify_fn = getattr(self, "_classify_floating_window", None)
+        has_content_fn = getattr(self, "_floating_window_has_visible_content", None)
         if callable(unique_fn):
             for win_obj in unique_fn():
+                if callable(has_content_fn) and not has_content_fn(win_obj):
+                    continue
                 win_id = getattr(win_obj, "panel_id", "")
                 if not win_id:
                     continue
@@ -79,6 +197,9 @@ class HotkeyMixin:
                 if allow_lab and prefs["lab_key"]:
                     HotkeyMixin._bind_global_slot(
                         f"{FLOAT_LAB_HOTKEY_PREFIX}{win_id}", prefs["lab_key"])
+                if prefs["popup_key"]:
+                    HotkeyMixin._bind_global_slot(
+                        f"{FLOAT_POPUP_HOTKEY_PREFIX}{win_id}", prefs["popup_key"])
         # Hard-wired, unbindable escape hatch: with showTitleBar=false, the
         # right button occupied and the tray unreachable, every visible entry
         # into settings can be unbound — keep one combo that always opens
@@ -98,10 +219,20 @@ class HotkeyMixin:
         if hotkey_type == "hideWindowKey":
             # 统一走 toggle_visibility，确保手动隐藏时设置 _user_hidden，
             # 前台追踪器不会立刻又把窗口拉出来。
+            active = getattr(self, "_active_popup", None)
+            if active is not None and active.window is self and self.isVisible():
+                dismiss = getattr(self, "dismiss_active_popup", None)
+                if callable(dismiss):
+                    dismiss(restore_pos=True)
             self.toggle_visibility()
         elif hotkey_type == "toggleTitleBarKey":
             self.toggle_title_bar()
         elif hotkey_type == "followMouseKey":
+            active = getattr(self, "_active_popup", None)
+            if active is not None and active.window is self:
+                dismiss = getattr(self, "dismiss_active_popup", None)
+                if callable(dismiss):
+                    dismiss(restore_pos=False)
             # Summon/move to the cursor in one press even when follow-mouse
             # is already active or the window was hidden — toggling off on
             # every odd press forced users (especially stylus users) to press
@@ -121,6 +252,12 @@ class HotkeyMixin:
                     sidebar.cb_follow_mouse.blockSignals(False)
 
             self.show_window_at_cursor()
+        elif hotkey_type == "popupMainWindowKey":
+            if capture_active():
+                return
+            toggle_popup = getattr(self, "toggle_popup_target", None)
+            if callable(toggle_popup):
+                toggle_popup(MAIN_POPUP_TARGET)
         elif hotkey_type in ("toggleLabKey", "toggleLabLocalKey"):
             # System-wide hook path: the Qt event filter already consumed the
             # key when a Colorink window has focus. Without focus — e.g. while
@@ -162,6 +299,13 @@ class HotkeyMixin:
             fn = getattr(self, "toggle_floating_window_lab", None)
             if callable(fn):
                 fn(win_id)
+        elif hotkey_type.startswith(FLOAT_POPUP_HOTKEY_PREFIX):
+            if capture_active():
+                return
+            win_id = hotkey_type[len(FLOAT_POPUP_HOTKEY_PREFIX):]
+            toggle_popup = getattr(self, "toggle_popup_target", None)
+            if callable(toggle_popup):
+                toggle_popup(win_id)
         elif hotkey_type == "pickKey":
             if self.picker_overlay.is_active:
                 self.picker_overlay.stop()
@@ -215,8 +359,26 @@ class HotkeyMixin:
         color = self.color_state.set_from("rgb", (r, g, b))
         self._project_color(color, source="picker")
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
-            self.sync_thread.flush_pending_writes()
-            print(f"[Picker] Picked color RGB({r}, {g}, {b}) and flushed to sync")
+            picker = getattr(self, "picker_overlay", None)
+            if picker is not None and picker.is_active:
+                # Continuous pick keeps the overlay open (sync_thread.paused is
+                # True); request a non-blocking single write instead of
+                # stalling the 60 fps tick for 200 ms.
+                self.sync_thread.request_paused_write_flush()
+            else:
+                self.sync_thread.flush_pending_writes()
+                print(f"[Picker] Picked color RGB({r}, {g}, {b}) and flushed to sync")
+
+    def _schedule_picker_cfg_save(self):
+        """Debounce disk writes for live picker adjustments."""
+        timer = getattr(self, "_save_zoom_timer", None)
+        if timer is None:
+            from PyQt6.QtCore import QTimer
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: config.save_hotkey_config(self.cfg))
+            self._save_zoom_timer = timer
+        timer.start(500)
 
     def _on_picker_zoom_changed(self, new_zoom: int):
         """Handle zoom dynamically adjusted via mouse wheel during global color picking."""
@@ -227,12 +389,14 @@ class HotkeyMixin:
         sw = getattr(self, "settings_window", None)
         if sw is not None and hasattr(sw, "lbl_picker_zoom"):
             sw.lbl_picker_zoom.setText(f"{new_zoom}×")
-        # Debounce disk write so rapid wheel scrolling does not stall the UI thread with disk I/O
-        timer = getattr(self, "_save_zoom_timer", None)
-        if timer is None:
-            from PyQt6.QtCore import QTimer
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            timer.timeout.connect(lambda: config.save_hotkey_config(self.cfg))
-            self._save_zoom_timer = timer
-        timer.start(500)
+        self._schedule_picker_cfg_save()
+
+    def _on_picker_sample_size_changed(self, new_size: int):
+        """Persist sampling box size (1, 3, 5) changed during global picking."""
+        self.cfg["pickerSampleSize"] = new_size
+        self._schedule_picker_cfg_save()
+
+    def _on_picker_shortcuts_hint_changed(self, visible: bool):
+        """Persist bottom-left shortcut hint visibility toggled during picking."""
+        self.cfg["pickerShowShortcutsHint"] = bool(visible)
+        self._schedule_picker_cfg_save()

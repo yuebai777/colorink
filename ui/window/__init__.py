@@ -11,6 +11,7 @@ from ui.window.hotkey_mixin import HotkeyMixin
 from ui.window.layout import LayoutMixin
 from ui.window.panels_mixin import PanelProviderMixin
 from ui.window.picker_actions import PickerActionsMixin
+from ui.window.popup_mixin import PopupPanelMixin
 from ui.window.sync_mixin import SyncMixin
 from ui.window.theme import ThemeMixin
 from ui.window.tray_mixin import TrayMixin
@@ -23,6 +24,7 @@ __all__ = [
     "LayoutMixin",
     "PanelProviderMixin",
     "PickerActionsMixin",
+    "PopupPanelMixin",
     "SyncMixin",
     "ThemeMixin",
     "TrayMixin",

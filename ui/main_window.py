@@ -1,7 +1,7 @@
 import os
 import sys
 
-from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -29,6 +29,7 @@ from core.foreground import (
 )
 from ui.color_model import ColorState
 from ui.color_session import ColorSession
+from ui.sv_lock import SvLockState
 from ui.panels import registry
 from ui.panels.host import PanelHost
 from ui.color_picker_overlay import ColorPickerOverlay
@@ -48,6 +49,7 @@ from ui.window import (
     LayoutMixin,
     PanelProviderMixin,
     PickerActionsMixin,
+    PopupPanelMixin,
     SyncMixin,
     ThemeMixin,
     TrayMixin,
@@ -55,7 +57,7 @@ from ui.window import (
 
 class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
                  TrayMixin, SyncMixin, HotkeyMixin, ColorSlotsMixin,
-                 PanelProviderMixin, FloatingPanelsMixin, QMainWindow):
+                 PanelProviderMixin, FloatingPanelsMixin, PopupPanelMixin, QMainWindow):
 
     def _panel_mount_changed(self):
         """The panel mount changed: the content height may have, re-evaluate.
@@ -128,6 +130,10 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self.current_rgb = (180, 130, 30)
         # Unified colour model: single source of truth for the picked colour.
         self.color_state = ColorState()
+        self.sv_lock = SvLockState(
+            enabled=bool(self.cfg.get("svLockEnabled", False)),
+            space=self.cfg.get("svLockSpace", "oklch"),
+        )
         # Shared picker session: interaction state + slot commands. Picker
         # widgets talk to this instead of climbing up to the window, which is
         # what lets a panel move into its own window later.
@@ -255,8 +261,16 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         # Global color picker overlay (magnifier + click-to-pick)
         self.picker_overlay = ColorPickerOverlay(None)
         self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
+        self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))
+        self.picker_overlay.set_shortcuts_hint_visible(
+            self.cfg.get("pickerShowShortcutsHint", True)
+        )
         self.picker_overlay.colorPicked.connect(self._on_picker_color_picked)
         self.picker_overlay.zoomChanged.connect(self._on_picker_zoom_changed)
+        self.picker_overlay.sampleSizeChanged.connect(self._on_picker_sample_size_changed)
+        self.picker_overlay.shortcutsHintVisibleChanged.connect(
+            self._on_picker_shortcuts_hint_changed
+        )
         # Pause the sync thread while the picker is up: its GIL traffic
         # and repaint signals make the picker's 16 ms tick drop frames
         # while sweeping, shifting the picked position.
@@ -542,6 +556,16 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self.preview_box.position_mode = self.cfg.get("previewBoxPosition", "top-left")
         self.preview_box.set_colors(QColor(*self.current_rgb), QColor(255, 255, 255))
 
+        # Sun lock button: locks Lightness/Value + Saturation/Chroma during hue changes
+        self.btn_sv_lock = PickerIconButton("", self, icon_kind="lock:sv", circular=True)
+        self.btn_sv_lock.setCheckable(True)
+        self.btn_sv_lock.setChecked(self.sv_lock.enabled)
+        self.btn_sv_lock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sv_lock.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_sv_lock.clicked.connect(self.toggle_sv_lock)
+        self.pane_wheel.set_ringless_extra_button(self.btn_sv_lock)
+        self._update_sv_lock_button()
+
         from ui.window.picker_drop import PickerDropController
         self.picker_drop = PickerDropController(self)
         
@@ -603,8 +627,16 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         )
         return readout
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WinIdChange:
+            ensure_notify = getattr(self, "_ensure_os_resume_notifications", None)
+            if callable(ensure_notify):
+                ensure_notify()
+
     def nativeEvent(self, eventType, message):
-        """Intercept native OS messages to prevent DPI-induced geometry distortion.
+        """Intercept native OS messages for DPI scaling, no-focus clicks, and
+        power/session transitions.
 
         When moving between monitors with different DPI scalings on Windows,
         Windows sends WM_GETDPISCALEDSIZE and WM_DPICHANGED.
@@ -615,12 +647,29 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
            the suggested rect in-place to exactly match intended logical dimensions
            scaled by the new DPR, Qt seamlessly adapts its backing store and screen
            tracking without modifying the window's logical size.
+        3. WM_POWERBROADCAST (0x0218) & WM_WTSSESSION_CHANGE (0x02B1): Windows notifies
+           us of hibernation/sleep suspend-resume, Modern Standby display-on, and
+           lock-screen unlock so global keyboard/mouse hooks are refreshed cleanly.
         """
         if sys.platform == "win32" and eventType == b"windows_generic_MSG":
             try:
                 import ctypes
                 import ctypes.wintypes
+                from core.win_hotkey_hooks import classify_win32_power_session_message
                 msg = ctypes.wintypes.MSG.from_address(int(message))
+                power_action = classify_win32_power_session_message(
+                    int(msg.message), int(msg.wParam), int(msg.lParam)
+                )
+                if power_action == "suspend":
+                    on_suspend = getattr(self, "_on_system_suspend_or_lock", None)
+                    if callable(on_suspend):
+                        on_suspend()
+                    return False, 0
+                if power_action and power_action.startswith("resume:"):
+                    on_resume = getattr(self, "_on_system_resume_or_unlock", None)
+                    if callable(on_resume):
+                        on_resume(power_action.split(":", 1)[1])
+                    return False, 0
                 if msg.message == 0x0021:  # WM_MOUSEACTIVATE
                     no_focus = bool(getattr(self, "cfg", {}).get("noFocusMode", False))
                     if no_focus:

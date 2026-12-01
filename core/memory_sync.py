@@ -56,6 +56,7 @@ class MemorySyncThread(QThread):
         self.running = True
         self._wake_event = threading.Event()
         self._is_writing = False
+        self._allow_paused_write = False
         
         # State variables
         self.software_mode = "csp"  # "csp" | "sai" | "udm" | "ps" | "companion"
@@ -258,6 +259,15 @@ class MemorySyncThread(QThread):
                 break
             time.sleep(0.002)
 
+    def request_paused_write_flush(self):
+        """Non-blocking one-shot write dispatch while ``self.paused`` is True.
+
+        Used during continuous color picking so each picked swatch reaches the
+        drawing app without unpausing read-back polling or stalling the UI tick.
+        """
+        self._allow_paused_write = True
+        self._wake_event.set()
+
     def _note_ps_write(self) -> None:
         """Open the post-write "assumed drawing" window on the PS bridge.
 
@@ -344,8 +354,13 @@ class MemorySyncThread(QThread):
             
             if not self.running:
                 break
-            if not self.sync_enabled or self.paused:
+            if not self.sync_enabled:
                 continue
+            if self.paused:
+                if not (self._allow_paused_write and self._pending_writes):
+                    self._allow_paused_write = False
+                    continue
+                self._allow_paused_write = False
                 
             try:
                 # 1) Handle write request

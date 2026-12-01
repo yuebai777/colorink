@@ -888,13 +888,12 @@ class LayoutMixin:
             # does too.
             if self._try_preview_fit(preview, 1.0, metrics, circles, bounds) <= 0.25:
                 self._clamp_preview_box(preview)
-                return
-            factor = self._preview_trim_factor(preview, circles, bounds)
-            if factor >= 0.999:
+            else:
+                factor = self._preview_trim_factor(preview, circles, bounds)
+                if factor < 0.999:
+                    self._try_preview_fit(preview, factor, metrics, circles, bounds)
                 self._clamp_preview_box(preview)
-                return
-            self._try_preview_fit(preview, factor, metrics, circles, bounds)
-            self._clamp_preview_box(preview)
+        self._place_sv_lock_button(layout=layout, circles=circles, bounds=bounds)
 
     def _clamp_preview_box(self, preview) -> None:
         """Keep the swatch cluster out of the sliders area / tab strip.
@@ -926,6 +925,45 @@ class LayoutMixin:
         if preview.y() + preview.height() > sliders_top - clearance:
             preview.move(preview.x(),
                          max(0, sliders_top - preview.height() - clearance))
+
+    def _place_sv_lock_button(self, layout=None, circles=None, bounds=None) -> None:
+        """Place the SV-lock sun button beside the preview transparent capsule in legacy mode."""
+        btn = getattr(self, "btn_sv_lock", None)
+        preview = getattr(self, "preview_box", None)
+        if btn is None or preview is None:
+            return
+        cfg = getattr(self, "cfg", {}) or {}
+        if cfg.get("hideHueRing", False) or btn.isHidden():
+            return
+        scale = float(cfg.get("uiScale", 100)) / 100.0
+        if layout is None:
+            metrics = getattr(self, "_preview_metrics", None)
+            if metrics is not None:
+                layout = metrics[0]
+            else:
+                try:
+                    layout = self.window_layout(scale)
+                except Exception:
+                    layout = None
+        if circles is None:
+            circles = self._picker_circles(layout) if layout is not None else []
+        if bounds is None and layout is not None:
+            bounds = layout.picker_bounds
+        max_bottom = None
+        container = getattr(self, "sliders_container", None)
+        if container is not None and container.height() > 0 and container.isVisible():
+            sliders_top = container.mapTo(self, QPoint(0, 0)).y()
+            if sliders_top > 0:
+                max_bottom = sliders_top - max(4, int(6 * scale))
+        preview_clearance.place_sv_lock_beside_preview(
+            btn,
+            preview,
+            scale=scale,
+            bounds=bounds,
+            circles=circles or (),
+            max_bottom=max_bottom,
+        )
+        btn.raise_()
 
     def _preview_trim_factor(self, preview, circles, bounds):
         """How much smaller the cluster must be to clear the picker circles.
@@ -1007,7 +1045,12 @@ class LayoutMixin:
                 and getattr(preview, "position_mode", "top-left") == "bottom-left"
                 and stack is not None):
             stack_left = stack.mapTo(self, QPoint(0, 0)).x()
-            left_clear = max(0, preview.x() + preview.width() - stack_left + gap)
+            right_edge = preview.x() + preview.width()
+            btn_sv_lock = getattr(self, "btn_sv_lock", None)
+            if (btn_sv_lock is not None and btn_sv_lock.isVisible()
+                    and not cfg.get("hideHueRing", False)):
+                right_edge = max(right_edge, btn_sv_lock.x() + btn_sv_lock.width())
+            left_clear = max(0, right_edge - stack_left + gap)
         lab_col = getattr(self, "lab_slider_column", None)
         lab_inset = (
             (lab_col.width() + gap)

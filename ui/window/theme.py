@@ -742,6 +742,16 @@ class ThemeMixin:
             if btn is not None:
                 btn.setFixedSize(btn_w, btn_h)
                 _set_css(btn, mode_btn_css)
+        btn_sv_lock = getattr(self, 'btn_sv_lock', None)
+        if btn_sv_lock is not None and hasattr(btn_sv_lock, "set_circle_theme"):
+            btn_sv_lock.set_circle_theme(
+                bg=bg,
+                bar_bg=barBg,
+                fg=palette["mode_btn_fg"],
+                hover_fg=text,
+                border=palette["mode_btn_border"],
+                accent_border=palette["tab_accent_border"],
+            )
 
         # Style color wheel indicators/outlines & LAB slider borders per theme.
         wheel_theme_kw = dict(

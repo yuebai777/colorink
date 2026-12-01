@@ -1,0 +1,157 @@
+"""CSP-style temporary pop-up controller for MainWindow and floating panels."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from PyQt6.QtCore import QPoint, QRect, Qt
+from PyQt6.QtGui import QCursor
+from PyQt6.QtWidgets import QApplication, QWidget
+
+from core import global_hotkeys
+
+MAIN_POPUP_TARGET = "__main__"
+
+
+@dataclass
+class _PopupState:
+    target_id: str
+    window: QWidget
+    orig_pos: QPoint
+
+
+class PopupPanelMixin:
+    """Summon a window centered at the cursor and snap it back on dismiss."""
+
+    @staticmethod
+    def _is_popup_window_dead(window) -> bool:
+        if window is None:
+            return True
+        try:
+            from PyQt6 import sip
+            return bool(sip.isdeleted(window))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _window_contains_global_pos(win: QWidget, pos: QPoint) -> bool:
+        try:
+            rect = win.frameGeometry()
+            if not rect.isValid() or rect.isEmpty():
+                rect = QRect(win.pos(), win.size())
+            return bool(rect.contains(pos))
+        except RuntimeError:
+            return False
+
+    @staticmethod
+    def _centered_popup_pos(window: QWidget, cursor_pos: QPoint | None = None) -> QPoint | None:
+        pos = cursor_pos if cursor_pos is not None else QCursor.pos()
+        screen = QApplication.screenAt(pos) or QApplication.primaryScreen()
+        if screen is None:
+            return None
+        geom = screen.availableGeometry()
+        w, h = window.width(), window.height()
+        if w <= 1 or h <= 1:
+            hint = window.sizeHint()
+            w = max(w, hint.width())
+            h = max(h, hint.height())
+        x = pos.x() - w // 2
+        y = pos.y() - h // 2
+        max_x = max(geom.x(), geom.x() + geom.width() - w)
+        max_y = max(geom.y(), geom.y() + geom.height() - h)
+        x = max(geom.x(), min(x, max_x))
+        y = max(geom.y(), min(y, max_y))
+        return QPoint(x, y)
+
+    def _resolve_popup_window(self, target_id: str):
+        if target_id == MAIN_POPUP_TARGET:
+            return self
+        resolver = getattr(self, "_floating_hotkey_window_for", None)
+        if callable(resolver):
+            win = resolver(target_id)
+            if win is None:
+                return None
+            has_content = getattr(self, "_floating_window_has_visible_content", None)
+            if callable(has_content) and not has_content(win):
+                return None
+            return win
+        return None
+
+    def _popup_home_pos_for(self, window) -> QPoint | None:
+        """Return the original home position if *window* is currently popped up."""
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.window is window:
+            return QPoint(active.orig_pos)
+        return None
+
+    def toggle_popup_target(self, target_id: str, cursor_pos: QPoint | None = None) -> bool:
+        """Toggle CSP-style pop-up at cursor for *target_id*."""
+        win = self._resolve_popup_window(target_id)
+        if self._is_popup_window_dead(win):
+            return False
+
+        active = getattr(self, "_active_popup", None)
+        if active is not None:
+            if active.window is win:
+                self.dismiss_active_popup(restore_pos=True)
+                return True
+            self.dismiss_active_popup(restore_pos=True)
+
+        if win is self:
+            self._user_hidden = False
+        if callable(getattr(win, "isMinimized", None)) and win.isMinimized():
+            win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
+
+        orig_pos = QPoint(win.pos())
+        target_pos = self._centered_popup_pos(win, cursor_pos=cursor_pos)
+        if target_pos is None:
+            return False
+
+        self._active_popup = _PopupState(
+            target_id=target_id,
+            window=win,
+            orig_pos=orig_pos,
+        )
+        win.move(target_pos)
+        if hasattr(win, "show_without_stealing_focus"):
+            win.show_without_stealing_focus()
+        else:
+            win.show()
+        if callable(getattr(win, "raise_", None)):
+            win.raise_()
+        global_hotkeys.set_outside_click_watch_enabled(True)
+        return True
+
+    def dismiss_active_popup(self, *, restore_pos: bool = True) -> bool:
+        """Dismiss the active pop-up, optionally snapping it back to its home pos."""
+        active = getattr(self, "_active_popup", None)
+        self._active_popup = None
+        global_hotkeys.set_outside_click_watch_enabled(False)
+        if active is None:
+            return False
+        win = active.window
+        if restore_pos and not self._is_popup_window_dead(win):
+            win.move(active.orig_pos)
+        return True
+
+    def _on_global_mouse_clicked(self, _button: str, cursor_pos: QPoint | None = None) -> None:
+        """Snap back when the user clicks outside the active popped-up window."""
+        active = getattr(self, "_active_popup", None)
+        if active is None:
+            global_hotkeys.set_outside_click_watch_enabled(False)
+            return
+        win = active.window
+        if self._is_popup_window_dead(win) or not win.isVisible():
+            self.dismiss_active_popup(restore_pos=False)
+            return
+        picker = getattr(self, "picker_overlay", None)
+        if picker is not None and getattr(picker, "is_active", False):
+            return
+        pos = cursor_pos if cursor_pos is not None else QCursor.pos()
+        if self._window_contains_global_pos(win, pos):
+            return
+        popup_w = QApplication.activePopupWidget()
+        if popup_w is not None and popup_w.isVisible():
+            if self._window_contains_global_pos(popup_w, pos):
+                return
+        self.dismiss_active_popup(restore_pos=True)

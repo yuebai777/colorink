@@ -87,6 +87,7 @@ def default_hotkey_config():
     return {
         "pickKey": "Ctrl+Alt+Q",
         "followMouseKey": "Ctrl+Alt+J",
+        "popupMainWindowKey": "",         # 全局快捷键: 主窗口 CSP 式笔尖弹出/弹回
         "hideWindowKey": "Ctrl+Alt+Y",
         "toggleTitleBarKey": "Ctrl+Alt+K",  # 全局快捷键: 切换标题栏（设置/最小化/关闭那一栏）显隐
         "grayscaleFilterKey": "Ctrl+Alt+D",
@@ -100,6 +101,9 @@ def default_hotkey_config():
         "showLabToggleButton": True,      # 显示/隐藏色轮与LAB之间的浮动切换按钮
         "showLabShapeButton": True,       # 显示/隐藏 LAB 视图形状切换按钮
         "showLabHarmonyButton": True,     # 显示/隐藏 LAB 调和模式按钮
+        "showSvLockButton": True,         # 显示/隐藏明度/饱和度锁定按钮
+        "svLockEnabled": False,           # 明度/饱和度锁定开关状态
+        "svLockSpace": "oklch",           # 明度/饱和度锁定色彩空间 (hsv / vhsv / hls / oklch / lch)
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
         "showTitleBar": True,             # 显示/隐藏标题栏（隐藏后顶部边框与四周一致）
         "showWindowBorder": True,         # 显示/隐藏窗口外边框（主窗口与浮出面板外框）
@@ -205,6 +209,8 @@ def default_hotkey_config():
         "backgroundOpacity": 100,
         "flipColorWheelHorizontally": True,
         "pickerZoom": 6,
+        "pickerSampleSize": 1,
+        "pickerShowShortcutsHint": True,
         "hideHueRing": False,
         "ringlessControlsSide": "right",
         "ringlessControlBarPosition": "top",
@@ -374,11 +380,12 @@ _BOOL_KEYS = frozenset({
     "slidersTabs", "panelDrag",
     "flipColorWheelHorizontally", "hideHueRing", "showModuleSwitchButton",
     "showLabToggleButton", "showLabShapeButton", "showLabHarmonyButton",
+    "showSvLockButton", "svLockEnabled",
     "showLabCheckerboard", "floatingWheelShowSwatches", "floatingWheelShowButtons",
-    "showColorValueReadout",
+    "showColorValueReadout", "pickerShowShortcutsHint",
 })
 _INT_KEYS = frozenset({
-    "uiScale", "fontSize", "pickerZoom", "historyColumns", "historyRows",
+    "uiScale", "fontSize", "pickerZoom", "pickerSampleSize", "historyColumns", "historyRows",
     "mixerRows", "mixerRowHeight", "mixerRowSpacing", "mixerSteps",
     "sliderScrollStep", "sliderSameSpace",
     "sliderDiffSpace", "panelTopGap", "backgroundOpacity",
@@ -388,6 +395,9 @@ _VALID_READOUT_MODES = frozenset({
 })
 _VALID_MIXER_SPACES = frozenset({
     "srgb", "oklab", "lab", "oklch",
+})
+_VALID_SV_LOCK_SPACES = frozenset({
+    "hsv", "vhsv", "hls", "oklch", "lch",
 })
 
 
@@ -424,6 +434,16 @@ def _sanitize_types(cfg: dict) -> dict:
             cfg["mixerColorSpace"] = space.lower()
         else:
             cfg.pop("mixerColorSpace", None)
+    if "svLockSpace" in cfg:
+        raw_sv = cfg.get("svLockSpace")
+        if isinstance(raw_sv, str):
+            norm_sv = "hls" if raw_sv.strip().lower() == "hsl" else raw_sv.strip().lower()
+            if norm_sv in _VALID_SV_LOCK_SPACES:
+                cfg["svLockSpace"] = norm_sv
+            else:
+                cfg.pop("svLockSpace", None)
+        else:
+            cfg.pop("svLockSpace", None)
     if "mixerRows" in cfg:
         cfg["mixerRows"] = max(1, min(20, int(cfg["mixerRows"])))
     if "mixerRowHeight" in cfg:
@@ -440,6 +460,9 @@ def _sanitize_types(cfg: dict) -> dict:
     if "grayscaleFilterBackend" in cfg:
         if cfg.get("grayscaleFilterBackend") not in ("dcomp", "mag"):
             cfg["grayscaleFilterBackend"] = "dcomp"
+    if "pickerSampleSize" in cfg:
+        if cfg.get("pickerSampleSize") not in (1, 3, 5):
+            cfg["pickerSampleSize"] = 1
     if "floatingWindowHotkeys" in cfg and not isinstance(cfg.get("floatingWindowHotkeys"), dict):
         cfg.pop("floatingWindowHotkeys", None)
     if "grayscaleFilterRegions" in cfg:
@@ -459,11 +482,13 @@ def get_floating_window_hotkeys(cfg: dict | None, window_id: str) -> dict:
         raw = {}
     tab_key = raw.get("tab_key", "")
     lab_key = raw.get("lab_key", "")
+    popup_key = raw.get("popup_key", "")
     return {
         "follow_global_wheel_tab": bool(raw.get("follow_global_wheel_tab", False)),
         "follow_global_slider_tab": bool(raw.get("follow_global_slider_tab", False)),
         "tab_key": tab_key if isinstance(tab_key, str) else "",
         "lab_key": lab_key if isinstance(lab_key, str) else "",
+        "popup_key": popup_key if isinstance(popup_key, str) else "",
     }
 
 
@@ -484,6 +509,7 @@ def set_floating_window_hotkey_field(
         bool(entry.get("follow_global_slider_tab", False)),
         bool(entry.get("tab_key", "")),
         bool(entry.get("lab_key", "")),
+        bool(entry.get("popup_key", "")),
     )):
         all_prefs.pop(window_id, None)
     else:

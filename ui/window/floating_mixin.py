@@ -50,6 +50,11 @@ class FloatingPanelsMixin:
         and never shown again; they are a small bounded set (one per panel
         group) and only keep the C++ side alive.
         """
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.window is window:
+            dismiss = getattr(self, "dismiss_active_popup", None)
+            if callable(dismiss):
+                dismiss(restore_pos=False)
         cancel_window_animations(window, restore_opacity=1.0)
         window.hide()
         retired = getattr(self, "_retired_floating_windows", None)
@@ -67,6 +72,17 @@ class FloatingPanelsMixin:
             return bool(sip.isdeleted(window))
         except Exception:
             return False
+
+    @staticmethod
+    def _floating_window_has_visible_content(window) -> bool:
+        """True when *window* has at least one non-hidden mounted panel."""
+        should_show = getattr(window, "_should_be_visible", None)
+        if callable(should_show):
+            try:
+                return bool(should_show(None))
+            except RuntimeError:
+                return False
+        return True
 
     def _unique_floating_windows(self) -> list:
         """Return deduplicated live FloatingPanelWindow instances in map order."""
@@ -407,6 +423,11 @@ class FloatingPanelsMixin:
                 swatches = menu.addAction(i18n.tr("显示前景/背景色"))
                 swatches.setCheckable(True)
                 swatches.setChecked(bool(lab_pages[0].show_swatches))
+                open_settings = getattr(self, "_show_settings_window", None)
+                open_hotkeys = None
+                if callable(open_settings):
+                    menu.addSeparator()
+                    open_hotkeys = menu.addAction(i18n.tr("本浮窗快捷键设置..."))
                 menu.addSeparator()
                 close = menu.addAction(i18n.tr("关闭 LAB 浮窗"))
                 picked = menu.exec(global_pos)
@@ -414,6 +435,8 @@ class FloatingPanelsMixin:
                     visible = not lab_pages[0].show_swatches
                     for page in lab_pages:
                         page.set_show_swatches(visible)
+                elif picked is open_hotkeys and callable(open_settings):
+                    open_settings(0)
                 elif picked is close:
                     self._close_lab_float()
                 return
@@ -1440,6 +1463,8 @@ class FloatingPanelsMixin:
                 # (drop/dock during a settings change) is gone from the map
                 # next call; nothing left to sync to.
                 continue
+        if getattr(self, "_hotkeys_ready", False):
+            self._refresh_floating_hotkeys_state()
 
     def _dock_at(self, panel_id: str, target, refresh: bool = True) -> None:
         """Move a just-docked panel to where it was dropped.
@@ -1654,16 +1679,21 @@ class FloatingPanelsMixin:
                 if not pids:
                     pids = [pid]
                 hand_sized = bool(getattr(win, "_user_resized", False))
+                rect_rec = win.geometry_record()
+                home_pos_fn = getattr(self, "_popup_home_pos_for", None)
+                home_pos = home_pos_fn(win) if callable(home_pos_fn) else None
+                if home_pos is not None:
+                    rect_rec = (home_pos.x(), home_pos.y(), rect_rec[2], rect_rec[3])
                 if len(pids) == 1:
                     floating_records[pids[0]] = store.FloatingState(
-                        win.geometry_record(), win.always_on_top(),
+                        rect_rec, win.always_on_top(),
                         user_resized=hand_sized)
                 else:
                     leader = pids[0]
                     tree = win.tree()
                     for i, p in enumerate(pids):
                         floating_records[p] = store.FloatingState(
-                            win.geometry_record(),
+                            rect_rec,
                             win.always_on_top(),
                             tree=tree if i == 0 else None,
                             group_id=leader if i > 0 else None,
@@ -1793,6 +1823,11 @@ class FloatingPanelsMixin:
                         window.show_without_stealing_focus()
                         window.force_native_visible(True)
                 else:
+                    active = getattr(self, "_active_popup", None)
+                    if active is not None and active.window is window:
+                        dismiss = getattr(self, "dismiss_active_popup", None)
+                        if callable(dismiss):
+                            dismiss(restore_pos=True)
                     cancel_window_animations(window, restore_opacity=1.0)
                     window.hide()
                     window.force_native_visible(False)

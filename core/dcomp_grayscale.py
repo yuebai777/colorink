@@ -345,43 +345,76 @@ class DCompGrayscaleController:
 
                 # 激活前确保同步当前模式、屏幕和区域设置
                 mode_code = 1 if self._mode == "luma" else 0
-                self._dll.dcomp_filter_set_mode(mode_code)
-                self._dll.dcomp_filter_set_target(self._target_index)
-                self._sync_region()
-
-                initial_stats = self.get_stats()
-                initial_presents = initial_stats.get("present_frames", 0)
-                initial_timeouts = initial_stats.get("capture_timeouts", 0)
-
-                ok = bool(self._dll.dcomp_filter_set_active(True))
-                if not ok:
-                    self._release_ownership()
-                    self.last_error = "激活 DComp 灰度滤镜失败"
-                    return False
-                self._dll.dcomp_filter_set_target(self._target_index)
-                self._dll.dcomp_filter_set_mode(mode_code)
-                self._sync_region()
-
-                # 快速验证后台抓取是否健康：等待确认本次激活捕获状态
+                can_recover = (
+                    hasattr(self._dll, "dcomp_filter_cleanup")
+                    and hasattr(self._dll, "dcomp_filter_init")
+                )
                 import time
-                t0 = time.monotonic()
-                while time.monotonic() - t0 < 0.15:
-                    if not self.is_healthy:
-                        self.last_error = "DComp 屏幕捕获失败（可能是 HDR 屏幕或图形驱动限制）"
+
+                for attempt in range(2 if can_recover else 1):
+                    if attempt > 0:
+                        # One-shot post-hibernation / TDR recovery: an idle session
+                        # created before sleep can hold a stale D3D11/DXGI device
+                        # whose first wake fails health check. Tear down and re-init
+                        # cleanly once before declaring DComp broken and falling back
+                        # to Mag.
+                        try:
+                            self._dll.dcomp_filter_cleanup()
+                        except Exception:
+                            pass
+                        if not bool(self._dll.dcomp_filter_init()):
+                            self._release_ownership()
+                            self.last_error = "DComp 渲染设备恢复初始化失败"
+                            return False
+
+                    self._dll.dcomp_filter_set_mode(mode_code)
+                    self._dll.dcomp_filter_set_target(self._target_index)
+                    self._sync_region()
+
+                    initial_stats = self.get_stats()
+                    initial_presents = initial_stats.get("present_frames", 0)
+                    initial_timeouts = initial_stats.get("capture_timeouts", 0)
+
+                    ok = bool(self._dll.dcomp_filter_set_active(True))
+                    if not ok:
+                        if attempt == 0 and can_recover:
+                            continue
+                        self._release_ownership()
+                        self.last_error = "激活 DComp 灰度滤镜失败"
+                        return False
+                    self._dll.dcomp_filter_set_target(self._target_index)
+                    self._dll.dcomp_filter_set_mode(mode_code)
+                    self._sync_region()
+
+                    # 快速验证后台抓取是否健康：等待确认本次激活捕获状态
+                    t0 = time.monotonic()
+                    unhealthy_early = False
+                    while time.monotonic() - t0 < 0.15:
+                        if not self.is_healthy:
+                            unhealthy_early = True
+                            break
+                        stats = self.get_stats()
+                        if (stats.get("present_frames", 0) > initial_presents
+                                or stats.get("capture_timeouts", 0) > initial_timeouts):
+                            break
+                        time.sleep(0.015)
+
+                    if unhealthy_early or not self.is_healthy:
+                        if attempt == 0 and can_recover:
+                            try:
+                                self._dll.dcomp_filter_set_active(False)
+                            except Exception:
+                                pass
+                            continue
+                        self.last_error = (
+                            "DComp 屏幕捕获失败（可能是 HDR 屏幕或图形驱动限制）"
+                            if unhealthy_early
+                            else "DComp 屏幕捕获异常，已停止滤镜"
+                        )
                         self.set_active(False)
                         return False
-                    stats = self.get_stats()
-                    if (stats.get("present_frames", 0) > initial_presents
-                            or stats.get("capture_timeouts", 0) > initial_timeouts):
-                        break
-                    time.sleep(0.015)
 
-                if not self.is_healthy:
-                    self.last_error = "DComp 屏幕捕获异常，已停止滤镜"
-                    self.set_active(False)
-                    return False
-
-                return True
+                    return True
             else:
                 if self._is_owned_by_other():
                     self._session_claimed = False

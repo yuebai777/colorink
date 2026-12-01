@@ -21,7 +21,7 @@ from ui.chrome_opacity import (
     clamp_chrome_opacity,
     resolve_chrome_opacity,
 )
-from ui.hotkey_button import display_hotkey
+from ui.hotkey_button import display_hotkey, is_mouse_hotkey
 from ui.ringless_mode import RinglessConfig
 from ui.settings.appearance_panel import AppearancePanelMixin
 from ui.settings.settings_helpers import SettingsHelpersMixin
@@ -120,6 +120,18 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         page_about     = self._make_page("系统")
 
         # ═══════════════════ Page 1: 快捷键 ═══════════════════
+        self._conflict_banner = QFrame()
+        self._conflict_banner.setObjectName("HotkeyConflictBanner")
+        cb_layout = QVBoxLayout(self._conflict_banner)
+        cb_layout.setContentsMargins(10, 8, 10, 8)
+        cb_layout.setSpacing(2)
+        self._lbl_hotkey_conflict = QLabel()
+        self._lbl_hotkey_conflict.setWordWrap(True)
+        self._set_label_state(self._lbl_hotkey_conflict, "danger")
+        cb_layout.addWidget(self._lbl_hotkey_conflict)
+        self._conflict_banner.setVisible(False)
+        page_hotkeys.addWidget(self._conflict_banner)
+
         card_hk, cl_hk = self._begin_card(page_hotkeys, i18n.tr("全局热键"))
 
         grid_hotkeys = QGridLayout()
@@ -232,6 +244,39 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         cl_float_hk.addLayout(self._floating_hotkeys_rows)
         self.card_floating_hotkeys.setVisible(False)
         page_hotkeys.addWidget(self.card_floating_hotkeys)
+
+        # ── Card: 笔尖弹出面板 (CSP 模式) ──
+        self._popup_hotkey_entries = {}
+        self.card_popup_hotkeys, cl_popup_hk = self._begin_card(
+            page_hotkeys, i18n.tr("笔尖弹出面板 (CSP 模式)"))
+        lbl_popup_hint = QLabel(i18n.tr(
+            "按下快捷键将面板居中弹出到笔尖位置；取色后再次按快捷键或点击面板外区域瞬间弹回原位"))
+        lbl_popup_hint.setObjectName("TipDesc")
+        lbl_popup_hint.setWordWrap(True)
+        cl_popup_hk.addWidget(lbl_popup_hint)
+
+        grid_popup_main = QGridLayout()
+        grid_popup_main.setSpacing(8)
+        grid_popup_main.setColumnMinimumWidth(0, 140)
+        grid_popup_main.setColumnStretch(1, 1)
+        grid_popup_main.addWidget(QLabel(i18n.tr("主窗口")), 0, 0)
+        row_popup_main, self.btn_popup_main, self.btn_popup_main_none = self._make_hotkey_row(
+            "popupMainWindowKey", self.cfg.get("popupMainWindowKey", ""),
+            self.save_hotkeys, allow_mouse=True)
+        grid_popup_main.addWidget(row_popup_main, 0, 1)
+        cl_popup_hk.addLayout(grid_popup_main)
+
+        self._popup_hotkeys_rows = QVBoxLayout()
+        self._popup_hotkeys_rows.setContentsMargins(0, 0, 0, 0)
+        self._popup_hotkeys_rows.setSpacing(6)
+        cl_popup_hk.addLayout(self._popup_hotkeys_rows)
+
+        self._lbl_popup_empty_hint = QLabel(i18n.tr(
+            "将任意面板拖出主窗口成为独立浮窗后，可在此为各浮窗分别绑定笔尖弹出快捷键"))
+        self._lbl_popup_empty_hint.setObjectName("TipDesc")
+        self._lbl_popup_empty_hint.setWordWrap(True)
+        cl_popup_hk.addWidget(self._lbl_popup_empty_hint)
+        page_hotkeys.addWidget(self.card_popup_hotkeys)
 
         # ── Card 2: 取色视窗快捷操作 ──
         card_tips, cl_tips = self._begin_card(page_hotkeys, i18n.tr("取色视窗快捷操作"))
@@ -355,6 +400,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         _title_bar = self.cfg.get("toggleTitleBarKey", "Ctrl+Alt+K")
         self.btn_title_bar.setText(display_hotkey(_title_bar) if _title_bar else i18n.tr("未绑定"))
         self.btn_title_bar.val = _title_bar
+
+        _popup_main = self.cfg.get("popupMainWindowKey", "")
+        self.btn_popup_main.setText(
+            i18n.tr(display_hotkey(_popup_main)) if _popup_main else i18n.tr("未绑定"))
+        self.btn_popup_main.val = _popup_main
 
         self._sync_hotkey_none_buttons()
         self.refresh_floating_hotkeys_ui()
@@ -600,6 +650,17 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cb_show_color_readout.setChecked(self.cfg.get("showColorValueReadout", True))
         self.cb_show_color_readout.blockSignals(False)
 
+        if hasattr(self, "cb_show_sv_lock_btn"):
+            self.cb_show_sv_lock_btn.blockSignals(True)
+            self.cb_show_sv_lock_btn.setChecked(self.cfg.get("showSvLockButton", True))
+            self.cb_show_sv_lock_btn.blockSignals(False)
+
+        if hasattr(self, "combo_sv_lock_space"):
+            _sv_idx = self.combo_sv_lock_space.findData(self.cfg.get("svLockSpace", "oklch"))
+            self.combo_sv_lock_space.blockSignals(True)
+            self.combo_sv_lock_space.setCurrentIndex(_sv_idx if _sv_idx >= 0 else 0)
+            self.combo_sv_lock_space.blockSignals(False)
+
         # ── Ringless settings ──
         ringless_config = RinglessConfig.from_values(
             self.cfg.get("hideHueRing", False),
@@ -677,7 +738,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         """
         for name in ("pick", "hide", "follow", "grayscale", "region_grayscale",
                      "lab_toggle", "lab_local", "lab_global",
-                     "wheel_tab_global", "slider_tab_global", "title_bar"):
+                     "wheel_tab_global", "slider_tab_global", "title_bar",
+                     "popup_main"):
             button = getattr(self, f"btn_{name}", None)
             none_btn = getattr(self, f"btn_{name}_none", None)
             if button is None or none_btn is None:
@@ -685,6 +747,145 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             bound = bool(button.val)
             none_btn.setEnabled(bound)
             none_btn.setVisible(bound)
+        self._refresh_hotkey_conflict_ui()
+
+    def _collect_hotkey_slots(self) -> list[tuple[str, str, object]]:
+        slots: list[tuple[str, str, object]] = []
+        for label_key, attr in (
+            ("全局取色", "btn_pick"),
+            ("隐藏窗口", "btn_hide"),
+            ("标题栏显示/隐藏", "btn_title_bar"),
+            ("跟随鼠标", "btn_follow"),
+            ("主窗口笔尖弹出", "btn_popup_main"),
+            ("灰度滤镜", "btn_grayscale"),
+            ("区域灰度滤镜", "btn_region_grayscale"),
+            ("LAB 切换（全局）", "btn_lab_global"),
+            ("切换色轮标签（全局）", "btn_wheel_tab_global"),
+            ("切换滑条标签（全局）", "btn_slider_tab_global"),
+        ):
+            btn = getattr(self, attr, None)
+            slots.append((i18n.tr(label_key), getattr(btn, "val", "") or "", btn))
+        for label_key, attr in (
+            ("切换标签页（色轮/滑条）", "btn_lab_toggle"),
+            ("LAB 切换（色轮区）", "btn_lab_local"),
+        ):
+            btn = getattr(self, attr, None)
+            val = getattr(btn, "val", "") or ""
+            if val and not is_mouse_hotkey(val):
+                slots.append((i18n.tr(label_key), val, btn))
+            else:
+                slots.append((i18n.tr(label_key), "", btn))
+        for wid, refs in (getattr(self, "_floating_hotkey_entries", None) or {}).items():
+            for field, suffix in (("btn_tab", "标签切换"), ("btn_lab", "LAB 切换")):
+                btn = refs.get(field) if isinstance(refs, dict) else None
+                val = getattr(btn, "val", "") or ""
+                slots.append((f"{wid} · {i18n.tr(suffix)}", val, btn))
+        for wid, refs in (getattr(self, "_popup_hotkey_entries", None) or {}).items():
+            btn = refs.get("btn_popup") if isinstance(refs, dict) else None
+            val = getattr(btn, "val", "") or ""
+            slots.append((f"{wid} · {i18n.tr('笔尖弹出')}", val, btn))
+        return slots
+
+    def _refresh_hotkey_conflict_ui(self) -> None:
+        lbl = getattr(self, "_lbl_hotkey_conflict", None)
+        banner = getattr(self, "_conflict_banner", None)
+        if lbl is None:
+            return
+        slots = self._collect_hotkey_slots()
+
+        by_key: dict[str, tuple[str, list[tuple[str, object]]]] = {}
+        for name, raw, btn in slots:
+            norm = raw.lower().strip()
+            if not norm:
+                continue
+            if norm not in by_key:
+                by_key[norm] = (display_hotkey(raw), [(name, btn)])
+            else:
+                by_key[norm][1].append((name, btn))
+
+        conflicting_btns: set[int] = set()
+        conflicts: list[str] = []
+        for disp, entries in by_key.values():
+            if len(entries) > 1:
+                names = [n for n, _b in entries]
+                for _n, b in entries:
+                    if b is not None:
+                        conflicting_btns.add(id(b))
+                conflicts.append(
+                    i18n.tr(
+                        "快捷键冲突：{key} 同时绑定给了 {slots}，后一项不会生效（请解绑其中一项或更换按键）",
+                        key=disp,
+                        slots=" / ".join(names),
+                    )
+                )
+
+        for _name, _raw, btn in slots:
+            if btn is None:
+                continue
+            is_conf = id(btn) in conflicting_btns
+            if bool(btn.property("hotkeyConflict")) != is_conf:
+                btn.setProperty("hotkeyConflict", is_conf)
+                st = btn.style()
+                st.unpolish(btn)
+                st.polish(btn)
+
+        if conflicts:
+            lbl.setText("\n".join(conflicts))
+            lbl.setVisible(True)
+            if banner is not None:
+                banner.setVisible(True)
+        else:
+            lbl.setText("")
+            lbl.setVisible(False)
+            if banner is not None:
+                banner.setVisible(False)
+
+    def _prompt_hotkey_conflict(self, active_btn, new_val: str) -> None:
+        if (
+            not new_val
+            or active_btn is None
+            or not self.isVisible()
+            or getattr(self, "_suppress_conflict_prompt", False)
+        ):
+            return
+        norm = new_val.lower().strip()
+        if not norm:
+            return
+        slots = self._collect_hotkey_slots()
+        current_label = ""
+        colliding: list[tuple[str, object]] = []
+        for label, raw, btn in slots:
+            if btn is active_btn:
+                current_label = label
+                continue
+            if raw.lower().strip() == norm and btn is not None:
+                colliding.append((label, btn))
+        if not colliding:
+            return
+        from PyQt6.QtWidgets import QMessageBox
+
+        owners = " / ".join(lbl for lbl, _b in colliding)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(i18n.tr("快捷键冲突"))
+        box.setText(
+            i18n.tr(
+                "快捷键「{key}」已被「{owner}」占用。\n\n是否解绑「{owner}」并将此快捷键改绑到「{current}」？",
+                key=display_hotkey(new_val),
+                owner=owners,
+                current=current_label or i18n.tr("当前功能"),
+            )
+        )
+        btn_replace = box.addButton(i18n.tr("替换绑定"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(i18n.tr("保留冲突"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_replace:
+            self._suppress_conflict_prompt = True
+            try:
+                for _lbl, other_btn in colliding:
+                    other_btn.unbind()
+            finally:
+                self._suppress_conflict_prompt = False
 
     def _clear_floating_hotkeys_rows(self) -> None:
         self._floating_hotkey_entries = {}
@@ -694,27 +895,39 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             if widget is not None:
                 widget.hide()
                 widget.deleteLater()
+        self._popup_hotkey_entries = {}
+        if hasattr(self, "_popup_hotkeys_rows"):
+            while self._popup_hotkeys_rows.count():
+                item = self._popup_hotkeys_rows.takeAt(0)
+                widget = item.widget()
+                if widget is not None:
+                    widget.hide()
+                    widget.deleteLater()
 
     def _open_floating_windows_for_hotkeys(self) -> list:
         mv = getattr(self, "_parent", None)
         if mv is None:
             return []
+        has_content = getattr(mv, "_floating_window_has_visible_content", None)
         unique_fn = getattr(mv, "_unique_floating_windows", None)
         if callable(unique_fn):
             try:
-                return list(unique_fn())
+                windows = list(unique_fn())
             except RuntimeError:
                 return []
-        fw_fn = getattr(mv, "floating_windows", None)
-        if callable(fw_fn):
-            out = []
+        else:
+            fw_fn = getattr(mv, "floating_windows", None)
+            if not callable(fw_fn):
+                return []
+            windows = []
             seen = set()
             for win in fw_fn().values():
                 if win is not None and id(win) not in seen:
                     seen.add(id(win))
-                    out.append(win)
-            return out
-        return []
+                    windows.append(win)
+        if callable(has_content):
+            windows = [w for w in windows if has_content(w)]
+        return windows
 
     @staticmethod
     def _floating_window_display_title(win, pids: list[str], win_id: str) -> str:
@@ -737,6 +950,9 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             bound = bool(value)
             none_btn.setEnabled(bound)
             none_btn.setVisible(bound)
+        if isinstance(value, str) and value:
+            self._prompt_hotkey_conflict(self.sender(), value)
+        self._refresh_hotkey_conflict_ui()
         self._persist_and_emit()
 
     @staticmethod
@@ -827,6 +1043,32 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         layout.addLayout(grid)
         return box_widget, refs
 
+    def _build_popup_hotkey_row(self, win_id: str, title: str) -> tuple[QWidget, dict]:
+        hk = config.get_floating_window_hotkeys(self.cfg, win_id)
+        row_container = QWidget()
+        grid = QGridLayout(row_container)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(8)
+        grid.setColumnMinimumWidth(0, 140)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(QLabel(i18n.tr("浮窗 · {title}", title=title)), 0, 0)
+
+        init_val = hk["popup_key"]
+        none_ref: list = []
+        row_w, btn, none_btn = self._make_hotkey_row(
+            f"__float_popup__:{win_id}", init_val,
+            lambda val, wid=win_id, nr=none_ref:
+            self._set_floating_hotkey_pref(
+                wid, "popup_key", val, none_btn=nr[0] if nr else None),
+            allow_mouse=True,
+        )
+        none_ref.append(none_btn)
+        bound = bool(init_val)
+        none_btn.setEnabled(bound)
+        none_btn.setVisible(bound)
+        grid.addWidget(row_w, 0, 1)
+        return row_container, {"btn_popup": btn, "btn_popup_none": none_btn}
+
     def refresh_floating_hotkeys_ui(self) -> None:
         """Rebuild the dynamic floating-window hotkey card from open floats."""
         if not hasattr(self, "card_floating_hotkeys"):
@@ -846,6 +1088,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         classify_fn = getattr(mv, "_classify_floating_window", None) if mv is not None else None
 
         rendered = 0
+        popup_rendered = 0
         for win in windows:
             win_id = getattr(win, "panel_id", "") or ""
             if not win_id:
@@ -855,9 +1098,16 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 pages, _labs, slider_pids = classify_fn(win)
             else:
                 pages, slider_pids = [], (pids or [win_id])
+            title = self._floating_window_display_title(win, pids, win_id)
+
+            if hasattr(self, "_popup_hotkeys_rows"):
+                popup_row, popup_refs = self._build_popup_hotkey_row(win_id, title)
+                self._popup_hotkeys_rows.addWidget(popup_row)
+                self._popup_hotkey_entries[win_id] = popup_refs
+                popup_rendered += 1
+
             if not pages and not slider_pids:
                 continue
-            title = self._floating_window_display_title(win, pids, win_id)
             section, refs = self._build_floating_hotkey_section(
                 win_id, title, pages, slider_pids)
             self._floating_hotkeys_rows.addWidget(section)
@@ -865,11 +1115,15 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             rendered += 1
 
         self.card_floating_hotkeys.setVisible(rendered > 0)
+        if hasattr(self, "_lbl_popup_empty_hint"):
+            self._lbl_popup_empty_hint.setVisible(popup_rendered == 0)
+        self._refresh_hotkey_conflict_ui()
 
     def save_hotkeys(self, new_val=None):
         self.cfg["pickKey"] = self.btn_pick.val
         self.cfg["hideWindowKey"] = self.btn_hide.val
         self.cfg["followMouseKey"] = self.btn_follow.val
+        self.cfg["popupMainWindowKey"] = self.btn_popup_main.val
         self.cfg["grayscaleFilterKey"] = self.btn_grayscale.val
         self.cfg["regionGrayscaleKey"] = self.btn_region_grayscale.val
         self.cfg["toggleLabKey"] = self.btn_lab_toggle.val
@@ -881,6 +1135,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         # Keep the ✕ controls in step with the values just saved (binding a
         # key enables its ✕, unbinding disables it).
         self._sync_hotkey_none_buttons()
+        if isinstance(new_val, str) and new_val:
+            self._prompt_hotkey_conflict(self.sender(), new_val)
         self._refresh_grayscale_status_ui()
         self._persist_and_emit()
 
@@ -1031,6 +1287,10 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
         self.cfg["flipColorWheelHorizontally"] = self.cb_flip_wheel.isChecked()
         self.cfg["showColorValueReadout"] = self.cb_show_color_readout.isChecked()
+        if hasattr(self, "cb_show_sv_lock_btn"):
+            self.cfg["showSvLockButton"] = self.cb_show_sv_lock_btn.isChecked()
+        if hasattr(self, "combo_sv_lock_space"):
+            self.cfg["svLockSpace"] = self.combo_sv_lock_space.currentData() or "oklch"
         
         self.cfg.update(self._grayscale_filter_config())
 

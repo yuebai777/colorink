@@ -253,3 +253,245 @@ def test_picker_zoom_hotkey_mixin_debounced_save(qapp, monkeypatch):
         assert saved[0]["pickerZoom"] == 10
     finally:
         host.close()
+
+
+def test_picker_sample_size_averaging_and_edge_clamping(qapp):
+    """_sample_pos must average 1x1, 3x3, and 5x5 boxes accurately without black-padding at screen edges."""
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QColor, QImage
+
+    overlay = ColorPickerOverlay(None)
+    try:
+        img = QImage(20, 20, QImage.Format.Format_RGB32)
+        img.fill(QColor(0, 0, 0))
+        # Center (10, 10) = 90; 3x3 ring (dist 1) = 18; 5x5 outer ring (dist 2) = 50
+        for py in range(8, 13):
+            for px in range(8, 13):
+                d = max(abs(px - 10), abs(py - 10))
+                if d == 0:
+                    img.setPixelColor(px, py, QColor(90, 0, 0))
+                elif d == 1:
+                    img.setPixelColor(px, py, QColor(18, 90, 0))
+                else:
+                    img.setPixelColor(px, py, QColor(50, 0, 100))
+
+        # Top-left corner (0, 0) 2x2 valid block when 3x3 is centered at (0, 0)
+        img.setPixelColor(0, 0, QColor(100, 0, 0))
+        img.setPixelColor(1, 0, QColor(200, 0, 0))
+        img.setPixelColor(0, 1, QColor(100, 0, 0))
+        img.setPixelColor(1, 1, QColor(200, 0, 0))
+
+        screen = qapp.primaryScreen()
+        geo = QRect(0, 0, 20, 20)
+        overlay._shots = [(screen, img, geo, 1.0)]
+        # Ensure QApplication.screenAt resolves inside primary screen; mock _resolve_shot_at directly
+        overlay._resolve_shot_at = lambda pos: (img, pos.x(), pos.y())
+
+        overlay.set_sample_size(1)
+        assert overlay._sample_pos(QPoint(10, 10)) == (90, 0, 0)
+
+        overlay.set_sample_size(3)
+        # 1*90 + 8*18 = 234 -> 234/9 = 26; 8*90 = 720 -> 720/9 = 80
+        assert overlay._sample_pos(QPoint(10, 10)) == (26, 80, 0)
+        # Edge at (0, 0): 4 valid pixels = (100+200+100+200)/4 = 150 (not diluted by out-of-bounds black)
+        assert overlay._sample_pos(QPoint(0, 0)) == (150, 0, 0)
+
+        overlay.set_sample_size(5)
+        # 1*90 + 8*18 + 16*50 = 1034 -> 1034/25 = 41.36 -> 41; G = 720/25 = 28.8 -> 29; B = 1600/25 = 64
+        assert overlay._sample_pos(QPoint(10, 10)) == (41, 29, 64)
+    finally:
+        overlay.close()
+
+
+def test_picker_sample_size_cycle_signal_and_config_sanitization(qapp):
+    """select_sample_size/cycle_sample_size emits sampleSizeChanged and config sanitizes invalid sizes."""
+    from core.config import _sanitize_types
+
+    overlay = ColorPickerOverlay(None)
+    emitted = []
+    overlay.sampleSizeChanged.connect(emitted.append)
+    try:
+        assert overlay._sample_size == 1
+        assert overlay.cycle_sample_size() == 3
+        assert overlay.cycle_sample_size() == 5
+        assert overlay.cycle_sample_size() == 1
+        assert emitted == [3, 5, 1]
+
+        # Selecting same size does not re-emit
+        overlay.select_sample_size(1)
+        assert emitted == [3, 5, 1]
+
+        cfg = _sanitize_types({"pickerSampleSize": 7, "pickerShowShortcutsHint": 0})
+        assert cfg["pickerSampleSize"] == 1
+        assert cfg["pickerShowShortcutsHint"] is False
+        assert _sanitize_types({"pickerSampleSize": 5})["pickerSampleSize"] == 5
+    finally:
+        overlay.close()
+
+
+def test_picker_continuous_mode_ctrl_state_machine(qapp, monkeypatch):
+    """Ctrl+click keeps picker open and records colors; releasing Ctrl exits only after >=1 pick."""
+    import win32con
+    import ui.color_picker_overlay as cpo
+    from ui.color_picker_overlay import _PANEL_H, _CONT_STRIP_H
+
+    overlay = ColorPickerOverlay(None)
+    picked = []
+    overlay.colorPicked.connect(lambda r, g, b: picked.append((r, g, b)))
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+
+    class _FakeHook:
+        def __init__(self):
+            self.left = 0
+            self.right = 0
+
+        def get_wheel_delta(self):
+            return 0
+
+        def left_clicked(self):
+            v = self.left
+            self.left = 0
+            return v
+
+        def right_clicked(self):
+            v = self.right
+            self.right = 0
+            return v
+
+    hook = _FakeHook()
+    monkeypatch.setattr(cpo, "_hook_dll", hook)
+    down_keys = {win32con.VK_CONTROL}
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down_keys else 0)
+
+    try:
+        overlay._active = True
+        overlay._continuous_active = False
+        overlay._continuous_colors = []
+        overlay._pixel_grid = [[(12, 34, 56)]]
+        overlay._center_color = (12, 34, 56)
+        overlay._resolve_shot_at = lambda pos: None
+
+        # Releasing Ctrl BEFORE any continuous pick (residual Ctrl+Alt+Q) must NOT stop
+        down_keys.clear()
+        overlay._tick()
+        assert overlay.is_active is True
+
+        # Hold Ctrl and left-click twice
+        down_keys.add(win32con.VK_CONTROL)
+        overlay._center_color = (10, 20, 30)
+        hook.left = 1
+        overlay._tick()
+        assert overlay.is_active is True
+        assert overlay._continuous_active is True
+        assert picked == [(10, 20, 30)]
+        assert overlay._continuous_colors == [(10, 20, 30)]
+        assert overlay.height() == _PANEL_H + _CONT_STRIP_H
+
+        overlay._center_color = (40, 50, 60)
+        hook.left = 1
+        overlay._tick()
+        assert overlay.is_active is True
+        assert picked == [(10, 20, 30), (40, 50, 60)]
+        assert len(overlay._continuous_colors) == 2
+
+        # Releasing Ctrl after continuous picks must exit and reset panel height
+        down_keys.clear()
+        overlay._tick()
+        assert overlay.is_active is False
+        assert overlay._continuous_active is False
+        assert overlay._continuous_colors == []
+        assert overlay.height() == _PANEL_H
+    finally:
+        overlay.close()
+
+
+def test_picker_key_edges_and_shortcut_hint_hud(qapp, monkeypatch):
+    """1/2/3/R/H rising-edge polling toggles radius & hint HUD once per press, and HUD is MA_NOACTIVATE."""
+    import ctypes
+    import ctypes.wintypes
+    import ui.color_picker_overlay as cpo
+
+    overlay = ColorPickerOverlay(None)
+    hint_events = []
+    overlay.shortcutsHintVisibleChanged.connect(hint_events.append)
+
+    down_keys = set()
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down_keys else 0)
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+
+    try:
+        overlay._active = True
+        overlay._seed_key_edges()
+
+        # Press '2' -> 3x3
+        down_keys.add(0x32)
+        overlay._consume_key_edges()
+        assert overlay._sample_size == 3
+
+        # Press '3' -> 5x5
+        down_keys.clear()
+        overlay._consume_key_edges()
+        down_keys.add(0x33)
+        overlay._consume_key_edges()
+        assert overlay._sample_size == 5
+
+        # Hold 'R' across two ticks -> cycles only once (5 -> 1)
+        down_keys.clear()
+        overlay._consume_key_edges()
+        down_keys.add(0x52)
+        overlay._consume_key_edges()
+        overlay._consume_key_edges()
+        assert overlay._sample_size == 1
+
+        # Press 'H' -> toggles hint HUD off, then on
+        down_keys.clear()
+        overlay._consume_key_edges()
+        down_keys.add(0x48)
+        overlay._consume_key_edges()
+        assert overlay._show_shortcuts_hint is False
+        down_keys.clear()
+        overlay._consume_key_edges()
+        down_keys.add(0x48)
+        overlay._consume_key_edges()
+        assert overlay._show_shortcuts_hint is True
+        assert hint_events == [False, True]
+
+        # ShortcutHintOverlay must return MA_NOACTIVATE on WM_MOUSEACTIVATE
+        msg = ctypes.wintypes.MSG()
+        msg.message = 0x0021
+        assert overlay._hint_hud.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg)) == (True, 3)
+
+        # Bottom-left positioning stays inside screen bounds
+        overlay._hint_hud.position_on_screen(QPoint(100, 100))
+        sc = qapp.primaryScreen()
+        if sc is not None:
+            avail = sc.availableGeometry()
+            assert overlay._hint_hud.x() == avail.left() + 16
+            assert overlay._hint_hud.y() == avail.bottom() - overlay._hint_hud.height() - 16
+    finally:
+        overlay.close()
+
+
+def test_picker_and_hint_hud_paint_render_smoke(qapp):
+    """Rendering magnifier (3x3/5x5 dashed box + continuous strip) and ShortcutHintOverlay succeeds."""
+    overlay = ColorPickerOverlay(None)
+    try:
+        overlay._pixel_grid = [[(120, 140, 160) for _ in range(15)] for _ in range(15)]
+        overlay._center_color = (120, 140, 160)
+        overlay._continuous_colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+        overlay._continuous_active = True
+        overlay._sync_panel_size()
+
+        for sz in (1, 3, 5):
+            overlay.set_sample_size(sz)
+            pix = overlay.grab()
+            assert not pix.isNull()
+
+        hud_pix = overlay._hint_hud.grab()
+        assert not hud_pix.isNull()
+    finally:
+        overlay.close()

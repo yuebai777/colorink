@@ -394,6 +394,35 @@ def map_lab_to_gamut(l: float, a: float, b: float) -> tuple[float, float, float]
     return (l, a_dir * max_c, b_dir * max_c)
 
 
+def rgb_to_lch(r: float, g: float, b: float) -> tuple[float, float, float]:
+    """Convert sRGB (0-255) to CIE LCh (L ∈ [0, 100], C >= 0, h ∈ [0, 360))."""
+    L, a, b_lab = rgb_to_lab(r, g, b)
+    C = math.hypot(a, b_lab)
+    h = math.degrees(math.atan2(b_lab, a))
+    if h < 0.0:
+        h += 360.0
+    return (L, C, h)
+
+
+def lch_to_rgb(L: float, C: float, h: float) -> tuple[float, float, float]:
+    """Convert CIE LCh (L ∈ [0, 100], C, h°) to sRGB (0-255 floats)."""
+    h_rad = math.radians(h)
+    return lab_to_rgb(L, C * math.cos(h_rad), C * math.sin(h_rad))
+
+
+def map_lch_to_gamut(L: float, C: float, h: float) -> tuple[float, float, float]:
+    """Gamut-map CIE LCh into sRGB by chroma reduction (preserves L* and hue)."""
+    if C <= 0.0 or L <= 0.0 or L >= 100.0:
+        return (max(0.0, min(100.0, L)), 0.0, h)
+    h_rad = math.radians(h)
+    a_dir = math.cos(h_rad)
+    b_dir = math.sin(h_rad)
+    max_c = find_max_lab_c(L, a_dir, b_dir)
+    if C <= max_c + 1e-4:
+        return (L, C, h)
+    return (L, max_c, h)
+
+
 # ── Vectorized (numpy) variants — same matrices, array broadcasting ─────
 # Used by the render paths (colour wheel slices, LAB plane) so a whole
 # image is converted in one vectorized pass instead of per-pixel Python

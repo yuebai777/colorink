@@ -584,6 +584,12 @@ class AppearancePanelMixin:
                 border-left: 3px solid {accent};
                 border-radius: 4px;
             }}
+            QFrame#HotkeyConflictBanner {{
+                background-color: {card_bg};
+                border: 1px solid {danger};
+                border-left: 3px solid {danger};
+                border-radius: 4px;
+            }}
             QWidget {{
                 color: {bar_text};
                 font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
@@ -716,6 +722,10 @@ class AppearancePanelMixin:
             }}
             QPushButton:disabled {{
                 color: {disabled_color};
+            }}
+            QPushButton[hotkeyConflict="true"] {{
+                border: 1px solid {danger};
+                color: {danger};
             }}
             QPushButton#GrayscaleToggleBtn[activeFilter="true"] {{
                 background-color: {accent};
@@ -1987,6 +1997,34 @@ class AppearancePanelMixin:
             _readout_tip,
             self.cb_show_color_readout,
         ))
+
+        self.cb_show_sv_lock_btn = QCheckBox(i18n.tr("显示明度/饱和度锁定按钮"))
+        _sv_lock_btn_tip = i18n.tr("在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮")
+        self.cb_show_sv_lock_btn.setToolTip(_sv_lock_btn_tip)
+        self.cb_show_sv_lock_btn.stateChanged.connect(self.save_settings)
+        cl_wheel.addWidget(self._make_setting_row(
+            i18n.tr("显示明度/饱和度锁定按钮"),
+            _sv_lock_btn_tip,
+            self.cb_show_sv_lock_btn,
+        ))
+
+        grid_sv_lock = QGridLayout()
+        grid_sv_lock.setSpacing(8)
+        grid_sv_lock.setColumnMinimumWidth(0, 110)
+        grid_sv_lock.setColumnStretch(1, 1)
+        grid_sv_lock.addWidget(QLabel(i18n.tr("锁定色彩空间")), 0, 0)
+        self.combo_sv_lock_space = NonScrollComboBox()
+        for _sv_key, _sv_label in (
+            ("oklch", "OKLCh"),
+            ("lch", "CIE LCh"),
+            ("hsv", "HSV"),
+            ("vhsv", "VHSV"),
+            ("hls", "HSL"),
+        ):
+            self.combo_sv_lock_space.addItem(_sv_label, _sv_key)
+        self.combo_sv_lock_space.currentIndexChanged.connect(self.save_settings)
+        grid_sv_lock.addWidget(self.combo_sv_lock_space, 0, 1)
+        cl_wheel.addLayout(grid_sv_lock)
 
         # Ringless mode settings
         self.ringless_settings = RinglessSettingsWidget()

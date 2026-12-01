@@ -561,6 +561,50 @@ class PickerActionsMixin:
                 self.btn_module.set_icon_kind(f"module:{self._current_module}")
             self.btn_module.setToolTip(f"模块: {_MODULE_NAMES.get(self._current_module, 'HSV')} (点击切换)")
 
+    def _update_sv_lock_button(self) -> None:
+        sv_lock = getattr(self, "sv_lock", None)
+        if sv_lock is None:
+            return
+        from core import i18n
+        from ui.sv_lock import SV_LOCK_SPACE_LABELS
+
+        space_label = SV_LOCK_SPACE_LABELS.get(sv_lock.space, sv_lock.space.upper())
+        state_text = i18n.tr("已开启") if sv_lock.enabled else i18n.tr("已关闭")
+        tip = i18n.tr(
+            "锁定明度与饱和度 ({space})：{state}",
+            space=space_label,
+            state=state_text,
+        )
+        btn = getattr(self, "btn_sv_lock", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(bool(sv_lock.enabled))
+            btn.blockSignals(False)
+            btn.setToolTip(tip)
+            btn.update()
+        for page in (getattr(self, "_floating_wheel_pages", None) or {}).values():
+            sync_fn = getattr(page, "sync_sv_lock", None)
+            if callable(sync_fn):
+                try:
+                    sync_fn()
+                except RuntimeError:
+                    continue
+
+    def toggle_sv_lock(self) -> None:
+        sv_lock = getattr(self, "sv_lock", None)
+        if sv_lock is None:
+            return
+        current_color = getattr(getattr(self, "color_state", None), "current", None)
+        sv_lock.set_enabled(not sv_lock.enabled, current_color)
+        if hasattr(self, "cfg") and isinstance(self.cfg, dict):
+            self.cfg["svLockEnabled"] = bool(sv_lock.enabled)
+            sched = getattr(self, "_schedule_module_config_save", None)
+            if callable(sched):
+                sched()
+            else:
+                config.save_hotkey_config(self.cfg)
+        self._update_sv_lock_button()
+
     def update_mode_buttons_visibility(self):
         idx = self.stack.currentIndex()
         show_module = self.cfg.get("showModuleSwitchButton", True)
@@ -618,6 +662,19 @@ class PickerActionsMixin:
             and hasattr(self, "stack")
             and not self.stack.isHidden()
         )
+        btn_sv_lock = getattr(self, "btn_sv_lock", None)
+        if btn_sv_lock is not None:
+            show_sv_lock = (
+                bool(self.cfg.get("showSvLockButton", True))
+                and picker_showing
+                and idx == 0
+            )
+            if hasattr(self, "pane_wheel") and hasattr(self.pane_wheel, "set_ringless_extra_visible"):
+                self.pane_wheel.set_ringless_extra_visible(show_sv_lock)
+            else:
+                btn_sv_lock.setVisible(show_sv_lock)
+            if show_sv_lock and not btn_sv_lock.isHidden():
+                btn_sv_lock.raise_()
         # Re-pack the visible button cluster after every visibility change so
         # a lone toggle always lands on the outermost edge.
         if hasattr(self, "pane_wheel"):
@@ -626,6 +683,12 @@ class PickerActionsMixin:
         if hasattr(self, "pane_lab"):
             self.pane_lab.set_readout_enabled(show_readout and picker_showing and idx == 1)
             self.pane_lab._reposition_mode_button()
+        place_sv = getattr(self, "_place_sv_lock_button", None)
+        if callable(place_sv) and not self.cfg.get("hideHueRing", False):
+            place_sv()
+        sync_ro = getattr(self, "_sync_readout_clearance", None)
+        if callable(sync_ro):
+            sync_ro()
 
     def _on_readout_mode_changed(self, mode: str) -> None:
         """Persist the inline numeric readout format and sync all panes."""
@@ -1344,6 +1407,9 @@ class PickerActionsMixin:
                     self.raise_()
                 self.auto_hidden = False
             else:
+                dismiss = getattr(self, "dismiss_active_popup", None)
+                if callable(dismiss):
+                    dismiss(restore_pos=True)
                 if self.isVisible():
                     self.hide()
                 self.auto_hidden = True
@@ -1359,6 +1425,10 @@ class PickerActionsMixin:
         self.cfg = config.load_hotkey_config()
         if hasattr(self, "picker_overlay"):
             self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
+            self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))
+            self.picker_overlay.set_shortcuts_hint_visible(
+                self.cfg.get("pickerShowShortcutsHint", True)
+            )
         self.update_hotkey_bindings()
         if hasattr(self, "title_bar"):
             self.title_bar.setVisible(self.cfg.get("showTitleBar", True))
@@ -1509,6 +1579,14 @@ class PickerActionsMixin:
             if ro is not None:
                 ro.retranslate()
                 ro.set_mode(readout_mode, emit=False)
+        sv_lock = getattr(self, "sv_lock", None)
+        if sv_lock is not None:
+            sv_lock.set_space(
+                self.cfg.get("svLockSpace", "oklch"),
+                getattr(getattr(self, "color_state", None), "current", None),
+            )
+            self._update_sv_lock_button()
+
         update_vis = getattr(self, "update_mode_buttons_visibility", None)
         if callable(update_vis):
             update_vis()

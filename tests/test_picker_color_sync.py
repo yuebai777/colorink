@@ -284,4 +284,47 @@ def test_lab_and_oklab_l_drag_to_extreme_and_back_preserves_chromaticity(shared_
         assert r - g > 120, f"{slider_l_key} lost saturation after L drag: {(r, g, b)}"
 
 
+def test_continuous_pick_uses_nonblocking_paused_flush(shared_win, monkeypatch):
+    """While picker_overlay is active, _on_picker_color_picked uses non-blocking paused flush."""
+    win = shared_win
+    monkeypatch.setattr(win.picker_overlay, "_active", True)
+
+    paused_flushes = []
+    blocking_flushes = []
+    monkeypatch.setattr(win.sync_thread, "isRunning", lambda: True)
+    monkeypatch.setattr(win.sync_thread, "request_paused_write_flush", lambda: paused_flushes.append(True))
+    monkeypatch.setattr(win.sync_thread, "flush_pending_writes", lambda timeout=0.2: blocking_flushes.append(True))
+
+    win._on_picker_color_picked(33, 66, 99)
+    assert paused_flushes == [True]
+    assert blocking_flushes == []
+
+
+def test_memory_sync_request_paused_write_flush_writes_once(qapp):
+    """request_paused_write_flush lets MemorySyncThread dispatch pending write while paused."""
+    st = MemorySyncThread(None)
+    st.software_mode = "udm"
+    st.sync_enabled = True
+    st.paused = True
+
+    written = []
+    polled = []
+    st.udm_sync.set_color = lambda r, g, b, color_index=0, **kwargs: written.append((r, g, b, color_index))
+    st.udm_sync.get_color = lambda: polled.append(True) or None
+
+    st.write_color(11, 22, 33, color_index=0)
+    st.request_paused_write_flush()
+    st.start()
+    try:
+        deadline = time.time() + 1.0
+        while time.time() < deadline and not written:
+            time.sleep(0.01)
+        assert written == [(11, 22, 33, 0)]
+        # Read-back polling must remain paused
+        time.sleep(0.05)
+        assert polled == []
+    finally:
+        st.stop(timeout_ms=500)
+
+
 

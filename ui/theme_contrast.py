@@ -402,4 +402,14 @@ def build_mode_button_css(
             color: {hover_fg};
             border-color: {accent_border};
         }}
+        QPushButton:checked {{
+            background-color: {bg};
+            color: {hover_fg};
+            border: 1.5px solid {accent_border};
+        }}
+        QPushButton:checked:hover {{
+            background-color: {bg};
+            color: {hover_fg};
+            border: 1.5px solid {accent_border};
+        }}
     """

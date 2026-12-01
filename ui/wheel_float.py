@@ -89,6 +89,14 @@ class FloatingWheelPage(QWidget):
         self.mode_btn.clicked.connect(self.toggle_view)
         self.mode_btn.show()
 
+        self.sv_lock_btn = PickerIconButton("", self, icon_kind="lock:sv", circular=True)
+        self.sv_lock_btn.setCheckable(True)
+        self.sv_lock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sv_lock_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        toggle_sv = getattr(owner, "toggle_sv_lock", None)
+        if callable(toggle_sv):
+            self.sv_lock_btn.clicked.connect(toggle_sv)
+
         self.readout = ColorValueReadout(self)
         self.readout.set_mode(cfg.get("colorValueReadoutMode", "rgb"))
         on_mode = getattr(owner, "_on_readout_mode_changed", None)
@@ -192,6 +200,15 @@ class FloatingWheelPage(QWidget):
         scale = float(cfg.get("uiScale", 100)) / 100.0
         btn = max(18, int(28 * scale))
         margin = max(4, int(6 * scale))
+        if hasattr(self, "sv_lock_btn") and self.sv_lock_btn.isVisible():
+            preview_clearance.place_sv_lock_beside_preview(
+                self.sv_lock_btn,
+                self.preview,
+                scale=scale,
+                bounds=(0, 0, page_w or width, height),
+                circles=circles if self.show_swatches else (),
+            )
+            self.sv_lock_btn.raise_()
         self.mode_btn.setFixedSize(btn, btn)
         btn_x = width - btn - margin
         if (self.view_mode == "lab"
@@ -201,6 +218,8 @@ class FloatingWheelPage(QWidget):
         self.mode_btn.move(btn_x, height - btn - margin)
         self._align_lab_slider()
         self.preview.raise_()
+        if hasattr(self, "sv_lock_btn") and self.sv_lock_btn.isVisible():
+            self.sv_lock_btn.raise_()
         self.mode_btn.raise_()
 
         gap = max(4, int(round(6 * scale)))
@@ -213,9 +232,14 @@ class FloatingWheelPage(QWidget):
         else:
             right_bound = width - margin
         left_bound = margin
-        if (self.show_swatches and self.preview.isVisible()
-                and getattr(self.preview, "position_mode", "top-left") == "bottom-left"):
-            left_bound = max(left_bound, self.preview.x() + self.preview.width() + gap)
+        if getattr(self.preview, "position_mode", "top-left") == "bottom-left":
+            if self.show_swatches and self.preview.isVisible():
+                left_bound = max(left_bound, self.preview.x() + self.preview.width() + gap)
+            if hasattr(self, "sv_lock_btn") and self.sv_lock_btn.isVisible():
+                left_bound = max(
+                    left_bound,
+                    self.sv_lock_btn.x() + self.sv_lock_btn.width() + gap,
+                )
         place_readout_beside_buttons(
             self.readout,
             enabled=bool(cfg.get("showColorValueReadout", True)),
@@ -315,6 +339,7 @@ class FloatingWheelPage(QWidget):
         self.mode_btn.setToolTip(
             "切换为色轮" if lab else "切换为 LAB 图（仅本浮窗）")
         self.mode_btn.setVisible(self.show_buttons and self.lab_enabled)
+        self.sync_sv_lock(place=False)
         if remember:
             self._remember("view", mode)
         self._place_overlays()
@@ -391,7 +416,34 @@ class FloatingWheelPage(QWidget):
         if color is not None and hasattr(self, "readout"):
             self.readout.set_mode(cfg.get("colorValueReadoutMode", "rgb"), emit=False)
             self.readout.set_color(color)
+        self.sync_sv_lock(place=False)
         self._place_overlays()
+
+    def _sv_lock_visible(self) -> bool:
+        cfg = getattr(self.owner, "cfg", {}) or {}
+        if self.view_mode != "wheel":
+            return False
+        if not bool(cfg.get("showSvLockButton", True)):
+            return False
+        return bool(self._option(
+            "buttons", bool(cfg.get("floatingWheelShowButtons", True))))
+
+    def sync_sv_lock(self, *, place: bool = True) -> None:
+        if not hasattr(self, "sv_lock_btn"):
+            return
+        sv_lock = getattr(self.owner, "sv_lock", None)
+        enabled = bool(getattr(sv_lock, "enabled", False))
+        self.sv_lock_btn.blockSignals(True)
+        self.sv_lock_btn.setChecked(enabled)
+        self.sv_lock_btn.blockSignals(False)
+        owner_btn = getattr(self.owner, "btn_sv_lock", None)
+        if owner_btn is not None:
+            self.sv_lock_btn.setToolTip(owner_btn.toolTip())
+        vis = self._sv_lock_visible()
+        self.sv_lock_btn.setVisible(vis)
+        self.sv_lock_btn.update()
+        if place and vis:
+            self._place_overlays()
 
     def apply_visibility_defaults(self) -> None:
         cfg = getattr(self.owner, "cfg", {}) or {}
@@ -416,7 +468,8 @@ class FloatingWheelPage(QWidget):
         self.mode_btn.setVisible(self.show_buttons and self.lab_enabled)
         if remember:
             self._remember("buttons", self.show_buttons)
-        if self.show_buttons:
+        self.sync_sv_lock(place=False)
+        if self.show_buttons or self._sv_lock_visible():
             self._place_overlays()
 
     def apply_chrome(self, chrome) -> None:
@@ -446,7 +499,7 @@ class FloatingWheelPage(QWidget):
                 inner_color=getattr(chrome, "groove_inner_border_color", "") or "#ffffff",
             )
         btn_radius = max(0, int(round(int(getattr(chrome, "button_radius", 4)) * scale)))
-        self.mode_btn.setStyleSheet(build_mode_button_css(
+        mode_css = build_mode_button_css(
             bg=chrome.background,
             bar_bg=chrome.bar_bg,
             fg=getattr(chrome, "bar_text", "") or chrome.text,
@@ -455,7 +508,17 @@ class FloatingWheelPage(QWidget):
             accent_border=getattr(chrome, "tab_accent_border", "") or "#5a94e2",
             radius=btn_radius,
             font_size=int(13 * scale),
-        ))
+        )
+        self.mode_btn.setStyleSheet(mode_css)
+        if hasattr(self, "sv_lock_btn") and hasattr(self.sv_lock_btn, "set_circle_theme"):
+            self.sv_lock_btn.set_circle_theme(
+                bg=chrome.background,
+                bar_bg=chrome.bar_bg,
+                fg=getattr(chrome, "bar_text", "") or chrome.text,
+                hover_fg=chrome.text,
+                border=getattr(chrome, "mode_btn_border", "") or chrome.border_color,
+                accent_border=getattr(chrome, "tab_accent_border", "") or "#5a94e2",
+            )
         is_sharp_ps = str(getattr(chrome, "tab_style", "default") or "default") == "ps"
         if hasattr(self, "readout"):
             self.readout.set_theme(

@@ -306,6 +306,32 @@ class ColorUpdatesMixin:
         wheel = self.sender()
         if not hasattr(wheel, "native_color_values"):
             wheel = self.color_wheel
+        sv_lock = getattr(self, "sv_lock", None)
+        if (sv_lock is not None and sv_lock.enabled
+                and getattr(wheel, "dragging", None) == "hue"):
+            hue_space = "oklch" if getattr(wheel, "wheel_mode", "") == "oklch-slice" else "hsv"
+            hue_deg = (
+                float(getattr(wheel, "_oklch_h", 0.0) or 0.0)
+                if hue_space == "oklch"
+                else float(getattr(wheel, "h", 0.0) or 0.0)
+            )
+            color = sv_lock.apply_hue(
+                hue_deg,
+                hue_space,
+                fallback_color=self.color_state.current,
+                hue_hsv=self.color_state._hue_hsv,
+                hue_oklch=self.color_state._hue_oklch,
+            )
+            self.color_state.apply(color)
+            self._sync_wheel_inner_for_sv_lock(wheel, color)
+            self._wheel_event_source = wheel
+            self._sv_lock_projection = True
+            try:
+                self._project_color(color, source="wheel")
+            finally:
+                self._sv_lock_projection = False
+                self._wheel_event_source = None
+            return
         space, values = wheel.native_color_values()
         color = self.color_state.set_from(space, values)
         self._wheel_event_source = wheel
@@ -313,6 +339,41 @@ class ColorUpdatesMixin:
             self._project_color(color, source="wheel")
         finally:
             self._wheel_event_source = None
+
+    @staticmethod
+    def _sync_wheel_inner_for_sv_lock(wheel, color: Color) -> None:
+        """Update *wheel*'s inner S/V or L/C indicator without shifting its dragged ring hue."""
+        if wheel is None:
+            return
+        wheel.s = float(color.hsv[1])
+        wheel.v = float(color.hsv[2])
+        wheel._vhsv_s = float(color.vhsv[1])
+        wheel._vhsv_v = float(color.vhsv[2])
+        if getattr(wheel, "wheel_mode", "") == "oklch-slice":
+            wheel._oklch_L = float(color.oklch[0])
+            wheel._oklch_C = float(color.oklch[1])
+            wheel._drag_L = float(color.oklch[0])
+            wheel._drag_C = float(color.oklch[1])
+        wheel.update()
+
+    def _apply_sv_lock_slider_hue(self, space: str, hue_val: float, source: str) -> bool:
+        sv_lock = getattr(self, "sv_lock", None)
+        if sv_lock is None or not sv_lock.enabled:
+            return False
+        color = sv_lock.apply_hue(
+            hue_val,
+            space,
+            fallback_color=self.color_state.current,
+            hue_hsv=self.color_state._hue_hsv,
+            hue_oklch=self.color_state._hue_oklch,
+        )
+        self.color_state.apply(color)
+        self._sv_lock_projection = True
+        try:
+            self._project_color(color, source=source)
+        finally:
+            self._sv_lock_projection = False
+        return True
 
     def _wheel_is_floating(self, key: str) -> bool:
         windows = getattr(self, "floating_windows", None)
@@ -404,21 +465,33 @@ class ColorUpdatesMixin:
         self._project_color(color, source="sliders_rgb")
 
     def on_hsv_slider_changed(self):
+        sender = self.sender()
         h = self.slider_widgets["H_hsv"][0].value()
+        if sender == self.slider_widgets.get("H_hsv", (None,))[0]:
+            if self._apply_sv_lock_slider_hue("hsv", h, "sliders_hsv_H"):
+                return
         s = self.slider_widgets["S_hsv"][0].value()
         v = self.slider_widgets["V_hsv"][0].value()
         color = self.color_state.set_from("hsv", (h, s, v))
         self._project_color(color, source="sliders_hsv")
 
     def on_vhsv_slider_changed(self):
+        sender = self.sender()
         h = self.slider_widgets["H_vhsv"][0].value()
+        if sender == self.slider_widgets.get("H_vhsv", (None,))[0]:
+            if self._apply_sv_lock_slider_hue("vhsv", h, "sliders_vhsv_H"):
+                return
         s = self.slider_widgets["S_vhsv"][0].value()
         v = self.slider_widgets["V_vhsv"][0].value()
         color = self.color_state.set_from("vhsv", (h, s, v))
         self._project_color(color, source="sliders_vhsv")
 
     def on_hsl_slider_changed(self):
+        sender = self.sender()
         h = self.slider_widgets["H_hsl"][0].value()
+        if sender == self.slider_widgets.get("H_hsl", (None,))[0]:
+            if self._apply_sv_lock_slider_hue("hls", h, "sliders_hsl_H"):
+                return
         l = self.slider_widgets["L_hsl"][0].value()
         s = self.slider_widgets["S_hsl"][0].value()
         color = self.color_state.set_from("hls", (h, l, s))
@@ -451,6 +524,10 @@ class ColorUpdatesMixin:
         L = self.slider_widgets["L_oklch"][0].value() / 100.0
         C = self.slider_widgets["C_oklch"][0].value() / _C_SCALE
         h = self.slider_widgets["h_oklch"][0].value()
+        if sender == self.slider_widgets.get("h_oklch", (None,))[0]:
+            if self._apply_sv_lock_slider_hue("oklch", h, "sliders_oklch_h"):
+                self._deferred_dynamic_gradients_pending = True
+                return
         color = self.color_state.set_from("oklch", (L, C, h))
 
         if sender == self.slider_widgets["L_oklch"][0]:
@@ -1099,7 +1176,13 @@ class ColorUpdatesMixin:
         # callers (slot changes, history picks, external active-slot changes)
         # build a Color directly and would otherwise leave color_state pointing
         # at the previous active slot's color.
+        prev_color = getattr(self.color_state, "current", None)
         self.color_state.apply(color)
+        sv_lock = getattr(self, "sv_lock", None)
+        if (sv_lock is not None and sv_lock.enabled
+                and not getattr(self, "_sv_lock_projection", False)):
+            if not (source == "sync" and prev_color is not None and color.rgb == prev_color.rgb):
+                sv_lock.capture(color)
         self._source_space = color.source_space
         self._source_values = self._color_source_dict(color)
         self._current_rgb_float = color.rgb_float
@@ -1270,9 +1353,13 @@ class ColorUpdatesMixin:
             self.slider_widgets["G"][0].setValue(g_i)
             self.slider_widgets["B"][0].setValue(b_i)
         
+        use_wheel_cache = (
+            source == "wheel" and not getattr(self, "_sv_lock_projection", False)
+        )
+
         # HSV Values
         if source != "sliders_hsv":
-            if source == "wheel" and self.color_wheel.wheel_mode not in ("vhsv-square",):
+            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
                 h_hsv = self.color_wheel.h
                 s_hsv = self.color_wheel.s
                 v_hsv = self.color_wheel.v
@@ -1282,12 +1369,12 @@ class ColorUpdatesMixin:
                 h_hsv, s_hsv, v_hsv = rgb_to_hsv(rf, gf, bf)
             self.slider_widgets["S_hsv"][0].setValue(round(s_hsv))
             self.slider_widgets["V_hsv"][0].setValue(round(v_hsv))
-            if s_hsv >= 0.5 or hsv is not None:
+            if source != "sliders_hsv_H" and (s_hsv >= 0.5 or hsv is not None):
                 self.slider_widgets["H_hsv"][0].setValue(round(h_hsv))
         
         # VHSV Values
         if source != "sliders_vhsv":
-            if source == "wheel" and self.color_wheel.wheel_mode == "vhsv-square":
+            if use_wheel_cache and self.color_wheel.wheel_mode == "vhsv-square":
                 h_vhsv = self.color_wheel.h
                 s_vhsv = self.color_wheel._vhsv_s
                 v_vhsv = self.color_wheel._vhsv_v
@@ -1300,24 +1387,26 @@ class ColorUpdatesMixin:
             if "V_vhsv" in self.slider_widgets:
                 self.slider_widgets["V_vhsv"][0].setValue(round(v_vhsv))
             if "H_vhsv" in self.slider_widgets:
-                if s_vhsv >= 0.5 or vhsv is not None or source == "wheel":
+                if source != "sliders_vhsv_H" and (s_vhsv >= 0.5 or vhsv is not None or use_wheel_cache):
                     self.slider_widgets["H_vhsv"][0].setValue(round(h_vhsv))
         
         # HSL Values
         if source != "sliders_hsl":
-            if source == "wheel" and self.color_wheel.wheel_mode not in ("vhsv-square",):
+            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
                 h_hsl, l_hsl, s_hsl = hsv_to_hls_floats(self.color_wheel.h, self.color_wheel.s, self.color_wheel.v)
-                self.slider_widgets["H_hsl"][0].setValue(round(h_hsl * 360.0))
+                if source != "sliders_hsl_H":
+                    self.slider_widgets["H_hsl"][0].setValue(round(h_hsl * 360.0))
             else:
                 h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(rf / 255.0, gf / 255.0, bf / 255.0)
                 h_deg = hsv[0] if hsv is not None else h_hsl * 360.0  # Reuse handler's locked hue
-                self.slider_widgets["H_hsl"][0].setValue(round(h_deg))
+                if source != "sliders_hsl_H":
+                    self.slider_widgets["H_hsl"][0].setValue(round(h_deg))
             self.slider_widgets["L_hsl"][0].setValue(round(l_hsl * 100.0))
             self.slider_widgets["S_hsl"][0].setValue(round(s_hsl * 100.0))
         
         # LAB Values
         if source != "sliders_lab":
-            if source == "wheel" and self.color_wheel.wheel_mode not in ("vhsv-square",):
+            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
                 h_hsv = self.color_wheel.h
                 s_hsv = self.color_wheel.s
                 v_hsv = self.color_wheel.v
@@ -1347,10 +1436,15 @@ class ColorUpdatesMixin:
         
         # OKLCh Values (absolute chroma; the Color already carries the
         # gamut-mapped chroma and the remembered hue, so no re-derivation)
-        if source not in ("sliders_oklch_L", "sliders_oklch_C", "sliders_oklch_h"):
+        sv_lock_oklch_h = (
+            source == "sliders_oklch_h"
+            and getattr(self, "_sv_lock_projection", False)
+        )
+        if source not in ("sliders_oklch_L", "sliders_oklch_C", "sliders_oklch_h") or sv_lock_oklch_h:
             L_okc, C_okc, h_okc = oklch if oklch is not None else rgb_to_oklch(rf, gf, bf)
             self.slider_widgets["L_oklch"][0].setValue(round(L_okc * 100))
-            self.slider_widgets["h_oklch"][0].setValue(round(h_okc))
+            if not sv_lock_oklch_h:
+                self.slider_widgets["h_oklch"][0].setValue(round(h_okc))
             self.slider_widgets["C_oklch"][0].setValue(round(C_okc * _C_SCALE))
         
         for chan in all_chans:

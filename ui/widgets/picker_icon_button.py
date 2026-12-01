@@ -8,17 +8,50 @@ drift on Windows High-DPI displays.
 import math
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QPushButton, QStyle, QStyleOptionButton
+
+
+def _parse_css_color(val: object, fallback: str = "#808080") -> QColor:
+    if isinstance(val, QColor):
+        return QColor(val) if val.isValid() else QColor(fallback)
+    s = str(val or "").strip()
+    c = QColor(s)
+    if c.isValid():
+        return c
+    if s.startswith(("rgba(", "rgb(")) and s.endswith(")"):
+        parts = [p.strip() for p in s[s.index("(") + 1 : -1].split(",")]
+        if len(parts) >= 3:
+            try:
+                r, g, b = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+                a = 255
+                if len(parts) >= 4:
+                    af = float(parts[3])
+                    a = int(round(af * 255.0)) if af <= 1.0 else int(round(af))
+                return QColor(r, g, b, max(0, min(255, a)))
+            except ValueError:
+                pass
+    return QColor(fallback)
 
 
 class PickerIconButton(QPushButton):
     """A ``QPushButton`` that keeps its stylesheet chrome and ``text()``
     contract while painting a crisp, centred vector icon in ``paintEvent``."""
 
-    def __init__(self, text: str = "", parent=None, *, icon_kind: str = ""):
+    def __init__(
+        self,
+        text: str = "",
+        parent=None,
+        *,
+        icon_kind: str = "",
+        circular: bool = False,
+    ):
         super().__init__(text, parent)
         self._icon_kind = icon_kind
+        self._circular = bool(circular)
+        self._circle_theme: dict[str, QColor] | None = None
+        if self._circular:
+            self.setStyleSheet("QPushButton { background: transparent; border: none; }")
 
     @property
     def icon_kind(self) -> str:
@@ -29,6 +62,27 @@ class PickerIconButton(QPushButton):
             self._icon_kind = kind
             self.update()
 
+    def set_circle_theme(
+        self,
+        *,
+        bg: str,
+        bar_bg: str,
+        fg: str,
+        hover_fg: str,
+        border: str,
+        accent_border: str = "#5a94e2",
+    ) -> None:
+        """Apply theme palette colours for antialiased circular button painting."""
+        self._circle_theme = {
+            "bg": _parse_css_color(bg, "#f0f0f0"),
+            "bar_bg": _parse_css_color(bar_bg, "#e5e5e5"),
+            "fg": _parse_css_color(fg, "#444444"),
+            "hover_fg": _parse_css_color(hover_fg, "#222222"),
+            "border": _parse_css_color(border, "#b0b0b0"),
+            "accent_border": _parse_css_color(accent_border, "#5a94e2"),
+        }
+        self.update()
+
     def paintEvent(self, event) -> None:
         if not self._icon_kind:
             super().paintEvent(event)
@@ -38,6 +92,12 @@ class PickerIconButton(QPushButton):
         try:
             opt = QStyleOptionButton()
             self.initStyleOption(opt)
+            if self._circular:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                fg = self._paint_circular_chrome(painter, opt)
+                self._draw_vector_icon(painter, QRectF(self.rect()), fg)
+                return
+
             fg = QColor(opt.palette.buttonText().color())
             if not fg.isValid() or fg.alpha() == 0:
                 fg = QColor(45, 45, 45)
@@ -55,6 +115,33 @@ class PickerIconButton(QPushButton):
             self._draw_vector_icon(painter, QRectF(self.rect()), fg)
         finally:
             painter.end()
+
+    def _paint_circular_chrome(self, p: QPainter, opt: QStyleOptionButton) -> QColor:
+        """Paint an antialiased circular button background + ring border."""
+        theme = self._circle_theme
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver) or self.underMouse()
+        checked = self.isChecked()
+        if theme is not None:
+            fill = theme["bg"] if (hovered or checked) else theme["bar_bg"]
+            border_col = theme["accent_border"] if (hovered or checked) else theme["border"]
+            fg = theme["hover_fg"] if (hovered or checked) else theme["fg"]
+        else:
+            fill = QColor(opt.palette.button().color())
+            border_col = QColor(opt.palette.mid().color())
+            fg = QColor(opt.palette.buttonText().color())
+            if not fg.isValid() or fg.alpha() == 0:
+                fg = QColor(45, 45, 45)
+
+        stroke_w = 1.5 if checked else 1.0
+        side = float(min(self.width(), self.height()))
+        inset = stroke_w / 2.0
+        ox = (self.width() - side) / 2.0 + inset
+        oy = (self.height() - side) / 2.0 + inset
+        d = max(2.0, side - stroke_w)
+        p.setBrush(QBrush(fill))
+        p.setPen(QPen(border_col, stroke_w))
+        p.drawEllipse(QRectF(ox, oy, d, d))
+        return fg
 
     def _draw_vector_icon(self, p: QPainter, rect: QRectF, fg: QColor) -> None:
         cx = rect.center().x()
@@ -76,6 +163,8 @@ class PickerIconButton(QPushButton):
             self._draw_lab_shape_icon(p, cx, cy, r, sw, fg, disc=False)
         elif kind == "lab:disc":
             self._draw_lab_shape_icon(p, cx, cy, r, sw, fg, disc=True)
+        elif kind == "lock:sv":
+            self._draw_sv_lock_icon(p, cx, cy, r, sw, fg)
 
     def _draw_module_icon(
         self,
@@ -287,3 +376,51 @@ class PickerIconButton(QPushButton):
         span = r * 0.40
         p.drawLine(QPointF(cx - span, cy), QPointF(cx + span, cy))
         p.drawLine(QPointF(cx, cy - span), QPointF(cx, cy + span))
+
+    def _draw_sv_lock_icon(
+        self,
+        p: QPainter,
+        cx: float,
+        cy: float,
+        r: float,
+        sw: float,
+        fg: QColor,
+    ) -> None:
+        """Draw a Coolorus-style sun icon for Saturation + Lightness/Value lock."""
+        active = self.isChecked()
+        if active:
+            sun_color = QColor("#e89b24")
+            stroke_w = max(1.0, sw * 1.12)
+            core_r = r * 0.48
+        else:
+            sun_color = QColor(fg)
+            sun_color.setAlpha(120)
+            stroke_w = max(0.85, sw * 0.95)
+            core_r = r * 0.44
+
+        ray_inner = r * 0.72
+        ray_outer = r * 1.12
+
+        p.setPen(QPen(
+            sun_color,
+            stroke_w,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        ))
+        if active:
+            fill = QColor(sun_color)
+            fill.setAlpha(210)
+            p.setBrush(fill)
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), core_r, core_r)
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for i in range(8):
+            ang = math.radians(i * 45.0)
+            ca, sa = math.cos(ang), math.sin(ang)
+            p.drawLine(
+                QPointF(cx + ray_inner * ca, cy + ray_inner * sa),
+                QPointF(cx + ray_outer * ca, cy + ray_outer * sa),
+            )
