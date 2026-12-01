@@ -1,3 +1,18 @@
+## v1.8.22
+
+重磅新增明度/饱和度锁定（SV Lock）、CSP 式笔尖临时弹出/弹回窗口、屏幕吸管多像素采样尺寸与快捷键提示浮层，并彻底重构 Win32 全局热键底层钩子传输层，解决休眠/睡眠/锁屏后热键静默失效的顽疾。
+
+### 新增
+
+- **明度/饱和度锁定（`ui/sv_lock.py`）**：支持在 `OKLCh`、`CIE LCh`、`HSV`、`VHSV`、`HSL` 色彩空间锁定饱和度/彩度与明度/亮度（`svLockEnabled`、`svLockSpace`），拖拽外环或色相滑条调色相时保持视觉明度与饱和度稳定（宽色域空间保留未裁切目标值，避免经过窄色域色相后永久降饱和）；色轮与浮出轮盘同步提供锁定按钮（`showSvLockButton`）。
+- **CSP 式临时弹出/弹回窗口（`ui/window/popup_mixin.py`）**：新增主窗口与各独立浮窗的临时弹出快捷键（`popupMainWindowKey` 与浮窗 `popup_key`），按下后在光标居中召唤窗口，点击窗口外部即自动隐藏并弹回原位。
+- **屏幕吸管多像素平均采样与快捷键提示浮层（`ui/color_picker_overlay.py`）**：支持调节吸管采样像素网格尺寸（`pickerSampleSize`）与显隐无焦点快捷键提示浮层（`ShortcutHintOverlay`、`pickerShowShortcutsHint`）。
+
+### 修复
+
+- **彻底修复休眠/睡眠/锁屏后全局热键静默失效（`core/win_hotkey_hooks.py`）**：替换第三方 `keyboard`/`mouse` 存在空指针崩溃与 `GetMessageW` 逻辑缺陷的 Win32 监听传输层，原子保留并重装 `HHOOK`、自动重启异常退出的监听线程、在休眠/锁屏/UAC 恢复时自动清理残留修饰键状态，并过滤高频 `WM_MOUSEMOVE` 以降低内核钩子超时摘除风险。
+- **DComp 灰度报错提示与面板布局/主题微调**：明确提示 HDR 或驱动限制导致的 DComp 捕获失败，并同步优化预览框避让间距、色轮渲染及设置面板交互细节。
+
 ## v1.8.21
 
 新增 SAI 风格「中间色面板」（`ColorMixerWidget`），支持多行渐变/分段混色条、多种感知色彩空间插值以及数位笔友好的油漆桶注色与吸管采样交互。
