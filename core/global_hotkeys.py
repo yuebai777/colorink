@@ -2,6 +2,12 @@ import keyboard
 import mouse as _mouse
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from core import win_hotkey_hooks as _win_hooks
+
+# Replace keyboard/mouse's broken Win32 listen() loops (NULL LPMSG() + inverted
+# GetMessage + leaked HHOOK) before any listener thread starts.
+_win_hooks.install_resilient_win_hooks()
+
 # Zone gate for mouse-button hotkeys (taskbar / tray / shell flyouts fall
 # through to the system). Imported defensively: if the module or pywin32 is
 # missing, the gate degrades to "never filter" (fail-open).
@@ -14,6 +20,9 @@ except Exception:
 class HotkeySignals(QObject):
     # Emits the configuration key name, e.g. "pickKey", "hideWindowKey", "followMouseKey"
     triggered = pyqtSignal(str)
+    # Emits canonical mouse button name ("LeftButton", "RightButton", "MiddleButton")
+    # on global DOWN/DOUBLE while outside-click watching is active for CSP popups.
+    mouseClicked = pyqtSignal(str)
 
 
 hotkey_signals = HotkeySignals()
@@ -41,6 +50,13 @@ _MOUSE_BUTTON_NAMES = {
 
 _bound_mouse_hotkeys = {}  # hotkey_type -> handler (for unhook)
 _bound_mouse_names = {}    # hotkey_type -> canonical button name (for dup check)
+
+_OUTSIDE_CLICK_BUTTONS = {
+    _mouse.LEFT: "LeftButton",
+    _mouse.RIGHT: "RightButton",
+    _mouse.MIDDLE: "MiddleButton",
+}
+_outside_click_handler = None
 
 # Module-level switch for the mouse-hotkey zone gate. Written by
 # HotkeyMixin.update_hotkey_bindings() on every rebind (GUI thread), read by
@@ -136,6 +152,7 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
             except Exception:
                 pass
     _bound_hotkeys[hotkey_type] = normalized
+    _win_hooks.ensure_hooks_alive(check_keyboard=True, check_mouse=False)
     print(f"[Hotkeys] Bound global hotkey: {hotkey_type} -> {normalized}")
 
 def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
@@ -187,9 +204,66 @@ def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
             pass
     _bound_mouse_hotkeys[hotkey_type] = handler
     _bound_mouse_names[hotkey_type] = hotkey_str
+    _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
     print(f"[Hotkeys] Bound global mouse hotkey: {hotkey_type} -> {hotkey_str}")
 
+def _outside_click_callback(event):
+    if getattr(event, "event_type", None) not in (_mouse.DOWN, _mouse.DOUBLE):
+        return
+    btn_name = _OUTSIDE_CLICK_BUTTONS.get(getattr(event, "button", None))
+    if not btn_name:
+        return
+    # Never treat a button that is itself bound to a global mouse hotkey
+    # as an outside-click dismissal (avoids instant dismiss + re-open).
+    if btn_name in _bound_mouse_names.values():
+        return
+    get_hotkey_signals().mouseClicked.emit(btn_name)
+
+
+def set_outside_click_watch_enabled(enabled: bool) -> None:
+    """Install/remove the temporary global click listener for CSP-style popups."""
+    global _outside_click_handler
+    if enabled:
+        if _outside_click_handler is not None:
+            return
+        try:
+            _outside_click_handler = _mouse.hook(_outside_click_callback)
+            _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
+        except Exception as e:
+            _outside_click_handler = None
+            print(f"[Hotkeys] Failed to install outside-click watcher: {e}")
+    else:
+        handler = _outside_click_handler
+        _outside_click_handler = None
+        if handler is not None:
+            try:
+                _mouse.unhook(handler)
+            except Exception:
+                pass
+
+
+def reset_input_state() -> None:
+    """Clear shadow pressed-key/modifier state (e.g. on lock/suspend/resume)."""
+    _win_hooks.reset_input_state()
+
+
+def are_hooks_alive() -> bool:
+    """Return True iff every active OS hook thread is alive."""
+    return _win_hooks.are_hooks_alive()
+
+
+def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
+    """Reset stuck key state and atomically reinstall active OS hooks."""
+    return _win_hooks.recover_hooks(reason=reason, wait=wait)
+
+
+def shutdown_hooks() -> None:
+    """Stop managed OS hook loops and release their HHOOK handles."""
+    _win_hooks.shutdown_hooks()
+
+
 def unbind_all():
+    set_outside_click_watch_enabled(False)
     keyboard.unhook_all()
     for handler in list(_bound_mouse_hotkeys.values()):
         try:
@@ -199,4 +273,5 @@ def unbind_all():
     _bound_mouse_hotkeys.clear()
     _bound_mouse_names.clear()
     _bound_hotkeys.clear()
+    _win_hooks.reset_input_state()
     print("[Hotkeys] Unbound all global hotkeys")
