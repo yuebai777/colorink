@@ -48,6 +48,10 @@ def handle_slider_jump_press(slider: QSlider, event: QMouseEvent) -> bool:
                     span,
                     not slider.invertedAppearance()
                 )
+            # Mark the slider down before setValue so downstream sync handlers
+            # recognise an active drag and wait for sliderReleased instead of
+            # pushing an immediate mid-drag sync echo.
+            slider.setSliderDown(True)
             slider.setValue(val)
             slider.initStyleOption(opt)
             new_hr = slider.style().subControlRect(

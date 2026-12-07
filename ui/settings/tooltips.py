@@ -87,6 +87,7 @@ _SETTINGS_TOOLTIPS: dict[str, str] = {
     "cb_show_lab_lightness": "显示/隐藏 LAB 区域的亮度滑块",
     "cb_flip_wheel": "水平镜像色环（颜色排列左右翻转）",
     "cb_show_color_readout": "在色轮与 LAB 视图显示当前颜色数值（点击可切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX）",
+    "cb_show_color_compare": "调色时在当前色块右下露出上一色月牙用于对比；悬停显示 ↺，点击可切回上一色",
     "cb_show_sv_lock_btn": "在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮",
     "combo_sv_lock_space": "选择开启太阳锁定时保持明度与饱和度不变的色彩空间（OKLCh / CIE LCh / HSV / VHSV / HSL）",
     "btn_scroll_dec": "减小滑块滚轮步长（每次滚动改变的值）",

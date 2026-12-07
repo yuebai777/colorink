@@ -16,7 +16,13 @@ from ui.color_model import Color
 from ui.color_preview_box import ColorPreviewBox
 from ui.picker_panes import WheelPane
 from ui.ringless_mode import RinglessConfig, resolve_ringless_layout
-from ui.sv_lock import SvLockState, convert_hue, extract_sv_components, normalize_sv_lock_space
+from ui.sv_lock import (
+    SV_LOCK_SPACES,
+    SvLockState,
+    convert_hue,
+    extract_sv_components,
+    normalize_sv_lock_space,
+)
 from ui.widgets.picker_icon_button import PickerIconButton
 
 
@@ -357,3 +363,186 @@ def test_new_i18n_strings_have_english_translations():
         )
     finally:
         i18n.set_language(i18n.LANG_ZH)
+
+
+# ── Comprehensive unified lock matrix tests ───────────────────────────────
+
+
+def test_channel_edit_kind_covers_all_slider_channels():
+    from ui.sv_lock import SLIDER_CHANNEL_EDIT_KINDS, channel_edit_kind
+
+    expected_channels = {
+        "R", "G", "B",
+        "H_hsv", "S_hsv", "V_hsv",
+        "H_vhsv", "S_vhsv", "V_vhsv",
+        "H_hsl", "L_hsl", "S_hsl",
+        "L_lab", "a_lab", "b_lab",
+        "L_oklab", "a_oklab", "b_oklab",
+        "L_oklch", "C_oklch", "h_oklch",
+    }
+    assert set(SLIDER_CHANNEL_EDIT_KINDS.keys()) == expected_channels
+    for h_ch in ("H_hsv", "H_vhsv", "H_hsl", "h_oklch"):
+        assert channel_edit_kind(h_ch) == "hue"
+    for s_ch in ("S_hsv", "S_vhsv", "S_hsl", "C_oklch"):
+        assert channel_edit_kind(s_ch) == "saturation"
+    for ab_ch in ("a_lab", "b_lab", "a_oklab", "b_oklab"):
+        assert channel_edit_kind(ab_ch) == "chromaticity"
+    for l_ch in ("V_hsv", "V_vhsv", "L_hsl", "L_lab", "L_oklab", "L_oklch"):
+        assert channel_edit_kind(l_ch) == "lightness"
+    for rgb_ch in ("R", "G", "B"):
+        assert channel_edit_kind(rgb_ch) == "free"
+
+
+@pytest.mark.parametrize("lock_space", SV_LOCK_SPACES)
+@pytest.mark.parametrize("sat_space", ("hsv", "vhsv", "hls", "oklch"))
+def test_sv_lock_apply_saturation_preserves_lightness_across_all_spaces(lock_space, sat_space):
+    from ui.sv_lock import lightness_of
+
+    seed = Color.from_space("oklch", (0.62, 0.14, 30.0))
+    lock = SvLockState(enabled=True, space=lock_space)
+    lock.capture(seed)
+    L_anchor = lightness_of(seed, lock_space)
+
+    targets = (0.0, 0.04, 0.10, 0.25) if sat_space == "oklch" else (0.0, 25.0, 60.0, 100.0)
+    cur = seed
+    for val in targets:
+        cur = lock.apply_saturation(
+            val,
+            sat_space,
+            fallback_color=cur,
+            hue_hsv=cur.hsv[0],
+            hue_oklch=cur.oklch[2],
+        )
+        tol = 1e-3 if lock_space == "oklch" else 0.35
+        assert lightness_of(cur, lock_space) == pytest.approx(L_anchor, abs=tol)
+
+    # Dropping saturation to 0 must yield an achromatic gray at the SAME lightness
+    gray = lock.apply_saturation(0.0, sat_space, fallback_color=cur, hue_hsv=30.0, hue_oklch=30.0)
+    assert gray.hsv[1] < 1.0
+    tol = 1e-3 if lock_space == "oklch" else 0.35
+    assert lightness_of(gray, lock_space) == pytest.approx(L_anchor, abs=tol)
+
+
+@pytest.mark.parametrize("lock_space", SV_LOCK_SPACES)
+def test_sv_lock_apply_chromaticity_preserves_lightness(lock_space):
+    from ui.sv_lock import lightness_of
+
+    seed = Color.from_space("oklch", (0.58, 0.12, 140.0))
+    lock = SvLockState(enabled=True, space=lock_space)
+    lock.capture(seed)
+    L_anchor = lightness_of(seed, lock_space)
+
+    candidates = (
+        Color.from_space("lab", (50.0, 40.0, -30.0)),
+        Color.from_space("oklab", (0.55, -0.10, 0.08)),
+        Color.from_space("lab", (80.0, 0.0, 0.0)),
+    )
+    cur = seed
+    for cand in candidates:
+        cur = lock.apply_chromaticity(
+            cand,
+            fallback_color=cur,
+            hue_hsv=cur.hsv[0],
+            hue_oklch=cur.oklch[2],
+        )
+        tol = 1e-3 if lock_space == "oklch" else 0.35
+        assert lightness_of(cur, lock_space) == pytest.approx(L_anchor, abs=tol)
+
+
+@pytest.mark.parametrize("lock_space", SV_LOCK_SPACES)
+def test_gray_hue_sweep_updates_remembered_hues(lock_space):
+    gray = Color.from_rgb(128, 128, 128)
+    lock = SvLockState(enabled=True, space=lock_space)
+    lock.capture(gray)
+
+    c_hsv = lock.apply_hue(210.0, "hsv", fallback_color=gray, hue_hsv=10.0, hue_oklch=20.0)
+    assert c_hsv.hsv[1] < 0.5
+    assert c_hsv.hsv[0] == pytest.approx(210.0, abs=0.5)
+
+    c_ok = lock.apply_hue(150.0, "oklch", fallback_color=gray, hue_hsv=10.0, hue_oklch=20.0)
+    assert c_ok.oklch[1] < 0.002
+    assert c_ok.oklch[2] == pytest.approx(150.0, abs=0.5)
+
+
+def test_mainwindow_full_slider_matrix_and_sync_anchor_protection(qapp, monkeypatch):
+    from unittest.mock import patch
+    from ui.sv_lock import lightness_of
+
+    tmp = tempfile.mkdtemp(prefix="colorink-svlock-matrix-")
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: tmp)
+
+    from ui.main_window import MainWindow
+
+    with patch("core.memory_sync.MemorySyncThread.start"), \
+         patch("core.global_hotkeys.bind_hotkey"), \
+         patch("core.global_hotkeys.bind_mouse_hotkey"), \
+         patch("core.global_hotkeys.unbind_all"), \
+         patch.object(MainWindow, "_schedule_lab_prerender"), \
+         patch("ui.color_wheel_prewarm.ColorWheelPrewarmMixin.schedule_slice_prewarm"):
+        win = MainWindow()
+        try:
+            seed = Color.from_space("oklch", (0.60, 0.14, 35.0))
+            win.color_state.apply(seed)
+            win._project_color(seed, source="init")
+
+            for lock_space in SV_LOCK_SPACES:
+                win.sv_lock.set_enabled(True, seed)
+                win.sv_lock.set_space(lock_space, seed)
+                win._project_color(seed, source="init")
+                L_anchor = lightness_of(seed, lock_space)
+                anchor_before = win.sv_lock.anchor
+                tol = 2e-3 if lock_space == "oklch" else 0.6
+
+                # 1) All 4 hue sliders preserve lightness AND full anchor
+                for h_chan, val in (("H_hsv", 190), ("H_vhsv", 280), ("H_hsl", 95), ("h_oklch", 250)):
+                    win.slider_widgets[h_chan][0].setValue(val)
+                    cur = win.color_state.current
+                    assert lightness_of(cur, lock_space) == pytest.approx(L_anchor, abs=tol), (
+                        f"Hue slider {h_chan} broke lightness in {lock_space}"
+                    )
+                    assert win.sv_lock.anchor == anchor_before
+
+                # 2) All 4 saturation/chroma sliders preserve lightness
+                for s_chan, val in (("S_hsv", 30), ("S_vhsv", 65), ("S_hsl", 20), ("C_oklch", 90)):
+                    win.slider_widgets[s_chan][0].setValue(val)
+                    cur = win.color_state.current
+                    assert lightness_of(cur, lock_space) == pytest.approx(L_anchor, abs=tol), (
+                        f"Sat slider {s_chan} broke lightness in {lock_space}"
+                    )
+
+                # 3) All 4 LAB/OKLab chromaticity sliders preserve lightness
+                for ab_chan, val in (("a_lab", 25), ("b_lab", -20), ("a_oklab", -8), ("b_oklab", 10)):
+                    win.slider_widgets[ab_chan][0].setValue(val)
+                    cur = win.color_state.current
+                    assert lightness_of(cur, lock_space) == pytest.approx(L_anchor, abs=tol), (
+                        f"Chromaticity slider {ab_chan} broke lightness in {lock_space}"
+                    )
+
+            # 4) Explicit lightness slider & RGB slider are allowed to change lightness and refresh anchor
+            win.sv_lock.set_space("oklch", seed)
+            win._project_color(seed, source="init")
+            win.slider_widgets["L_oklch"][0].setValue(80)
+            assert win.color_state.current.oklch[0] == pytest.approx(0.80, abs=0.01)
+            assert win.sv_lock.anchor[1] == pytest.approx(0.80, abs=0.01)
+
+            # 5) External sync echo within +/-1 RGB quantization must not clobber un-clamped anchor
+            vivid = Color.from_space("oklch", (0.72, 0.22, 145.0))
+            win._project_color(vivid, source="init")
+            win.sv_lock.capture(vivid)
+            anchor_C = win.sv_lock.anchor[2]
+            # Sweep to narrow-gamut blue (clamps C), then simulate +/-1 RGB sync echo
+            win.slider_widgets["h_oklch"][0].setValue(265)
+            blue_rgb = win.color_state.current.rgb
+            echo_rgb = (max(0, blue_rgb[0] - 1), min(255, blue_rgb[1] + 1), blue_rgb[2])
+            win._project_color(Color.from_rgb(*echo_rgb), source="sync")
+            assert win.sv_lock.anchor[2] == pytest.approx(anchor_C, abs=1e-4)
+
+            # 6) Gray hue slider drag updates wheel & other hue sliders
+            gray = Color.from_rgb(130, 130, 130)
+            win._project_color(gray, source="init")
+            win.slider_widgets["H_hsv"][0].setValue(215)
+            assert win.slider_widgets["H_vhsv"][0].value() == pytest.approx(215, abs=1)
+            assert win.slider_widgets["H_hsl"][0].value() == pytest.approx(215, abs=1)
+        finally:
+            win.hide()
+            qapp.processEvents()

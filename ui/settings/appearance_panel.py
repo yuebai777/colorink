@@ -1998,6 +1998,18 @@ class AppearancePanelMixin:
             self.cb_show_color_readout,
         ))
 
+        self.cb_show_color_compare = QCheckBox(i18n.tr("显示颜色对比"))
+        _color_compare_tip = i18n.tr(
+            "调色时在当前色块右下露出上一色月牙用于对比；悬停显示 ↺，点击可切回上一色"
+        )
+        self.cb_show_color_compare.setToolTip(_color_compare_tip)
+        self.cb_show_color_compare.stateChanged.connect(self.save_settings)
+        cl_wheel.addWidget(self._make_setting_row(
+            i18n.tr("显示颜色对比"),
+            _color_compare_tip,
+            self.cb_show_color_compare,
+        ))
+
         self.cb_show_sv_lock_btn = QCheckBox(i18n.tr("显示明度/饱和度锁定按钮"))
         _sv_lock_btn_tip = i18n.tr("在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮")
         self.cb_show_sv_lock_btn.setToolTip(_sv_lock_btn_tip)

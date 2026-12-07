@@ -124,6 +124,7 @@ def draw_square_swatch(
     active: bool,
     active_border: QColor,
     inactive_border: QColor,
+    compare: tuple[QColor | None, float, bool] | None = None,
 ) -> None:
     """Draw a PS-style square swatch with crisp inner white rim and outer frame."""
     outer_rect = QRectF(cx - half, cy - half, half * 2.0, half * 2.0)
@@ -134,9 +135,13 @@ def draw_square_swatch(
     inset_fill = bw + 1.0
     fill_rect = outer_rect.adjusted(inset_fill, inset_fill, -inset_fill, -inset_fill)
     if fill_rect.width() > 0 and fill_rect.height() > 0:
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(color))
-        painter.drawRect(fill_rect)
+        if compare is not None and compare[0] is not None and compare[1] > 0.005:
+            from ui.color_compare import paint_rect_compare
+            paint_rect_compare(painter, fill_rect, 0.0, color, compare[0], compare[1], compare[2])
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawRect(fill_rect)
     # 1px inner crisp white (or subtle light gray if fill itself is very bright white)
     inner_rim = QColor("#e2e2e2") if (not active and color.lightness() > 240) else QColor("#ffffff")
     painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -155,20 +160,28 @@ def paint_legacy_square_swatches(box, painter: QPainter) -> None:
     bg_half = max(4.0, bg_r * 0.84)
     fg_active = box.active_slot == "fg" and not box.fg_transparent
     bg_active = box.active_slot == "bg" and not box.bg_transparent
+    cmp_anim = getattr(box, "_compare", None)
+    cmp_args = (
+        (cmp_anim.color, cmp_anim.progress, cmp_anim.hovered)
+        if cmp_anim is not None and cmp_anim.visible
+        else None
+    )
     if box.active_slot == "fg":
         clip_out_square(painter, box.rect(), fg_cx, fg_cy, fg_half)
         draw_square_swatch(painter, bg_cx, bg_cy, bg_half, box.bg_color, bg_active,
                            box.active_border_color, box.inactive_border_color)
         painter.setClipping(False)
         draw_square_swatch(painter, fg_cx, fg_cy, fg_half, box.fg_color, fg_active,
-                           box.active_border_color, box.inactive_border_color)
+                           box.active_border_color, box.inactive_border_color,
+                           compare=cmp_args if fg_active else None)
     else:
         clip_out_square(painter, box.rect(), bg_cx, bg_cy, bg_half)
         draw_square_swatch(painter, fg_cx, fg_cy, fg_half, box.fg_color, fg_active,
                            box.active_border_color, box.inactive_border_color)
         painter.setClipping(False)
         draw_square_swatch(painter, bg_cx, bg_cy, bg_half, box.bg_color, bg_active,
-                           box.active_border_color, box.inactive_border_color)
+                           box.active_border_color, box.inactive_border_color,
+                           compare=cmp_args if bg_active else None)
 
 
 def hit_test_square_swatch(box, px: float, py: float) -> str | None:

@@ -54,6 +54,9 @@ class ColorSlotsMixin:
             color = self._color_from_source(self._source_space, self._source_values,
                                             (col.red(), col.green(), col.blue()))
             self._project_color(color, source="slot_change")
+            sync_compare = getattr(self, "_sync_preview_compare", None)
+            if callable(sync_compare):
+                sync_compare(animate=False)
 
     def select_bg_slot(self):
         # Clicking the bg swatch restores an opaque bg (see select_fg_slot).
@@ -78,6 +81,45 @@ class ColorSlotsMixin:
             color = self._color_from_source(self._source_space, self._source_values,
                                             (col.red(), col.green(), col.blue()))
             self._project_color(color, source="slot_change")
+            sync_compare = getattr(self, "_sync_preview_compare", None)
+            if callable(sync_compare):
+                sync_compare(animate=False)
+
+    def _sync_preview_compare(self, *, animate: bool = True) -> None:
+        """Push the active slot's comparison state to main and floating previews."""
+        compare = getattr(self, "color_compare", None)
+        if compare is None:
+            return
+        cmp_color, cmp_active = compare.get_slot_compare(self.active_slot)
+        if hasattr(self.preview_box, "set_compare_state"):
+            self.preview_box.set_compare_state(cmp_color, cmp_active, animate=animate)
+        iter_previews = getattr(self, "_iter_floating_previews", None)
+        if callable(iter_previews):
+            for box in iter_previews():
+                try:
+                    if hasattr(box, "set_compare_state"):
+                        box.set_compare_state(cmp_color, cmp_active, animate=animate)
+                except RuntimeError:
+                    continue
+
+    def revert_to_compare_color(self) -> None:
+        """Restore the active slot to its pre-edit comparison anchor color."""
+        compare = getattr(self, "color_compare", None)
+        if compare is None:
+            return
+        target = compare.get_revert_target(self.active_slot)
+        if target is None:
+            return
+        anchor_color, anchor_space, anchor_values = target
+        self._source_space = anchor_space
+        self._source_values = anchor_values
+        color = self._color_from_source(
+            anchor_space, anchor_values,
+            (anchor_color.red(), anchor_color.green(), anchor_color.blue()),
+        )
+        self._project_color(color, source="compare_revert")
+        if hasattr(self, "on_interaction_finished"):
+            self.on_interaction_finished()
 
     def set_active_transparent(self):
         """Toggle the active slot's transparent state and push it to the

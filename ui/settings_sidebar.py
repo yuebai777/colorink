@@ -650,6 +650,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cb_show_color_readout.setChecked(self.cfg.get("showColorValueReadout", True))
         self.cb_show_color_readout.blockSignals(False)
 
+        if hasattr(self, "cb_show_color_compare"):
+            self.cb_show_color_compare.blockSignals(True)
+            self.cb_show_color_compare.setChecked(self.cfg.get("showColorCompare", True))
+            self.cb_show_color_compare.blockSignals(False)
+
         if hasattr(self, "cb_show_sv_lock_btn"):
             self.cb_show_sv_lock_btn.blockSignals(True)
             self.cb_show_sv_lock_btn.setChecked(self.cfg.get("showSvLockButton", True))
@@ -1287,6 +1292,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
         self.cfg["flipColorWheelHorizontally"] = self.cb_flip_wheel.isChecked()
         self.cfg["showColorValueReadout"] = self.cb_show_color_readout.isChecked()
+        if hasattr(self, "cb_show_color_compare"):
+            self.cfg["showColorCompare"] = self.cb_show_color_compare.isChecked()
         if hasattr(self, "cb_show_sv_lock_btn"):
             self.cfg["showSvLockButton"] = self.cb_show_sv_lock_btn.isChecked()
         if hasattr(self, "combo_sv_lock_space"):

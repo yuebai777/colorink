@@ -747,6 +747,10 @@ _EN: dict[str, str] = {
     "替换绑定": "Replace Binding",
     "保留冲突": "Keep Conflict",
     "显示明度/饱和度锁定按钮": "Show Value/Saturation lock button",
+    "显示颜色对比": "Show color comparison",
+    "调色时在当前色块右下露出上一色月牙用于对比；悬停显示 ↺，点击可切回上一色": (
+        "Show a bottom-right crescent of the previous color while adjusting; hover for ↺ and click to revert"
+    ),
     "在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮": (
         "Show the sun lock button beside the transparent swatch (or in the control bar when ringless)"
     ),

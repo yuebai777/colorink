@@ -12,21 +12,10 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
 from PyQt6.QtWidgets import QWidget
 
+from ui import color_compare as _cmp
 from ui.color_session import request_slot, request_transparent
-from ui.ringless_mode import (
-    RINGLESS_ACTIVE_BORDER,
-    RINGLESS_INACTIVE_BORDER,
-    RinglessLayout,
-    centered_control_offset,
-    ringless_swatch_row,
-)
-from ui.transparent_swatch import (
-    TransparentTile,
-    apply_preview_mouse_mask,
-    clip_out_circle,
-    hit_test_square_swatch,
-    paint_legacy_square_swatches,
-)
+from ui.ringless_mode import RINGLESS_ACTIVE_BORDER, RINGLESS_INACTIVE_BORDER, RinglessLayout, centered_control_offset, ringless_swatch_row
+from ui.transparent_swatch import TransparentTile, apply_preview_mouse_mask, clip_out_circle, hit_test_square_swatch, paint_legacy_square_swatches
 
 _STROKE_PAD = 3  # Default padding around swatches for the compact control bar
 
@@ -54,6 +43,8 @@ class ColorPreviewBox(QWidget):
         # bottom-left placement (tile below the circles) exactly.
         self._legacy_tile_above = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._compare = _cmp.CompareAnimator(self)
         self._trans_tile = TransparentTile(self)
         self._trans_tile.clicked.connect(lambda: request_transparent(self))
 
@@ -72,10 +63,15 @@ class ColorPreviewBox(QWidget):
         self.bg_color = bg
         self.update()
 
+    def set_compare_state(self, color: QColor | None, active: bool, *, animate: bool = True) -> None:
+        is_trans = self.fg_transparent if self.active_slot == "fg" else self.bg_transparent
+        self._compare.set_state(color, bool(active and not is_trans), animate=animate)
+
     def set_transparent(self, slot, transparent):
         setattr(self, f"{slot}_transparent", bool(transparent))
-        self.update()
-        self._trans_tile.update()
+        if slot == self.active_slot and transparent:
+            self._compare.set_state(self._compare.color, False, animate=False)
+        self.update(); self._trans_tile.update()
 
     def update_slot_borders(self, active_slot):
         self.active_slot = active_slot
@@ -186,13 +182,12 @@ class ColorPreviewBox(QWidget):
     # 鈹€鈹€ Drawing 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
     def draw_circle(self, painter, cx, cy, r, color, active):
-        # Inner color disc (inset to leave a transparent gap ring inside the outer border)
         r_inner = max(1.0, r - 2.75)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(color))
-        painter.drawEllipse(QPointF(cx, cy), r_inner, r_inner)
-
-        # Outer border ring
+        if active and self._compare.visible:
+            _cmp.paint_circle_compare(painter, cx, cy, r_inner, color, self._compare.color, self._compare.progress, self._compare.hovered)
+        else:
+            painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QBrush(color))
+            painter.drawEllipse(QPointF(cx, cy), r_inner, r_inner)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(self.active_border_color, 2.5) if active else QPen(self.inactive_border_color, 1.0))
         painter.drawEllipse(QPointF(cx, cy), r, r)
@@ -214,9 +209,7 @@ class ColorPreviewBox(QWidget):
         self._ringless_swatch(painter, fg_rect, radius, self.fg_color, fg_active)
 
     def _ringless_swatch(self, painter, rect, radius, color, active):
-        bw, r = (2.5 if active else 1.0), max(0.0, radius - (0.75 if active else 0.0))
-        painter.setBrush(QBrush(color)); painter.setPen(QPen(self.active_border_color if active else self.inactive_border_color, bw))
-        painter.drawRoundedRect(rect.adjusted(bw / 2.0, bw / 2.0, -bw / 2.0, -bw / 2.0), r, r)
+        _cmp.paint_preview_ringless_swatch(self, painter, rect, radius, color, active)
 
     def legacy_circle_geometry(self):
         """Centres and radii of the legacy fg/bg circles.
@@ -306,18 +299,24 @@ class ColorPreviewBox(QWidget):
             return "fg" if in_fg else ("bg" if in_bg else None)
         return "bg" if in_bg else ("fg" if in_fg else None)
 
-    # 鈹€鈹€ Context menu 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-
     def _show_color_context_menu(self, color):
         from ui.color_context_menu import build_color_menu
         build_color_menu(self, color).exec(QCursor.pos())
 
-    # 鈹€鈹€ Mouse events 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        self._compare.set_hovered(_cmp.hit_preview_compare(self, pos.x(), pos.y()))
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self._compare.set_hovered(False)
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         pos = event.position()
         px, py = pos.x(), pos.y()
-
+        if _cmp.handle_preview_compare_press(self, event, px, py):
+            return
         clicked_slot = self._get_clicked_slot(px, py)
 
         if clicked_slot is None:

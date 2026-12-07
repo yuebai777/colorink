@@ -33,6 +33,8 @@ class ColorSession(QObject):
     slotRequested = pyqtSignal(str)
     # A widget asking the host to mark the active slot transparent.
     transparentRequested = pyqtSignal()
+    # A widget asking the host to revert the active slot to its compare anchor.
+    compareRevertRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -73,6 +75,9 @@ class ColorSession(QObject):
     def request_transparent(self) -> None:
         self.transparentRequested.emit()
 
+    def request_compare_revert(self) -> None:
+        self.compareRevertRequested.emit()
+
 
 def session_of(widget):
     """The session a widget belongs to, or None.
@@ -107,5 +112,16 @@ def request_transparent(box) -> None:
         session.request_transparent()
         return
     handler = getattr(getattr(box, "_parent", None), "set_active_transparent", None)
+    if callable(handler):
+        handler()
+
+
+def request_compare_revert(box) -> None:
+    """Ask the session — or the legacy host — to revert to the compare color."""
+    session = session_of(box)
+    if session is not None:
+        session.request_compare_revert()
+        return
+    handler = getattr(getattr(box, "_parent", None), "revert_to_compare_color", None)
     if callable(handler):
         handler()

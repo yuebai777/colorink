@@ -162,6 +162,9 @@ class FloatingLabPage(QWidget):
                 source.inactive_border_color,
                 swatch_shape=getattr(source, "_swatch_shape", "circle"),
             )
+            src_cmp = getattr(source, "_compare", None)
+            if src_cmp is not None and hasattr(self.preview, "set_compare_state"):
+                self.preview.set_compare_state(src_cmp.color, src_cmp.active, animate=False)
         self.preview.update()
         self._place_overlays()
 

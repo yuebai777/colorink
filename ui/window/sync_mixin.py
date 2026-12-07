@@ -131,6 +131,9 @@ class SyncMixin:
                 self._bg_source_space = "rgb"
                 self._bg_source_values = rgb_values
             self.preview_box.set_transparent(slot, False)
+            compare = getattr(self, "color_compare", None)
+            if compare is not None:
+                compare.reset_slot(slot, QColor(r, g, b), "rgb", rgb_values)
             iter_previews = getattr(self, "_iter_floating_previews", None)
             boxes = iter_previews() if callable(iter_previews) else getattr(self, "_floating_preview_boxes", ())
             for box in boxes:

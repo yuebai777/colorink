@@ -1587,6 +1587,13 @@ class PickerActionsMixin:
             )
             self._update_sv_lock_button()
 
+        compare = getattr(self, "color_compare", None)
+        if compare is not None:
+            compare.set_enabled(bool(self.cfg.get("showColorCompare", True)))
+            sync_cmp = getattr(self, "_sync_preview_compare", None)
+            if callable(sync_cmp):
+                sync_cmp(animate=True)
+
         update_vis = getattr(self, "update_mode_buttons_visibility", None)
         if callable(update_vis):
             update_vis()

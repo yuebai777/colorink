@@ -28,6 +28,7 @@ from core.foreground import (
     find_running_drawing_software,  # noqa: F401  (re-export)
 )
 from ui.color_model import ColorState
+from ui.color_compare import ColorCompareState
 from ui.color_session import ColorSession
 from ui.sv_lock import SvLockState
 from ui.panels import registry
@@ -142,6 +143,11 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self._panel_mount_pending = False
         self.color_session.transparentRequested.connect(
             lambda: self.set_active_transparent())
+        self.color_session.compareRevertRequested.connect(
+            self.revert_to_compare_color)
+        self.color_compare = ColorCompareState(
+            enabled=bool(self.cfg.get("showColorCompare", True)),
+        )
         self.active_slot = "fg"  # "fg" | "bg"
         # Transparent-color state per slot. When set, the swatch renders the
         # checker tile and CSP writes are sent with IsColorTransparent=true

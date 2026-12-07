@@ -102,6 +102,7 @@ def default_hotkey_config():
         "showLabShapeButton": True,       # 显示/隐藏 LAB 视图形状切换按钮
         "showLabHarmonyButton": True,     # 显示/隐藏 LAB 调和模式按钮
         "showSvLockButton": True,         # 显示/隐藏明度/饱和度锁定按钮
+        "showColorCompare": True,         # 显示/隐藏调色时的上一色对比月牙
         "svLockEnabled": False,           # 明度/饱和度锁定开关状态
         "svLockSpace": "oklch",           # 明度/饱和度锁定色彩空间 (hsv / vhsv / hls / oklch / lch)
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
@@ -380,7 +381,7 @@ _BOOL_KEYS = frozenset({
     "slidersTabs", "panelDrag",
     "flipColorWheelHorizontally", "hideHueRing", "showModuleSwitchButton",
     "showLabToggleButton", "showLabShapeButton", "showLabHarmonyButton",
-    "showSvLockButton", "svLockEnabled",
+    "showSvLockButton", "showColorCompare", "svLockEnabled",
     "showLabCheckerboard", "floatingWheelShowSwatches", "floatingWheelShowButtons",
     "showColorValueReadout", "pickerShowShortcutsHint",
 })
