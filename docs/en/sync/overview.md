@@ -10,9 +10,9 @@ Colorink has a powerful external color-sync hub that pushes the colors you pick 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Auto-detect** | All supported apps | **Smart foreground follow** | ✅ Per app | ✅ Per app | ❌ No elevation |
 | **CLIP STUDIO PAINT (CSP)** | 1.x / 2.x / 3.x / 4.x / 5.x | **Companion mode (recommended)**<br>Memory sync (legacy) | ✅ Full | ✅ Native | ❌ No elevation |
-| **Adobe Photoshop (PS)** | CC 2015 ~ 2026+ (retail/portable) | **Unified CEP extension bridge** | ✅ Full | ❌ (PS has no native transparent slot) | ❌ User dir, no elevation |
-| **PaintTool SAI 2** | 64-bit versions after 2020 | **Memory-level sync** | ❌ (brush main color only) | ❌ | ❌ Usually none |
-| **UDM PAINT (优动漫)** | 4.0 Pro / EX | **Memory-level sync** | ❌ (brush main color only) | ❌ | ❌ Usually none |
+| **Adobe Photoshop (PS)** | CC 2015 ~ 2026+ (retail/portable) | **ActionManager CEP bridge** | ✅ Full | ❌ (PS has no native transparent slot) | ❌ User dir, no elevation |
+| **PaintTool SAI 2** | 64-bit 2020 ~ 2026 | **Memory-level sync** | ❌ (brush main color only) | ❌ | ❌ Usually none |
+| **UDM PAINT (优动漫)** | 4.0 Pro / EX | **Memory dual-slot sync** | ✅ Dual-slot & active slot | ✅ Native | ❌ Usually none |
 
 ---
 

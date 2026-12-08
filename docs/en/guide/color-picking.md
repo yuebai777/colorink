@@ -1,50 +1,44 @@
 # Global Color Picking & Magnifier Guide
 
-Colorink ships with a high-precision full-screen picking magnifier and a history swatch system. This page covers every gesture and hotkey in the picking view, sampling details, and history panel management.
+Colorink ships with a high-precision full-screen pixel magnifier, multi-pixel average sampling, a focusless shortcut hint HUD, and a persistent color history grid.
+
+![Colorink Full-Screen Pixel Magnifier, 3×3 Multi-Pixel Sampling & Shortcut HUD](/shots/magnifier-picking.webp)
 
 ---
 
 ## 1. Summoning the Full-Screen Magnifier
 
-Press the global hotkey **`Ctrl + Alt + Q`** (customizable in Settings):
-- The screen freezes instantly and a high-precision magnified grid pops up around your cursor;
-- The magnifier panel automatically dodges your pointer, showing the current pixel's **HEX code**, **RGB values**, and **zoom level** in real time at the lower right;
-- **No self-interference**: Colorink captures the screen off-screen at the moment of invocation — its own window, the magnifier, and cursor shadows never appear in the capture.
+Press the global hotkey **`Ctrl + Alt + Q`** (remappable to mouse side buttons or stylus keys in Settings):
+- The screen freezes off-screen with zero self-interference (Colorink's own window and cursor shadows never enter the capture);
+- The magnifier dynamically dodges your cursor, displaying the **sampled color preview**, **zoom factor**, **sampling grid (`1×1 / 3×3 / 5×5`)**, **HEX code**, and **RGB values** in real time;
+- **Instant stroke sync**: confirming a pick immediately flushes the color to your painting app while preserving WinTab pen pressure.
 
 ---
 
-## 2. Core Gestures in the Picking View (Must-Read)
+## 2. Picking View Gestures & Shortcuts
 
-While the magnifier is active, you have precise control via these keys and gestures:
+While picking, a focusless **Shortcut Hint HUD** appears at the bottom left (press `H` to toggle):
 
 | Key / Gesture | Action | Details & Use Cases |
 | :--- | :--- | :--- |
-| **`Alt` (hold)** | **Temporarily freeze the frame** | Freezes the current sampling frame. Perfect for capturing video frames, dynamic web pages, animations, or hover colors that vanish easily. Release to resume following. |
-| **Mouse wheel** | **Adjust zoom level** | Scroll to zoom the magnifier grid between **2× and 20×** in real time — see fine outlines or individual pixels. |
-| **`Shift` (hold)** | **Lock horizontal / vertical axis** | Hold Shift and nudge the mouse to lock sampling to a **pure horizontal** or **pure vertical** axis. Prevents hand jitter from drifting off the baseline when sampling gradient strips or linear swatches. |
-| **`Space` (hold)** | **Temporarily hide the crosshair** | Hides the center crosshair and indicator dot so you can see the center pixel unobstructed. Release to bring it back instantly. |
-| **Left click** | **Confirm the pick** | Picks the pixel under the crosshair. Colorink updates the foreground color immediately and syncs it to your painting app in an instant. |
-| **Right click / `Esc`** | **Cancel and exit** | Aborts this pick and exits the magnifier without changing the current color. |
+| **Mouse wheel** | **Adjust zoom (2×–20×)** | Scale the magnified pixel grid smoothly in real time (configure default zoom in Settings → Color Picker). |
+| **`1` / `2` / `3` or `R`** | **Multi-pixel average sampling** | Switch between **`1×1`**, **`3×3`**, and **`5×5`** averaged sampling grids — ideal for painterly textures and noisy reference photos. |
+| **`Ctrl + Left Click`** | **Continuous multi-pick** | Hold `Ctrl` to pick multiple colors straight into your History palette; release `Ctrl` to exit. |
+| **`Alt` (hold)** | **Freeze frame** | Freeze the sampling buffer to capture video frames, animations, or transient hover states. |
+| **`Shift` (hold)** | **Lock horizontal / vertical axis** | Constrain cursor movement to a straight horizontal or vertical line for clean gradient sampling. |
+| **`Space` (hold)** | **Hide crosshair** | Temporarily hide the center crosshair and sampling dashed box to inspect the raw pixel cleanly. |
+| **`H`** | **Toggle shortcut HUD** | Show or hide the on-screen shortcut hint overlay (state persisted). |
+| **Left click** | **Confirm pick** | Pick the sampled color and sync immediately to your painting app. |
+| **Right click / `Esc`** | **Cancel** | Exit without modifying the current color. |
 
-> [!TIP] Seamless roaming across multi-monitor and HiDPI setups
-> The magnifier moves freely across screens. No matter how many monitors you have, or whether their resolutions and Windows scaling factors (DPR 100%, 125%, 150%, 200%) match, Colorink always samples native pixel data from the physical screen under your cursor.
+> [!TIP] Multi-Monitor & Mixed-DPI Native Precision
+> Roam freely across any number of monitors with mixed resolutions and Windows scaling factors (100% / 125% / 150% / 200%) — Colorink always samples exact physical pixels.
 
 ---
 
-## 3. Using & Managing the Color History Panel
+## 3. Color History Panel
 
-The swatch grid at the bottom of the main window automatically records every color you collect:
-
-### Basic interactions
-- **Reuse a color**: left-click any swatch in the history to activate it as the current working color;
-- **Right-click to copy codes**: **right-click** any swatch for a quick-copy menu:
-  - **Copy RGB**: copies as `rgb(r, g, b)`;
-  - **Copy HEX**: copies as `#RRGGBB`;
-- **Auto-dedupe & promote**: when you mix or pick a color that already exists in history, that swatch is promoted to the first slot instead of stacking duplicates;
-- **Two-way sync recording**: when connected to an external painting app (e.g. Photoshop / CSP), colors you eyedrop inside that app are also synced into Colorink's history panel automatically.
-
-### Customizing the swatch grid
-Go to **Settings → Color Picker** to tailor the history panel:
-- **Columns**: anywhere from 4 to 16 columns;
-- **Rows**: 1 to 8 rows;
-- **Swatch Size**: freely adjust the pixel width and height of each cell to fit your screen and window width.
+- **Click or drag-scrub selection**: click any swatch to reuse it, or **hold left-click and drag across swatches** to preview and pick continuously;
+- **Right-click quick copy**: copy `HEX` (`#RRGGBB`) or `RGB` (`rgb(r, g, b)`) directly;
+- **Auto-dedupe & promote**: picking an existing color promotes it to the first slot; colors picked inside synced painting apps are recorded too;
+- **Floating & customizable**: double-click the grip to float as an independent panel, and configure columns, rows, and swatch size under **Settings → Color Picker**.

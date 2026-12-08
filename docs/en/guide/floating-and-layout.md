@@ -1,68 +1,45 @@
-# Freeform Panels, Floating Layouts & UI Customization
+# Freeform Panels, Translucent Floating & Theme Customization
 
-Colorink offers an extremely flexible desktop layout system: **drag-to-reorder modules**, **tabbed panel stacking**, **double-click tear-off into floating windows**, **0%–100% translucent backgrounds**, and even an **eyedropper-driven custom skin** — fully adaptable to any painter's workflow.
+Colorink provides a deeply modular desktop workspace: **drag-to-reorder panels**, **tab stacking**, **tear-off floating wheels & panels**, **0%–100% translucent canvas overlays**, **CSP-style pen-tip popup**, **eyedropper-sampled custom skins**, and a **10-category settings center**.
 
----
-
-## 1. The Modular Freeform Panel System
-
-All slider groups (RGB, HSV, VHSV, HSL, LAB, OKLab, OKLCh) and the color history panel are driven by a modular panel host.
-
-### Drag to reorder panels
-1. Open **Settings → Panels** and enable **【Panel Grips】**;
-2. A lightweight grip bar appears at the top of every module;
-3. Hold a grip and drag up or down to reorder slider groups and the history swatches however you like.
-
-### Tab stacking (Tabs mode)
-If vertical screen space is tight:
-1. In **Settings → Panels**, enable **【Stack slider groups as tabs】**;
-2. Each color-space slider group collapses into tabs along the top;
-3. **Smart anti-jump protection**: when switching colors or opening Settings, Colorink precisely remembers the tab you were using — no accidental jumps back to the default tab.
-
-### Double-click tear-off into floating windows
-Want the color history or a slider panel on a second monitor, or beside your canvas?
-- **Tear off**: **double-click** any panel's grip bar and it instantly flies out as an independent always-on-top utility window;
-- **Drag out works too**: hold the grip, drag outside any window, and release — same result. A thumbnail strip of the panel follows your cursor, with drop hints drawn in the main window or target floater;
-- **Drag between floaters**: drop one floater onto another and the panel merges into that window (in tabs mode, dropping in the middle stacks them as tabs);
-- **8-way free resizing**: hover any edge or corner of a floating window to stretch it in 8 directions;
-- **Pin button**: each floater's title bar has a pin to toggle always-on-top;
-- **One-click precise recall**: **double-click the floater's title bar**, or click the **recall (×)** button, and the panel snaps back to its original slot in the main window in milliseconds;
-- **Restart memory**: close and reopen the app — every floater's position and size is fully restored; **manually resized floaters keep your exact size** (they won't auto-shrink back to content height on next launch).
+![Colorink 0%–100% Translucent Floating & Detached Panels](/shots/floating-translucent.webp)
 
 ---
 
-## 2. Translucent Floating Over the Canvas (A Painter's Core Feature)
+## 1. Modular Panels, Tear-Off Wheels & 4-Edge Docking
 
-Many painters like to float the palette directly over their line art or color-blocking area. A traditional solid black window would badly obscure the artwork.
+Every slider group (RGB, HSV, VHSV, HSL, LAB, OKLab, OKLCh), the **SAI Color Mixer**, **Color History**, and even the **Color Wheel / LAB Views themselves** run on Colorink's modular panel system:
 
-### Stepless 0%–100% background translucency
-Go to **Settings → Interface → Background Opacity**:
-- **Stepless slider**: the window base, borders, and title bar follow the slider in real time;
-- **Fully invisible at 0%**: the window's background plate disappears entirely, leaving only the hue ring, slider tracks, and swatches floating above your canvas;
-- **Pure color, uncontaminated**: rest assured — sliders, the wheel, and swatches themselves always stay 100% opaque, so picking is never tinted by what's beneath;
-- **Transparent areas stay draggable**: even with a fully transparent background, holding the mouse on the invisible base still drags the window — clicks never fall through to the canvas below.
+- **Live translucent drag preview**: enable panel grips to reorder or tear panels off — a translucent live preview follows your pointer, and smooth landing animations settle docked panels into place;
+- **Tear-off Wheel & LAB windows + 4-edge docking**: detach your current wheel or LAB pane as a standalone pinned window (with per-window swatch/button toggles), or dock panels onto any of the 4 edges around the main picker;
+- **Tab stacking (Tabs mode)**: collapse slider groups into compact top tabs with anti-jump memory and global tab-cycling hotkeys (`toggleWheelTabGlobalKey` / `toggleSliderTabGlobalKey`);
+- **Fully independent floaters**: 8-way resizing, always-on-top pin, per-floater toggle hotkeys, double-click title bar to snap back to the original slot, and full geometry persistence across restarts.
 
 ---
 
-## 3. Minimal Borderless Floating & Workflow Aids
+## 2. Stepless 0%–100% Translucent Floating
 
-- **Show/hide title bar**: press **`Ctrl + Alt + K`** to hide the main window's title bar and frame, leaving only palette and sliders;
-- **Follow-mouse hotkey**: press **`Ctrl + Alt + J`** to teleport the window to your cursor;
-- **No Focus Mode**: enable under **Settings → Interface**. Tuning colors and dragging sliders in Colorink then never steals keyboard focus from your painting app — its shortcuts stay active;
-- **Lock window size & position**: enable "Lock window size" or "Lock window position" in Settings to prevent accidental edge-drags from deforming the window mid-stroke.
+Adjust **Settings → Interface → Background Opacity**:
+- **Live preview**: window backdrop, frame, and title bar fade together smoothly so your canvas stays visible underneath;
+- **0% invisible chrome mode**: at `0%`, only the pure wheel, swatches, and sliders float directly over your painting;
+- **100% pure color fidelity**: color wheels, LAB planes, slider gradients, and swatches never become translucent — picked colors are never tinted by artwork beneath;
+- **Still draggable**: transparent background areas remain draggable without passing accidental clicks to the canvas.
 
 ---
 
-## 4. UI Themes & the "Eyedropper Custom Skin"
+## 3. CSP-Style Pen-Tip Popup & Menu Auto-Hide
 
-Colorink supports multiple border and slider styles — and can even sample your favorite painting app's theme colors directly:
+- **Temporary Pen-Tip Popup**: bind a popup hotkey (`popupMainWindowKey` or per-floater `popup_key`) to summon the window centered right at your cursor — **click anywhere outside to auto-hide and snap back**;
+- **Single-press follow-mouse (`Ctrl + Alt + J`)**: summon and move Colorink to your cursor in a single press, even if hidden;
+- **Auto-hide on painting app menus (`hideOnPopupMenu`)**: enable under **Settings → Window** so Colorink temporarily steps aside whenever Photoshop / CSP / SAI2 opens a top menu or right-click dropdown;
+- **No-Focus Mode & Title Bar Toggle**: `WS_EX_NOACTIVATE` keeps your painting app's shortcuts active; press **`Ctrl + Alt + K`** to hide/show the title bar instantly.
 
-1. Open **Settings → Interface → UI Theme**;
-2. The dropdown offers:
-   - **Auto-match**: automatically follows the current painting app;
-   - **Dark Gray / Pure White / Pure Black**: classic fixed themes;
-   - **Screen Pick (eyedropper customization)**:
-     - Selecting "Screen Pick" reveals two eyedropper targets: **Control Bar** and **Background**;
-     - Click **【Set】** — the Colorink window hides itself for 3 seconds;
-     - Within those 3 seconds, simply hover your mouse over the interface base color of your Photoshop, CSP, or SAI2;
-     - When the countdown ends, Colorink samples that spot and blends the entire tool's skin perfectly into your painting app!
+---
+
+## 4. Adaptive Skins & 10-Category Control Center
+
+![Colorink 4 Themes, Eyedropper Skin & 10-Category Settings Window](/shots/themes-and-settings.webp)
+
+- **Classic themes + Eyedropper custom skin**: choose **Black / Gray / White / Auto-match**, or use the **Screen Eyedropper** to sample your Photoshop, CSP, or SAI2 UI colors — powered by a unified contrast-derivation engine so labels and tracks always stay crisp;
+- **4 slider & border themes**: mix and match **Default / CSP / SAI / PS** slider handles and window frames;
+- **10-Category Settings Center**: neatly structured into Hotkeys, Interface, Window, Picker, Color Wheel, LAB, Sliders, Panels, Grayscale Filter, Sync, and System — with 46+ bilingual tooltips and an integrated Sponsor Hall.

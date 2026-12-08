@@ -106,10 +106,10 @@
   --ck-placeholder-border: #49416e;
   --ck-placeholder-text: #a79ad6;
 
-  /* 暗色下的玻璃表面：压得更深一点，保证正文对比度 */
-  --vp-nav-bg-color: rgba(19, 19, 24, 0.62);
+  /* 暗色下的玻璃表面：压得更深一点，保证正文与滚过亮图时的对比度 */
+  --vp-nav-bg-color: rgba(19, 19, 24, 0.82);
   --vp-nav-screen-bg-color: rgba(19, 19, 24, 0.96);
-  --vp-local-nav-bg-color: rgba(19, 19, 24, 0.66);
+  --vp-local-nav-bg-color: rgba(19, 19, 24, 0.82);
   --vp-sidebar-bg-color: rgba(23, 23, 30, 0.56);
 
   /* 暗色极光：饱和度抬高、明度压低，像夜里的星云 */

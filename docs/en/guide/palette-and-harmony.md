@@ -1,81 +1,82 @@
-# Palette, Color Spaces & Harmony — In Depth
+# Palette, Color Spaces, Color Mixer & Harmony
 
-Colorink has an exceptionally flexible color engine: **5 professional color-space modules**, **two big views (standard color wheel & LAB ring palette)**, and **five harmony systems** designed for illustration and concept art.
+Colorink's color engine is crafted for illustration and concept art: **5 color-space modules**, **dual Color Wheel & Circulant LAB views**, **five harmony systems**, plus the **SAI-style Intermediate Color Mixer**, **Crescent New/Old Color Compare**, **Cross-Space SV Lock**, and **Inline Color Value Readout**.
+
+![Colorink Five Color Modules & Circulant LAB Harmony](/shots/color-engine.webp)
 
 ---
 
-## 1. The Five Color-Space Modules
+## 1. Five Color-Space Modules & Top Module Tab Bar
 
-Colorink is not limited to a single traditional picker — it supports 5 different mathematical color models:
+Switch seamlessly between 5 mathematical color models using the customizable **PickerTabBar** (drag to reorder or scroll to cycle):
 
-| Module | Color model | Strengths & best use |
+| Module | Color Model | Strengths & Best Use |
 | :--- | :--- | :--- |
-| **HSV (default)** | Hue–Saturation–Value | The classic digital-painting space; hue ring paired with a standard triangle or square picking area. |
-| **VHSV** | Perceptual Saturation–Value | Applies perceptual correction to HSV's saturation and value; smoother, more natural transitions in shadows and pure colors. |
-| **HLS** | Hue–Lightness–Saturation | A double-cone model: pure white and pure black sit at the slice's apex and base, with pure-color saturation in between. |
-| **RGB** | Red–Green–Blue orthogonal slice | Based on cross-sections of the RGB cube; adjust channel weighting directly. |
-| **LCH (OKLCh)** | Perceptual Lightness–Chroma–Hue | Built on the modern OKLCh perceptually uniform space; chroma and lightness map linearly to human vision — the top choice for high-end concept-art grading. |
+| **HSV (default)** | Hue–Saturation–Value | Classic digital-painting space with a standard square picking area inside the hue ring. |
+| **VHSV** | Perceptual Saturation–Value | Visually corrected saturation & value transitions, smoother in darks and high-chroma tones. |
+| **HLS** | Hue–Lightness–Saturation | Double-cone model placing pure white and black at opposite vertices with vivid saturation in between. |
+| **RGB** | Red–Green–Blue Slice | Orthogonal cross-sections of the RGB cube for direct channel balancing. |
+| **LCH (OKLCh)** | Perceptual Lightness–Chroma–Hue | Modern perceptually uniform OKLCh space aligning lightness and chroma with human vision. |
 
-### How to switch modules?
-1. **Click the icon directly**: a floating module-switch button sits at the top right of the palette;
-2. **Via Settings**: **Settings → Color Picker → Color Space Module** dropdown.
+> [!TIP] Tear-Off Wheel & LAB Windows
+> Customize visible module tabs under **Settings → Color Wheel**. Any Wheel or LAB view can also be torn off into its own always-on-top floating window.
 
 ---
 
-## 2. Dual Views: Color Wheel & LAB Ring Palette
+## 2. Dual Views: Color Wheel & Circulant LAB Palette
 
-Switch freely between the classic hue ring and the high-precision LAB ring palette at any time:
+Move fluidly between classic color wheels and high-precision LAB / OKLab palettes:
 
-### Quick switching
-- **Local hover hotkey (recommended)**: hover the cursor over the palette and tap **`Space`** to flip instantly between the hue ring and LAB disc;
+- **Hover hotkey (recommended)**: hover over the palette and tap **`Space`**;
 - **Global hotkey**: press **`Ctrl + Alt + L`** anywhere;
-- **Floating button**: click the **`⊙/△` view-toggle button** between the palette and the foreground swatch.
-
-### Shape & mirroring customization
-- **Horizontally mirrored ring**: **Settings → Color Picker → Mirror Ring Horizontally**. Flips the ring left-to-right so you can arrange "cool left, warm right" or the reverse, as you prefer;
-- **Disc vs. Square**: the LAB palette offers both a smooth circular slice and a square stepped slice;
-- **Checkerboard background**: toggle the transparency checkerboard underlay beneath the LAB palette;
-- **Ringless minimal slice mode**: for maximum UI minimalism, enable "hide ring, enlarge slice" in Settings — the hue ring disappears and the picking slice stretches horizontally to fill the window.
+- **Floating vector button**: click the crisp vector toggle icon in the bottom-right corner;
+- **Customization**: choose **Circulant Disc** or **Square Slice**, enable **horizontal ring mirroring**, toggle the **vertical lightness gamut bar**, toggle the **checkerboard underlay**, or switch to **Ringless minimal slice mode**.
 
 ---
 
-## 3. The Five Harmony Systems
+## 3. Five Harmony Systems
 
-With harmony mode enabled on the LAB palette, a set of harmony skeleton points derived from classic color theory appears automatically:
+With harmony enabled on the LAB palette, classic color-theory skeletons appear interactively:
 
-```
-           [Anchor point]
-             /    \
-            /      \
-      [Sub-point 1]  [Sub-point 2]
-```
-
-| Harmony mode | Relationship & usage tips |
+| Harmony Mode | Relationship & Usage Tips |
 | :--- | :--- |
-| **Complementary** | 180° opposite colors. Strong warm-cool contrast — great for pulling a subject's highlights against the background. |
-| **Split-Complementary** | A Y-shape formed by the base color plus two points flanking its complement. More layered and lively than a single complement. |
-| **Analogous** | Neighboring hues a small angle apart on the ring. Highly unified tonality — ideal for a specific time of day (dusk/dawn) or single-mood illustrations. |
-| **Triadic** | An equilateral triangle (120° apart). Rich, vivid colors with balanced visual energy. |
-| **Rectangle** | A 90° square/rectangle formation providing two pairs of complements — suited to complex group portraits and multi-character scenes. |
+| **Complementary** | 180° opposite hues — crisp warm/cool focal contrast. |
+| **Split-Complementary** | Y-shaped base plus two hues flanking its complement — layered and lively. |
+| **Analogous** | Neighboring hues for unified lighting moods and atmospheric palettes. |
+| **Triadic** | 120° equilateral trio — energetic yet balanced color harmony. |
+| **Rectangle** | 90° four-color formation providing two complementary pairs for complex scenes. |
 
-### Fine-grained harmony interactions
-- **Click sub-points to pick**: tap any sub harmony point on the palette with pen or mouse to make it the foreground color instantly;
-- **Drag the main anchor**: when the main color moves, the whole harmony group follows under strict geometric constraints;
-- **Drag a sub-anchor**: dragging a sub-point rotates or scales the entire skeleton in real time via inverse mapping;
-- **5px stylus anti-jitter**: a built-in 5-pixel anti-jitter algorithm ensures tiny pen tremors on tap are never misread as drags — stable and crisp;
-- **Smart gamut-boundary snapping**: when a handle is dragged outside the sRGB displayable range, Colorink snaps the anchor onto the valid boundary along the shortest geometric path instead of getting stuck outside.
+### Precision Interactions
+- **Click sub-points to pick**: tap any harmony marker to promote it to the foreground slot without disturbing the skeleton;
+- **Inverse-kinematic dragging**: drag any sub-point to rotate or scale the entire harmony group smoothly;
+- **5px stylus anti-jitter & gamut snapping**: prevents pen taps from drifting and snaps out-of-gamut drags cleanly onto the sRGB boundary.
 
 ---
 
-## 4. Dual Swatches & Transparent Color (Preview Swatches)
+## 4. SAI-Style Color Mixer · Crescent Compare · SV Lock
 
-The foreground (FG), background (BG), and transparent controls sit at the top of the main window:
+![SAI Intermediate Color Mixer, Crescent Compare & SV Lock](/shots/mixer-compare-svlock.webp)
 
-- **Left-click**: switch the editing target between "foreground" and "background";
-- **Right-click a swatch for the format-copy menu**: right-click the FG or BG swatch to copy professional formats in one click:
-  - **HEX**: `#RRGGBB`
-  - **RGB**: `rgb(r, g, b)`
-  - **HSL**: `hsl(h, s%, l%)`
-  - **OKLCh**: `oklch(L C h)` (high-precision color-space standard)
-  - **LAB**: `lab(L% a b)`
-- **Transparent capsule button (checkerboard icon)**: switches the current slot to transparent color; when connected to CSP, it seamlessly triggers the app's transparent-eraser mode.
+### SAI-Style Intermediate Color Mixer
+- **Paint-bucket endpoint fill**: left-click left/right endpoint swatches (cursor turns into a bucket) to pour the current foreground color;
+- **Live eyedropper sampling**: click or drag across the center mixing bar to sample intermediate tones with an active ring indicator;
+- **4 perceptual spaces**: interpolate in **`sRGB`**, **`OKLab`**, **`LAB`**, or **`OKLCh`** (`OKLab` / `OKLCh` stay clean and luminous without muddy midtones);
+- **Smooth gradient or discrete steps**: up to **20 rows**, toggle smooth gradient vs. **2–32 discrete stepped swatches**, fully dockable, tabbable, and floatable.
+
+### Crescent New/Old Color Compare & One-Click Revert
+- Whenever you tune the active color slot, the previous color glides smoothly out of the lower-right rim of the foreground swatch as a **seamless ~30% crescent**;
+- Hover the crescent to reveal the adaptive-contrast revert icon, and **left-click to restore the exact pre-edit source-space color**;
+- Automatically collapses when eyedropping, syncing from external apps, or switching to transparent color; synced across main and floating swatches.
+
+### Saturation / Value Lock (SV Lock) & Cross-Space Projection
+- Toggle **SV Lock** (lock button on the wheel or in Settings) to anchor visual lightness and saturation/chroma in **`OKLCh`**, **`CIE LCh`**, **`HSV`**, **`VHSV`**, or **`HSL`**;
+- Sweep hues freely around the ring or hue slider without breaking your painting's value hierarchy — wide-gamut targets are preserved so passing through narrow-gamut hues never permanently desaturates your anchor;
+- Adjusting saturation or chroma in any other color space automatically solves and projects against the locked lightness anchor.
+
+---
+
+## 5. Inline Color Value Readout & Dual Swatches
+
+- **Inline Color Value Readout**: embedded directly below the wheel, LAB view, and floating wheels. **Left-click** to cycle `RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX`, or **right-click** to pick a format / copy without stealing keyboard focus;
+- **Foreground / Background Swatches**: click to switch active slot; right-click for instant multi-format copy;
+- **Transparent Capsule (checkerboard)**: switches to transparent color for CSP & UDM transparent-eraser mode.

@@ -1,93 +1,74 @@
 # Quick Start Guide
 
-Welcome to **Colorink** — a desktop color picking and palette companion deeply crafted for painting and illustration workflows on Windows. This guide gets you installed, familiar with the interface, and fluent with the core hotkeys in 3 minutes.
+Welcome to **Colorink** — a fast, precision desktop color studio crafted for illustration, concept art, and design workflows on Windows. Get running in under 3 minutes.
+
+![Colorink v1.8.23 Desktop Color Studio Overview](/shots/hero-stage.webp)
 
 ---
 
 ## 1. Download & Run
 
-Head to the official GitHub Releases page:
-👉 **[Download the latest Colorink](https://github.com/yuebai777/colorink/releases/latest)**
+Grab the latest build from our download page or GitHub Releases:
+- 👉 **[Official Download Page](/en/download/)** (includes fast mirrors)
+- 👉 **[GitHub Releases](https://github.com/yuebai777/colorink/releases/latest)**
 
-### Which build should I pick?
-- **`Colorink.exe` (single file, highly recommended ⭐⭐⭐⭐⭐)**: one executable — drop it anywhere (Desktop, your art-tools folder) and double-click to run. No extraction, no system residue.
-- **`Colorink-Onedir.zip` (portable folder)**: extracts into a standalone folder with all dependency `.dll` files visible. Ideal if your antivirus is suspicious of single-file packers.
+### Choosing a Package
+- **`Colorink.exe` (Single Portable EXE, recommended)**: drop anywhere and double-click to run — zero setup, zero extraction;
+- **`Colorink-Onedir.zip` (Portable Directory)**: extracts with all dependencies visible for faster startup and antivirus friendliness.
 
-> [!NOTE] System requirements
-> - OS: Windows 10 / Windows 11 (64-bit)
-> - **No Python required**, no manual environment setup — every dependency is bundled.
-
----
-
-## 2. First-Run Security Prompt (Windows SmartScreen)
-
-Colorink is an independent open-source project without an expensive commercial code-signing certificate, so Windows may show a blue dialog on first launch:
-> **"Windows protected your PC"**
-
-**How to proceed:**
-1. Click **"More info"** in the dialog;
-2. A **"Run anyway"** button appears at the bottom right — click it to launch normally.
-3. Colorink is 100% open source and transparent, with all code public on GitHub. Use it with confidence.
+> [!NOTE] Requirements
+> - Windows 10 / Windows 11 (64-bit)
+> - **No Python required** — every dependency (including the Rust DComp grayscale engine) is bundled.
 
 ---
 
-## 3. Main Window Tour
+## 2. First-Run Windows SmartScreen Prompt
 
-After launch, the main window presents these areas:
+Because Colorink is a free open-source project without a commercial code-signing certificate, Windows may show *"Windows protected your PC"* on first launch:
+1. Click **"More info"**;
+2. Click **"Run anyway"** at the bottom right;
+3. Colorink is 100% open source (GPL-3.0) with SHA-256 verified atomic self-updates.
 
-```
-+-----------------------------------------------------------+
-| [≡ Menu]              Colorink v1.8.x             [⚙ Settings] |
-+-----------------------------------------------------------+
-|                                                           |
-|             [ Color wheel / LAB ring workspace ]          |
-|                                                           |
-+-----------------------------------------------------------+
-| [Foreground] [Background] [Transparent]  [⊙/△ toggle] [Mode] |
-+-----------------------------------------------------------+
-| [Slider groups (drag to reorder / stack as Tabs)]         |
-|  - R / G / B or H / S / V or L / A / B sliders & fields   |
-+-----------------------------------------------------------+
-| [Color history panel (dedupe & pin / right-click copy)]   |
-+-----------------------------------------------------------+
-```
+---
 
-1. **Palette workspace**: pick hue, lightness and saturation visually, with 5 color-space modules (HSV / VHSV / HLS / RGB / LCH) and seamless switching between the two big views;
-2. **Dual swatches & transparent color**:
-   - **Foreground (FG) / Background (BG)**: click to switch the editing target; **right-click for a HEX / RGB / HSL / OKLCh / LAB copy menu**;
-   - **Transparent capsule (checkerboard icon)**: one click switches to transparent color, syncing to apps like CSP that support transparent-eraser mode;
-3. **Sliders & value panels**: precisely type or nudge values in each color space; with grips enabled, drag to reorder or merge into tabs;
-4. **Color history panel**: automatically records screen picks and colors synced from external apps. Left-click to reuse, right-click to copy codes;
-5. **Settings gear (top right)**: hotkeys, app connections, window translucency and more.
+## 3. Interface Tour
+
+1. **Module Tab Bar**: switch between `HSV / VHSV / HLS / RGB / LCH` wheels and `LAB / OKLab` views via click or scroll, or tear off as a floating window;
+2. **Dual Swatches, Crescent Compare & Transparent Capsule**:
+   - Click FG/BG to switch active slot; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`;
+   - Tuning a color smoothly slides out a **30% Crescent Compare** of your previous color — hover and click to revert cleanly;
+   - Click the checkerboard capsule for transparent-eraser mode (CSP / UDM);
+   - Toggle **SV Lock** (lock button) to preserve visual lightness & saturation across hue sweeps;
+3. **Inline Color Value Readout**: left-click to cycle color spaces, right-click to copy without stealing focus;
+4. **Sliders, Color History & SAI Intermediate Color Mixer**: drag to reorder, stack into tabs, or double-click grips to detach as pinned floating windows;
+5. **10-Category Settings Center**: open from the top-left menu or via the unbindable emergency shortcut `Ctrl + Alt + Shift + ,`.
 
 ---
 
 ## 4. Default Hotkey Cheat Sheet
 
-Colorink's defaults all use `Ctrl + Alt` combos, deliberately avoiding collisions with the built-in shortcuts of Photoshop, CSP, SAI2 and similar apps:
+All defaults use `Ctrl + Alt` to avoid colliding with Photoshop, CSP, or SAI2 shortcuts:
 
-| Action | Default hotkey | Scope | Notes |
+| Action | Default Hotkey | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| **Full-screen picking magnifier** | `Ctrl + Alt + Q` | Global | Opens the picking view with Alt freeze, wheel zoom, Shift axis-lock and more |
-| **Follow mouse toggle** | `Ctrl + Alt + J` | Global | Moves the Colorink window to your cursor for pen-side tuning |
-| **Show / hide window** | `Ctrl + Alt + Y` | Global | Hide to the system tray or summon back instantly |
-| **Show / hide title bar** | `Ctrl + Alt + K` | Global | Removes the title bar and frame for a minimal floating mode |
-| **Toggle full-screen grayscale filter** | `Ctrl + Alt + D` | Global | Turns the screen (or your pen display) black-and-white to check value structure |
-| **Palette view switch (hover)** | `Space` | Local hover | With the cursor over the palette, tap Space to flip between hue ring and LAB disc |
-| **Palette view switch (global)** | `Ctrl + Alt + L` | Global | Switch hue ring / LAB disc from anywhere |
+| **Full-screen magnifier** | `Ctrl + Alt + Q` | Global | Pixel-perfect picker with `1/2/3` multi-pixel averaging, `Alt` freeze, `Ctrl` multi-pick |
+| **Follow mouse summon** | `Ctrl + Alt + J` | Global | Single-press summon straight to your cursor |
+| **Show / hide window** | `Ctrl + Alt + Y` | Global | Toggle visibility cleanly |
+| **Show / hide title bar** | `Ctrl + Alt + K` | Global | Switch into ultra-clean borderless floating mode |
+| **Fullscreen grayscale** | `Ctrl + Alt + D` | Global | Toggle OKLCh grayscale on all displays or your pen display |
+| **Multi-region grayscale** | `Ctrl + Alt + G` | Global | Toggle up to 64 custom interactive B&W inspection regions |
+| **Switch view / tab (hover)** | `Space` | Local hover | Flips Wheel ⇄ LAB over the picker, or advances tabs over a tab stack |
+| **Switch Wheel ⇄ LAB (global)** | `Ctrl + Alt + L` | Global | Switch views from anywhere |
+| **Open Settings (fallback)** | `Ctrl + Alt + Shift + ,` | Hardcoded | Always works, cannot be unbound |
 
-> [!TIP] Bind mouse side buttons and stylus keys
-> Under **Settings → Hotkeys**, every hotkey can be freely remapped — including **mouse side buttons, the middle wheel button, and even tablet pen buttons**!
-> As global hotkeys, mouse clicks are not intercepted, so your painting app still receives pen input normally.
-
-> [!TIP] Unbind hotkeys you don't need
-> Two ways to set a hotkey to "None": click the **None** button at the right of each row, or click the hotkey button to enter recording and press **Delete** (Backspace works too).
-> Once unbound, the key stops responding immediately and is handed back to your painting app. The button shows "Unbound", persists across restarts, and you can record a new key anytime.
+> [!TIP] Mouse Side Buttons, Stylus Keys & Pen-Tip Popup
+> Under **Settings → Hotkeys**, remap any shortcut to **mouse side buttons, middle click, or tablet pen keys** (with built-in taskbar/tray zone exclusion so native menus are never covered), or unbind with **None** / **Delete**. You can also assign **CSP-style temporary popup shortcuts** to the main window and every floating panel!
 
 ---
 
 ## Next Steps
 
-- Master every magnifier gesture? See [Global Color Picking & Magnifier](/en/guide/color-picking)
-- Learn the five color modules and harmony systems? See [Palette, Color Spaces & Harmony](/en/guide/palette-and-harmony)
-- Connect your painting app? See [App Sync Overview](/en/sync/overview)
+- Master magnifier gestures & multi-pixel sampling: [Global Color Picking](/en/guide/color-picking)
+- Explore LAB Harmony, Color Mixer & SV Lock: [Palette & Color Harmony](/en/guide/palette-and-harmony)
+- Set up multi-region OKLCh grayscale: [Grayscale Filter](/en/guide/grayscale-filter)
+- Connect your painting software: [App Sync Overview](/en/sync/overview)

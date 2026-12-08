@@ -1,55 +1,54 @@
-# Hardware-Level Grayscale Filter & Value Checking
+# Multi-Region Hardware Grayscale Filter & Value Checking
 
-In color illustration and concept art, **the value structure (Value / Luminance — the black-white-gray relationship) determines a piece's volume, depth, and visual guidance**.
+In illustration and concept art, **value hierarchy determines form, depth, and visual focus**.
 
-Colorink includes a hardware-level, one-key global grayscale filter. No need to manually create debug layers inside your painting app — one hotkey instantly turns your screen into a scientific black-and-white view.
+Colorink features a sub-millisecond hardware grayscale engine powered by **Rust DirectComposition (`dcomp_filter.dll`)** — supporting one-key fullscreen, per-monitor, and **up to 64 custom interactive grayscale regions** so you can check canvas values while keeping your color references intact!
 
----
-
-## 1. Toggling It On and Off
-
-- **Toggle hotkey**: press the global hotkey **`Ctrl + Alt + D`** (customizable in Settings);
-- **Instant on/off**: one press turns the whole screen (or a designated screen) grayscale; press again to restore full color losslessly;
-- **Paint directly in the grayscale view**: the filter never intercepts your mouse, stylus, or painting-app input — you can keep adjusting brushwork while viewing in black and white.
+![Colorink DirectComposition Multi-Region OKLCh Grayscale Filter](/shots/grayscale-regions.webp)
 
 ---
 
-## 2. Why Every Painter Needs Global Value Checking
+## 1. Fullscreen vs. Multi-Region Grayscale
 
-1. **Quickly audit subject-vs-background contrast**: with many colors on screen, the eye is easily fooled by hue and saturation. Grayscale instantly reveals whether the subject blends into the background, whether shadows are muddy, or highlights blown out;
-2. **Cross-app reference comparison**: web references, pure-color swatches, 3D aids, and your canvas all go gray together, making horizontal value comparison effortless;
-3. **Never "forget to delete the B&W layer" again**: the traditional approach — a black-and-white adjustment layer on top of CSP or PS — is often forgotten at export or flatten time. A global filter writes nothing into your files: zero pollution.
-
----
-
-## 3. Scientific Value Models: OKLCh vs Luma
-
-Under **Settings → Grayscale → Grayscale Mode**, choose between luminance models:
-
-| Mode | Math | Strengths & best use |
+| Mode | Default Hotkey | Best For |
 | :--- | :--- | :--- |
-| **OKLCh Perceptual (strongly recommended)** | Based on the latest OKLCh perceptual science | **Matches real human vision.** The eye is highly sensitive to yellow and insensitive to deep blue. Naive desaturation turns pure yellow gray; OKLCh correctly renders yellow as light gray and blue as near-black — true drawing values. |
-| **Luma (BT.709 standard)** | International TV/video standard (`0.2126 R + 0.7152 G + 0.0722 B`) | Broadcast-grade luminance — suited to film concept design and animation storyboard value checks. |
+| **Fullscreen / Per-Monitor** | **`Ctrl + Alt + D`** | Turn your entire desktop or **only your pen display** black-and-white while keeping references in full color on your second monitor. |
+| **Multi-Region Window Grayscale** | **`Ctrl + Alt + G`** | Draw up to **64 custom screen rectangles** to inspect focal values and shadows in B&W while the rest of your workspace stays in full color. |
+
+- **Paint right through the filter**: 100% mouse and stylus pass-through — sculpt lighting and values live in grayscale;
+- **Zero layer pollution**: never forget to delete a temporary B&W adjustment layer before exporting again.
+
+---
+
+## 2. Managing Interactive Grayscale Regions
+
+Under **Settings → Grayscale Filter → Region Grayscale** (or from the system tray menu):
+1. Click **Add / Select Region** to launch the interactive overlay and drag any rectangle on screen;
+2. **Double-click or press Space** during selection to reset to full-screen coverage; right-click or `Esc` to cancel;
+3. Toggle individual regions on/off, rename them, re-select specific frames, or reset all at once — up to **64 simultaneous regions**.
+
+---
+
+## 3. Scientific Luminance: OKLCh vs. BT.709 Luma
+
+Choose your luminance model under **Settings → Grayscale Filter → Mode**:
+
+| Model | Science | Strengths & Use Cases |
+| :--- | :--- | :--- |
+| **OKLCh Perceptual (Recommended)** | Modern OKLCh perceptual lightness | **Matches real human vision.** Accurately renders bright yellow as light gray and saturated blue as deep dark — true drawing values. |
+| **Luma (BT.709)** | `0.2126 R + 0.7152 G + 0.0722 B` | Broadcast/film luminance standard ideal for storyboards and cinematic lighting checks. |
 
 ---
 
 ## 4. Rendering Backends
 
-Choose a backend under **Settings → Grayscale → Run Mode**:
-
-- **DComp (DirectComposition, default, recommended ⭐⭐⭐⭐⭐)**: a modern Windows zero-copy VRAM-direct architecture with sub-1ms latency and near-zero overhead; **fully supports OKLCh perceptual grayscale** and per-monitor targeting;
-- **Native (DXGI + OpenGL, solid alternative ⭐⭐⭐⭐)**: DXGI desktop capture with OpenGL acceleration; **also fully supports OKLCh** and single-monitor targeting. If DComp fails to activate under special multi-GPU environments or drivers, switch to Native first;
-- **Mag (Windows Magnifier)**: system-level kernel color-matrix transform.
-  > [!WARNING] Note: Mag mode cannot do OKLCh
-  > Limited by Windows' underlying APIs, Mag mode **cannot support OKLCh perceptual grayscale (only traditional linear Luma), and cannot target a single screen**. For scientific OKLCh value checking, always use **DComp** or **Native**.
+- **DComp (DirectComposition, default & recommended)**: zero-allocation Rust `dcomp_filter.dll` pipeline with `<1ms` latency, **full OKLCh perceptual grayscale, single-monitor targeting, and up to 64 multi-region frames**, with multi-monitor topology recovery.
+- **Mag (Windows Magnifier)**: system-level color matrix fallback for maximum compatibility (fullscreen Luma only). If HDR or driver constraints block DComp, Colorink clearly notifies you and lets you fall back to Mag.
 
 ---
 
-## 5. Multi-Monitor Tips for Painters
+## 5. Dual-Monitor Painter Workflow
 
-If you run dual screens (e.g. one main monitor for references, one pen display for painting):
-
-1. Open **Settings → Interface / Hotkeys → Grayscale Target Screen**;
-2. The dropdown lists all connected displays (e.g. `0: DISPLAY1`, `1: DISPLAY2`);
-3. **Select your pen display**;
-4. Now pressing `Ctrl + Alt + D` turns **only your painting screen black-and-white while the reference screen stays in full color** — extremely efficient for comparative work.
+1. Open **Settings → Grayscale Filter → Target Display**;
+2. Select your **pen display** (e.g., `1: DISPLAY2`);
+3. Tap `Ctrl + Alt + D` — **only your drawing screen goes OKLCh grayscale while your reference monitor stays in full color**!

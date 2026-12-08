@@ -134,7 +134,8 @@ export default defineConfig({
     'photoshop-wintab-pressure-fix-plan.md'
   ],
   head: [
-    ['meta', { name: 'theme-color', content: '#6d5ae8' }]
+    ['meta', { name: 'theme-color', content: '#6d5ae8' }],
+    ['link', { rel: 'icon', type: 'image/png', href: '/colorink/logo.png' }]
   ],
 
   locales: {
@@ -143,6 +144,7 @@ export default defineConfig({
       lang: 'zh-CN',
       description: '专为绘画与设计打造的 Windows 极速取色调色辅助工具',
       themeConfig: {
+        logo: '/logo.png',
         siteTitle: 'Colorink',
         nav: [
           { text: '首页', link: '/' },
@@ -185,6 +187,7 @@ export default defineConfig({
       link: '/en/',
       description: 'A blazing-fast desktop color picking & palette companion for painters and designers on Windows',
       themeConfig: {
+        logo: '/logo.png',
         siteTitle: 'Colorink',
         nav: [
           { text: 'Home', link: '/en/' },
@@ -224,6 +227,7 @@ export default defineConfig({
   },
 
   themeConfig: {
+    logo: '/logo.png',
     search: {
       provider: 'local',
       options: {
