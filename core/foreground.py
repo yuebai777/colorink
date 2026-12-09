@@ -16,7 +16,8 @@ import re
 # Drawing applications recognized by the "only show while the drawing app is
 # in the foreground" tracker (onlyShowInCsp) and automatic sync switching.
 _DRAWING_APP_MODES = (
-    ("photoshop", "ps"),        # Adobe Photoshop
+    ("photoshop", "ps"),         # Adobe Photoshop
+    ("photocraft", "photocraft"),  # PhotoCraft image editor (ArtCraft suite)
     ("sai", "sai"),              # PaintTool SAI 1.x / 2.x (sai.exe / sai2.exe)
     ("clipstudiopaint", "csp"),  # CLIP Studio Paint main + painting process
     ("clipstudio", "csp"),       # CSP launcher / companion processes
@@ -102,7 +103,7 @@ def identify_drawing_app(
     title: str = "",
     win_class: str = "",
 ) -> str | None:
-    """Identify which drawing software is active ('ps', 'sai', 'csp', 'udm', or None).
+    """Identify which drawing software is active ('ps', 'photocraft', 'sai', 'csp', 'udm', or None).
 
     Multi-layer defense:
     1. Process name is authoritative: if exe matches a drawing app, returns mode.
@@ -112,8 +113,12 @@ def identify_drawing_app(
        browser titles (e.g. tutorials with 'photoshop' or 'sai' in tab title).
     """
     if exe_name:
-        stem = exe_name[:-4] if exe_name.lower().endswith(".exe") else exe_name
+        base = os.path.basename(exe_name)
+        stem = base[:-4] if base.lower().endswith(".exe") else base
         stem = stem.lower()
+        # Exclude headless CLI binary (`photocraft-cli.exe`) from GUI detection
+        if stem == "photocraft-cli":
+            return None
         for marker, mode in _DRAWING_APP_MODES:
             if marker in stem:
                 return mode
@@ -134,6 +139,14 @@ def identify_drawing_app(
             if ("adobe photoshop" in title_lower or title_lower.endswith("photoshop")
                     or "photoshop 20" in title_lower or "photoshop cc" in title_lower):
                 return "ps"
+        if "photocraft" in title_lower:
+            if (title_lower == "photocraft"
+                    or title_lower.endswith("photocraft")
+                    or title_lower.startswith(("photocraft ", "photocraft-", "photocraft—", "photocraft–"))
+                    or " - photocraft" in title_lower
+                    or " — photocraft" in title_lower
+                    or " – photocraft" in title_lower):
+                return "photocraft"
         if "clip studio paint" in title_lower or "优动漫" in title_lower or "clip studio" in title_lower:
             return "csp"
         if re.search(r"(?<![a-z0-9])sai", title_lower):
@@ -160,7 +173,7 @@ def _title_matches_drawing_app(title: str) -> bool:
 
 
 def find_running_drawing_software() -> str | None:
-    """Find any currently running drawing application (ps, sai, csp, or udm)."""
+    """Find any currently running drawing application (ps, photocraft, sai, csp, or udm)."""
     try:
         import psutil
         for proc in psutil.process_iter(["name"]):
@@ -1075,6 +1088,11 @@ class StylusFocusGuard:
         self._hwnd = 0
         self._tid = 0
         self._pid = 0
+        self._photocraft_focus_cb = None
+
+    def set_photocraft_focus_callback(self, cb) -> None:
+        """Register a non-blocking callback to ask PhotoCraft for focus via ``ui.focus``."""
+        self._photocraft_focus_cb = cb
 
     # -- 配置 -----------------------------------------------------------
     @staticmethod
@@ -1274,6 +1292,26 @@ class StylusFocusGuard:
         except Exception:
             pass
 
+    def _request_photocraft_focus(self, pid: int) -> None:
+        """目标是 PhotoCraft 且 Win32 SetForegroundWindow 被拒时，异步通知控制通道执行 ui.focus。"""
+        cb = getattr(self, "_photocraft_focus_cb", None)
+        if not callable(cb):
+            return
+        try:
+            exe = _resolve_process_exe(int(pid))
+        except Exception:
+            return
+        try:
+            if identify_drawing_app(exe_name=exe) != "photocraft":
+                return
+        except Exception:
+            return
+        try:
+            cb()
+            _focus_debug("photocraft ui.focus fallback requested")
+        except Exception:
+            pass
+
     def restore(self) -> bool:
         """把激活 + 键盘焦点交还给 capture() 记下的那个窗口。"""
         if not self.enabled():
@@ -1351,6 +1389,8 @@ class StylusFocusGuard:
             # 互为备份；bridge 未部署/面板过旧时此调用静默为空操作。
             if target_is_drawing_app:
                 self._request_photoshop_focus(pid)
+                if not ok:
+                    self._request_photocraft_focus(pid)
             _focus_debug("restore ->", hwnd, "ok" if ok else "foreground-call-refused")
             return ok
         except Exception as exc:

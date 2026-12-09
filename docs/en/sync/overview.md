@@ -11,6 +11,7 @@ Colorink has a powerful external color-sync hub that pushes the colors you pick 
 | **Auto-detect** | All supported apps | **Smart foreground follow** | ✅ Per app | ✅ Per app | ❌ No elevation |
 | **CLIP STUDIO PAINT (CSP)** | 1.x / 2.x / 3.x / 4.x / 5.x | **Companion mode (recommended)**<br>Memory sync (legacy) | ✅ Full | ✅ Native | ❌ No elevation |
 | **Adobe Photoshop (PS)** | CC 2015 ~ 2026+ (retail/portable) | **ActionManager CEP bridge** | ✅ Full | ❌ (PS has no native transparent slot) | ❌ User dir, no elevation |
+| **PhotoCraft** | v0.20+ (installer/portable) | **Local control protocol (HMAC-SHA256)** | ✅ Full | ❌ (no transparent slot) | ❌ No elevation |
 | **PaintTool SAI 2** | 64-bit 2020 ~ 2026 | **Memory-level sync** | ❌ (brush main color only) | ❌ | ❌ Usually none |
 | **UDM PAINT (优动漫)** | 4.0 Pro / EX | **Memory dual-slot sync** | ✅ Dual-slot & active slot | ✅ Native | ❌ Usually none |
 
@@ -22,7 +23,7 @@ Colorink has a powerful external color-sync hub that pushes the colors you pick 
 Select **【Auto-detect】** under **Settings → Sync → Target App**:
 - While you paint in CSP, Colorink connects to CSP automatically;
 - Switch to Photoshop and Colorink swaps to the Photoshop CEP bridge in milliseconds;
-- Same for SAI 2 — no more manual switching when working across apps!
+- Same for PhotoCraft and SAI 2 — no more manual switching when working across apps!
 
 ### 2. Independent two-way FG/BG channels
 - **Colorink → App**: clicking the FG or BG swatch in Colorink only affects the currently selected slot;
@@ -47,4 +48,5 @@ Jump into the illustrated guide for your app:
 
 - 👉 **[CLIP STUDIO PAINT (CSP) Setup Guide](/en/sync/csp)** (focus: QR pairing in phone mode)
 - 👉 **[Adobe Photoshop (PS) Setup Guide](/en/sync/photoshop)** (focus: one-click CEP extension install)
+- 👉 **[PhotoCraft Setup Guide](/en/sync/photocraft)** (focus: one-click local control bridge & safe restart)
 - 👉 **[PaintTool SAI 2 & UDM PAINT Setup Guide](/en/sync/sai2)** (focus: memory mapping & redraw modes)

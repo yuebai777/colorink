@@ -1,4 +1,4 @@
-"""Drawing-software color sync (CSP/SAI/UDM/PS/companion) for MainWindow."""
+"""Drawing-software color sync (CSP/SAI/UDM/PS/PhotoCraft/companion) for MainWindow."""
 
 import os
 import sys
@@ -53,6 +53,7 @@ class SyncMixin:
         )
         self._sync_error = None
         self._ps_perm_prompted = False
+        self._photocraft_bridge_prompted = False
         self._csp_companion_prompted = False
         self._companion_reconnect_prompted = False
         self._companion_reconnect_pending = False
@@ -63,9 +64,25 @@ class SyncMixin:
         self._qr_hidden_settings = False
         self._qr_hidden_dialog = False
 
+        # Wire non-blocking ui.focus fallback for PhotoCraft into StylusFocusGuard
+        try:
+            from core.foreground import focus_guard
+            def _request_pc_focus():
+                st = getattr(self, "sync_thread", None)
+                if st is not None and getattr(st, "software_mode", None) == "photocraft":
+                    pc = getattr(st, "photocraft_sync", None)
+                    if pc is not None:
+                        pc.request_focus_restore()
+                        wake = getattr(st, "_wake_event", None)
+                        if wake is not None:
+                            wake.set()
+            focus_guard.set_photocraft_focus_callback(_request_pc_focus)
+        except Exception:
+            pass
+
         # Set active software mode
         mode = self.cfg.get("syncSoftware", "auto")
-        if mode not in ("auto", "csp", "sai", "udm", "ps", "companion"):
+        if mode not in ("auto", "csp", "sai", "udm", "ps", "photocraft", "companion"):
             mode = "auto"
         if mode == "auto":
             from core.foreground import find_running_drawing_software, resolve_auto_sync_mode
@@ -83,6 +100,9 @@ class SyncMixin:
             if (running == "csp" or initial_mode in ("csp", "companion")) and not has_session_val:
                 from PyQt6.QtCore import QTimer
                 QTimer.singleShot(1000, self.maybe_prompt_companion_connection)
+            elif running == "photocraft" or initial_mode == "photocraft":
+                from PyQt6.QtCore import QTimer
+                QTimer.singleShot(1000, self.maybe_prompt_photocraft_bridge)
         else:
             self.sync_thread.set_software_mode(mode)
             if mode in ("csp", "companion"):
@@ -94,6 +114,9 @@ class SyncMixin:
                 if not has_session_val:
                     from PyQt6.QtCore import QTimer
                     QTimer.singleShot(1000, self.maybe_prompt_companion_connection)
+            elif mode == "photocraft":
+                from PyQt6.QtCore import QTimer
+                QTimer.singleShot(1000, self.maybe_prompt_photocraft_bridge)
 
         self.sync_thread.csp_version = self.cfg.get("cspVersion", "auto")
         self.sync_thread.sai2_version = self.cfg.get("sai2Version", "auto")
@@ -143,6 +166,9 @@ class SyncMixin:
                     box.set_transparent(slot, False)
                 except RuntimeError:
                     continue
+            on_off = getattr(self, "_on_external_off_slot_color_for_history", None)
+            if callable(on_off):
+                on_off()
             return
         self.current_rgb = (r, g, b)
         # Companion mode reports its own HSV: honour it so picking a
@@ -159,7 +185,11 @@ class SyncMixin:
         # stored against the wrong RGB (external change gets stale source).
         self._source_space = "rgb"
         self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
-        self._record_color_history()
+        on_settled = getattr(self, "_on_color_settled_for_history", None)
+        if callable(on_settled):
+            on_settled("sync")
+        else:
+            self._record_color_history()
         color = self.color_state.set_from("rgb", (r, g, b))
         self._project_color(color, source="sync", hsv=hsv)
 
@@ -204,6 +234,12 @@ class SyncMixin:
             (col.red(), col.green(), col.blue()),
         )
         self._project_color(color, source="slot_change")
+        sync_sel = getattr(self, "_sync_history_selection_in_place", None)
+        if callable(sync_sel):
+            sync_sel()
+        sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
+        if callable(sync_cap):
+            sync_cap()
 
     @pyqtSlot(int, bool)
     def on_external_transparent_changed(self, color_index, transparent):
@@ -249,14 +285,30 @@ class SyncMixin:
                 self.select_fg_slot()
             else:
                 self.select_bg_slot()
+        else:
+            sync_sel = getattr(self, "_sync_history_selection_in_place", None)
+            if callable(sync_sel):
+                sync_sel()
+            sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
+            if callable(sync_cap):
+                sync_cap()
 
     @pyqtSlot(str, bool)
     def on_sync_status_changed(self, mode, connected):
         self._sync_status = (mode, connected)
         # Optionally update title bar text or border to show connection status
-        mode_display = {"csp": "CSP", "sai": "SAI", "udm": "UDM", "ps": "PS", "companion": "csp_c"}.get(mode, mode.upper())
+        mode_display = {
+            "csp": "CSP",
+            "sai": "SAI",
+            "udm": "UDM",
+            "ps": "PS",
+            "photocraft": "PhotoCraft",
+            "companion": "csp_c",
+        }.get(mode, mode.upper())
         status_text = f"Colorink ({mode_display} {'✓' if connected else '×'})"
         self.title_bar.title_label.setText(status_text)
+        if mode == "photocraft" and connected and hasattr(self, "title_bar"):
+            self.title_bar.title_label.setToolTip("")
         if mode == "companion":
             if connected:
                 self._companion_reconnect_prompted = False
@@ -708,6 +760,133 @@ class SyncMixin:
         self._csp_companion_prompted = True
         QTimer.singleShot(400, self._setup_companion_connection)
 
+    def maybe_prompt_photocraft_bridge(self):
+        """One-time friendly setup prompt when PhotoCraft is running without its
+        local control bridge enabled yet."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        if getattr(self, "_photocraft_bridge_prompted", False):
+            return
+        sync_thread = getattr(self, "sync_thread", None)
+        if sync_thread is None:
+            return
+        pc = getattr(sync_thread, "photocraft_sync", None)
+        if pc is None:
+            return
+        try:
+            st = pc.status_lite()
+        except Exception:
+            return
+        if st.get("connected") or not st.get("running"):
+            return
+        state = st.get("bridgeState", "")
+        if state not in ("bridge_disabled", "control_refused", "awaiting_restart"):
+            return
+        self._photocraft_bridge_prompted = True
+        QTimer.singleShot(300, self._show_photocraft_bridge_prompt)
+
+    def _show_photocraft_bridge_prompt(self):
+        from PyQt6.QtWidgets import QMessageBox
+        sync_thread = getattr(self, "sync_thread", None)
+        pc = getattr(sync_thread, "photocraft_sync", None) if sync_thread is not None else None
+        if pc is None:
+            return
+        try:
+            st = pc.status_lite()
+        except Exception:
+            return
+        if st.get("connected") or not st.get("running"):
+            return
+        state = st.get("bridgeState", "")
+        if state not in ("bridge_disabled", "control_refused", "awaiting_restart"):
+            return
+
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("PhotoCraft 同步"))
+        box.setIcon(QMessageBox.Icon.Information)
+        if state == "awaiting_restart":
+            box.setText(i18n.tr(
+                "已为 PhotoCraft 配置本地控制通道，重启 PhotoCraft 后即可双向同步前景 / 背景色。\n\n"
+                "重启时会先发送正常关闭请求，如有未保存的文档 PhotoCraft 会弹出保存提示。\n"
+                "是否现在重启 PhotoCraft？"
+            ))
+            btn_restart = box.addButton(i18n.tr("重启 PhotoCraft"), QMessageBox.ButtonRole.AcceptRole)
+            btn_enable_only = None
+            box.addButton(i18n.tr("稍后手动重启"), QMessageBox.ButtonRole.RejectRole)
+        else:
+            box.setText(i18n.tr(
+                "检测到 PhotoCraft 正在运行，但尚未启用本地控制通道（config.toml 中的 connectAgents）。\n\n"
+                "是否由 Colorink 自动写入配置并重启 PhotoCraft，开启前景 / 背景色双向同步？\n"
+                "（重启时会发送正常关闭请求，PhotoCraft 会提示保存未保存的文档。）"
+            ))
+            btn_restart = box.addButton(i18n.tr("启用并重启 PhotoCraft"), QMessageBox.ButtonRole.AcceptRole)
+            btn_enable_only = box.addButton(i18n.tr("仅启用配置"), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(i18n.tr("取消"), QMessageBox.ButtonRole.RejectRole)
+
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is None:
+            return
+        if clicked == btn_enable_only:
+            ok, info = pc.enable_bridge()
+            if not ok:
+                QMessageBox.warning(
+                    self, i18n.tr("PhotoCraft 同步"),
+                    i18n.tr("写入 PhotoCraft 配置失败：{e}", e=info),
+                )
+            if hasattr(self, "settings_sidebar"):
+                refresh = getattr(self.settings_sidebar, "_refresh_photocraft_bridge_status", None)
+                if callable(refresh):
+                    refresh()
+            return
+        if clicked == btn_restart:
+            if state != "awaiting_restart":
+                ok, info = pc.enable_bridge()
+                if not ok:
+                    QMessageBox.warning(
+                        self, i18n.tr("PhotoCraft 同步"),
+                        i18n.tr("写入 PhotoCraft 配置失败：{e}", e=info),
+                    )
+                    return
+            sidebar = getattr(self, "settings_sidebar", None)
+            restart_fn = getattr(sidebar, "_restart_photocraft_process", None) if sidebar is not None else None
+            if callable(restart_fn):
+                restart_fn(confirm=False)
+            else:
+                self._restart_photocraft_fallback(pc)
+
+    def _restart_photocraft_fallback(self, pc):
+        """Gracefully close and relaunch PhotoCraft when settings_sidebar is absent."""
+        import subprocess
+        from PyQt6.QtWidgets import QMessageBox
+        from core.photocraft_color_sync import detect_photocraft_instances, graceful_close_photocraft
+
+        instances = detect_photocraft_instances()
+        if not instances:
+            return
+        target = instances[0]
+        res = graceful_close_photocraft(target.pid, timeout=8.0)
+        if res == "cancelled_or_timeout":
+            QMessageBox.information(
+                self, i18n.tr("重启 PhotoCraft"),
+                i18n.tr("PhotoCraft 尚未关闭（可能正在等待保存文档）。请保存并手动重启 PhotoCraft，配置已生效。"),
+            )
+            return
+        # Re-assert connectAgents = true after clean exit to avoid any shutdown-save race
+        pc.enable_bridge()
+        if target.exe_path:
+            try:
+                subprocess.Popen([target.exe_path])
+            except OSError as exc:
+                QMessageBox.warning(
+                    self, i18n.tr("重启 PhotoCraft"),
+                    i18n.tr("启动失败：{e}", e=exc),
+                )
+                return
+        st = getattr(self, "sync_thread", None)
+        if st is not None and hasattr(st, "reset_photocraft_reconnect_state"):
+            QTimer.singleShot(2500, st.reset_photocraft_reconnect_state)
+
     def _resolve_sync_source(self):
         """Return (space_name, values) for CSP memory-mode sync.
 
@@ -818,6 +997,18 @@ class SyncMixin:
         is_transparent = (
             self._fg_transparent if color_index == 0 else self._bg_transparent
         )
+        if source == "slot_change":
+            try:
+                self.sync_thread.write_color(
+                    r, g, b, hsv_u32=hsv_ov,
+                    source_space=src_sp, source_values=src_v,
+                    transparent=is_transparent,
+                    color_index=color_index,
+                    slot_change=True,
+                )
+                return
+            except TypeError:
+                pass
         self.sync_thread.write_color(r, g, b, hsv_u32=hsv_ov,
                                      source_space=src_sp, source_values=src_v,
                                      transparent=is_transparent,
@@ -897,3 +1088,14 @@ class SyncMixin:
             sync_thread.set_software_mode(new_mode, initial_palette=palette)
         except TypeError:
             sync_thread.set_software_mode(new_mode)
+
+        # If user chose "auto" theme, refresh style when crossing into/out of
+        # PhotoCraft so Colorink blends cleanly with PhotoCraft's UI palette.
+        cfg = getattr(self, "cfg", None)
+        if isinstance(cfg, dict) and cfg.get("ui-theme", "auto") == "auto":
+            apply_style = getattr(self, "apply_style", None)
+            if callable(apply_style):
+                try:
+                    apply_style()
+                except Exception:
+                    pass

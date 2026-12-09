@@ -1,5 +1,6 @@
 import colorsys
 import ctypes
+import os
 import sys
 import threading
 import time
@@ -12,6 +13,7 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core import (
     csp_brush_link,
     csp_companion_sync,
+    photocraft_color_sync,
     photoshop_color_sync,
     sai2_brush_link,
     udm_brush_link,
@@ -59,7 +61,7 @@ class MemorySyncThread(QThread):
         self._allow_paused_write = False
         
         # State variables
-        self.software_mode = "csp"  # "csp" | "sai" | "udm" | "ps" | "companion"
+        self.software_mode = "csp"  # "csp" | "sai" | "udm" | "ps" | "photocraft" | "companion"
         self.sync_enabled = True
         self.paused = False
         
@@ -89,11 +91,14 @@ class MemorySyncThread(QThread):
         # would let a quick fg write be overwritten by a bg write (and vice
         # versa) before the worker thread had a chance to apply it.
         self._pending_writes: dict[int, dict[str, Any]] = {}
+        self._desired_active_slot: int | None = None       # most recently selected local slot (0/1)
+        self._pending_active_slot: int | None = None       # standalone active-slot sync request
         self._last_read_transparent: dict[int, bool] = {}  # read-back dedup per slot
         self._last_active_slot: int | None = None          # 0/1/None dedup
         self.companion_hsv = None
         self._last_companion_hsv = (0.0, 0.0, 0.0)
         self._last_companion_connect_try = 0.0
+        self._last_photocraft_connect_try = 0.0
         self._companion_reconnect_notified = False
         self.last_write_time = 0.0
         self._last_error_text = ("", False)
@@ -103,6 +108,7 @@ class MemorySyncThread(QThread):
         self.sai2_sync = sai2_brush_link.SAI2Sync()
         self.udm_sync = udm_brush_link.UDMSync()
         self.ps_sync = photoshop_color_sync.PhotoshopSync()
+        self.photocraft_sync = photocraft_color_sync.PhotoCraftSync()
         self.companion_sync = csp_companion_sync.CSPCompanionSync()
         
         self.update_versions()
@@ -123,11 +129,19 @@ class MemorySyncThread(QThread):
                     self.ps_sync.cleanup_runtime_flags()
             except Exception:
                 pass
+        if self.software_mode == 'photocraft' and mode != 'photocraft':
+            try:
+                if hasattr(self.photocraft_sync, "disconnect"):
+                    self.photocraft_sync.disconnect()
+            except Exception:
+                pass
         self.software_mode = mode
         self._last_synced_color = {}
         self._last_write_ts = {}
         self._last_write_old_color = {}
         self._pending_writes = {}
+        self._desired_active_slot = None
+        self._pending_active_slot = None
         self._last_read_transparent = {}
         self._last_active_slot = None
         # 切走 / 切回同步目标时清掉 CSP 5.1 的不可用标记，避免切回 csp 后
@@ -135,6 +149,7 @@ class MemorySyncThread(QThread):
         self.csp_sync.unsupported_reason = ""
         self._last_error_text = ("", False)
         self._last_companion_connect_try = 0.0
+        self._last_photocraft_connect_try = 0.0
         self._companion_reconnect_notified = False
 
         if initial_palette:
@@ -142,6 +157,7 @@ class MemorySyncThread(QThread):
             off_idx = 1 if active_idx == 0 else 0
             now = time.time()
             self._last_active_slot = active_idx
+            self._desired_active_slot = active_idx
 
             # Seed write tracking so stale read-back echoes from the newly
             # focused software are suppressed immediately (避免切到PS把颜色切回去)
@@ -210,6 +226,12 @@ class MemorySyncThread(QThread):
         if hasattr(self, "_wake_event"):
             self._wake_event.set()
 
+    def reset_photocraft_reconnect_state(self):
+        """Reset PhotoCraft reconnect throttling and wake the worker thread."""
+        self._last_photocraft_connect_try = 0.0
+        if hasattr(self, "_wake_event"):
+            self._wake_event.set()
+
     def set_sync_enabled(self, enabled):
         self.sync_enabled = enabled
         if not enabled:
@@ -217,16 +239,24 @@ class MemorySyncThread(QThread):
             self._last_write_ts = {}
             self._last_write_old_color = {}
             self._pending_writes = {}
+            self._desired_active_slot = None
+            self._pending_active_slot = None
             try:
                 if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                     self.ps_sync.cleanup_runtime_flags()
             except Exception:
                 pass
+            try:
+                if hasattr(self.photocraft_sync, "disconnect"):
+                    self.photocraft_sync.disconnect()
+            except Exception:
+                pass
 
     def write_color(self, r, g, b, hsv_u32=None, source_space=None, source_values=None,
-                    transparent=False, color_index=0):
+                    transparent=False, color_index=0, slot_change: bool = False):
         color_index = int(color_index)
         pending = self._pending_writes.get(color_index)
+        prev_slot_change = bool(pending.get("slot_change", False)) if pending is not None else False
         if pending is not None:
             old_color = pending.get("old_color")
         elif (time.time() - self._last_write_ts.get(color_index, 0.0)
@@ -245,8 +275,21 @@ class MemorySyncThread(QThread):
             "source_values": source_values,
             "transparent": bool(transparent),
             "old_color": old_color,
+            "slot_change": bool(slot_change) or prev_slot_change,
         }
+        self._desired_active_slot = color_index
+        if self._pending_active_slot == color_index:
+            self._pending_active_slot = None
         self.last_write_time = time.time()
+        self._wake_event.set()
+
+    def sync_active_slot(self, color_index: int) -> None:
+        """Request syncing the active fg/bg editing slot to the drawing app
+        without writing a new colour (used when re-clicking the active swatch
+        in Colorink so PhotoCraft's Color panel snaps back in sync)."""
+        idx = 0 if int(color_index) == 0 else 1
+        self._desired_active_slot = idx
+        self._pending_active_slot = idx
         self._wake_event.set()
 
     def flush_pending_writes(self, timeout: float = 0.2):
@@ -255,7 +298,7 @@ class MemorySyncThread(QThread):
         self._wake_event.set()
         t0 = time.time()
         while time.time() - t0 < timeout:
-            if not self._pending_writes and not self._is_writing:
+            if not self._pending_writes and self._pending_active_slot is None and not self._is_writing:
                 break
             time.sleep(0.002)
 
@@ -309,6 +352,8 @@ class MemorySyncThread(QThread):
         elif self.software_mode == 'ps':
             status_ = self.ps_sync.status()
             return status_.get('pid')
+        elif self.software_mode == 'photocraft':
+            return getattr(self.photocraft_sync, "pid", None)
         elif self.software_mode == 'companion':
             return None
         return None
@@ -334,6 +379,11 @@ class MemorySyncThread(QThread):
                 self.ps_sync.cleanup_runtime_flags()
         except Exception:
             pass
+        try:
+            if hasattr(self.photocraft_sync, "abort"):
+                self.photocraft_sync.abort()
+        except Exception:
+            pass
         if self.isRunning() and not self.wait(timeout_ms):
             # Detach from parent QObject so Qt never destroys a still-running
             # QThread if a third-party COM call is hung.
@@ -346,6 +396,8 @@ class MemorySyncThread(QThread):
         last_status = None
         if hasattr(self.companion_sync, "reset_abort"):
             self.companion_sync.reset_abort()
+        if hasattr(self.photocraft_sync, "reset_abort"):
+            self.photocraft_sync.reset_abort()
         
         while self.running:
             # Wake up immediately when a write is queued; otherwise poll every 100ms
@@ -363,14 +415,21 @@ class MemorySyncThread(QThread):
                 self._allow_paused_write = False
                 
             try:
+                # 0) Optional non-blocking focus restore fallback for PhotoCraft
+                if self.software_mode == 'photocraft':
+                    consume_focus = getattr(self.photocraft_sync, "consume_focus_restore", None)
+                    if callable(consume_focus) and consume_focus():
+                        focus_fn = getattr(self.photocraft_sync, "focus_window", None)
+                        if callable(focus_fn):
+                            focus_fn()
+
                 # 1) Handle write request
                 if self._pending_writes:
                     self._is_writing = True
                     try:
-                        # PS CEP bridge atomic dual-write optimization:
-                        # If both slot 0 (fg) and slot 1 (bg) are queued, write both in one command
-                        # so cmd.txt is not overwritten mid-poll.
-                        if self.software_mode == 'ps' and 0 in self._pending_writes and 1 in self._pending_writes:
+                        # Atomic dual-write optimization (PS CEP bridge & PhotoCraft control):
+                        # If both slot 0 (fg) and slot 1 (bg) are queued, write both in one command.
+                        if self.software_mode in ('ps', 'photocraft') and 0 in self._pending_writes and 1 in self._pending_writes:
                             p0 = self._pending_writes.pop(0)
                             p1 = self._pending_writes.pop(1)
                             r0, g0, b0 = p0["rgb"]
@@ -384,12 +443,35 @@ class MemorySyncThread(QThread):
                                 self._last_write_old_color[idx] = old
                                 self._last_synced_color[idx] = (r, g, b)
                                 self._last_write_ts[idx] = now
-                            if hasattr(self.ps_sync, "set_both_colors"):
-                                self.ps_sync.set_both_colors(r0, g0, b0, r1, g1, b1)
+                            if self.software_mode == 'ps':
+                                if hasattr(self.ps_sync, "set_both_colors"):
+                                    self.ps_sync.set_both_colors(r0, g0, b0, r1, g1, b1)
+                                else:
+                                    self.ps_sync.set_color(r1, g1, b1, color_index=1)
+                                    self.ps_sync.set_color(r0, g0, b0, color_index=0)
+                                self._note_ps_write()
                             else:
-                                self.ps_sync.set_color(r1, g1, b1, color_index=1)
-                                self.ps_sync.set_color(r0, g0, b0, color_index=0)
-                            self._note_ps_write()
+                                desired_slot = self._desired_active_slot
+                                if desired_slot in (0, 1):
+                                    self._last_active_slot = desired_slot
+                                self._pending_active_slot = None
+                                if hasattr(self.photocraft_sync, "set_both_colors"):
+                                    try:
+                                        self.photocraft_sync.set_both_colors(
+                                            r0, g0, b0, r1, g1, b1,
+                                            fg_source=(p0.get("source_space"), p0.get("source_values")),
+                                            bg_source=(p1.get("source_space"), p1.get("source_values")),
+                                            active_slot=desired_slot,
+                                        )
+                                    except TypeError:
+                                        self.photocraft_sync.set_both_colors(
+                                            r0, g0, b0, r1, g1, b1,
+                                            fg_source=(p0.get("source_space"), p0.get("source_values")),
+                                            bg_source=(p1.get("source_space"), p1.get("source_values")),
+                                        )
+                                else:
+                                    self.photocraft_sync.set_color(r1, g1, b1, color_index=1)
+                                    self.photocraft_sync.set_color(r0, g0, b0, color_index=0)
                             continue
 
                         # GUI 线程可能同时整体替换 _pending_writes（
@@ -469,6 +551,22 @@ class MemorySyncThread(QThread):
                         elif self.software_mode == 'ps':
                             self.ps_sync.set_color(r, g, b, color_index=color_index)
                             self._note_ps_write()
+                        elif self.software_mode == 'photocraft':
+                            force_slot = bool(pending.get("slot_change", False))
+                            if self._pending_active_slot == color_index:
+                                self._pending_active_slot = None
+                            self._last_active_slot = color_index
+                            try:
+                                self.photocraft_sync.set_color(
+                                    r, g, b, color_index=color_index,
+                                    source_space=src_space, source_values=src_vals,
+                                    force_slot_sync=force_slot,
+                                )
+                            except TypeError:
+                                self.photocraft_sync.set_color(
+                                    r, g, b, color_index=color_index,
+                                    source_space=src_space, source_values=src_vals,
+                                )
                         elif self.software_mode == 'companion':
                             self.companion_sync.set_color(
                                 r, g, b, hsv_u32=hsv_override, color_index=color_index,
@@ -489,6 +587,23 @@ class MemorySyncThread(QThread):
                             self._last_read_transparent[color_index] = False
                     finally:
                         self._is_writing = False
+                    continue
+
+                # 1b) Standalone active-slot sync (e.g. user re-clicked the
+                # already-active fg/bg swatch in Colorink to pull PhotoCraft's
+                # Color panel highlight back in sync without rewriting RGB).
+                if self._pending_active_slot is not None:
+                    target_slot = self._pending_active_slot
+                    self._pending_active_slot = None
+                    if self.software_mode == 'photocraft':
+                        set_slot_fn = getattr(self.photocraft_sync, "set_active_slot", None)
+                        if callable(set_slot_fn):
+                            self._is_writing = True
+                            try:
+                                if set_slot_fn(target_slot, force=True):
+                                    self._last_active_slot = target_slot
+                            finally:
+                                self._is_writing = False
                     continue
                 
                 # 2) Handle read request (polling)
@@ -613,6 +728,78 @@ class MemorySyncThread(QThread):
                     # connection flag fresh every loop.
                     status = self.ps_sync.status()
                     connected = status.get('connected', False)
+                elif self.software_mode == 'photocraft':
+                    pc = self.photocraft_sync
+                    is_pc_connected = bool(getattr(pc, "is_connected", False))
+                    if not is_pc_connected:
+                        now_ts = time.time()
+                        if now_ts - self._last_photocraft_connect_try >= 1.2:
+                            self._last_photocraft_connect_try = now_ts
+                            is_pc_connected = bool(pc.connect())
+
+                    if is_pc_connected:
+                        self._last_photocraft_connect_try = 0.0
+                        # Painting protection & foreground check for adaptive poll cadence
+                        is_painting = False
+                        fg_active = True
+                        try:
+                            pc_pid = getattr(pc, "pid", None)
+                            if pc_pid and ctypes is not None:
+                                hwnd = ctypes.windll.user32.GetForegroundWindow()
+                                if hwnd:
+                                    fg_pid = ctypes.c_ulong()
+                                    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(fg_pid))
+                                    fg_val = int(fg_pid.value or 0)
+                                    fg_active = (fg_val == pc_pid) or (fg_val == os.getpid())
+                                    if fg_val == pc_pid:
+                                        if ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000:
+                                            is_alt = bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
+                                            if not is_alt:
+                                                is_painting = True
+                        except Exception:
+                            pass
+                        if not is_painting:
+                            assume_fn = getattr(pc, "assume_drawing_active", None)
+                            if callable(assume_fn) and assume_fn():
+                                is_painting = True
+                        if not is_painting:
+                            polled = pc.poll_colors(foreground_active=fg_active)
+                            if polled is not None:
+                                fg, bg = polled
+                                if fg is not None:
+                                    colors.append(fg)
+                                if bg is not None:
+                                    colors.append(bg)
+                                # External X-swap active-slot sync: when the user
+                                # presses X (or clicks toolbar ⇄) in PhotoCraft,
+                                # PhotoCraftSync flips its active_slot mapping so
+                                # Colorink moves its highlight ring between FG and
+                                # BG (matching CSP/UDM) without shuffling swatches.
+                                pc_active = getattr(pc, "active_slot", None)
+                                if isinstance(pc_active, int) and pc_active in (0, 1):
+                                    if self._last_active_slot is None:
+                                        self._last_active_slot = pc_active
+                                    elif pc_active != self._last_active_slot:
+                                        self._last_active_slot = pc_active
+                                        self._desired_active_slot = pc_active
+                                        self._last_write_ts.pop(0, None)
+                                        self._last_write_ts.pop(1, None)
+                                        self.signals.active_slot_changed.emit(pc_active)
+                                # Fallback raw-swap detection (for stubs/backends
+                                # that report raw swapped fg/bg directly): clear
+                                # echo suppression so both swatches refresh cleanly.
+                                if fg is not None and bg is not None:
+                                    prev_fg = self._last_synced_color.get(0)
+                                    prev_bg = self._last_synced_color.get(1)
+                                    if prev_fg is not None and prev_bg is not None:
+                                        fg_rgb = (fg.get("r"), fg.get("g"), fg.get("b"))
+                                        bg_rgb = (bg.get("r"), bg.get("g"), bg.get("b"))
+                                        if _rgb_close(fg_rgb, prev_bg) and _rgb_close(bg_rgb, prev_fg):
+                                            self._last_write_ts.pop(0, None)
+                                            self._last_write_ts.pop(1, None)
+                        connected = bool(getattr(pc, "is_connected", False))
+                    else:
+                        connected = False
                 elif self.software_mode == 'companion':
                     is_comp_connected = bool(getattr(self.companion_sync, "_connected", False))
                     has_sess_fn = (
@@ -666,6 +853,9 @@ class MemorySyncThread(QThread):
                 if not connected and self.software_mode == 'ps':
                     err_text = getattr(self.ps_sync, "last_error", "") or ""
                     perm_issue = bool(getattr(self.ps_sync, "permission_issue", False))
+                elif not connected and self.software_mode == 'photocraft':
+                    err_text = getattr(self.photocraft_sync, "last_error", "") or ""
+                    perm_issue = False
                 if (err_text, perm_issue) != self._last_error_text:
                     self._last_error_text = (err_text, perm_issue)
                     self.signals.error_changed.emit(self.software_mode, err_text, perm_issue)
@@ -760,5 +950,10 @@ class MemorySyncThread(QThread):
         try:
             if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                 self.ps_sync.cleanup_runtime_flags()
+        except Exception:
+            pass
+        try:
+            if hasattr(self.photocraft_sync, "disconnect"):
+                self.photocraft_sync.disconnect()
         except Exception:
             pass

@@ -1,7 +1,7 @@
 """Software-sync status and version controls for the settings sidebar.
 
-Extracted from ``ui.settings_sidebar``: CSP/SAI/UDM/PS/companion version rows,
-connection-status labels, diagnostics copy and the green-Photoshop bridge UI.
+Extracted from ``ui.settings_sidebar``: CSP/SAI/UDM/PS/PhotoCraft/companion version rows,
+connection-status labels, diagnostics copy and bridge setup UIs.
 """
 
 from PyQt6.QtCore import Qt, QTimer
@@ -73,6 +73,7 @@ class SyncPanelMixin:
             self._refresh_csp_version_hint()
         self._refresh_sync_status()
         self._refresh_ps_bridge_status()
+        self._refresh_photocraft_bridge_status()
 
     def _refresh_csp_mode_tip(self, selected):
         """标注 CSP 各连接模式的问题与推荐（内存同步 vs 手机 Companion）。"""
@@ -112,6 +113,7 @@ class SyncPanelMixin:
             "sai": "SAI2",
             "udm": "UDM",
             "ps": "Photoshop",
+            "photocraft": "PhotoCraft",
             "companion": i18n.tr("CSP（手机模式）"),
         }
 
@@ -177,11 +179,13 @@ class SyncPanelMixin:
                     "sai": self.combo_sai.currentText(),
                     "udm": self.combo_udm.currentText(),
                     "ps": self.combo_ps.currentText(),
+                    "photocraft": "",
                     "companion": "",
                 }.get(mode, "")
                 self.lbl_sync_status.setText(i18n.tr("当前同步：{name} {version}", name=name, version=version).strip())
                 self._set_label_state(self.lbl_sync_status, "muted")
         self._refresh_ps_bridge_status()
+        self._refresh_photocraft_bridge_status()
 
     def _on_copy_diagnostics(self):
         """Copy a diagnostics report to the clipboard (for bug reports)."""
@@ -209,6 +213,237 @@ class SyncPanelMixin:
         parent = self._parent
         st = getattr(parent, "sync_thread", None)
         return getattr(st, "ps_sync", None) if st is not None else None
+
+    def _photocraft_sync(self):
+        """Best-effort access to the PhotoCraftSync instance (or None)."""
+        parent = self._parent
+        st = getattr(parent, "sync_thread", None)
+        return getattr(st, "photocraft_sync", None) if st is not None else None
+
+    def _refresh_photocraft_bridge_status(self):
+        """Show / hide PhotoCraft local control bridge banner and action buttons."""
+        if not hasattr(self, "row_photocraft_bridge_widget"):
+            return
+        selected = self.combo_software.currentData() or "auto"
+        parent = self._parent
+        active_mode = selected
+        if selected == "auto" and parent is not None:
+            st = getattr(parent, "sync_thread", None)
+            if st is not None:
+                active_mode = getattr(st, "software_mode", "csp")
+        if selected != "photocraft" and not (selected == "auto" and active_mode == "photocraft"):
+            self.row_photocraft_bridge_widget.hide()
+            return
+
+        pc_sync = self._photocraft_sync()
+        if pc_sync is None:
+            self.row_photocraft_bridge_widget.hide()
+            return
+        try:
+            st = pc_sync.status_lite()
+        except Exception:
+            self.row_photocraft_bridge_widget.hide()
+            return
+
+        self.row_photocraft_bridge_widget.show()
+        connected = bool(st.get("connected"))
+        running = bool(st.get("running"))
+        cfg_enabled = bool(st.get("configEnabled"))
+        allow_ctrl = bool(st.get("allowAgentControl", True))
+        mcp_flag = bool(st.get("mcpFlag"))
+        state = str(st.get("bridgeState") or "")
+        app_ver = str(st.get("app") or "").strip()
+        ver_suffix = f" v{app_ver.split()[0]}" if app_ver else ""
+
+        if connected:
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("PhotoCraft 已连接（控制协议{ver}）：前景 / 背景色双槽双向同步已启用。", ver=ver_suffix)
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "success")
+        elif state == "ready_to_connect":
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("检测到 PhotoCraft 本地控制通道，正在建立连接…")
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "muted")
+        elif state == "launcher_switch_required":
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("检测到 ArtCraft AI-MCP 已开启：请在 ArtCraft Launcher → 设置 → AI agents 中允许使用 Craft 应用（无需重启，约 2 秒内生效）。")
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "warning")
+        elif state == "control_refused":
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("PhotoCraft 已禁用外部控制（allowAgentControl=false）：点击下方「启用同步桥」恢复配置并重启 PhotoCraft 生效。")
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "danger")
+        elif state == "awaiting_restart":
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("已配置 PhotoCraft 本地控制通道，重启 PhotoCraft 后即可双向同步前景 / 背景色。")
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "warning")
+        elif state == "bridge_disabled":
+            self.lbl_pc_bridge_status.setText(
+                i18n.tr("检测到 PhotoCraft 正在运行，尚未启用本地控制通道；点击下方「启用同步桥」一键配置并重启生效。")
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "warning")
+        elif not running:
+            if mcp_flag:
+                self.lbl_pc_bridge_status.setText(
+                    i18n.tr("未检测到运行中的 PhotoCraft；已开启 ArtCraft AI-MCP，请在 ArtCraft Launcher 允许使用 Craft 应用并启动 PhotoCraft。")
+                )
+                self._set_label_state(self.lbl_pc_bridge_status, "muted")
+            elif cfg_enabled and allow_ctrl:
+                self.lbl_pc_bridge_status.setText(
+                    i18n.tr("PhotoCraft 同步桥已就绪，启动 PhotoCraft 后将自动连接并同步前景 / 背景色。")
+                )
+                self._set_label_state(self.lbl_pc_bridge_status, "muted")
+            else:
+                self.lbl_pc_bridge_status.setText(
+                    i18n.tr("尚未启用 PhotoCraft 本地控制通道，点击下方「启用同步桥」一键配置（启动 PhotoCraft 后自动生效）。")
+                )
+                self._set_label_state(self.lbl_pc_bridge_status, "warning")
+        else:
+            self.lbl_pc_bridge_status.setText(
+                str(st.get("lastError") or i18n.tr("PhotoCraft 控制通道未连接，请点击「重新检测」"))
+            )
+            self._set_label_state(self.lbl_pc_bridge_status, "danger")
+
+        show_enable = (not connected) and (not mcp_flag) and (not cfg_enabled or not allow_ctrl)
+        show_restart = (not connected) and running and (not mcp_flag) and (cfg_enabled and allow_ctrl)
+        show_disable = (not mcp_flag) and cfg_enabled
+        self.btn_pc_bridge_enable.setVisible(show_enable)
+        self.btn_pc_bridge_restart.setVisible(show_restart)
+        self.btn_pc_bridge_disable.setVisible(show_disable)
+
+    def _on_pc_bridge_enable(self):
+        """Enable PhotoCraft's local control bridge in config.toml."""
+        pc_sync = self._photocraft_sync()
+        if pc_sync is None:
+            return
+        ok, info = pc_sync.enable_bridge()
+        if not ok:
+            QMessageBox.warning(
+                self, i18n.tr("PhotoCraft 同步"),
+                i18n.tr("写入 PhotoCraft 配置失败：{e}", e=info),
+            )
+            return
+        parent = self._parent
+        st_thread = getattr(parent, "sync_thread", None) if parent is not None else None
+        if st_thread is not None and hasattr(st_thread, "reset_photocraft_reconnect_state"):
+            st_thread.reset_photocraft_reconnect_state()
+        self._refresh_photocraft_bridge_status()
+        try:
+            st = pc_sync.status_lite()
+        except Exception:
+            st = {}
+        if st.get("running") and not st.get("connected"):
+            ret = QMessageBox.question(
+                self, i18n.tr("PhotoCraft 同步"),
+                i18n.tr(
+                    "已为 PhotoCraft 启用本地控制通道，重启 PhotoCraft 后生效。\n\n"
+                    "重启时会先发送正常关闭请求，如有未保存的文档 PhotoCraft 会弹出保存提示。\n"
+                    "是否现在重启 PhotoCraft？"
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ret == QMessageBox.StandardButton.Yes:
+                self._restart_photocraft_process(confirm=False)
+
+    def _on_pc_bridge_recheck(self):
+        """Reset PhotoCraft reconnect throttle and refresh status without blocking UI."""
+        parent = self._parent
+        st_thread = getattr(parent, "sync_thread", None) if parent is not None else None
+        pc_sync = self._photocraft_sync()
+        if pc_sync is not None:
+            try:
+                pc_sync._last_detect_ts = 0.0
+            except Exception:
+                pass
+        if st_thread is not None and hasattr(st_thread, "reset_photocraft_reconnect_state"):
+            st_thread.reset_photocraft_reconnect_state()
+        self._refresh_photocraft_bridge_status()
+        QTimer.singleShot(400, self._refresh_photocraft_bridge_status)
+
+    def _restart_photocraft_process(self, *, confirm: bool = True):
+        """Gracefully close (via WM_CLOSE) and relaunch PhotoCraft so config takes effect."""
+        import subprocess as _subprocess
+        from core.photocraft_color_sync import (
+            detect_photocraft_instances,
+            graceful_close_photocraft,
+        )
+
+        pc_sync = self._photocraft_sync()
+        instances = detect_photocraft_instances()
+        if not instances:
+            QMessageBox.warning(
+                self, i18n.tr("重启 PhotoCraft"),
+                i18n.tr("未检测到运行中的 PhotoCraft 进程"),
+            )
+            return
+        target = instances[0]
+        if confirm:
+            ret = QMessageBox.question(
+                self, i18n.tr("重启 PhotoCraft"),
+                i18n.tr(
+                    "将关闭并重新启动 PhotoCraft：\n{path}\n\n"
+                    "重启时会先发送正常关闭请求（如有未保存文档会提示保存），是否继续？",
+                    path=target.exe_path or "photocraft.exe",
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ret != QMessageBox.StandardButton.Yes:
+                return
+
+        res = graceful_close_photocraft(target.pid, timeout=8.0)
+        if res == "cancelled_or_timeout":
+            QMessageBox.information(
+                self, i18n.tr("重启 PhotoCraft"),
+                i18n.tr("PhotoCraft 尚未关闭（可能正在等待保存文档）。请保存并手动重启 PhotoCraft，配置已生效。"),
+            )
+            self._refresh_photocraft_bridge_status()
+            return
+
+        # Re-assert connectAgents = true after exit so shutdown saves cannot race
+        if pc_sync is not None:
+            pc_sync.enable_bridge()
+        if target.exe_path:
+            try:
+                _subprocess.Popen([target.exe_path])
+            except OSError as exc:
+                QMessageBox.warning(
+                    self, i18n.tr("重启 PhotoCraft"),
+                    i18n.tr("启动失败：{e}", e=exc),
+                )
+                return
+
+        parent = self._parent
+        st_thread = getattr(parent, "sync_thread", None) if parent is not None else None
+        if st_thread is not None and hasattr(st_thread, "reset_photocraft_reconnect_state"):
+            QTimer.singleShot(2500, st_thread.reset_photocraft_reconnect_state)
+        QTimer.singleShot(3500, self._refresh_photocraft_bridge_status)
+
+    def _on_pc_bridge_restart(self):
+        self._restart_photocraft_process(confirm=True)
+
+    def _on_pc_bridge_disable(self):
+        """Set connectAgents = false in PhotoCraft's config.toml."""
+        pc_sync = self._photocraft_sync()
+        if pc_sync is None:
+            return
+        ok, info = pc_sync.disable_bridge()
+        if not ok:
+            QMessageBox.warning(
+                self, i18n.tr("关闭同步桥"),
+                i18n.tr("修改 PhotoCraft 配置失败：{e}", e=info),
+            )
+            return
+        QMessageBox.information(
+            self, i18n.tr("关闭同步桥"),
+            i18n.tr(
+                "已关闭 PhotoCraft 本地控制通道配置（connectAgents = false）。\n\n"
+                "如果 PhotoCraft 正在运行，重启 PhotoCraft 后将完全停止本地控制服务。"
+            ),
+        )
+        self._refresh_photocraft_bridge_status()
 
     def _refresh_ps_bridge_status(self):
         """Show / hide the green-edition notice row with the current
@@ -331,10 +566,16 @@ class SyncPanelMixin:
         self._refresh_ps_bridge_status()
 
     def _on_software_changed(self, _text):
-        """When the user picks Photoshop, offer the restart fix once; when picking CSP, offer companion setup."""
+        """When the user picks Photoshop/PhotoCraft/CSP, offer the one-time setup helper."""
         mode = self.combo_software.currentData()
         if mode == "ps":
             QTimer.singleShot(400, self._maybe_prompt_ps_bridge)
+        elif mode == "photocraft":
+            parent = self._parent
+            if parent is not None:
+                maybe_pc = getattr(parent, "maybe_prompt_photocraft_bridge", None)
+                if callable(maybe_pc):
+                    QTimer.singleShot(400, maybe_pc)
         elif mode in ("companion", "csp"):
             parent = self._parent
             if parent is not None:
@@ -445,6 +686,7 @@ class SyncPanelMixin:
         for _val, _disp in [("auto", "自动识别（跟随前台软件）·推荐"),
                             ("csp", "CLIP Studio Paint"), ("sai", "SAI2"),
                             ("udm", "UDM Paint"), ("ps", "Photoshop"),
+                            ("photocraft", "PhotoCraft"),
                             ("companion", "CSP Companion（手机）")]:
             self.combo_software.addItem(i18n.tr(_disp), _val)
         self.combo_software.currentTextChanged.connect(self.save_settings)
@@ -459,7 +701,7 @@ class SyncPanelMixin:
         row_auto_mode_tip.setContentsMargins(10, 8, 10, 8)
         row_auto_mode_tip.setSpacing(4)
         self.lbl_auto_mode_tip = QLabel(i18n.tr(
-            "已开启自动识别：在前台切换绘画软件时自动切换同步通道（支持 SAI2 / Photoshop / CLIP Studio Paint / UDM Paint，其中 CSP 优先使用手机模式）。"
+            "已开启自动识别：在前台切换绘画软件时自动切换同步通道（支持 SAI2 / Photoshop / PhotoCraft / CLIP Studio Paint / UDM Paint，其中 CSP 优先使用手机模式）。"
             "若需指定具体软件的版本或高级选项，可临时切换到对应软件进行配置。"
         ))
         self.lbl_auto_mode_tip.setWordWrap(True)
@@ -625,6 +867,35 @@ class SyncPanelMixin:
         cl_sync.addWidget(self.row_ps_bridge_widget)
         self.row_ps_bridge_widget.hide()
         self._ps_bridge_prompted = False
+
+        # PhotoCraft local control bridge status & one-click setup banner
+        self.row_photocraft_bridge_widget = QWidget()
+        self.row_photocraft_bridge_widget.setObjectName("TipBanner")
+        row_pc_bridge = QVBoxLayout(self.row_photocraft_bridge_widget)
+        row_pc_bridge.setContentsMargins(10, 8, 10, 8)
+        row_pc_bridge.setSpacing(4)
+        self.lbl_pc_bridge_status = QLabel("")
+        self.lbl_pc_bridge_status.setWordWrap(True)
+        self.lbl_pc_bridge_status.setObjectName("StatusHint")
+        row_pc_bridge.addWidget(self.lbl_pc_bridge_status)
+        row_pc_bridge_btns = QHBoxLayout()
+        row_pc_bridge_btns.setSpacing(8)
+        self.btn_pc_bridge_enable = QPushButton(i18n.tr("启用同步桥"))
+        self.btn_pc_bridge_enable.clicked.connect(self._on_pc_bridge_enable)
+        self.btn_pc_bridge_recheck = QPushButton(i18n.tr("重新检测"))
+        self.btn_pc_bridge_recheck.clicked.connect(self._on_pc_bridge_recheck)
+        self.btn_pc_bridge_restart = QPushButton(i18n.tr("重启 PhotoCraft"))
+        self.btn_pc_bridge_restart.clicked.connect(self._on_pc_bridge_restart)
+        self.btn_pc_bridge_disable = QPushButton(i18n.tr("关闭同步桥"))
+        self.btn_pc_bridge_disable.clicked.connect(self._on_pc_bridge_disable)
+        row_pc_bridge_btns.addWidget(self.btn_pc_bridge_enable)
+        row_pc_bridge_btns.addWidget(self.btn_pc_bridge_recheck)
+        row_pc_bridge_btns.addWidget(self.btn_pc_bridge_restart)
+        row_pc_bridge_btns.addWidget(self.btn_pc_bridge_disable)
+        row_pc_bridge_btns.addStretch()
+        row_pc_bridge.addLayout(row_pc_bridge_btns)
+        cl_sync.addWidget(self.row_photocraft_bridge_widget)
+        self.row_photocraft_bridge_widget.hide()
 
         page_sync.addWidget(card_sync)
 

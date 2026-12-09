@@ -39,6 +39,7 @@ _MODE_NAMES = {
     "sai": "SAI2",
     "udm": "UDM Paint",
     "ps": "Photoshop",
+    "photocraft": "PhotoCraft",
     "companion": "CSP 智能手机 (R)",
 }
 
@@ -158,6 +159,9 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         ps = getattr(sync_thread, "ps_sync", None)
         if ps is not None:
             _safe(lambda: _fmt_dict(ps.status_lite()), "Photoshop", lines)
+        pc = getattr(sync_thread, "photocraft_sync", None)
+        if pc is not None:
+            _safe(lambda: _fmt_dict(pc.status_lite()), "PhotoCraft", lines)
         for key, attrs in _BACKEND_ATTRS.items():
             backend = getattr(sync_thread, f"{key}_sync", None)
             if backend is None:

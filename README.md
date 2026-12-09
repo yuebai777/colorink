@@ -73,6 +73,7 @@
 - **绘画软件同步** —
   - **CSP Companion（推荐）**：CLIP STUDIO PAINT「连接智能手机」TCP 协议，二维码自动扫描（失败可手动粘贴 URL），无需内存扫描，连接稳定、极速落笔（非阻塞 drain），支持前景 / 背景与透明同步
   - **Photoshop 统一 CEP 桥**：单一用户级 CEP 扩展（`%APPDATA%\Adobe\CEP\extensions`）服务所有 Photoshop 版本（正版 / 绿色版 / 便携版），无需管理员权限；多实例按 PID 路由，低引擎占用（不卡顿 TourBox / Coolorus 等插件），独立读写前景 / 背景双色槽，设置页提供一键清理与移除扩展
+  - **PhotoCraft（ArtCraft 套件）**：原生本机回环 JSON-lines 控制协议（`photocraft-control-v1` HMAC-SHA256 挑战认证），无需管理员权限，自动发现安装版与便携版目录，毫秒级独立读写前景 / 背景双色槽（支持浮点精度、零撤销历史污染、无画布也能同步），自适应轮询与落笔保护，并支持自动主题与画布菜单隐藏联动
   - **SAI2 / UDM**：笔刷颜色内存同步；SAI 界面画笔色块支持重绘刷新（repaint / full / off）
   - **CSP 内存同步**：针对 CSP 4.x / 5.0，支持主副色槽对称定位与自愈恢复（检测到 CSP 5.1 时请改用 Companion 手机模式）
 - **数位板笔优化与全局热键** —
@@ -167,6 +168,6 @@ python build_pyqt.py
 ## 免责声明 / Disclaimer
 
 - 本项目（Colorink）是一个独立的开源辅助工具，遵循 GNU General Public License v3.0 (GPL-3.0) 协议开源。
-- 本项目及文档中提及的 Adobe Photoshop®、CLIP STUDIO PAINT®、PaintTool SAI®、Procreate® 等软件名称与商标，其著作权、商标权及其他知识产权均归各自的权利人所有。
+- 本项目及文档中提及的 Adobe Photoshop®、CLIP STUDIO PAINT®、PaintTool SAI®、PhotoCraft、Procreate® 等软件名称与商标，其著作权、商标权及其他知识产权均归各自的权利人所有。
 - 本项目仅为提升绘画与设计工作流效率而通过公开系统 API 或兼容协议实现画笔颜色同步与辅助取色，与 Adobe、CELSYS、SYSTEMAX 等商业公司不存在任何从属、投资、合作、赞助或官方背书关系。
 

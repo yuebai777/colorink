@@ -17,6 +17,7 @@ const zhSidebarGuide = [
       { text: '同步概览与原理', link: '/sync/overview' },
       { text: 'CLIP STUDIO PAINT (CSP)', link: '/sync/csp' },
       { text: 'Adobe Photoshop (PS)', link: '/sync/photoshop' },
+      { text: 'PhotoCraft', link: '/sync/photocraft' },
       { text: 'SAI2 / 优动漫 PAINT (UDM)', link: '/sync/sai2' }
     ]
   },
@@ -35,6 +36,7 @@ const zhSidebarSync = [
       { text: '同步概览与原理', link: '/sync/overview' },
       { text: 'CLIP STUDIO PAINT (CSP)', link: '/sync/csp' },
       { text: 'Adobe Photoshop (PS)', link: '/sync/photoshop' },
+      { text: 'PhotoCraft', link: '/sync/photocraft' },
       { text: 'SAI2 / 优动漫 PAINT (UDM)', link: '/sync/sai2' }
     ]
   },
@@ -78,6 +80,7 @@ const enSidebarGuide = [
       { text: 'Sync Overview', link: '/en/sync/overview' },
       { text: 'CLIP STUDIO PAINT (CSP)', link: '/en/sync/csp' },
       { text: 'Adobe Photoshop (PS)', link: '/en/sync/photoshop' },
+      { text: 'PhotoCraft', link: '/en/sync/photocraft' },
       { text: 'SAI2 / UDM PAINT', link: '/en/sync/sai2' }
     ]
   },
@@ -96,6 +99,7 @@ const enSidebarSync = [
       { text: 'Sync Overview', link: '/en/sync/overview' },
       { text: 'CLIP STUDIO PAINT (CSP)', link: '/en/sync/csp' },
       { text: 'Adobe Photoshop (PS)', link: '/en/sync/photoshop' },
+      { text: 'PhotoCraft', link: '/en/sync/photocraft' },
       { text: 'SAI2 / UDM PAINT', link: '/en/sync/sai2' }
     ]
   },
