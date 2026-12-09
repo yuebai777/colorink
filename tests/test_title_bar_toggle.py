@@ -199,3 +199,43 @@ def test_set_window_border_visible_toggles_and_persists():
         assert "apply_theme" in fake._calls
         assert "_adjust_content_height" in fake._calls
     assert save.call_count == 2
+
+
+def test_panel_grips_button_draws_popout_icon_and_distinct_checked_state():
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtWidgets import QApplication
+    from ui.widgets.title_bar import PanelGripsButton
+
+    _app = QApplication.instance() or QApplication([])
+    btn = PanelGripsButton()
+    btn.setCheckable(True)
+    btn.setFixedSize(18, 18)
+    btn.set_icon_colors("#222222", "#2563eb")
+    assert btn.text() == ""
+
+    def _render(checked: bool) -> QImage:
+        btn.setChecked(checked)
+        img = QImage(18, 18, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(0)
+        btn.render(img)
+        return img
+
+    img_off = _render(False)
+    img_on = _render(True)
+
+    non_empty_off = sum(
+        1 for y in range(18) for x in range(18) if img_off.pixelColor(x, y).alpha() > 20
+    )
+    non_empty_on = sum(
+        1 for y in range(18) for x in range(18) if img_on.pixelColor(x, y).alpha() > 20
+    )
+    assert non_empty_off >= 20
+    assert non_empty_on >= non_empty_off
+
+    diff_pixels = sum(
+        1
+        for y in range(18)
+        for x in range(18)
+        if img_off.pixelColor(x, y) != img_on.pixelColor(x, y)
+    )
+    assert diff_pixels >= 20

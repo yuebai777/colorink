@@ -2,8 +2,17 @@
 
 from typing import TYPE_CHECKING, cast
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QMenu, QPushButton, QWidget
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen
+from PyQt6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QStyle,
+    QStyleOptionButton,
+    QWidget,
+)
 
 from core import config, i18n
 
@@ -40,6 +49,151 @@ def _title_bar_content_offset(title_bar, main_layout) -> int:
     if not title_bar.isVisible():
         return top_margin
     return top_margin + _visible_title_bar_height(title_bar)
+
+
+class PanelGripsButton(QPushButton):
+    """Vector pop-out window icon button for toggling panel drag grips.
+
+    Drawn with ``QPainter`` instead of a Unicode glyph so it never collides
+    with the adjacent ``☰`` menu icon, stays sharp across Windows DPI scales,
+    and shows a clear active tint when grip mode is enabled.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__("", parent)
+        self._fg_color: QColor | None = None
+        self._active_color: QColor | None = None
+
+    def set_icon_colors(
+        self, fg: str | QColor, active_fg: str | QColor | None = None
+    ) -> None:
+        c = QColor(fg)
+        self._fg_color = c if c.isValid() else None
+        if active_fg is not None:
+            ac = QColor(active_fg)
+            self._active_color = ac if ac.isValid() else None
+        else:
+            self._active_color = None
+        self.update()
+
+    def _resolve_fg(self, opt: QStyleOptionButton) -> QColor:
+        if self.isChecked() and self._active_color is not None and self._active_color.isValid():
+            return QColor(self._active_color)
+        if self._fg_color is not None and self._fg_color.isValid():
+            return QColor(self._fg_color)
+        fg = QColor(opt.palette.buttonText().color())
+        if not fg.isValid() or fg.alpha() == 0:
+            return QColor(45, 45, 45)
+        return fg
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        try:
+            opt = QStyleOptionButton()
+            self.initStyleOption(opt)
+            fg = self._resolve_fg(opt)
+
+            opt.text = ""
+            opt.icon = QIcon()
+            style = self.style()
+            if style is not None:
+                style.drawControl(
+                    QStyle.ControlElement.CE_PushButton, opt, painter, self
+                )
+
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._draw_popout_icon(painter, QRectF(self.rect()), fg, self.isChecked())
+        finally:
+            painter.end()
+
+    @staticmethod
+    def _draw_popout_icon(
+        p: QPainter, rect: QRectF, fg: QColor, checked: bool
+    ) -> None:
+        side = min(rect.width(), rect.height())
+        if side <= 2.0:
+            return
+
+        icon_size = side * 0.74
+        u = icon_size / 12.0
+        ox = rect.center().x() - icon_size / 2.0
+        oy = rect.center().y() - icon_size / 2.0
+        # Scales cleanly on HiDPI where title_btn_size is divided by DPR.
+        sw = max(0.55, icon_size * 0.095)
+        cr = u * 1.15
+
+        back_rect = QRectF(ox + 0.3 * u, oy + 3.4 * u, 8.1 * u, 8.1 * u)
+        front_rect = QRectF(ox + 3.6 * u, oy + 0.5 * u, 8.1 * u, 7.7 * u)
+        header_y = front_rect.top() + 2.35 * u
+
+        front_path = QPainterPath()
+        front_path.addRoundedRect(front_rect, cr, cr)
+
+        # Back (docked) window: clip out front window so overlap stays transparent.
+        p.save()
+        full_clip = QPainterPath()
+        full_clip.addRect(rect)
+        p.setClipPath(full_clip.subtracted(front_path))
+        back_color = QColor(fg)
+        back_color.setAlpha(int(fg.alpha() * (0.85 if checked else 0.72)))
+        p.setPen(
+            QPen(
+                back_color,
+                sw,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(back_rect, cr, cr)
+        p.restore()
+
+        # Front (popped-out) window: subtle tint + highlighted title strip when active.
+        if checked:
+            p.save()
+            p.setClipPath(front_path)
+            body_fill = QColor(fg)
+            body_fill.setAlpha(46)
+            p.fillRect(front_rect, body_fill)
+            header_fill = QColor(fg)
+            header_fill.setAlpha(115)
+            p.fillRect(
+                QRectF(
+                    front_rect.left(),
+                    front_rect.top(),
+                    front_rect.width(),
+                    header_y - front_rect.top(),
+                ),
+                header_fill,
+            )
+            p.restore()
+
+        p.setPen(
+            QPen(
+                fg,
+                sw,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(front_rect, cr, cr)
+
+        # Titlebar divider line inside the popped-out window.
+        p.setPen(
+            QPen(
+                fg,
+                max(0.5, sw * 0.90),
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.FlatCap,
+            )
+        )
+        p.drawLine(
+            QPointF(front_rect.left() + sw * 0.4, header_y),
+            QPointF(front_rect.right() - sw * 0.4, header_y),
+        )
 
 
 class TitleBar(QWidget):
@@ -133,7 +287,7 @@ class TitleBar(QWidget):
         # Panel grips toggle — the entry point to the whole panel system.
         # Next to the hamburger on purpose: arranging panels is something you
         # reach for while looking at the window, not while reading settings.
-        self.btn_panels = QPushButton("▤")
+        self.btn_panels = PanelGripsButton()
         self.btn_panels.setFixedSize(9, 9)
         self.btn_panels.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_panels.setCheckable(True)
@@ -145,10 +299,9 @@ class TitleBar(QWidget):
             QPushButton {
                 background: transparent;
                 border: none;
-                font-size: 7px;
             }
             QPushButton:checked {
-                background-color: rgba(255,255,255,0.20);
+                background-color: rgba(59,130,246,0.20);
                 border-radius: 2px;
             }
             QPushButton:hover {

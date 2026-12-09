@@ -171,19 +171,27 @@ class ColorUpdatesMixin:
             initial_colors = []
             for entry in persisted:
                 src = vals = None
-                if isinstance(entry, list):
-                    r, g, b = int(entry[0]), int(entry[1]), int(entry[2])
-                elif isinstance(entry, dict):
-                    rgb = entry.get("rgb", [0, 0, 0])
-                    r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
-                    src = entry.get("s")
-                    vals = entry.get("v")
-                else:
+                try:
+                    if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                        r, g, b = int(entry[0]), int(entry[1]), int(entry[2])
+                    elif isinstance(entry, dict):
+                        rgb = entry.get("rgb")
+                        if not isinstance(rgb, (list, tuple)) or len(rgb) < 3:
+                            continue
+                        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+                        src = entry.get("s")
+                        vals = entry.get("v")
+                    else:
+                        continue
+                except (TypeError, ValueError, IndexError):
                     continue
+                r = max(0, min(255, r))
+                g = max(0, min(255, g))
+                b = max(0, min(255, b))
                 hex_key = f"#{r:02x}{g:02x}{b:02x}"
                 initial_colors.append(_QColor(r, g, b))
-                if src and vals:
-                    self._color_source_store[hex_key] = {"rgb": [r, g, b], "s": src, "v": vals}
+                if src and isinstance(vals, (list, tuple)):
+                    self._color_source_store[hex_key] = {"rgb": [r, g, b], "s": src, "v": list(vals)}
             self.color_history.set_colors(initial_colors)
         history_lay.addWidget(self.color_history)
         self.sliders_layout.addWidget(self.slider_containers["History"])
@@ -841,8 +849,13 @@ class ColorUpdatesMixin:
             self._gamut_oklch_h = self._source_values.get("h", self._gamut_oklch_h)
         self._update_all_L_gamut_ranges()
         # Record into history before pushing to drawing software so the
-        # persisted state reflects *what the user just settled on*.
-        self._record_color_history()
+        # persisted state reflects *what the user just settled on* (in
+        # stroke-commit mode this defers history insertion until a canvas stroke).
+        on_settled = getattr(self, "_on_color_settled_for_history", None)
+        if callable(on_settled):
+            on_settled("interaction")
+        else:
+            self._record_color_history()
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
             color_index = 0 if self.active_slot == "fg" else 1
             hsv_override = None

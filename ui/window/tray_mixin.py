@@ -311,6 +311,9 @@ class TrayMixin:
         self.save_window_geometry()
 
         # Clean up hotkeys, OS resume notifications, and hook threads
+        teardown_hist = getattr(self, "_teardown_history_commit_timers", None)
+        if callable(teardown_hist):
+            teardown_hist()
         teardown_recovery = getattr(self, "_teardown_hotkey_recovery", None)
         if callable(teardown_recovery):
             teardown_recovery()
@@ -342,6 +345,11 @@ class TrayMixin:
             if hasattr(self.sync_thread, 'ps_sync'):
                 try:
                     self.sync_thread.ps_sync._reset()
+                except Exception:
+                    pass
+            if hasattr(self.sync_thread, 'photocraft_sync'):
+                try:
+                    self.sync_thread.photocraft_sync.abort()
                 except Exception:
                     pass
             if hasattr(self.sync_thread, 'companion_sync'):

@@ -23,6 +23,9 @@ class HotkeySignals(QObject):
     # Emits canonical mouse button name ("LeftButton", "RightButton", "MiddleButton")
     # on global DOWN/DOUBLE while outside-click watching is active for CSP popups.
     mouseClicked = pyqtSignal(str)
+    # Emits a core.history_commit.PointerTargetSnapshot on global LEFT
+    # press/release while SAI2-style stroke-committed history is enabled.
+    strokePointerEvent = pyqtSignal(object)
 
 
 hotkey_signals = HotkeySignals()
@@ -57,6 +60,7 @@ _OUTSIDE_CLICK_BUTTONS = {
     _mouse.MIDDLE: "MiddleButton",
 }
 _outside_click_handler = None
+_stroke_watch_handler = None
 
 # Module-level switch for the mouse-hotkey zone gate. Written by
 # HotkeyMixin.update_hotkey_bindings() on every rebind (GUI thread), read by
@@ -242,6 +246,55 @@ def set_outside_click_watch_enabled(enabled: bool) -> None:
                 pass
 
 
+def _stroke_watch_callback(event):
+    if getattr(event, "button", None) != _mouse.LEFT:
+        return
+    ev_type = getattr(event, "event_type", None)
+    if ev_type in (_mouse.DOWN, _mouse.DOUBLE):
+        action = "down"
+    elif ev_type == _mouse.UP:
+        action = "up"
+    else:
+        return
+    try:
+        from core.history_commit import probe_win32_pointer_target
+        snapshot = probe_win32_pointer_target(
+            action,
+            getattr(event, "x", None),
+            getattr(event, "y", None),
+        )
+        get_hotkey_signals().strokePointerEvent.emit(snapshot)
+    except Exception:
+        pass
+
+
+def set_stroke_watch_enabled(enabled: bool) -> None:
+    """Install/remove the global left-button watcher for stroke-committed history.
+
+    Runs on the shared resilient ``WH_MOUSE_LL`` transport (fast-pathing out
+    all move/wheel events) and stays independent of ``unbind_all()`` so panel
+    grip drag/float/dock and hotkey rebinds never interrupt stroke detection.
+    """
+    global _stroke_watch_handler
+    if enabled:
+        if _stroke_watch_handler is not None:
+            return
+        try:
+            _stroke_watch_handler = _mouse.hook(_stroke_watch_callback)
+            _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
+        except Exception as e:
+            _stroke_watch_handler = None
+            print(f"[Hotkeys] Failed to install stroke history watcher: {e}")
+    else:
+        handler = _stroke_watch_handler
+        _stroke_watch_handler = None
+        if handler is not None:
+            try:
+                _mouse.unhook(handler)
+            except Exception:
+                pass
+
+
 def reset_input_state() -> None:
     """Clear shadow pressed-key/modifier state (e.g. on lock/suspend/resume)."""
     _win_hooks.reset_input_state()
@@ -258,12 +311,20 @@ def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
 
 
 def shutdown_hooks() -> None:
-    """Stop managed OS hook loops and release their HHOOK handles."""
+    """Stop managed OS hook loops, clear watchers, and release HHOOK handles."""
+    set_outside_click_watch_enabled(False)
+    set_stroke_watch_enabled(False)
     _win_hooks.shutdown_hooks()
 
 
 def unbind_all():
-    set_outside_click_watch_enabled(False)
+    """Unbind user keyboard and mouse hotkeys without killing OS watchers.
+
+    Popup outside-click watching and stroke-committed history watching own
+    their own lifecycle; keeping them independent prevents panel grip
+    tear-off/docking (which calls ``update_hotkey_bindings``) or settings
+    reloads from silently breaking active popups or stroke detection.
+    """
     keyboard.unhook_all()
     for handler in list(_bound_mouse_hotkeys.values()):
         try:

@@ -41,7 +41,13 @@ class HotkeyMixin:
         on_mouse = getattr(self, "_on_global_mouse_clicked", None)
         if callable(on_mouse) and hasattr(signals, "mouseClicked"):
             signals.mouseClicked.connect(on_mouse)
+        on_stroke = getattr(self, "_on_stroke_pointer_event", None)
+        if callable(on_stroke) and hasattr(signals, "strokePointerEvent"):
+            signals.strokePointerEvent.connect(on_stroke)
         self.update_hotkey_bindings()
+        sync_hist = getattr(self, "_sync_history_commit_mode", None)
+        if callable(sync_hist):
+            sync_hist()
         self._init_hotkey_recovery()
         self._hotkeys_ready = True
 
@@ -335,6 +341,9 @@ class HotkeyMixin:
     def _on_picker_activated(self):
         """Picker overlay is up — pause the sync thread so its GIL
         traffic and repaint signals cannot drop the picker's frames."""
+        on_local = getattr(self, "_on_local_color_edit_started", None)
+        if callable(on_local):
+            on_local()
         st = getattr(self, "sync_thread", None)
         if st is not None:
             st.paused = True
@@ -342,6 +351,7 @@ class HotkeyMixin:
     def _on_picker_deactivated(self):
         """Picker overlay is gone — resume the sync thread. The picked
         colour is written after stop() emits this, so nothing is lost."""
+        self._picker_last_deactivated_mono = time.monotonic()
         st = getattr(self, "sync_thread", None)
         if st is not None:
             st.paused = False
@@ -355,7 +365,11 @@ class HotkeyMixin:
         self.current_rgb = (r, g, b)
         self._source_space = "rgb"
         self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
-        self._record_color_history()
+        on_settled = getattr(self, "_on_color_settled_for_history", None)
+        if callable(on_settled):
+            on_settled("picker")
+        else:
+            self._record_color_history()
         color = self.color_state.set_from("rgb", (r, g, b))
         self._project_color(color, source="picker")
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():

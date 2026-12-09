@@ -593,8 +593,18 @@ def _make_mouse_hook_handler(queue):
 
     Fast-paths out WM_MOUSEMOVE / WM_MOUSEWHEEL without touching the queue so
     high-DPI mice and drawing tablets do not churn the GIL inside the hook.
+    Attaches physical screen ``(x, y)`` from ``MSLLHOOKSTRUCT.pt`` onto a
+    ``ButtonEvent`` subclass so downstream observers (e.g. stroke-commit
+    history) get exact click coordinates without DPI drift or cursor lag.
     """
     from mouse._mouse_event import ButtonEvent, DOUBLE, DOWN, LEFT, MIDDLE, RIGHT, UP, X, X2
+
+    class _PositionedButtonEvent(ButtonEvent):
+        def __new__(cls, event_type, button, time_val, x=None, y=None):
+            obj = super().__new__(cls, event_type, button, time_val)
+            obj.x = x
+            obj.y = y
+            return obj
 
     buttons_by_wm = {
         WM_LBUTTONDOWN: (DOWN, LEFT),
@@ -619,23 +629,30 @@ def _make_mouse_hook_handler(queue):
 
         try:
             event_type, button = buttons_by_wm[wParam]
-            if wParam >= WM_XBUTTONDOWN:
+            px = None
+            py = None
+            if lParam:
                 info = _MSLLHOOKSTRUCT.from_address(lParam)
-                xbutton = (info.data >> 16) & 0xFFFF
-                if xbutton == 1:
-                    button = X
-                elif xbutton == 2:
-                    button = X2
-                else:
-                    return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+                px = int(info.x)
+                py = int(info.y)
+                if wParam >= WM_XBUTTONDOWN:
+                    xbutton = (info.data >> 16) & 0xFFFF
+                    if xbutton == 1:
+                        button = X
+                    elif xbutton == 2:
+                        button = X2
+                    else:
+                        return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+            elif wParam >= WM_XBUTTONDOWN:
+                return _user32.CallNextHookEx(None, nCode, wParam, lParam)
 
             t = time.time()
             mono_now = time.monotonic()
-            event = ButtonEvent(event_type, button, t)
             if event_type == DOWN and _previous_mouse_button_mono is not None:
                 dt = mono_now - _previous_mouse_button_mono
                 if 0.0 <= dt <= (_user32.GetDoubleClickTime() / 1000.0):
-                    event = ButtonEvent(DOUBLE, event.button, event.time)
+                    event_type = DOUBLE
+            event = _PositionedButtonEvent(event_type, button, t, x=px, y=py)
             _previous_mouse_button_mono = mono_now
             queue.put(event)
         except Exception as exc:

@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import config
+from core.history_commit import HistoryCommitController
 # Re-exported for backwards compatibility (main.py / tests import these from
 # ui.main_window even though the implementations now live in mixin modules).
 from core.foreground import (
@@ -139,6 +140,7 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         # widgets talk to this instead of climbing up to the window, which is
         # what lets a panel move into its own window later.
         self.color_session = ColorSession(self)
+        self.color_session.interactionChanged.connect(self._on_session_interaction_changed)
         self.color_session.slotRequested.connect(self._on_slot_requested)
         self._panel_mount_pending = False
         self.color_session.transparentRequested.connect(
@@ -147,6 +149,9 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
             self.revert_to_compare_color)
         self.color_compare = ColorCompareState(
             enabled=bool(self.cfg.get("showColorCompare", True)),
+        )
+        self.history_commit = HistoryCommitController(
+            record_on_stroke=bool(self.cfg.get("historyRecordOnStroke", False)),
         )
         self.active_slot = "fg"  # "fg" | "bg"
         # Transparent-color state per slot. When set, the swatch renders the

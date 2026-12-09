@@ -537,6 +537,12 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cb_history.setChecked(self.cfg.get("showSlidersHistory", True))
         self.cb_history.blockSignals(False)
 
+        self.cb_history_record_on_stroke.blockSignals(True)
+        self.cb_history_record_on_stroke.setChecked(
+            bool(self.cfg.get("historyRecordOnStroke", False))
+        )
+        self.cb_history_record_on_stroke.blockSignals(False)
+
         self._refresh_module_sliders()
 
         # History grid shape (columns × rows × swatch size)
@@ -1212,6 +1218,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         for key in ["RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh"]:
             self.cfg[f"showSliders{key}"] = self.slider_rows[key][0].isChecked()
         self.cfg["showSlidersHistory"] = self.cb_history.isChecked()
+        self.cfg["historyRecordOnStroke"] = self.cb_history_record_on_stroke.isChecked()
 
         # History grid shape
         try:

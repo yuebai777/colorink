@@ -197,11 +197,39 @@ class TestCrescentGeometry:
         # Outside circle -> does NOT hit
         assert hit_test_circle_compare(75.0, 75.0, cx, cy, r_outer, r_inner, 1.0) is False
 
-    def test_rect_hit_test_matches_bottom_right_crescent(self):
+    def test_rect_hit_test_matches_angled_bottom_right_crescent(self):
         rect = QRectF(0.0, 0.0, 44.0, 24.0)
-        assert hit_test_rect_compare(40.0, 20.0, rect, 0.0) is False
-        assert hit_test_rect_compare(10.0, 8.0, rect, 1.0) is False
+        assert hit_test_rect_compare(36.0, 14.0, rect, 0.0) is False
+        # Top-left dominant current region -> never hits
+        assert hit_test_rect_compare(10.0, 6.0, rect, 1.0) is False
+        assert hit_test_rect_compare(26.0, 6.0, rect, 1.0) is False
+        # Angled diagonal sweep: bottom-middle (x=24, y=22) is already in the
+        # crescent while top-middle (x=24, y=2) belongs to the current color.
+        assert hit_test_rect_compare(24.0, 2.0, rect, 1.0) is False
+        assert hit_test_rect_compare(24.0, 22.0, rect, 1.0) is True
+        # Full-height right edge stays in the crescent
+        assert hit_test_rect_compare(40.0, 4.0, rect, 1.0) is True
+        assert hit_test_rect_compare(40.0, 12.0, rect, 1.0) is True
         assert hit_test_rect_compare(40.0, 20.0, rect, 1.0) is True
+
+    def test_rect_render_splits_top_left_current_and_angled_bottom_right_compare(self, qapp):
+        from ui.color_compare import paint_rect_compare
+
+        img = QImage(88, 48, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        cur = QColor(91, 66, 53)
+        old = QColor(200, 118, 92)
+        painter = QPainter(img)
+        paint_rect_compare(painter, QRectF(0.0, 0.0, 88.0, 48.0), 8.0, cur, old, 1.0, hovered=False)
+        painter.end()
+
+        # Top-left & top-mid -> current color; bottom-mid & right edge -> compare color
+        assert img.pixelColor(20, 14).red() == pytest.approx(91, abs=3)
+        assert img.pixelColor(50, 6).red() == pytest.approx(91, abs=3)
+        assert img.pixelColor(50, 42).red() == pytest.approx(200, abs=3)
+        assert img.pixelColor(78, 8).red() == pytest.approx(200, abs=3)
+        assert img.pixelColor(78, 24).red() == pytest.approx(200, abs=3)
+        assert img.pixelColor(78, 40).red() == pytest.approx(200, abs=3)
 
 
 # ── Rendering & PreviewBox interaction ───────────────────────────────────

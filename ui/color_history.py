@@ -639,6 +639,42 @@ class ColorHistoryWidget(QWidget):
             self._overlay.update()
         return list(self._colors)
 
+    def newest_color(self):
+        """Return the most recently recorded QColor (cell 0), or None if empty."""
+        if not self._colors:
+            return None
+        return QColor(self._colors[-1])
+
+    def select_in_place(self, color) -> bool:
+        """Highlight the visible cell matching *color* WITHOUT reordering.
+
+        Used in SAI2-style stroke-commit mode so browsing history swatches or
+        adjusting uncommitted colors never shuffles the grid until a stroke
+        actually commits the color. Passing ``None`` (or an unrecorded color)
+        clears the selection frame.
+        """
+        target = None
+        if color is not None:
+            qc = QColor(color) if not isinstance(color, QColor) else QColor(color)
+            if qc.isValid():
+                target = qc
+        visible = self._visible_cells()
+        matched = -1
+        if target is not None:
+            for i, cell in enumerate(visible):
+                c = cell.color
+                if c is not None and c == target:
+                    matched = i
+                    break
+        if matched == self._selected_index:
+            return matched >= 0
+        for i, cell in enumerate(visible):
+            cell.set_selected(i == matched)
+        self._selected_index = matched
+        if hasattr(self, "_overlay"):
+            self._overlay.update()
+        return matched >= 0
+
     def mark_selected(self, color: QColor):
         """Called by MainWindow when the user clicks a history swatch.
 

@@ -171,6 +171,7 @@ def default_hotkey_config():
         "historyColumns": 8,
         "historyRows": 2,
         "historyColors": [],
+        "historyRecordOnStroke": False,
         "showSlidersMixer": True,
         "orderSlidersMixer": 9,
         "mixerRows": 4,
@@ -373,7 +374,7 @@ def _merge_with_defaults(loaded: dict) -> dict:
 _BOOL_KEYS = frozenset({
     "showSlidersRGB", "showSlidersHSV", "showSlidersVHSV", "showSlidersHSL", "showSlidersLAB",
     "showSlidersOKLab", "showSlidersOKLCh", "showSlidersHistory", "showSlidersMixer",
-    "mixerStepped",
+    "historyRecordOnStroke", "mixerStepped",
     "showTitleBar", "showWindowBorder", "showTaskbarIcon", "lockWindowSize", "lockWindowPosition",
     "onlyShowInCsp", "hideOnPopupMenu", "openAtLogin", "checkUpdatesOnStartup",
     "followMouseEnabled", "noFocusMode", "showLabLightnessSlider",

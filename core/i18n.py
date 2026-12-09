@@ -191,6 +191,8 @@ _EN: dict[str, str] = {
     "在滑块顺序中上移": "Move up in slider order",
     "在滑块顺序中下移": "Move down in slider order",
     "显示颜色历史": "Show color history",
+    "画下一笔后记录": "Record after brush stroke",
+    "像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录": "Like SAI2, add the selected color to history only after drawing a stroke on the canvas",
     "历史列数": "Columns",
     "历史行数": "Rows",
     "中间色": "Color mixer",
@@ -486,6 +488,8 @@ _EN: dict[str, str] = {
     "选择前景/背景色块在窗口中的显示位置": "Choose where the foreground/background swatches appear in the window",
     "切换色轮使用的色彩空间模块（HSV / VHSV / HLS / RGB / LCH）": "Switch the wheel's color-space module (HSV / VHSV / HLS / RGB / LCH)",
     "显示/隐藏颜色历史区域": "Show/hide the color history area",
+    "开启后像 SAI2 一样，调色、吸色或浏览历史色块不会立即写入历史，直到在画布上真正画下一笔才记录该颜色":
+        "When enabled (SAI2-style), adjusting, eyedropping, or browsing history swatches will not add to history until you draw a stroke on the canvas",
     "颜色历史网格的列数": "Number of columns in the color history grid",
     "颜色历史网格的行数": "Number of rows in the color history grid",
     "显示/隐藏中间色混色条区域": "Show/hide the intermediate color mixer bars",
@@ -761,6 +765,101 @@ _EN: dict[str, str] = {
     "锁定明度与饱和度 ({space})：{state}": "Lock Value & Saturation ({space}): {state}",
     "已开启": "On",
     "已关闭": "Off",
+    # ── PhotoCraft sync ──────────────────────────────────────────────────
+    "已开启自动识别：在前台切换绘画软件时自动切换同步通道（支持 SAI2 / Photoshop / PhotoCraft / CLIP Studio Paint / UDM Paint，其中 CSP 优先使用手机模式）。若需指定具体软件的版本或高级选项，可临时切换到对应软件进行配置。": (
+        "Auto-detect enabled: automatically switches sync channel when you switch foreground drawing apps "
+        "(supports SAI2 / Photoshop / PhotoCraft / CLIP Studio Paint / UDM Paint; CSP prefers Companion mode). "
+        "Switch temporarily to a specific app if you need to adjust its version or advanced options."
+    ),
+    "选择颜色同步到哪个绘画软件（支持自动识别前台软件 / CSP / SAI2 / UDM / Photoshop / PhotoCraft / 手机 Companion）": (
+        "Choose which painting software to sync colors with "
+        "(Auto-detect foreground / CSP / SAI2 / UDM / Photoshop / PhotoCraft / Companion)"
+    ),
+    "PhotoCraft 同步": "PhotoCraft Sync",
+    "启用同步桥": "Enable Bridge",
+    "重启 PhotoCraft": "Restart PhotoCraft",
+    "关闭同步桥": "Disable Bridge",
+    "启用并重启 PhotoCraft": "Enable & Restart PhotoCraft",
+    "仅启用配置": "Enable Config Only",
+    "稍后手动重启": "Restart Later",
+    "PhotoCraft 已连接（控制协议{ver}）：前景 / 背景色双槽双向同步已启用。": (
+        "PhotoCraft connected (control protocol{ver}): bidirectional foreground/background sync active."
+    ),
+    "检测到 PhotoCraft 本地控制通道，正在建立连接…": (
+        "PhotoCraft local control channel detected, connecting…"
+    ),
+    "检测到 ArtCraft AI-MCP 已开启：请在 ArtCraft Launcher → 设置 → AI agents 中允许使用 Craft 应用（无需重启，约 2 秒内生效）。": (
+        "ArtCraft AI-MCP flag is enabled: please turn on \"Let AI agents use Craft apps\" in "
+        "ArtCraft Launcher → Settings → AI agents (no restart needed, takes effect within ~2s)."
+    ),
+    "PhotoCraft 已禁用外部控制（allowAgentControl=false）：点击下方「启用同步桥」恢复配置并重启 PhotoCraft 生效。": (
+        "PhotoCraft has disabled external control (allowAgentControl=false): click \"Enable Bridge\" "
+        "below and restart PhotoCraft to re-enable it."
+    ),
+    "已配置 PhotoCraft 本地控制通道，重启 PhotoCraft 后即可双向同步前景 / 背景色。": (
+        "PhotoCraft local control channel configured; restart PhotoCraft to start bidirectional "
+        "foreground/background color sync."
+    ),
+    "检测到 PhotoCraft 正在运行，尚未启用本地控制通道；点击下方「启用同步桥」一键配置并重启生效。": (
+        "PhotoCraft is running without its local control channel enabled; click \"Enable Bridge\" "
+        "below to configure and restart."
+    ),
+    "未检测到运行中的 PhotoCraft；已开启 ArtCraft AI-MCP，请在 ArtCraft Launcher 允许使用 Craft 应用并启动 PhotoCraft。": (
+        "PhotoCraft is not running; ArtCraft AI-MCP is on — enable Craft apps in ArtCraft Launcher "
+        "and launch PhotoCraft."
+    ),
+    "PhotoCraft 同步桥已就绪，启动 PhotoCraft 后将自动连接并同步前景 / 背景色。": (
+        "PhotoCraft sync bridge is ready; launch PhotoCraft to connect and sync foreground/background colors automatically."
+    ),
+    "尚未启用 PhotoCraft 本地控制通道，点击下方「启用同步桥」一键配置（启动 PhotoCraft 后自动生效）。": (
+        "PhotoCraft local control channel is not enabled yet; click \"Enable Bridge\" below "
+        "(takes effect automatically next time PhotoCraft starts)."
+    ),
+    "PhotoCraft 控制通道未连接，请点击「重新检测」": (
+        "PhotoCraft control channel not connected; click \"Re-detect\"."
+    ),
+    "写入 PhotoCraft 配置失败：{e}": "Failed to write PhotoCraft config: {e}",
+    "修改 PhotoCraft 配置失败：{e}": "Failed to update PhotoCraft config: {e}",
+    "未检测到运行中的 PhotoCraft 进程": "No running PhotoCraft process detected",
+    "已为 PhotoCraft 配置本地控制通道，重启 PhotoCraft 后即可双向同步前景 / 背景色。\n\n重启时会先发送正常关闭请求，如有未保存的文档 PhotoCraft 会弹出保存提示。\n是否现在重启 PhotoCraft？": (
+        "PhotoCraft local control channel is configured. Restart PhotoCraft to activate bidirectional "
+        "foreground/background color sync.\n\nA graceful close request will be sent first so PhotoCraft "
+        "can prompt you to save any unsaved documents.\nRestart PhotoCraft now?"
+    ),
+    "检测到 PhotoCraft 正在运行，但尚未启用本地控制通道（config.toml 中的 connectAgents）。\n\n是否由 Colorink 自动写入配置并重启 PhotoCraft，开启前景 / 背景色双向同步？\n（重启时会发送正常关闭请求，PhotoCraft 会提示保存未保存的文档。）": (
+        "PhotoCraft is running, but its local control channel (connectAgents in config.toml) is not enabled yet.\n\n"
+        "Let Colorink enable it and restart PhotoCraft for bidirectional foreground/background color sync?\n"
+        "(A graceful close request will be sent so PhotoCraft prompts to save any unsaved work.)"
+    ),
+    "已为 PhotoCraft 启用本地控制通道，重启 PhotoCraft 后生效。\n\n重启时会先发送正常关闭请求，如有未保存的文档 PhotoCraft 会弹出保存提示。\n是否现在重启 PhotoCraft？": (
+        "PhotoCraft local control channel enabled. Restart PhotoCraft for it to take effect.\n\n"
+        "A graceful close request will be sent first so PhotoCraft prompts to save any unsaved documents.\n"
+        "Restart PhotoCraft now?"
+    ),
+    "将关闭并重新启动 PhotoCraft：\n{path}\n\n重启时会先发送正常关闭请求（如有未保存文档会提示保存），是否继续？": (
+        "PhotoCraft will be closed and restarted:\n{path}\n\n"
+        "A graceful close request will be sent first (unsaved documents will prompt to save). Continue?"
+    ),
+    "PhotoCraft 尚未关闭（可能正在等待保存文档）。请保存并手动重启 PhotoCraft，配置已生效。": (
+        "PhotoCraft has not closed yet (it may be waiting for you to save a document). "
+        "Please save and restart PhotoCraft manually — the config change is already saved."
+    ),
+    "已关闭 PhotoCraft 本地控制通道配置（connectAgents = false）。\n\n如果 PhotoCraft 正在运行，重启 PhotoCraft 后将完全停止本地控制服务。": (
+        "Disabled PhotoCraft local control channel config (connectAgents = false).\n\n"
+        "If PhotoCraft is currently running, restart it to completely stop the local control server."
+    ),
+    "在 PhotoCraft 的 config.toml 中开启本地控制通道（connectAgents = true），重启 PhotoCraft 后生效": (
+        "Enable PhotoCraft's local control channel (connectAgents = true) in config.toml; takes effect after restarting PhotoCraft"
+    ),
+    "重新检测 PhotoCraft 进程与本地控制通道连接状态": (
+        "Re-detect the PhotoCraft process and local control channel connection status"
+    ),
+    "优雅关闭并重启 PhotoCraft（有未保存文档时会先提示保存），让本地控制通道生效": (
+        "Gracefully close and restart PhotoCraft (prompts to save unsaved documents first) so the local control channel takes effect"
+    ),
+    "将 PhotoCraft 的 connectAgents 恢复为 false；如正在运行，重启 PhotoCraft 后停止控制服务": (
+        "Revert PhotoCraft's connectAgents back to false; if running, restart PhotoCraft to stop the control server"
+    ),
 }
 
 

@@ -364,8 +364,19 @@ class ThemeMixin:
         theme_name = self.cfg.get("ui-theme", "auto")
         if theme_name == "auto":
             try:
-                from core.csp_brush_link import get_csp_theme
-                t = get_csp_theme()
+                t = None
+                sync_thread = getattr(self, "sync_thread", None)
+                active_sw = (
+                    getattr(sync_thread, "software_mode", None)
+                    if sync_thread is not None
+                    else None
+                )
+                if active_sw == "photocraft" or self.cfg.get("syncSoftware") == "photocraft":
+                    from core.photocraft_color_sync import get_photocraft_theme
+                    t = get_photocraft_theme()
+                if t is None:
+                    from core.csp_brush_link import get_csp_theme
+                    t = get_csp_theme()
                 bg = t["bg"]
                 text = t["text"]
                 border_color = t["border"].split(" ")[-1] if "solid" in t["border"] else t["border"]
@@ -462,7 +473,17 @@ class ThemeMixin:
         _set_css(self.title_bar.btn_settings, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_settings}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
         grips_btn = getattr(self.title_bar, "btn_panels", None)
         if grips_btn is not None:
-            _set_css(grips_btn, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_settings}px; }} QPushButton:checked {{ background-color: {hover_bg}; border-radius: 2px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
+            bar_accent = palette["bar_accent"]
+            bar_accent_bg = palette["bar_accent_bg"]
+            _set_css(
+                grips_btn,
+                f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; }} "
+                f"QPushButton:checked {{ background-color: {bar_accent_bg}; color: {bar_accent}; border-radius: 2px; }} "
+                f"QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }} "
+                f"QPushButton:checked:hover {{ background-color: {bar_accent_bg}; border-radius: 2px; }}",
+            )
+            if hasattr(grips_btn, "set_icon_colors"):
+                grips_btn.set_icon_colors(title_text_color, bar_accent)
         _set_css(self.title_bar.title_label, f"font-weight: bold; color: {title_text_color}; font-size: {fs_title}px;")
         _set_css(self.title_bar.btn_min, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_min}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
         _set_css(self.title_bar.btn_close, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_close}px; }} QPushButton:hover {{ background-color: #ff5050; color: white; border-radius: 2px; }}")

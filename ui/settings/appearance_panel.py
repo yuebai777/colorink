@@ -433,8 +433,15 @@ class AppearancePanelMixin:
             theme_name = p.cfg.get("ui-theme", "auto")
             if theme_name == "auto":
                 try:
-                    from core.csp_brush_link import get_csp_theme
-                    t = get_csp_theme()
+                    t = None
+                    st = getattr(p, "sync_thread", None)
+                    active_sw = getattr(st, "software_mode", None) if st is not None else None
+                    if active_sw == "photocraft" or p.cfg.get("syncSoftware") == "photocraft":
+                        from core.photocraft_color_sync import get_photocraft_theme
+                        t = get_photocraft_theme()
+                    if t is None:
+                        from core.csp_brush_link import get_csp_theme
+                        t = get_csp_theme()
                     bg = t["bg"]
                     text = t["text"]
                     border_color = t["border"].split(" ")[-1] if "solid" in t["border"] else t["border"]
@@ -1229,6 +1236,14 @@ class AppearancePanelMixin:
             i18n.tr("显示颜色历史"),
             i18n.tr("在主界面显示最近取色的历史色块网格"),
             self.cb_history,
+        ))
+
+        self.cb_history_record_on_stroke = QCheckBox(i18n.tr("画下一笔后记录"))
+        self.cb_history_record_on_stroke.stateChanged.connect(self.save_settings)
+        cl_hist.addWidget(self._make_setting_row(
+            i18n.tr("画下一笔后记录"),
+            i18n.tr("像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录"),
+            self.cb_history_record_on_stroke,
         ))
 
         grid_hist = QGridLayout()

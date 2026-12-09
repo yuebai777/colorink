@@ -38,6 +38,26 @@ from PyQt6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 #: Payload of a panel drag: the panel id, UTF-8.
 PANEL_MIME = "application/x-colorink-panel"
 
+# Refcounted active-drag tracker so external observers (e.g. stroke-committed
+# color history) never mistake a grip reorder, floating-window drag, or panel
+# tear-off onto the drawing canvas for a brush stroke.
+_ACTIVE_PANEL_DRAG_COUNT = 0
+
+
+def _begin_panel_drag() -> None:
+    global _ACTIVE_PANEL_DRAG_COUNT
+    _ACTIVE_PANEL_DRAG_COUNT += 1
+
+
+def _end_panel_drag() -> None:
+    global _ACTIVE_PANEL_DRAG_COUNT
+    _ACTIVE_PANEL_DRAG_COUNT = max(0, _ACTIVE_PANEL_DRAG_COUNT - 1)
+
+
+def is_panel_drag_active() -> bool:
+    """Return True while any panel grip reorder or floating-window move is active."""
+    return _ACTIVE_PANEL_DRAG_COUNT > 0
+
 # The ToParent variants are needed for Qt bookkeeping (a panel that is
 # shown while its window is still hidden reports ShowToParent, not Show),
 # but they must not blindly re-show the holder: when an ancestor hides, the
@@ -101,6 +121,7 @@ class PanelTitleBar(QWidget):
             else f"{title} — 左上角菜单；拖动移动窗口，双击收回")
         self._press = None
         self._window_offset = None
+        self._window_move_tracked = False
         self._base_height = int(height or self.HEIGHT)
         self._chrome = None
         # The bar's background carries opacity; it can only show through if
@@ -207,6 +228,9 @@ class PanelTitleBar(QWidget):
             window = self.window()
             self._window_offset = (event.globalPosition().toPoint()
                                    - window.frameGeometry().topLeft())
+            if not self._window_move_tracked:
+                self._window_move_tracked = True
+                _begin_panel_drag()
 
     def mouseMoveEvent(self, event):
         parent = self.parentWidget()
@@ -254,10 +278,12 @@ class PanelTitleBar(QWidget):
         )
         action = Qt.DropAction.IgnoreAction
         completed = False
+        _begin_panel_drag()
         try:
             action = drag.exec(Qt.DropAction.MoveAction)
             completed = True
         finally:
+            _end_panel_drag()
             tear_session.finish(
                 accepted=(not completed) or (action != Qt.DropAction.IgnoreAction)
             )
@@ -311,8 +337,17 @@ class PanelTitleBar(QWidget):
         was_moving = self._press is not None and self.moves_window
         self._press = None
         self._window_offset = None
+        if self._window_move_tracked:
+            self._window_move_tracked = False
+            _end_panel_drag()
         if was_moving:
             self.dropped_at.emit(event.globalPosition().toPoint())
+
+    def hideEvent(self, event):
+        if self._window_move_tracked:
+            self._window_move_tracked = False
+            _end_panel_drag()
+        super().hideEvent(event)
 
     def contextMenuEvent(self, event):
         self.menu_requested.emit(self.panel_id, event.globalPos())

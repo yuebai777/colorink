@@ -27,6 +27,9 @@ from PyQt6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
 #   intersection area fraction = (2/pi)*acos(0.30) - (0.60/pi)*sqrt(1 - 0.30^2)
 #                              = 0.6238 ≈ 62%  (crescent ≈ 38%, golden-ratio split).
 CRESCENT_OFFSET_RATIO = 0.60
+# Area fraction of the right-hand previous-color crescent band in rectangular
+# (ringless / square) swatches, matching the circle mode's ~62% : 38% split.
+RECT_COMPARE_RATIO = 0.38
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 
 # Sources that establish a fresh baseline color (collapse comparison).
@@ -297,21 +300,21 @@ def draw_revert_icon(
     painter.setPen(pen)
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
-    # Open arc spanning ~255° from 15° (right-slightly-up) clockwise around to 120° (top-left)
-    # In Qt drawArc angles are in 1/16 deg, 0° = 3 o'clock, counter-clockwise positive.
+    # Open arc spanning 270° clockwise from 145° (top-left) to -125° (bottom-left),
+    # with the arrowhead at 145° pointing counter-clockwise (tangent = 235°).
     arc_rect = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
-    start_deg = 125.0
-    span_deg = -265.0
+    start_deg = 145.0
+    span_deg = -270.0
     painter.drawArc(arc_rect, int(start_deg * 16), int(span_deg * 16))
 
-    # Arrowhead at the counter-clockwise tip (125° on the circle, pointing down-left)
+    # Symmetric chevron wings swept back ±42° from the reverse tangent (55°).
     tip_rad = math.radians(start_deg)
     tip_x = cx + r * math.cos(tip_rad)
     tip_y = cy - r * math.sin(tip_rad)
-    ah = max(1.9, r * 0.62)
-    # Two short wings forming a crisp chevron pointing along the tangent (~215°)
-    wing1 = math.radians(start_deg + 140.0)
-    wing2 = math.radians(start_deg + 45.0)
+    ah = max(2.0, r * 0.62)
+    rev_tangent = start_deg - 90.0  # 55°
+    wing1 = math.radians(rev_tangent + 42.0)
+    wing2 = math.radians(rev_tangent - 42.0)
     painter.drawLine(
         QPointF(tip_x, tip_y),
         QPointF(tip_x + ah * math.cos(wing1), tip_y - ah * math.sin(wing1)),
@@ -371,7 +374,7 @@ def paint_circle_compare(
         icon_dist = r - d * 0.50
         ix = cx + icon_dist * _INV_SQRT2
         iy = cy + icon_dist * _INV_SQRT2
-        icon_size = max(6.0, min(d * 0.85, r * 0.48))
+        icon_size = max(6.0, min(d * 0.68, r * 0.40))
         draw_revert_icon(painter, ix, iy, icon_size, compare_color)
 
     painter.restore()
@@ -399,18 +402,26 @@ def hit_test_circle_compare(
     return cdx * cdx + cdy * cdy > r_inner * r_inner
 
 
-def _rect_current_ellipse(
+def _rect_divider_metrics(
     rect: QRectF, progress: float,
-) -> tuple[float, float, float, float]:
-    """Return ``(ecx, ecy, rx, ry)`` for the dominant top-left ellipse inside *rect*."""
+) -> tuple[float, float, float, float, float]:
+    """Return ``(x_mid, x_top, x_bot, skew, sagitta)`` for the diagonal convex arc.
+
+    The divider sweeps diagonally from top-right to bottom-left along a smooth
+    quadratic curve ``x(u) = x_mid - skew * u - sagitta * u^2`` (``u in [-1, 1]``),
+    mirroring the circle mode's top-left current / bottom-right old crescent
+    aesthetic while spanning the full swatch height with an exact ~62% : 38%
+    area split.
+    """
     p = max(0.0, min(1.0, progress))
-    # At progress=1.0, a smooth curved arc leaves a ~38% bottom-right crescent
-    # seamlessly touching the top-left current color.
-    rx = rect.width() * (1.28 - 0.39 * p)
-    ry = rect.height() * (1.28 - 0.39 * p)
-    ecx = rect.left() + rect.width() * (0.28 - 0.12 * p)
-    ecy = rect.top() + rect.height() * (0.28 - 0.12 * p)
-    return (ecx, ecy, max(1.0, rx), max(1.0, ry))
+    w, h = rect.width(), rect.height()
+    sagitta = min(w * 0.11, h * 0.22) * p
+    skew = w * 0.22 * math.sqrt(p)
+    x_avg = rect.left() + w * (1.0 - RECT_COMPARE_RATIO * p)
+    x_mid = x_avg + sagitta / 3.0
+    x_top = x_mid + skew - sagitta
+    x_bot = x_mid - skew - sagitta
+    return (x_mid, x_top, x_bot, skew, sagitta)
 
 
 def paint_rect_compare(
@@ -422,7 +433,11 @@ def paint_rect_compare(
     progress: float,
     hovered: bool = False,
 ) -> None:
-    """Paint borderless 3:7 compare split inside a rectangular/rounded swatch."""
+    """Paint a borderless 62:38 angled crescent split inside a rectangular swatch.
+
+    The dominant top-left current color (~62%) curves diagonally down-right
+    against a full-height bottom-right previous-color crescent (~38%).
+    """
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setPen(Qt.PenStyle.NoPen)
@@ -443,14 +458,22 @@ def paint_rect_compare(
     painter.setBrush(QBrush(compare_color))
     painter.drawRect(rect)
 
-    ecx, ecy, rx, ry = _rect_current_ellipse(rect, progress)
+    x_mid, x_top, x_bot, _skew, sagitta = _rect_divider_metrics(rect, progress)
+    cy = rect.center().y()
+    cur_path = QPainterPath()
+    cur_path.moveTo(rect.left() - rect.width(), rect.top())
+    cur_path.lineTo(x_top, rect.top())
+    cur_path.quadTo(x_mid + sagitta, cy, x_bot, rect.bottom())
+    cur_path.lineTo(rect.left() - rect.width(), rect.bottom())
+    cur_path.closeSubpath()
     painter.setBrush(QBrush(current_color))
-    painter.drawEllipse(QPointF(ecx, ecy), rx, ry)
+    painter.drawPath(cur_path)
 
     if hovered and progress > 0.25:
-        ix = rect.right() - rect.width() * 0.19
-        iy = rect.bottom() - rect.height() * 0.24
-        icon_size = max(6.0, min(rect.width(), rect.height()) * 0.42)
+        band_w = max(1.0, rect.right() - x_mid)
+        ix = x_mid + band_w * 0.54
+        iy = cy + rect.height() * 0.10
+        icon_size = max(6.0, min(band_w * 0.56, rect.height() * 0.45))
         draw_revert_icon(painter, ix, iy, icon_size, compare_color)
 
     painter.restore()
@@ -459,13 +482,16 @@ def paint_rect_compare(
 def hit_test_rect_compare(
     px: float, py: float, rect: QRectF, progress: float,
 ) -> bool:
-    """Return True if *(px, py)* lies in the bottom-right crescent of *rect*."""
+    """Return True if *(px, py)* lies in the bottom-right diagonal crescent of *rect*."""
     if progress <= 0.15 or not rect.contains(QPointF(px, py)):
         return False
-    ecx, ecy, rx, ry = _rect_current_ellipse(rect, progress)
-    nx = (px - ecx) / rx
-    ny = (py - ecy) / ry
-    return nx * nx + ny * ny > 1.0
+    half_h = rect.height() * 0.5
+    if half_h <= 0.0:
+        return False
+    x_mid, _x_top, _x_bot, skew, sagitta = _rect_divider_metrics(rect, progress)
+    u = (py - rect.center().y()) / half_h
+    x_bound = x_mid - skew * u - sagitta * (u * u)
+    return px > x_bound
 
 
 # ── ColorPreviewBox thin-adapter helpers ─────────────────────────────────

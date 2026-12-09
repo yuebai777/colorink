@@ -123,6 +123,18 @@ def derive_chrome_palette(
     text = DARK_INK if bg_light else LIGHT_INK
     bar_text = "#222222" if bar_light else "#efefef"
     bar_hover_bg = "rgba(0,0,0,0.09)" if bar_light else "rgba(255,255,255,0.14)"
+    if bar_luma >= 160.0:
+        bar_accent = "#2563eb"
+        bar_accent_bg = "rgba(37, 99, 235, 0.16)"
+    elif bar_light:
+        bar_accent = "#1d4ed8"
+        bar_accent_bg = "rgba(29, 78, 216, 0.18)"
+    elif bar_luma >= 80.0:
+        bar_accent = "#b3d8ff"
+        bar_accent_bg = "rgba(179, 216, 255, 0.22)"
+    else:
+        bar_accent = "#6db0ff"
+        bar_accent_bg = "rgba(109, 176, 255, 0.22)"
 
     if bg_luma >= 200.0:
         channel_text = blend_colors(bg, "#000000", 0.68)
@@ -241,6 +253,8 @@ def derive_chrome_palette(
         "text": text,
         "bar_text": bar_text,
         "bar_hover_bg": bar_hover_bg,
+        "bar_accent": bar_accent,
+        "bar_accent_bg": bar_accent_bg,
         "channel_text": channel_text,
         "input_bg": input_bg,
         "input_border": input_border,

@@ -1045,6 +1045,9 @@ class PickerActionsMixin:
         # Recalculate layout geometries since height changed
         self.update_geometries()
         self._adjust_content_height()
+        sync_hist = getattr(self, "_sync_history_commit_mode", None)
+        if callable(sync_hist):
+            sync_hist()
 
     def _slider_column_tree_for(self, groups):
         """The slider column as a dock tree, in this order.
@@ -1291,6 +1294,10 @@ class PickerActionsMixin:
                     maybe_prompt = getattr(self, "maybe_prompt_companion_connection", None)
                     if callable(maybe_prompt):
                         maybe_prompt()
+                elif detected_app == "photocraft":
+                    maybe_pc = getattr(self, "maybe_prompt_photocraft_bridge", None)
+                    if callable(maybe_pc):
+                        maybe_pc()
 
         if detected_app == "csp":
             if (
@@ -1362,6 +1369,10 @@ class PickerActionsMixin:
                         win32gui_module=win32gui,
                         win32process_module=win32process,
                     )
+                    if not menu_open and detected_app == "photocraft" and sync_thread is not None:
+                        pc_sync = getattr(sync_thread, "photocraft_sync", None)
+                        if pc_sync is not None and getattr(pc_sync, "is_popup_menu_open", False):
+                            menu_open = True
 
         if only_show_in_csp or hide_on_popup_menu:
             if only_show_in_csp:
@@ -1476,7 +1487,7 @@ class PickerActionsMixin:
         
         # Update active software mode in thread
         mode = self.cfg.get("syncSoftware", "auto")
-        if mode not in ("auto", "csp", "sai", "udm", "ps", "companion"):
+        if mode not in ("auto", "csp", "sai", "udm", "ps", "photocraft", "companion"):
             mode = "auto"
         if mode != "auto":
             switch_fn = getattr(self, "switch_sync_software_mode", None)
@@ -1593,6 +1604,10 @@ class PickerActionsMixin:
             sync_cmp = getattr(self, "_sync_preview_compare", None)
             if callable(sync_cmp):
                 sync_cmp(animate=True)
+
+        sync_hist = getattr(self, "_sync_history_commit_mode", None)
+        if callable(sync_hist):
+            sync_hist()
 
         update_vis = getattr(self, "update_mode_buttons_visibility", None)
         if callable(update_vis):
