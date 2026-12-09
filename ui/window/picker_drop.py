@@ -1012,12 +1012,25 @@ class PickerDropController(QObject):
         allow_tabs = bool(cfg.get("slidersTabs", False))
         floating = set(owner.floating_windows()) if hasattr(owner, "floating_windows") else set()
         chrome = getattr(owner, "_floating_chrome", None)
+        hidden_fn = getattr(owner, "_disabled_slider_panel_ids", None)
+        hidden_ids = hidden_fn() if callable(hidden_fn) else set()
 
         for slot, host in self._hosts.items():
+            prev_hidden = (
+                host.hidden_panels()
+                if hasattr(host, "hidden_panels") else frozenset()
+            )
+            if hasattr(host, "set_hidden_panels"):
+                host.set_hidden_panels(hidden_ids, remount=False)
+            hidden_changed = (
+                host.hidden_panels() != prev_hidden
+                if hasattr(host, "hidden_panels")
+                else False
+            )
             host.set_floating_panels(floating, remount=False)
             host.set_drag_enabled(drag_enabled)
             host.set_allow_tab_drops(True if slot == SLOT_CENTER else allow_tabs)
-            if remount and host.tree().panels():
+            if (remount or hidden_changed) and host.tree().panels():
                 host.set_tree(host.tree())
             if chrome is not None:
                 host.apply_chrome(chrome)

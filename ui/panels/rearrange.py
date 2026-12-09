@@ -15,7 +15,7 @@ something that only exists as live QSplitters.
 
 from __future__ import annotations
 
-from ui.panels.tree import HORIZONTAL, VERTICAL, Leaf, Split, Tabs
+from ui.panels.tree import HORIZONTAL, VERTICAL, Leaf, Node, Split, Tabs
 
 LEFT = "left"
 RIGHT = "right"
@@ -355,3 +355,62 @@ def move_panel(node, source: str, target: str, zone: str):
     if pruned is None or target not in pruned.panels():
         return node
     return insert_panel(pruned, source, target, zone)
+
+
+# ── reconciling a saved tree with what must be shown ─────────────────────
+
+def append_panel(node: Node | None, panel_id: str, *,
+                 as_new_tab: bool = False) -> Node:
+    """*node* with *panel_id* added at the end, never displacing a panel.
+
+    Adding to a column keeps it a content-sized column (a plain sibling),
+    adding to a horizontal or resizable split follows the last child so the
+    existing shares stay meaningful, and a tab strip gains either a panel at
+    the bottom of its last page or a whole new page.
+    """
+    if node is None or not node.panels():
+        return Leaf(panel_id)
+    if panel_id in node.panels():
+        return node
+    if isinstance(node, Leaf):
+        return Split(VERTICAL, (node, Leaf(panel_id)), (), False)
+    if isinstance(node, Tabs):
+        if as_new_tab:
+            return Tabs((), node.current, node.pages + ((panel_id,),))
+        pages = node.pages[:-1] + (node.pages[-1] + (panel_id,),)
+        return Tabs((), node.current, pages)
+    if isinstance(node, Split):
+        if node.orientation == VERTICAL and not node.resizable:
+            return Split(VERTICAL, node.children + (Leaf(panel_id),), (),
+                         False, node.spacing, node.margins)
+        updated_last = append_panel(node.children[-1], panel_id,
+                                    as_new_tab=as_new_tab)
+        return Split(node.orientation, node.children[:-1] + (updated_last,),
+                     node.sizes, node.resizable, node.spacing, node.margins)
+    return node
+
+
+def reconcile_panel_tree(saved: Node, required_panels, *, dock_panels=(),
+                         as_new_tab: bool = False) -> Node:
+    """*saved* reconciled with the panels the current view needs.
+
+    Panels owned by ``pickerDocks`` leave the dock tree; required panels it
+    does not hold are appended; everything else in *saved* — including
+    panels the user has disabled but whose place is worth remembering — is
+    left exactly where it was.
+    """
+    dock_set = set(dock_panels)
+    node: Node | None = saved
+    for panel_id in dict.fromkeys(dock_panels):
+        if node is None:
+            break
+        node = remove_panel(node, panel_id)
+    present = set(node.panels()) if node is not None else set()
+    for panel_id in required_panels:
+        if panel_id in dock_set or panel_id in present:
+            continue
+        node = append_panel(node, panel_id, as_new_tab=as_new_tab)
+        present.add(panel_id)
+    if node is None:
+        return Split(VERTICAL, ())
+    return node

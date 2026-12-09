@@ -371,6 +371,8 @@ class TitleBar(QWidget):
         if callable(refresh):
             refresh()
         sidebar = getattr(window, "settings_sidebar", None)
+        if sidebar is not None and isinstance(getattr(sidebar, "cfg", None), dict):
+            sidebar.cfg["panelDrag"] = cfg["panelDrag"]
         checkbox = getattr(sidebar, "cb_panel_drag", None) if sidebar else None
         if checkbox is not None:
             checkbox.blockSignals(True)

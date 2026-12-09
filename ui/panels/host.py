@@ -94,6 +94,11 @@ class PanelHost(QWidget):
         #: loop (or letting PyQt recycle its wrapper) crashes the process.
         self._parked_frames: list[PanelFrame] = []
         self._floating: set[str] = set()
+        #: Panels switched off (showSlidersX=False) or outside the current
+        #: module. Like ``_floating`` they keep their slot in ``_tree`` so
+        #: the arrangement is not rewritten by a visibility toggle; they are
+        #: just not mounted here.
+        self._hidden: set[str] = set()
         self._chrome = None
         self._drag_enabled = False
         #: True while set_tree is rebuilding: holders must not mirror the
@@ -302,10 +307,15 @@ class PanelHost(QWidget):
             return self._build_split(node)
         return None
 
+    def _is_excluded(self, panel_id: str) -> bool:
+        """True when *panel_id* stays in the tree but must not be mounted here."""
+        return panel_id in self._floating or panel_id in self._hidden
+
     def _mount(self, panel_id: str) -> QWidget | None:
-        if panel_id in self._floating:
-            # Torn off into its own window: it still belongs to this tree
-            # (that is how it finds its way home), it just is not here.
+        if self._is_excluded(panel_id):
+            # Torn off into its own window or switched off: it still belongs
+            # to this tree (that is how it finds its way home), it just is
+            # not mounted here.
             return None
         widget = self._provider(panel_id)
         if widget is None:
@@ -347,7 +357,8 @@ class PanelHost(QWidget):
         page_entries = []
         for page in node.pages:
             page_active = tuple(pid for pid in page
-                                if pid not in self._floating and self._provider(pid) is not None)
+                                if not self._is_excluded(pid)
+                                and self._provider(pid) is not None)
             if not page_active:
                 continue
             first_id = page_active[0]
@@ -381,7 +392,7 @@ class PanelHost(QWidget):
         if prev_page is not None and prev_page in page_entries:
             target_index = page_entries.index(prev_page)
         else:
-            target_index = min(node.current, len(built) - 1)
+            target_index = self._visual_tab_index(node, page_entries)
         tabs.setCurrentIndex(target_index)
         #: tab index -> original page tuple (pages with nothing mounted are
         #: skipped from the strip, so bar indices do not match node.pages).
@@ -424,12 +435,50 @@ class PanelHost(QWidget):
         self._style_tabs(tabs)
         return tabs
 
+    @staticmethod
+    def _visual_tab_index(node: Tabs,
+                          page_entries: list[tuple[str, ...]]) -> int:
+        """Map ``node.current`` (a canonical page index) to the built strip.
+
+        Pages whose panels are all floating or hidden are skipped from the
+        strip, so ``tabs.count()`` is smaller than ``len(node.pages)`` and a
+        raw index would select the wrong page (or none at all).
+        """
+        if not page_entries:
+            return 0
+        if (0 <= node.current < len(node.pages)
+                and node.pages[node.current] in page_entries):
+            return page_entries.index(node.pages[node.current])
+        # The requested page was skipped: pick the next page that is still
+        # on the strip, or the last one when every later page is gone too.
+        for vis_idx, page in enumerate(page_entries):
+            try:
+                canonical = node.pages.index(page)
+            except ValueError:
+                continue
+            if canonical >= node.current:
+                return vis_idx
+        return len(page_entries) - 1
+
+    @staticmethod
+    def _canonical_tab_index(tabs: QTabWidget, node: Tabs,
+                             visual_idx: int) -> int:
+        """Map a visual ``QTabWidget`` index back to a canonical page index."""
+        pages = getattr(tabs, "_panel_pages", None)
+        if (pages and 0 <= visual_idx < len(pages)
+                and pages[visual_idx] in node.pages):
+            return node.pages.index(pages[visual_idx])
+        if not node.pages:
+            return 0
+        return max(0, min(visual_idx, len(node.pages) - 1))
+
     def _on_tab_current_changed(self, tabs: QTabWidget, idx: int) -> None:
         if getattr(self, "_syncing_tabs", False):
             return
         for i, (t, n) in enumerate(self._tabs):
             if t is tabs:
-                updated = Tabs(items=n.items, current=idx, pages=n.pages)
+                real_idx = self._canonical_tab_index(tabs, n, idx)
+                updated = Tabs(items=n.items, current=real_idx, pages=n.pages)
                 self._tabs[i] = (t, updated)
                 break
         self.tab_changed.emit(idx)
@@ -973,6 +1022,50 @@ class PanelHost(QWidget):
         if remount:
             self.set_tree(self._tree)
 
+    def hidden_panels(self) -> frozenset[str]:
+        """Panels kept in the tree but intentionally not mounted here."""
+        return frozenset(self._hidden)
+
+    def set_hidden_panels(self, panel_ids, remount: bool = True) -> None:
+        """Panels switched off or outside the module: kept, but not mounted.
+
+        Like :meth:`set_floating_panels`, the tree is left alone so the
+        panel's slot (its tab page, its position in a split) is preserved and
+        a later re-enable restores it exactly where it was. The widget is
+        detached from any container that the rebuild is about to delete, but
+        never deleted itself: the provider still owns it and will hand the
+        same object back when the panel is shown again.
+        """
+        wanted = set(panel_ids or ())
+        if wanted == self._hidden:
+            return
+        self._hidden = wanted
+        for pid in self._hidden:
+            frame = self._frames.pop(pid, None)
+            if frame is not None:
+                self._park_frame(frame)
+            widget = self._mounted.pop(pid, None)
+            if widget is not None:
+                try:
+                    if self.isAncestorOf(widget):
+                        # Still parented under a container this rebuild is
+                        # going to deleteLater(). Take it out first, or the
+                        # C++ widget dies with the old tree and the provider
+                        # hands back a dangling wrapper on re-enable.
+                        widget.hide()
+                        widget.setParent(None)
+                    elif widget.parent() is None:
+                        widget.hide()
+                except RuntimeError:
+                    # Already-deleted C++ widget: nothing left to detach.
+                    pass
+            # A panel that is hidden through this API was not hidden by the
+            # user. Clearing the intent lets _restore_hidden_intent reveal it
+            # when it is re-enabled instead of remembering an old flag.
+            self._hidden_intent.pop(pid, None)
+        if remount:
+            self.set_tree(self._tree)
+
     def frame_for(self, panel_id: str) -> PanelFrame | None:
         return self._frames.get(panel_id)
 
@@ -1059,11 +1152,14 @@ class PanelHost(QWidget):
 
     def _commit_tab_reorder(self, bar, from_index: int, to_index: int) -> None:
         """Apply an ended tab drag: reorder the pages, re-mount, announce."""
-        node = next((source for tabs, source in self._tabs
-                     if tabs is not None and tabs.tabBar() is bar), None)
-        if node is None:
+        entry = next(((tabs, source) for tabs, source in self._tabs
+                      if tabs is not None and tabs.tabBar() is bar), None)
+        if entry is None:
             return
-        moved = rearrange.reorder_tab_page(node, from_index, to_index)
+        tabs, node = entry
+        real_from = self._canonical_tab_index(tabs, node, from_index)
+        real_to = self._canonical_tab_index(tabs, node, to_index)
+        moved = rearrange.reorder_tab_page(node, real_from, real_to)
         if moved is node:
             return
         self.set_tree(moved)
@@ -1487,7 +1583,9 @@ class PanelHost(QWidget):
             if tabs is not None:
                 # Keep the pages: rebuilding from *items* alone would
                 # break a page holding several panels into one tab each.
-                return Tabs((), max(0, tabs.currentIndex()), node.pages)
+                real_idx = self._canonical_tab_index(
+                    tabs, node, max(0, tabs.currentIndex()))
+                return Tabs((), real_idx, node.pages)
         return node
 
     def widget_for(self, panel_id: str) -> QWidget | None:

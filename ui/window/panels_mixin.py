@@ -89,49 +89,99 @@ class PanelProviderMixin:
             return "tabs"
         return "stack"
 
+    def _slider_group_visibility(self) -> dict[str, bool]:
+        """Desired visibility of every slider/history/mixer group for the current module."""
+        from core import config as _config
+        from ui.window.module_defs import _MODULE_DEFS
+
+        cfg = getattr(self, "cfg", None) or {}
+        module_key = getattr(self, "_current_module", "hsv")
+        allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
+        result: dict[str, bool] = {}
+        for group in _config.SLIDER_GROUPS:
+            if group in ("History", "Mixer"):
+                result[group] = bool(cfg.get(f"showSliders{group}", True))
+            elif group not in allowed:
+                result[group] = False
+            else:
+                result[group] = bool(cfg.get(f"showSliders{group}", True))
+        return result
+
+    def _disabled_slider_panel_ids(self) -> set[str]:
+        """Panel ids currently turned off or outside the active colour-space module."""
+        return {
+            registry.panel_id_for_group(group)
+            for group, visible in self._slider_group_visibility().items()
+            if not visible
+        }
+
+    def _is_valid_saved_panel_layout(self, saved, *,
+                                     require_non_empty: bool = False) -> bool:
+        """Whether *saved* only places panels this window can actually supply.
+
+        Wheel pages are the extra panels the shared host is allowed to own;
+        every other id has to be a slider/history/mixer group whose widget
+        exists. Disabled groups stay acceptable — their slot is what lets a
+        re-enabled panel come back where the user left it. Foreign panels
+        (the picker, satellites, another build's ids) are rejected so the
+        derivation stays authoritative.
+        """
+        if saved is None:
+            return False
+        saved_panels = set(saved.panels())
+        if not saved_panels:
+            return not require_non_empty
+        for pid in saved_panels:
+            if registry.is_wheel_panel(pid):
+                continue
+            if (registry.group_of(pid) is not None
+                    and self.panel_widget(pid) is not None):
+                continue
+            return False
+        return True
+
     def _saved_panel_layout_allowed(self, saved, derived) -> bool:
         """A saved tree may add wheel pages or omit panels placed in pickerDocks.
 
-        Sliders still have to match the derived set across the primary column
-        plus optional color-map edge/center docks; wheel pages are the extra
-        panels the shared host is allowed to own. Anything else (a panel from
-        a previous build, a picker/history mix-up) is rejected so the derivation
-        stays authoritative.
+        Kept for compatibility: the real decision now lives in
+        :meth:`_is_valid_saved_panel_layout`, which only asks that every panel
+        named by the record still exists in this window.
         """
-        from ui.panels import registry
         from ui.window.picker_drop import picker_dock_panel_ids
 
         dock_panels = picker_dock_panel_ids(getattr(self, "cfg", None))
-        saved_panels = set(saved.panels())
-        derived_panels = set(derived.panels())
-        expected_in_main = derived_panels - dock_panels
-        if not expected_in_main:
-            # All panels live in pickerDocks or are filtered out.
-            return all(registry.is_wheel_panel(pid) or pid in derived_panels for pid in saved_panels)
-        if saved_panels == expected_in_main:
-            return True
-        if not expected_in_main <= saved_panels:
-            return False
-        extra = saved_panels - expected_in_main
-        return bool(extra) and all(
-            registry.is_wheel_panel(pid) for pid in extra)
+        expected_in_main = set(derived.panels()) - dock_panels
+        return self._is_valid_saved_panel_layout(
+            saved, require_non_empty=bool(expected_in_main))
 
     def panel_layout_tree(self):
         """The arrangement to assemble, tree first, config second.
 
-        A saved arrangement wins when it places every slider this build would
-        place (across ``panel_host`` + ``pickerDocks``), plus (optionally)
-        wheel pages the user dragged into the host.
+        A saved arrangement wins when every panel it names still exists in
+        this window: it keeps disabled groups' slots, drops the panels that
+        live in ``pickerDocks`` and gains any newly enabled group. Without a
+        usable record the derived column is authoritative, minus whatever the
+        edge/center docks already own.
         """
-        from ui.panels import store
+        from ui.panels import rearrange, store
         from ui.window.picker_drop import _subtree_without, picker_dock_panel_ids
 
+        cfg = getattr(self, "cfg", None) or {}
         derived = self.slider_column_tree()
-        saved = store.load_from(getattr(self, "cfg", None),
-                                self.arrangement_seed())
-        if self._saved_panel_layout_allowed(saved, derived):
-            return saved
-        dock_panels = picker_dock_panel_ids(getattr(self, "cfg", None))
+        dock_panels = picker_dock_panel_ids(cfg)
+        tabs = bool(cfg.get("slidersTabs", False))
+        if tabs:
+            vis = self._slider_group_visibility()
+            required_ids = [pid for pid in derived.panels()
+                            if vis.get(registry.group_of(pid), True)]
+        else:
+            required_ids = list(derived.panels())
+        expected_in_main = set(required_ids) - dock_panels
+        saved = store.load_optional_from(cfg, self.arrangement_seed())
+        if self._is_valid_saved_panel_layout(
+                saved, require_non_empty=bool(expected_in_main)):
+            return rearrange.reconcile_panel_tree(
+                saved, required_ids, dock_panels=dock_panels, as_new_tab=tabs)
         if dock_panels:
             from ui.panels import tree as dock
             trimmed = _subtree_without(derived, dock_panels)

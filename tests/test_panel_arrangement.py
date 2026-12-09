@@ -5,6 +5,8 @@
 地方落地，而不需要在用户背后冒出第二个真相来源。
 """
 
+import json
+
 import pytest
 from PyQt6.QtWidgets import QWidget
 
@@ -197,3 +199,164 @@ def test_layout_order_falls_back_without_the_panel_model(qapp):
             self.cfg = {}
 
     assert _Narrow()._slider_groups_in_layout_order() == config.sorted_slider_groups({})
+
+
+# ── Step 4a：隐藏/显示开关与自定义页签不能把排布打回默认 ─────────────────
+
+def _figure_one():
+    """图 1：History 在最上、Mixer 在最后的竖排。"""
+    return dock.Split(
+        dock.VERTICAL,
+        (
+            dock.Leaf(registry.HISTORY),
+            dock.Leaf(registry.slider_panel_id("HSV")),
+            dock.Leaf(registry.slider_panel_id("OKLab")),
+            dock.Leaf(registry.slider_panel_id("OKLCh")),
+            dock.Leaf(registry.MIXER),
+        ),
+        (),
+        False,
+    )
+
+
+def _host_showing_figure_one(host):
+    host.cfg.update({
+        "slidersTabs": True,
+        "showSlidersRGB": False,
+        "showSlidersHSV": True,
+        "showSlidersVHSV": False,
+        "showSlidersHSL": False,
+        "showSlidersLAB": False,
+        "showSlidersOKLab": True,
+        "showSlidersOKLCh": True,
+        "showSlidersHistory": True,
+        "showSlidersMixer": True,
+    })
+    fig1 = _figure_one()
+    host.save_panel_layout(fig1)
+    return fig1
+
+
+def test_figure_one_survives_hiding_and_showing_the_mixer(host):
+    fig1 = _host_showing_figure_one(host)
+
+    assert host.panel_layout_tree() == fig1
+    assert host._slider_groups_in_layout_order()[:5] == [
+        "History", "HSV", "OKLab", "OKLCh", "Mixer"]
+
+    host.cfg["showSlidersMixer"] = False
+    assert host._slider_column_tree_for(
+        host._slider_groups_in_layout_order()) == fig1
+    assert registry.MIXER in host._disabled_slider_panel_ids()
+
+    host.cfg["showSlidersMixer"] = True
+    assert host._slider_column_tree_for(
+        host._slider_groups_in_layout_order()) == fig1
+    assert registry.MIXER not in host._disabled_slider_panel_ids()
+
+
+def test_enabling_rgb_appends_it_after_figure_one(host):
+    fig1 = _host_showing_figure_one(host)
+    host.cfg["showSlidersRGB"] = True
+
+    tree = host.panel_layout_tree()
+    assert isinstance(tree, dock.Split)
+    assert tree.orientation == dock.VERTICAL
+    assert tree.resizable is False
+    assert tree.panels()[:5] == fig1.panels()
+    assert tree.panels()[5] == registry.slider_panel_id("RGB")
+
+
+def test_custom_tabs_survive_hide_show_and_add_rgb_as_new_page(host):
+    host.cfg.update({
+        "slidersTabs": True,
+        "showSlidersRGB": False,
+        "showSlidersHSV": True,
+        "showSlidersVHSV": False,
+        "showSlidersHSL": False,
+        "showSlidersLAB": False,
+        "showSlidersOKLab": True,
+        "showSlidersOKLCh": True,
+        "showSlidersHistory": True,
+        "showSlidersMixer": True,
+    })
+    user_tabs = dock.Tabs((), 0, (
+        (registry.HISTORY, registry.MIXER),
+        (registry.slider_panel_id("HSV"),
+         registry.slider_panel_id("OKLab"),
+         registry.slider_panel_id("OKLCh")),
+    ))
+    host.save_panel_layout(user_tabs)
+    assert host.panel_layout_tree() == user_tabs
+
+    host.cfg["showSlidersMixer"] = False
+    tree = host._slider_column_tree_for(host._slider_groups_in_layout_order())
+    assert tree == user_tabs
+    assert tree.pages == user_tabs.pages
+
+    host.cfg["showSlidersRGB"] = True
+    tree = host._slider_column_tree_for(host._slider_groups_in_layout_order())
+    assert tree.pages[:2] == user_tabs.pages
+    assert tree.pages[2] == (registry.slider_panel_id("RGB"),)
+
+
+def test_foreign_saved_layout_is_still_rejected(host):
+    host.save_panel_layout(dock.Leaf(registry.PICKER))
+    tree = host.panel_layout_tree()
+    assert registry.PICKER not in tree.panels()
+    assert set(tree.panels()) == set(host.slider_column_tree().panels())
+
+
+# ── Step 4a：非模态设置窗口不能把运行期配置覆盖回旧快照 ──────────────────
+
+def _live_runtime_config():
+    """主窗口在设置窗口开着时写下的运行期配置。"""
+    live = config.load_hotkey_config()
+    store.save_into(live, _figure_one(), "tabs")
+    live["pickerDocks"] = {
+        "left": store.dump(dock.Leaf(registry.LIGHTNESS))}
+    live["floatingPanels"] = {
+        registry.MIXER: {"rect": [40, 40, 200, 80], "onTop": True}}
+    live["historyColors"] = [[12, 34, 56], [200, 100, 50]]
+    return live
+
+
+def test_open_settings_sidebar_keeps_runtime_config_on_toggle(
+        qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    from ui.settings_sidebar import SettingsSidebar
+
+    sidebar = SettingsSidebar()
+    sidebar.setVisible(False)
+    live = _live_runtime_config()
+    config.save_hotkey_config(live)
+
+    sidebar.cb_mixer.setChecked(False)
+
+    reloaded = config.load_hotkey_config()
+    assert reloaded["showSlidersMixer"] is False
+    assert reloaded[store.CONFIG_KEY] == live[store.CONFIG_KEY]
+    assert reloaded["pickerDocks"] == live["pickerDocks"]
+    assert reloaded["floatingPanels"] == live["floatingPanels"]
+    assert reloaded["historyColors"] == live["historyColors"]
+
+
+def test_reset_panel_arrangement_keeps_runtime_config(
+        qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    from ui.settings_sidebar import SettingsSidebar
+
+    sidebar = SettingsSidebar()
+    sidebar.setVisible(False)
+    live = _live_runtime_config()
+    config.save_hotkey_config(live)
+
+    sidebar.reset_panel_arrangement()
+
+    reloaded = config.load_hotkey_config()
+    assert store.CONFIG_KEY not in reloaded
+    assert reloaded["pickerDocks"] == live["pickerDocks"]
+    assert reloaded["floatingPanels"] == live["floatingPanels"]
+    assert reloaded["historyColors"] == live["historyColors"]
+    assert sidebar._last_persisted == json.dumps(
+        sidebar.cfg, sort_keys=True, ensure_ascii=False, indent=2)

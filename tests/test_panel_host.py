@@ -5,7 +5,8 @@
 """
 
 import pytest
-from PyQt6.QtWidgets import QLabel, QSplitter, QTabWidget, QWidget
+from PyQt6.QtCore import QPoint
+from PyQt6.QtWidgets import QApplication, QLabel, QSplitter, QTabWidget, QWidget
 
 from ui.panels import registry, store
 from ui.panels import tree as dock
@@ -456,3 +457,182 @@ def test_tabs_hint_preserves_tab_bar_height_after_tab_switch(panels):
     )
     tabs_widget.setCurrentIndex(0)
     assert host.column_hint() == hint_before
+
+
+# ── 隐藏面板：保留拓扑，只卸挂载 ─────────────────────────────────────────
+#
+# showSlidersX=False 或不在当前模块里的面板用 set_hidden_panels 表达。
+# 它和浮出一样只改"挂不挂"，不改树：重新打开时要回到原来的槽位。
+
+HISTORY = registry.HISTORY
+MIXER = registry.MIXER
+RGB = registry.slider_panel_id("RGB")
+HSV = registry.slider_panel_id("HSV")
+HSL = registry.slider_panel_id("HSL")
+
+
+def _column(*panel_ids):
+    return dock.Split(dock.VERTICAL, tuple(dock.Leaf(p) for p in panel_ids),
+                      (), False)
+
+
+def _lay_out(host):
+    """逐层激活布局，让未显示的宿主也拥有真实几何。"""
+    for _ in range(3):
+        host.layout().activate()
+        for child in host.findChildren(QWidget):
+            layout = child.layout()
+            if layout is not None:
+                layout.activate()
+
+
+def test_hiding_a_panel_keeps_its_slot_and_restores_it(panels):
+    provider, _made = panels
+    host = PanelHost(provider)
+    host.set_tree(_column(HISTORY, MIXER, RGB))
+    before = host.column_hint()
+    assert before > 0
+    assert host.hidden_panels() == frozenset()
+
+    host.set_hidden_panels({MIXER})
+
+    assert host.hidden_panels() == frozenset({MIXER})
+    assert host.mounted_panels() == (HISTORY, RGB)
+    assert host.visible_panels() == (HISTORY, RGB)
+    assert host.column_hint() < before, "隐藏面板不该再占列高"
+    assert host.widget_for(MIXER) is None
+    assert host.tree().panels() == (HISTORY, MIXER, RGB), "树仍记着它原来的槽位"
+
+    host.set_hidden_panels(set())
+
+    assert host.hidden_panels() == frozenset()
+    assert host.mounted_panels() == (HISTORY, MIXER, RGB)
+    assert host.tree().panels() == (HISTORY, MIXER, RGB)
+    assert host.column_hint() == before, "重新打开后槽位和高度都要回到原样"
+
+
+@pytest.mark.parametrize("drag_enabled", [False, True])
+def test_repeated_hide_show_cycles_never_delete_the_panel(
+        panels, qapp, drag_enabled):
+    """反复隐藏/显示不能把面板控件 deleteLater 掉（会变成悬空包装对象）。"""
+    provider, made = panels
+    host = PanelHost(provider)
+    host.set_drag_enabled(drag_enabled)
+    host.set_tree(_column(HISTORY, MIXER, RGB))
+    QApplication.processEvents()
+    widget = made[MIXER]
+
+    for _ in range(3):
+        host.set_hidden_panels({MIXER})
+        QApplication.processEvents()
+        assert host.widget_for(MIXER) is None
+        assert widget.isHidden() is True
+        host.set_hidden_panels(set())
+        QApplication.processEvents()
+        assert host.widget_for(MIXER) is widget
+        assert widget.isHidden() is False
+    assert host.mounted_panels() == (HISTORY, MIXER, RGB)
+
+
+def test_hiding_a_panel_of_a_mixed_page_updates_the_title(panels):
+    provider, _made = panels
+    host = PanelHost(provider)
+    host.set_tree(dock.Tabs((), 0, ((HISTORY, MIXER), (RGB,))))
+    tabs = host.findChildren(QTabWidget)[0]
+    assert tabs.tabText(0) == "历史颜色/中间色"
+
+    host.set_hidden_panels({MIXER})
+
+    tabs = host.findChildren(QTabWidget)[0]
+    assert tabs.count() == 2, "混合页里的其它面板还在，页签不能消失"
+    assert tabs.tabText(0) == "历史颜色", "标题里不能留着已隐藏的中间色"
+    assert MIXER not in host.mounted_panels()
+    assert MIXER in host.tree().panels()
+
+    host.set_hidden_panels(set())
+
+    tabs = host.findChildren(QTabWidget)[0]
+    assert tabs.tabText(0) == "历史颜色/中间色"
+
+
+def test_hiding_a_whole_tab_page_removes_its_tab(panels):
+    provider, _made = panels
+    host = PanelHost(provider)
+    host.set_tree(dock.Tabs((), 0, ((HISTORY,), (MIXER,))))
+    assert len(host.findChildren(QTabWidget)) == 1
+
+    host.set_hidden_panels({MIXER})
+
+    assert host.findChildren(QTabWidget) == [], "只剩一页就别再留页签条"
+    assert host.mounted_panels() == (HISTORY,)
+    assert MIXER in host.tree().panels(), "隐藏的是可见性，不是树里的位置"
+
+    host.set_hidden_panels(set())
+
+    tabs = host.findChildren(QTabWidget)
+    assert len(tabs) == 1
+    assert tabs[0].count() == 2
+
+
+def test_reordering_visible_panels_keeps_a_hidden_slot(qapp):
+    """拖动可见面板不能把隐藏面板从树里挤掉或挪走它的槽位。"""
+    made = {}
+
+    def provider(panel_id):
+        if panel_id not in made:
+            label = QLabel(panel_id)
+            label.setFixedHeight(100)
+            made[panel_id] = label
+        return made[panel_id]
+
+    host = PanelHost(provider)
+    host.set_drag_enabled(True)
+    host.resize(200, 400)
+    host.set_tree(_column(HISTORY, RGB, MIXER))
+    _lay_out(host)
+
+    host.set_hidden_panels({MIXER})
+    _lay_out(host)
+    assert host.mounted_panels() == (HISTORY, RGB)
+
+    box = host._panel_box(RGB)
+    assert box is not None
+    pos = box.mapTo(host, QPoint(box.width() // 2, box.height() - 2))
+    assert host.apply_drop(HISTORY, pos) is True
+
+    assert host.tree().panels() == (RGB, HISTORY, MIXER), \
+        "隐藏面板应留在自己的槽位（最后一个）"
+    assert host.mounted_panels() == (RGB, HISTORY)
+    assert host.hidden_panels() == frozenset({MIXER})
+
+
+def test_visual_tab_index_maps_to_the_canonical_page(panels):
+    """第 0 页整页隐藏后，视觉页签 0 必须对应规范页 1。"""
+    provider, _made = panels
+    host = PanelHost(provider)
+    host.set_drag_enabled(True)
+    host.set_tree(dock.Tabs((), 0, ((RGB,), (HSV,), (HSL,))))
+    _lay_out(host)
+
+    host.set_hidden_panels({RGB})
+    tabs = host.findChildren(QTabWidget)[0]
+    assert tabs.count() == 2
+    assert tabs.tabText(0) == registry.panel(HSV).title
+    assert tabs.tabText(1) == registry.panel(HSL).title
+    assert tabs.currentIndex() == 0
+    assert host.tree().current == 1, "视觉页 0 是规范页 1"
+
+    # 选中视觉页 0（先切走再切回，才会真的发出 currentChanged）。
+    tabs.setCurrentIndex(1)
+    tabs.setCurrentIndex(0)
+    assert host._tabs[0][1].current == 1
+    assert host.tree().current == 1
+
+    # 拖动两个可见的页签：只重排它们，隐藏的第 0 页原封不动。
+    host._commit_tab_reorder(tabs.tabBar(), 0, 1)
+
+    read = host.tree()
+    assert read.pages == ((RGB,), (HSL,), (HSV,))
+    assert read.pages[0] == (RGB,)
+    assert host.mounted_panels() == (HSL, HSV)
+    assert RGB in host.tree().panels()

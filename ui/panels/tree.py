@@ -185,8 +185,14 @@ def from_json(data) -> Node | None:
                 ids = tuple(p for p in page if isinstance(p, str) and _known(p))
                 if ids:
                     cleaned.append(ids)
-            if len(cleaned) <= 1:
-                return (Leaf(cleaned[0][0]) if cleaned else None)
+            if not cleaned:
+                return None
+            if len(cleaned) == 1:
+                page = cleaned[0]
+                if len(page) == 1:
+                    return Leaf(page[0])
+                return Split(VERTICAL, tuple(Leaf(pid) for pid in page),
+                             (), False)
             current = data.get("current", 0)
             if not isinstance(current, int) or not 0 <= current < len(cleaned):
                 current = 0

@@ -34,6 +34,23 @@ if TYPE_CHECKING:
     from ui.main_window import MainWindow
 
 
+# Config keys written by live MainWindow interactions (panel dragging,
+# color-map docking, floating windows, color history, mixer pairs, tab order)
+# rather than SettingsSidebar form controls. Merged from disk before every
+# sidebar persist so an open modeless SettingsWindow never clobbers recent
+# window changes.
+_RUNTIME_OWNED_CONFIG_KEYS = (
+    "panelLayout",
+    "pickerDocks",
+    "floatingPanels",
+    "floatingWheelPageOptions",
+    "historyColors",
+    "mixerColors",
+    "wheelModuleOrder",
+    "labVisualizerOrder",
+)
+
+
 class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                       SettingsHelpersMixin, QWidget):
     settingChanged = pyqtSignal()
@@ -1407,8 +1424,29 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             combo.setCurrentIndex(idx if idx >= 0 else 0)
             combo.blockSignals(False)
 
+    def _merge_runtime_owned_keys(
+            self, *, exclude: set[str] | frozenset[str] = frozenset()) -> None:
+        """Refresh keys only live window interactions write.
+
+        The sidebar holds the config it loaded when Settings opened. Without
+        this merge, persisting any form toggle would write that stale copy
+        back over a layout, dock, float or colour history changed in the
+        meantime.
+        """
+        latest = config.load_hotkey_config()
+        if not isinstance(latest, dict):
+            return
+        for key in _RUNTIME_OWNED_CONFIG_KEYS:
+            if key in exclude:
+                continue
+            if key in latest:
+                self.cfg[key] = latest[key]
+            else:
+                self.cfg.pop(key, None)
+
     def _persist_config(self):
         """Write config only when it actually changed."""
+        self._merge_runtime_owned_keys()
         try:
             snapshot = json.dumps(self.cfg, sort_keys=True, ensure_ascii=False, indent=2)
         except Exception:
@@ -1495,7 +1533,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._merge_runtime_owned_keys()
         self.refresh_floating_hotkeys_ui()
+        refresh_floating = getattr(self, "refresh_floating_panel_list", None)
+        if callable(refresh_floating):
+            refresh_floating()
         self._refresh_grayscale_region_ui()
         self._refresh_grayscale_status_ui()
         # Settings are open.  The main window deliberately keeps its no-focus

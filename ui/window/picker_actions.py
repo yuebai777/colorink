@@ -970,10 +970,28 @@ class PickerActionsMixin:
         # arrangement is now data, which is what a dock host can consume.
         groups = self._slider_groups_in_layout_order()
 
-        # Module-aware filtering: only the current module's slider set is
-        # eligible; force-hide everything outside it.
-        module_key = getattr(self, "_current_module", "hsv")
-        allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
+        # Module-aware filtering + per-switch visibility. This has to be known
+        # before the host mounts: hidden groups stay in the tree (so their
+        # slot survives), but the host must skip their widgets/tabs.
+        vis_fn = getattr(self, "_slider_group_visibility", None)
+        if callable(vis_fn):
+            vis_map = vis_fn()
+        else:
+            cfg = getattr(self, "cfg", None) or {}
+            module_key = getattr(self, "_current_module", "hsv")
+            allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
+            vis_map = {}
+            for group in config.SLIDER_GROUPS:
+                if group in ("History", "Mixer") or group in allowed:
+                    vis_map[group] = bool(cfg.get(f"showSliders{group}", True))
+                else:
+                    vis_map[group] = False
+        desired_visibility = {g: bool(vis_map.get(g, True)) for g in groups}
+        hidden_ids = {
+            registry.panel_id_for_group(g)
+            for g, visible in desired_visibility.items()
+            if not visible
+        }
 
         title_bar = getattr(self, "title_bar", None)
         sync_grips = getattr(title_bar, "sync_panel_grips", None)
@@ -981,22 +999,27 @@ class PickerActionsMixin:
             sync_grips(bool(self.cfg.get("panelDrag", False)))
         host = getattr(self, "panel_host", None)
         mounted = None
+        existing_saved = None
         if host is not None:
             # Grips first: switching drag mode re-mounts, so doing it after
             # set_tree would throw the fresh arrangement away and rebuild it.
             host.set_drag_enabled(bool(self.cfg.get("panelDrag", False)))
             host.set_allow_tab_drops(bool(self.cfg.get("slidersTabs", False)))
+            # Ask whether the user already recorded an arrangement for this
+            # seed before reconciliation runs: a refresh that derives a layout
+            # must never promote that derivation into a fake saved one.
+            from ui.panels import store as _panel_store
+            seed_fn = getattr(self, "arrangement_seed", None)
+            existing_saved = (
+                _panel_store.load_optional_from(self.cfg, seed_fn())
+                if callable(seed_fn) else None
+            )
+            if hasattr(host, "set_hidden_panels"):
+                host.set_hidden_panels(hidden_ids, remount=False)
             mounted = self._slider_column_tree_for(groups)
             host.set_tree(mounted)
-        desired_visibility: dict[str, bool] = {}
         for g in groups:
-            if g in ("History", "Mixer"):
-                visible = self.cfg.get(f"showSliders{g}", True)
-            elif g not in allowed:
-                visible = False  # force-hide: not in this module's set
-            else:
-                visible = self.cfg.get(f"showSliders{g}", True)
-            desired_visibility[g] = bool(visible)
+            visible = desired_visibility.get(g, True)
             cont = self.slider_containers[g]
             # Never show a parentless container when a panel_host manages layout
             # (e.g. while owned/about to be mounted by pickerDocks): showing a
@@ -1026,11 +1049,13 @@ class PickerActionsMixin:
                     if cont.parentWidget() is not None or not visible:
                         cont.setVisible(visible)
 
-        # Record what was actually mounted, so a drag-reorder survives a
-        # restart. Without a host there is nothing assembled to record, and
-        # the mixin falls back to the derived column.
+        # Only persist when the user already had a saved arrangement for this
+        # seed and reconciliation actually changed it (a panel appended, a
+        # docked panel moved out). Writing unconditionally used to fabricate
+        # "saved" layouts out of the derivation and overwrite the user's own.
         record = getattr(self, "save_panel_layout", None)
-        if callable(record):
+        if (callable(record) and existing_saved is not None
+                and mounted is not None and mounted != existing_saved):
             record(mounted)
 
         refresh_floating = getattr(self, "refresh_floating_panels_settings", None)
@@ -1054,17 +1079,30 @@ class PickerActionsMixin:
 
         With slidersTabs it is pages behind tabs, otherwise one content-sized
         stack (the classic layout). A saved arrangement — what the user
-        dragged into place — outranks both, but only while it belongs
-        to the same switch and still places exactly the same panels.
+        dragged into place — outranks both, but only while it belongs to the
+        same switch and still places panels this window can supply. Disabled
+        panels keep their slot: the host hides them, the tree does not forget
+        them.
         """
-        from ui.panels import registry, store
+        from ui.panels import rearrange, registry, store
         from ui.panels import tree as dock
 
         scale = self.cfg.get("uiScale", 100) / 100.0
         spacing = int(self.cfg.get("sliderDiffSpace", 8) * scale)
-        module_key = getattr(self, "_current_module", "hsv")
-        allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
         tabs = bool(self.cfg.get("slidersTabs", False))
+        vis_fn = getattr(self, "_slider_group_visibility", None)
+        if callable(vis_fn):
+            vis = vis_fn()
+        else:
+            cfg = getattr(self, "cfg", None) or {}
+            module_key = getattr(self, "_current_module", "hsv")
+            allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
+            vis = {}
+            for group in config.SLIDER_GROUPS:
+                if group in ("History", "Mixer") or group in allowed:
+                    vis[group] = bool(cfg.get(f"showSliders{group}", True))
+                else:
+                    vis[group] = False
         ids = []
         for group in groups:
             panel_id = registry.panel_id_for_group(group)
@@ -1073,13 +1111,8 @@ class PickerActionsMixin:
             # In tabs mode a hidden group must not become a tab page at all —
             # it would show an empty/ghost tab for a slider set the user never
             # turned on (or the current module does not provide).
-            if tabs:
-                if group in ("History", "Mixer"):
-                    if not self.cfg.get(f"showSliders{group}", True):
-                        continue
-                elif (group not in allowed
-                      or not self.cfg.get(f"showSliders{group}", True)):
-                    continue
+            if tabs and not vis.get(group, True):
+                continue
             ids.append(panel_id)
         if tabs:
             # Every page holds up to two groups; a single page is a plain column.
@@ -1091,15 +1124,18 @@ class PickerActionsMixin:
         seed = getattr(self, "arrangement_seed", None)
         if not callable(seed):
             return derived
-        saved = store.load_from(self.cfg, seed())
-        allowed = getattr(self, "_saved_panel_layout_allowed", None)
-        if callable(allowed):
-            if allowed(saved, derived):
-                return saved
-        elif set(saved.panels()) == set(derived.panels()):
-            return saved
         from ui.window.picker_drop import _subtree_without, picker_dock_panel_ids
         dock_panels = picker_dock_panel_ids(self.cfg)
+        expected_in_main = set(ids) - dock_panels
+        saved = store.load_optional_from(self.cfg, seed())
+        validator = getattr(self, "_is_valid_saved_panel_layout", None)
+        if callable(validator):
+            valid = validator(saved, require_non_empty=bool(expected_in_main))
+        else:
+            valid = saved is not None and set(saved.panels()) == expected_in_main
+        if valid:
+            return rearrange.reconcile_panel_tree(
+                saved, ids, dock_panels=dock_panels, as_new_tab=tabs)
         if dock_panels:
             trimmed = _subtree_without(derived, dock_panels)
             return trimmed if trimmed is not None else dock.Split(dock.VERTICAL, ())

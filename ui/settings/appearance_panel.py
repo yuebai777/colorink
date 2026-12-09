@@ -4,6 +4,8 @@ Extracted from ``ui.settings_sidebar``: interface/picker appearance controls,
 theme resolution and the dual-point eyedropper workflow.
 """
 
+import json
+
 from PyQt6.QtCore import QPoint, Qt, QTimer
 from PyQt6.QtGui import QColor, QCursor
 from PyQt6.QtWidgets import (
@@ -1132,8 +1134,16 @@ class AppearancePanelMixin:
         from core import config as _config
         from ui.panels import store
 
+        merge = getattr(self, "_merge_runtime_owned_keys", None)
+        if callable(merge):
+            merge(exclude={store.CONFIG_KEY})
         store.clear(self.cfg)
         _config.save_hotkey_config(self.cfg)
+        try:
+            self._last_persisted = json.dumps(
+                self.cfg, sort_keys=True, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
         self.settingChanged.emit()
         self.refresh_floating_panel_list()
 

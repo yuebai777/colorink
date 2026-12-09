@@ -28,6 +28,24 @@ def dump(node, seed: str = "") -> dict:
     return data
 
 
+def parse_optional(data, seed: str | None = None) -> dock.Node | None:
+    """Read a saved arrangement, or None when there is no usable one.
+
+    Unlike :func:`parse` this does not invent a default: it tells the caller
+    "nothing valid was saved" apart from "a saved layout parsed down to
+    nothing", so a caller can decide whether to derive a layout instead of
+    having the default forced on it.
+    """
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if version != LAYOUT_VERSION:
+        return None
+    if seed is not None and data.get("seed", "") != seed:
+        return None
+    return dock.from_json(data.get("root"))
+
+
 def parse(data, seed: str | None = None) -> dock.Node:
     """Read a saved arrangement, falling back to the default layout.
 
@@ -40,14 +58,12 @@ def parse(data, seed: str | None = None) -> dock.Node:
     ticking "two columns" would silently do nothing, because yesterday's
     single-column record keeps winning over the switch the user just flipped.
     """
-    if not isinstance(data, dict):
-        return dock.default_tree()
-    version = data.get("version")
-    if version != LAYOUT_VERSION:
-        return dock.default_tree()
-    if seed is not None and data.get("seed", "") != seed:
-        return dock.default_tree()
-    return dock.load(data.get("root"))
+    return parse_optional(data, seed) or dock.default_tree()
+
+
+def load_optional_from(config, seed: str | None = None) -> dock.Node | None:
+    """Read the arrangement out of a config mapping, or None if absent."""
+    return parse_optional((config or {}).get(CONFIG_KEY), seed)
 
 
 def load_from(config, seed: str | None = None) -> dock.Node:
