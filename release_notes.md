@@ -1,3 +1,21 @@
+## v1.8.27
+
+正式推出基于 Inno Setup 6 的 Windows 安装程序（`Colorink-Setup.exe`），完整适配「安装版 / 绿色单文件版 / 绿色目录版」三形态应用内自动更新与诊断识别，并同步升级官网下载与上手文档。
+
+### 新增
+
+- **Windows 安装程序（`Colorink-Setup.exe`、`installer/Colorink.iss`）**：
+  - 支持**可选安装作用域**（默认当前用户免 UAC 安装至 `%LOCALAPPDATA%\Programs\Colorink`，亦可选所有用户安装至 `Program Files` 并自定义安装目录）。
+  - 采用 Windows 11 明暗自适应现代向导（200% DPI 明暗双版品牌向导图）与中英双语自动切换，支持开始菜单/桌面快捷方式、升级前自动关闭托盘驻留进程、卸载按路径清理自启项及可选保留 `%APPDATA%\Colorink` 个人数据。
+  - 采用 `lzma2/ultra64` 固实压缩（约 30 MB），启动速度更快，同时保持严格小于单文件版体积以完全兼容 `<= v1.8.26` 旧客户端更新逻辑。
+- **三形态应用内自动更新（`core/updater.py`、`ui/settings/update_panel.py`）**：
+  - 新增 `"installer"` 形态检测（`.colorink-install.json` / `unins000.exe`）与安装作用域记忆；安装版在只读 `Program Files` 目录下亦可一键静默升级并自动以原普通用户权限重启，同时同步 Windows「已安装的应用」版本号。
+  - 单文件版选包显式排除 `setup`/`installer` 安装程序，绿色版更新弹窗支持直接切换下载安装版。
+
+### 变更
+
+- **诊断信息与发布校验完善**：系统诊断新增精确打包形态与安装作用域显示（如 `installer/currentuser`、`onedir`、`onefile`）；同步扩展构建校验脚本（`build_pyqt.py` / `verify_bundle.py` / `make_release_assets.py`）及文档站三产物下载入口。
+
 ## v1.8.26
 
 新增「按绘画软件独立外观」覆盖与统一外观解析器，以及定格全屏放大镜主题取色点拾取器，并完善自定义配色下的控件对比度与系统诊断信息。
