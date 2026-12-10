@@ -13,8 +13,9 @@
 - 👉 **[GitHub Releases 最新发布](https://github.com/yuebai777/colorink/releases/latest)**
 
 ### 版本选择
-- **`Colorink.exe`（单文件便携版，推荐）**：单个可执行文件，下载到任意位置双击即可直接运行，无需安装、无需解压；
-- **`Colorink-Onedir.zip`（解压目录版）**：解压为独立目录，启动更快，适合对单文件打包敏感的安全软件环境。
+- **`Colorink-Setup.exe`（Windows 安装版，推荐）**：基于 Inno Setup 6 的现代向导安装程序，默认当前用户免管理员权限安装（亦可选全机器安装）、自动创建快捷方式、支持干净卸载与应用内一键静默更新，且启动速度最快；
+- **`Colorink.exe`（单文件便携版）**：单个可执行文件，下载到任意位置双击即可直接运行，无需安装、无需解压；
+- **`Colorink-Onedir.zip`（解压目录版）**：解压为独立目录，免安装且启动更快，适合对单文件打包敏感的安全软件环境。
 
 > [!NOTE] 系统环境要求
 > - Windows 10 / Windows 11（64 位）

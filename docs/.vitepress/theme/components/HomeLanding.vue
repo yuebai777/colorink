@@ -30,7 +30,7 @@ const copy = computed(() => {
         { value: '1.05e-9', label: 'Float RGB Precision' },
         { value: '< 6 ms', label: 'App Sync Latency' },
         { value: '64 Zones', label: 'DComp OKLCh Grayscale' },
-        { value: '0 Setup', label: 'Portable · GPL-3.0' }
+        { value: 'GPL-3.0', label: 'Installer & Portable' }
       ],
       heroChips: [
         { title: 'SV Lock', sub: 'Cross-space OKLCh Value Lock' },
@@ -83,7 +83,7 @@ const copy = computed(() => {
     heroTitlePrefix: '专为画师打造的',
     heroTitleAccent: '桌面色彩工作台',
     heroSubtitle:
-      '全屏像素放大镜、六大高精度色空间、SAI 风格中间色混色、多区域硬件 OKLCh 灰度滤镜，以及毫秒级 CSP / PS / SAI2 笔刷同步 —— 轻量单文件，双击即画。',
+      '全屏像素放大镜、六大高精度色空间、SAI 风格中间色混色、多区域硬件 OKLCh 灰度滤镜，以及毫秒级 CSP / PS / SAI2 / PhotoCraft 笔刷同步 —— 安装即用或绿色便携，开箱即画。',
     ctaDownload: '免费下载 Windows 版',
     ctaDownloadLink: '/download/',
     ctaStart: '3 分钟快速上手',
@@ -93,7 +93,7 @@ const copy = computed(() => {
       { value: '1.05e-9', label: 'Float RGB 色彩精度' },
       { value: '< 6 ms', label: '毫秒级画笔同步' },
       { value: '64 区域', label: 'DComp 硬件灰度' },
-      { value: '0 安装', label: '便携开源 · GPL-3.0' }
+      { value: 'GPL-3.0', label: '安装版与便携版' }
     ],
     heroChips: [
       { title: 'SV Lock', sub: '跨色空间明度/饱和度锁定' },
@@ -354,8 +354,8 @@ const bentoCards = computed(() => {
       {
         span: 'wide',
         tag: 'RELIABILITY',
-        title: 'Single Portable EXE · Zero Dependencies · SHA-256 Auto-Update',
-        desc: 'Double-click to run on Windows 10/11 — no Python, no installer, no admin UAC for login autostart (HKCU). Atomic config writes, single-instance lock, and SHA-256 verified self-updating from GitHub Releases.',
+        title: 'Installer & Portable Builds · No-Admin Setup · SHA-256 Auto-Update',
+        desc: 'Run cleanly on Windows 10/11 with zero Python dependencies — choose the per-user/all-users Windows Installer or portable EXE/ZIP. Includes HKCU no-UAC autostart, atomic config protection, single-instance lock, and SHA-256 verified updates.',
         accent: 'pills',
         pills: ['Windows 10 / 11 64-bit', 'No Admin Autostart', 'SHA-256 Verified Update', '1-Click Diagnostics', 'GPL-3.0 Open Source']
       }
@@ -396,8 +396,8 @@ const bentoCards = computed(() => {
     {
       span: 'wide',
       tag: 'RELIABILITY',
-      title: '便携单文件免安装 · 免提权自启 · SHA-256 原子更新',
-      desc: '无需 Python 与运行库，双击 Colorink.exe 即用；采用 HKCU 当前用户自启零 UAC 弹窗；内置单实例锁、原子配置保护、一键复制诊断信息与 SHA-256 校验自动更新。',
+      title: '安装版与绿色便携兼备 · 免提权自启 · SHA-256 自动更新',
+      desc: '无需 Python 与运行库，提供可选作用域 Windows 安装程序及单文件/目录绿色版；采用 HKCU 当前用户自启零 UAC 弹窗；内置单实例锁、原子配置保护、一键复制诊断信息与 SHA-256 校验自动更新。',
       accent: 'pills',
       pills: ['Win 10 / 11 64 位', '免管理员自启', 'SHA-256 校验更新', '一键诊断复制', 'GPL-3.0 开源']
     }

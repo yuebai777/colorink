@@ -1,3 +1,4 @@
+import argparse
 import os
 import shutil
 import subprocess
@@ -112,7 +113,52 @@ def run_pyinstaller(spec_file, label):
         print(f"  [FAIL] {label} — {e}")
         return False
 
-def _verify_version_consistency():
+def _find_inno_compiler() -> str | None:
+    """Locate Inno Setup 6's ``ISCC.exe`` compiler on Windows."""
+    env_path = os.environ.get("INNO_ISCC", "").strip()
+    if env_path and os.path.isfile(env_path):
+        return env_path
+    on_path = shutil.which("iscc") or shutil.which("ISCC")
+    if on_path:
+        return on_path
+    candidates = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Inno Setup 6", "ISCC.exe"),
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def run_inno_setup(version: str) -> bool:
+    iss_path = os.path.join("installer", "Colorink.iss")
+    print(f"\n{'='*60}")
+    print(f"  Building: Installer  ({iss_path})")
+    print(f"{'='*60}")
+    if not os.path.isfile(iss_path):
+        print(f"  [FAIL] Installer — missing {iss_path}")
+        return False
+    iscc = _find_inno_compiler()
+    if not iscc:
+        print(
+            "  [FAIL] Installer — ISCC.exe not found. "
+            "Install Inno Setup 6 (e.g. `winget install JRSoftware.InnoSetup`) "
+            "or set INNO_ISCC."
+        )
+        return False
+    cmd = [iscc, f"/DMyAppVersion={version}", iss_path]
+    try:
+        subprocess.run(cmd, check=True)
+        print("  [OK] Installer — build succeeded")
+        return True
+    except subprocess.CalledProcessError as e:
+        print(f"  [FAIL] Installer — {e}")
+        return False
+
+
+def _verify_version_consistency() -> str:
     """Fail fast before packaging when APP_VERSION has drifted from the
     Windows file version or the release notes heading."""
     from core import updater
@@ -140,16 +186,17 @@ def _verify_version_consistency():
             f"Version drift: release_notes.md must start with '## v{v}'."
         )
     print(f"  Version consistency OK: v{v}")
+    return v
 
 
-def build():
+def build(skip_installer: bool = False):
     try:
         import PyInstaller
     except ImportError:
         print("Installing PyInstaller...")
         subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller"], check=True)
 
-    _verify_version_consistency()
+    version = _verify_version_consistency()
 
     # Clean
     for d in ["build", "dist"]:
@@ -158,14 +205,14 @@ def build():
             shutil.rmtree(d)
 
     results = {}
-    results["onedir"]  = run_pyinstaller("Colorink.spec", "Onedir")
+    results["onedir"] = run_pyinstaller("Colorink.spec", "Onedir")
     if results["onedir"]:
         onedir_path = os.path.join("dist", "Onedir", "Colorink")
         if os.path.isdir(onedir_path):
             _strip_dist(onedir_path)
             # GPL-3.0 compliance: ship the LICENSE text inside the onedir
-            # bundle (and therefore inside the Colorink-Onedir.zip produced
-            # from it). Kept at the bundle root next to Colorink.exe.
+            # bundle (and therefore inside both Colorink-Onedir.zip and the
+            # Inno Setup installer built from it). Kept next to Colorink.exe.
             try:
                 src_license = os.path.join(".", "LICENSE")
                 if os.path.isfile(src_license):
@@ -176,29 +223,53 @@ def build():
             except Exception as exc:
                 print(f"  WARN: could not copy LICENSE into onedir bundle: {exc}")
     results["onefile"] = run_pyinstaller("Colorink Onefile.spec", "Onefile")
+    if not skip_installer:
+        results["installer"] = run_inno_setup(version) if results["onedir"] else False
 
     print(f"\n{'='*60}")
     print("  Build Summary")
     print(f"{'='*60}")
     for name, ok in results.items():
         status = "OK" if ok else "FAILED"
-        label = "Onefile" if name == "onefile" else "Onedir"
-        dist_dir = os.path.join("dist", label)
-        if ok:
-            if name == "onefile":
-                exe = os.path.join(dist_dir, "Colorink.exe")
-                if os.path.exists(exe):
-                    sz = os.path.getsize(exe) / (1024*1024)
-                    print(f"  [{status}] {label}: {exe} ({sz:.1f} MB)")
+        if name == "onefile":
+            label = "Onefile"
+            exe = os.path.join("dist", label, "Colorink.exe")
+            if ok and os.path.exists(exe):
+                sz = os.path.getsize(exe) / (1024 * 1024)
+                print(f"  [{status}] {label}: {exe} ({sz:.1f} MB)")
             else:
+                print(f"  [{status}] {label}")
+        elif name == "installer":
+            label = "Installer"
+            exe = os.path.join("dist", label, "Colorink-Setup.exe")
+            if ok and os.path.exists(exe):
+                sz = os.path.getsize(exe) / (1024 * 1024)
+                print(f"  [{status}] {label}: {exe} ({sz:.1f} MB)")
+            else:
+                print(f"  [{status}] {label}")
+        else:
+            label = "Onedir"
+            dist_dir = os.path.join("dist", label)
+            if ok and os.path.isdir(dist_dir):
                 total = sum(
                     os.path.getsize(os.path.join(dp, f))
                     for dp, _, files in os.walk(dist_dir)
                     for f in files
-                ) / (1024*1024)
+                ) / (1024 * 1024)
                 print(f"  [{status}] {label}: {dist_dir}\\ ({total:.1f} MB)")
-        else:
-            print(f"  [{status}] {label}")
+            else:
+                print(f"  [{status}] {label}")
+
+    if not all(results.values()):
+        raise SystemExit(1)
+
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description="Build Colorink Windows distributions")
+    parser.add_argument(
+        "--skip-installer",
+        action="store_true",
+        help="Skip compiling the Inno Setup installer (Colorink-Setup.exe)",
+    )
+    args = parser.parse_args()
+    build(skip_installer=args.skip_installer)

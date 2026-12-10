@@ -44,6 +44,29 @@ class UpdatePanelMixin:
         self._update_worker = None
         self.prompt_update(result)
 
+    @staticmethod
+    def _flavor_display_name(flavor: str) -> str:
+        if flavor == "installer":
+            return i18n.tr("安装版")
+        if flavor == "onedir":
+            return i18n.tr("目录版")
+        return i18n.tr("单文件版")
+
+    @staticmethod
+    def _pick_switch_flavor(current_flavor: str, assets: list[dict]) -> tuple[str | None, dict | None]:
+        """Pick the best alternative flavor to offer as a secondary switch button."""
+        if current_flavor == "installer":
+            order = ("onefile", "onedir")
+        elif current_flavor == "onefile":
+            order = ("installer", "onedir")
+        else:
+            order = ("installer", "onefile")
+        for cand in order:
+            asset = updater.find_installer_asset(assets, flavor=cand)
+            if asset is not None:
+                return cand, asset
+        return None, None
+
     def prompt_update(self, result: dict):
         """Show the "new version available" dialog and act on the choice.
 
@@ -62,13 +85,12 @@ class UpdatePanelMixin:
 
         if has_update:
             current_flavor = updater.build_flavor(sys.executable)
-            other_flavor = "onedir" if current_flavor == "onefile" else "onefile"
             assets = result.get("assets", [])
             # Only offer a download button when a usable asset actually exists
             # for that flavor.  This prevents the “switch” button from sending
             # the user to a GitHub source archive when no onedir zip exists.
             current_asset = updater.find_installer_asset(assets, flavor=current_flavor)
-            other_asset = updater.find_installer_asset(assets, flavor=other_flavor)
+            other_flavor, other_asset = self._pick_switch_flavor(current_flavor, assets)
             msg = (
                 f"{i18n.tr('发现新版本')} {latest}！\n"
                 f"{i18n.tr('当前版本')}: v{current}\n\n"
@@ -83,13 +105,13 @@ class UpdatePanelMixin:
             dl_btn = None
             if current_asset is not None:
                 dl_btn = box.addButton(
-                    i18n.tr("下载更新 ({flavor})", flavor=current_flavor),
+                    i18n.tr("下载更新 ({flavor})", flavor=self._flavor_display_name(current_flavor)),
                     QMessageBox.ButtonRole.AcceptRole,
                 )
             switch_btn = None
-            if other_asset is not None:
+            if other_asset is not None and other_flavor is not None:
                 switch_btn = box.addButton(
-                    i18n.tr("下载 {flavor} 版（切换）", flavor=other_flavor),
+                    i18n.tr("下载 {flavor}（切换）", flavor=self._flavor_display_name(other_flavor)),
                     QMessageBox.ButtonRole.ActionRole,
                 )
             open_btn = box.addButton(i18n.tr("前往下载"), QMessageBox.ButtonRole.ActionRole)
@@ -99,7 +121,7 @@ class UpdatePanelMixin:
             clicked = box.clickedButton()
             if dl_btn is not None and clicked is dl_btn:
                 self._download_release(result, flavor=current_flavor)
-            elif switch_btn is not None and clicked is switch_btn:
+            elif switch_btn is not None and clicked is switch_btn and other_flavor is not None:
                 self._download_release(result, flavor=other_flavor)
             elif clicked is open_btn:
                 webbrowser.open(url)
@@ -117,20 +139,25 @@ class UpdatePanelMixin:
         return i18n.tr(result.get("error", ""), detail=result.get("error_detail", ""))
 
     def _download_release(self, result: dict, flavor: str | None = None):
-        """Download the picked installer asset to a user-chosen path.
+        """Download the picked release asset to a user-chosen path.
 
-        ``flavor`` selects which build to download: ``"onefile"`` or
-        ``"onedir"``. It defaults to the currently running build.
+        ``flavor`` selects which build to download: ``"installer"``,
+        ``"onefile"``, or ``"onedir"``. It defaults to the currently running build.
         """
         flavor = flavor or updater.build_flavor(sys.executable)
         asset = updater.find_installer_asset(result.get("assets", []), flavor=flavor)
         if asset is None:
-            # No installer asset on the release — fall back to the page.
+            # No matching asset on the release — fall back to the page.
             webbrowser.open(result.get("release_url", updater.GITHUB_URL))
             return
-        name = asset.get("name") or ("Colorink-Onedir.zip" if flavor == "onedir" else "Colorink.exe")
+        fallback_name = {
+            "installer": "Colorink-Setup.exe",
+            "onedir": "Colorink-Onedir.zip",
+        }.get(flavor, "Colorink.exe")
+        name = asset.get("name") or fallback_name
         default_dir = os.path.join(os.path.expanduser("~"), "Downloads")
         is_zip = name.lower().endswith(".zip")
+        is_setup = updater._is_setup_exe_name(name)
         file_filter = i18n.tr("更新包 (*.exe *.zip)") if is_zip else i18n.tr("程序 (*.exe)")
         dest, _ = QFileDialog.getSaveFileName(
             self, i18n.tr("保存安装包"), os.path.join(default_dir, name), file_filter
@@ -143,9 +170,14 @@ class UpdatePanelMixin:
         digest = asset.get("digest") or ""
         if isinstance(digest, str) and digest.startswith("sha256:"):
             sha256 = digest[len("sha256:"):].strip()
-        # The actual downloaded flavor follows the asset extension: a onedir
-        # request may fall back to the onefile EXE when no zip is published.
-        self._pending_download_flavor = "onedir" if is_zip else "onefile"
+        # The actual downloaded flavor follows the resolved asset so an onedir
+        # fallback to portable exe or a setup wizard is handled accurately.
+        if is_setup:
+            self._pending_download_flavor = "installer"
+        elif is_zip:
+            self._pending_download_flavor = "onedir"
+        else:
+            self._pending_download_flavor = "onefile"
         self._download_worker = _DownloadWorker(
             asset["url"], dest, asset.get("size"), self, sha256=sha256
         )
@@ -203,18 +235,27 @@ class UpdatePanelMixin:
             return
         path = result["path"]
         is_zip = path.lower().endswith(".zip")
+        is_setup = updater._is_setup_exe_name(path)
         current_flavor = updater.build_flavor(sys.executable)
         same_flavor = downloaded_flavor == current_flavor
         can_update = same_flavor and updater.can_self_update(sys.executable)
-        # A onedir update must be a zip; an onefile update must be an exe.
+        # Validate that the saved file extension/marker matches its update path.
         if (downloaded_flavor == "onedir") != is_zip:
+            can_update = False
+        if downloaded_flavor == "installer" and not path.lower().endswith(".exe"):
+            can_update = False
+        if downloaded_flavor == "onefile" and is_setup:
             can_update = False
 
         box = QMessageBox(self)
         box.setWindowTitle(i18n.tr("下载完成"))
         text = i18n.tr("已下载到:\n{path}", path=path)
         if not same_flavor:
-            if is_zip:
+            if downloaded_flavor == "installer":
+                text += "\n\n" + i18n.tr(
+                    "这是安装程序。点击「立即运行」将启动安装向导。"
+                )
+            elif is_zip:
                 text += "\n\n" + i18n.tr(
                     "这是 onedir 版。请先退出当前 Colorink，解压 zip 后运行其中的 Colorink.exe 以切换。"
                 )
@@ -234,10 +275,11 @@ class UpdatePanelMixin:
         box.exec()
         clicked = box.clickedButton()
         if install_btn is not None and clicked is install_btn:
-            # Hand the update over to a detached helper, then exit. The helper
-            # waits for our lock to release, replaces the app payload and
-            # relaunches. If spawning fails, fall back to just running it.
-            if downloaded_flavor == "onedir":
+            # Hand the update over to the installer or detached helper, then
+            # exit cleanly so file replacement succeeds without lock conflicts.
+            if downloaded_flavor == "installer":
+                launched = updater.launch_installer_update(path, sys.executable)
+            elif downloaded_flavor == "onedir":
                 launched = updater.launch_onedir_update(path, sys.executable)
             else:
                 launched = updater.launch_self_replace(path, sys.executable)

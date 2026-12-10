@@ -103,7 +103,20 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
     # ── 环境 ────────────────────────────────────────────────────────────
     add("[环境 Environment]")
     add(f"系统: {platform.platform()}")
-    add(f"Python: {sys.version.split()[0]}  打包: {'是 (onefile/onedir)' if getattr(sys, 'frozen', False) else '否 (源码)'}")
+    if getattr(sys, "frozen", False):
+        try:
+            from core import updater as _updater
+            flavor = _updater.build_flavor(sys.executable)
+            if flavor == "installer":
+                scope = _updater.detect_install_scope(sys.executable)
+                pkg_label = f"是 (installer/{scope})"
+            else:
+                pkg_label = f"是 ({flavor})"
+        except Exception:
+            pkg_label = "是 (frozen)"
+    else:
+        pkg_label = "否 (源码)"
+    add(f"Python: {sys.version.split()[0]}  打包: {pkg_label}")
     if cfg:
         add(f"界面语言: {cfg.get('language', 'auto')}")
         add(f"同步目标: {_MODE_NAMES.get(cfg.get('syncSoftware', ''), cfg.get('syncSoftware', '<未设置>'))}")

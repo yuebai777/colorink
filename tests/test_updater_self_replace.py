@@ -95,3 +95,84 @@ def test_build_onedir_update_script_contains_powershell_flow(tmp_path):
     assert "throw" in script
     assert "does not contain Colorink.exe" in script
     assert "finally {" in script
+
+
+def test_can_self_update_installer_even_in_readonly_dir(tmp_path, monkeypatch):
+    """Installed copies under Program Files must still allow in-app update,
+    because the Inno Setup installer elevates itself via /ALLUSERS."""
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    (exe_dir / "_internal").mkdir()
+    (exe_dir / updater.INSTALL_MARKER_NAME).write_text(
+        '{"flavor": "installer", "scope": "allusers"}', encoding="utf-8"
+    )
+    exe = str(exe_dir / "Colorink.exe")
+    monkeypatch.setattr(updater, "_dir_writable", lambda _d: False)
+
+    assert updater.can_self_replace(exe, frozen=True) is False
+    assert updater.can_self_update(exe, frozen=True) is True
+
+
+def test_build_installer_update_args_preserves_scope_and_dir(tmp_path):
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    (exe_dir / updater.INSTALL_MARKER_NAME).write_text(
+        '{"flavor": "installer", "scope": "allusers"}', encoding="utf-8"
+    )
+    exe = str(exe_dir / "Colorink.exe")
+
+    args = updater.build_installer_update_args(exe)
+    assert "/ALLUSERS" in args
+    assert "/SILENT" in args
+    assert "/SP-" in args
+    assert "/CLOSEAPPLICATIONS" in args
+    assert "/RESTARTCOLORINK=1" in args
+    assert f"/DIR={os.path.abspath(str(exe_dir))}" in args
+
+    user_args = updater.build_installer_update_args(exe, scope="currentuser")
+    assert "/CURRENTUSER" in user_args
+    assert "/ALLUSERS" not in user_args
+
+
+def test_launch_installer_update_spawns_setup_with_args(tmp_path, monkeypatch):
+    setup = tmp_path / "Colorink-Setup.exe"
+    setup.write_bytes(b"MZ")
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    (exe_dir / updater.INSTALL_MARKER_NAME).write_text(
+        '{"flavor": "installer", "scope": "currentuser"}', encoding="utf-8"
+    )
+    cur_exe = str(exe_dir / "Colorink.exe")
+
+    captured = {}
+
+    def _fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(updater.subprocess, "Popen", _fake_popen)
+    launched = updater.launch_installer_update(str(setup), cur_exe)
+
+    assert launched == os.path.abspath(str(setup))
+    assert captured["cmd"][0] == os.path.abspath(str(setup))
+    assert "/CURRENTUSER" in captured["cmd"]
+    assert "/RESTARTCOLORINK=1" in captured["cmd"]
+    assert updater.launch_installer_update(str(tmp_path / "missing.exe"), cur_exe) is None
+
+
+def test_update_panel_pick_switch_flavor_prefers_installer_for_portable():
+    from ui.settings.update_panel import UpdatePanelMixin
+
+    assets = [
+        {"name": "Colorink-Setup.exe", "url": "https://x/setup.exe", "size": 31_000_000},
+        {"name": "Colorink.exe", "url": "https://x/onefile.exe", "size": 40_000_000},
+        {"name": "Colorink-Onedir.zip", "url": "https://x/onedir.zip", "size": 39_000_000},
+    ]
+
+    assert UpdatePanelMixin._pick_switch_flavor("installer", assets)[0] == "onefile"
+    assert UpdatePanelMixin._pick_switch_flavor("onefile", assets)[0] == "installer"
+    assert UpdatePanelMixin._pick_switch_flavor("onedir", assets)[0] == "installer"
+
+    portable_only = [a for a in assets if a["name"] != "Colorink-Setup.exe"]
+    assert UpdatePanelMixin._pick_switch_flavor("onefile", portable_only)[0] == "onedir"
+    assert UpdatePanelMixin._pick_switch_flavor("onedir", portable_only)[0] == "onefile"

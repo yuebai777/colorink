@@ -27,7 +27,7 @@
 
 最新版下载页：**https://github.com/yuebai777/colorink/releases/latest**
 
-下载 `Colorink.exe`（onefile 单文件版），双击即可运行，无需安装、无需解压；另提供 `Colorink-Onedir.zip` 便携目录版。
+推荐下载 `Colorink-Setup.exe`（Windows 安装版，基于 Inno Setup 6，可选当前用户免管理员权限或全机器安装，支持快捷方式、干净卸载与应用内自动更新）；另提供 `Colorink.exe`（onefile 绿色单文件版）与 `Colorink-Onedir.zip`（绿色目录版）。
 
 > 如果 Windows 提示“Windows 已保护你的电脑”，点击“更多信息”→“仍要运行”。
 
@@ -88,7 +88,7 @@
   - **免管理员开机自启动**：采用当前用户注册表模式（HKCU Run），无需管理员授权，无 UAC 弹窗打扰
   - **全控件悬停提示（Tooltips）**：集中维护 46+ 项控件悬停说明，支持中英文双语即时切换
   - **界面语言**：设置中可在「自动 / 中文 / English」间切换
-  - **更新检查与原子自替换**：从 GitHub Releases 拉取更新，自动识别 onedir / onefile 资产，下载先落 `.part` 临时文件并校验 SHA-256，支持原子替换自重启与跳过指定版本
+  - **更新检查与自动升级**：从 GitHub Releases 拉取更新，自动识别 `installer` / `onedir` / `onefile` 三种形态资产，下载先落 `.part` 临时文件并校验 SHA-256，支持安装版静默升级或绿色版原子替换自重启，以及跳过指定版本
   - **稳健可靠**：DPI 动态自适应、单实例锁、原子配置写入、崩溃报告（`stderr.log` 定位）；设置页可一键「复制诊断信息」（版本 / 同步状态 / 最近日志）便于反馈问题
 
 ## 截图
@@ -140,8 +140,9 @@ python build_pyqt.py
 
 打包输出在 `dist/` 目录：
 
-- `dist/Onedir/Colorink/`：目录版，便于排查运行依赖
-- `dist/Onefile/Colorink.exe`：单文件版，适合作为 GitHub Release 下载资产
+- `dist/Installer/Colorink-Setup.exe`：Windows 安装程序（需已安装 Inno Setup 6，可用 `winget install JRSoftware.InnoSetup` 安装）
+- `dist/Onedir/Colorink/`：目录版，便于排查运行依赖，发布时由 `tools/release/make_release_assets.py` 打包为 `Colorink-Onedir.zip`
+- `dist/Onefile/Colorink.exe`：单文件绿色版
 
 打包前会校验 `APP_VERSION`、Windows 文件版本与 `release_notes.md` 三者一致，版本漂移直接失败。CSP Companion 的二维码自动扫描依赖 `pyzbar`、`Pillow`、`mss`；源码安装会随 `requirements.txt` 安装，发行包已内置。二维码不可用时仍可手动粘贴连接 URL。
 

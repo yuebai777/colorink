@@ -62,16 +62,67 @@ def test_find_installer_asset_ignores_missing_names():
 
 def test_find_installer_asset_onefile_prefers_largest_exe():
     """A onefile build must never download the small onedir stub, so when
-    no asset is explicitly named onefile the largest EXE wins (size signal)."""
+    no asset is explicitly named onefile the largest portable EXE wins."""
     assets = [
         {"name": "Colorink.exe", "url": "https://x/stub.exe", "size": 6_578_040},
-        {"name": "Colorink_setup.exe", "url": "https://x/full.exe", "size": 39_303_661},
+        {"name": "Colorink-Portable.exe", "url": "https://x/full.exe", "size": 39_303_661},
     ]
 
     picked = updater.find_installer_asset(assets, flavor="onefile")
 
     assert picked is not None
-    assert picked["name"] == "Colorink_setup.exe"
+    assert picked["name"] == "Colorink-Portable.exe"
+
+
+def test_find_installer_asset_onefile_excludes_setup_exe_even_if_larger():
+    """A onefile build must NEVER pick an Inno Setup installer EXE, even if
+    the setup wizard happens to be larger than the portable EXE."""
+    assets = [
+        {"name": "Colorink.exe", "url": "https://x/onefile.exe", "size": 38_000_000},
+        {"name": "Colorink-Setup.exe", "url": "https://x/setup.exe", "size": 45_000_000},
+        {"name": "Colorink-Onedir.zip", "url": "https://x/onedir.zip", "size": 39_000_000},
+    ]
+
+    picked = updater.find_installer_asset(assets, flavor="onefile")
+
+    assert picked is not None
+    assert picked["name"] == "Colorink.exe"
+
+
+def test_find_installer_asset_installer_picks_setup_exe():
+    assets = [
+        {"name": "Colorink.exe", "url": "https://x/onefile.exe", "size": 40_400_000},
+        {"name": "Colorink-Setup.exe", "url": "https://x/setup.exe", "size": 31_400_000},
+        {"name": "Colorink-Onedir.zip", "url": "https://x/onedir.zip", "size": 40_300_000},
+    ]
+
+    picked = updater.find_installer_asset(assets, flavor="installer")
+
+    assert picked is not None
+    assert picked["name"] == "Colorink-Setup.exe"
+
+
+def test_find_installer_asset_installer_returns_none_without_setup_exe():
+    """An installed copy must not mistakenly feed a portable EXE to the
+    Inno Setup silent-upgrade runner."""
+    assets = [
+        {"name": "Colorink.exe", "url": "https://x/onefile.exe", "size": 40_400_000},
+        {"name": "Colorink-Onedir.zip", "url": "https://x/onedir.zip", "size": 40_300_000},
+    ]
+
+    assert updater.find_installer_asset(assets, flavor="installer") is None
+
+
+def test_find_installer_asset_onedir_fallback_excludes_setup_exe():
+    assets = [
+        {"name": "Colorink-Setup.exe", "url": "https://x/setup.exe", "size": 31_400_000},
+        {"name": "Colorink.exe", "url": "https://x/onefile.exe", "size": 40_400_000},
+    ]
+
+    picked = updater.find_installer_asset(assets, flavor="onedir")
+
+    assert picked is not None
+    assert picked["name"] == "Colorink.exe"
 
 
 def test_find_installer_asset_onedir_prefers_onedir_zip():
@@ -137,6 +188,25 @@ def test_find_installer_asset_onedir_accepts_windows_build_zip():
     assert picked["name"] == "Colorink-Windows.zip"
 
 
+def test_build_flavor_detects_installer_via_marker(tmp_path):
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    (exe_dir / "_internal").mkdir()
+    (exe_dir / updater.INSTALL_MARKER_NAME).write_text(
+        json.dumps({"flavor": "installer", "scope": "currentuser"}),
+        encoding="utf-8",
+    )
+    assert updater.build_flavor(str(exe_dir / "Colorink.exe")) == "installer"
+
+
+def test_build_flavor_detects_installer_via_unins000(tmp_path):
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    (exe_dir / "_internal").mkdir()
+    (exe_dir / "unins000.exe").write_bytes(b"stub")
+    assert updater.build_flavor(str(exe_dir / "Colorink.exe")) == "installer"
+
+
 def test_build_flavor_detects_onedir(tmp_path):
     exe_dir = tmp_path / "Colorink"
     exe_dir.mkdir()
@@ -146,6 +216,25 @@ def test_build_flavor_detects_onedir(tmp_path):
 
 def test_build_flavor_defaults_to_onefile(tmp_path):
     assert updater.build_flavor(str(tmp_path / "Colorink.exe")) == "onefile"
+
+
+def test_detect_install_scope_reads_marker_and_falls_back(tmp_path, monkeypatch):
+    exe_dir = tmp_path / "Colorink"
+    exe_dir.mkdir()
+    exe = str(exe_dir / "Colorink.exe")
+
+    marker = exe_dir / updater.INSTALL_MARKER_NAME
+    marker.write_text(json.dumps({"scope": "allusers"}), encoding="utf-8")
+    assert updater.detect_install_scope(exe) == "allusers"
+
+    marker.write_text(json.dumps({"scope": "currentuser"}), encoding="utf-8")
+    assert updater.detect_install_scope(exe) == "currentuser"
+
+    marker.unlink()
+    monkeypatch.setattr(updater, "_dir_writable", lambda _d: False)
+    assert updater.detect_install_scope(exe) == "allusers"
+    monkeypatch.setattr(updater, "_dir_writable", lambda _d: True)
+    assert updater.detect_install_scope(exe) == "currentuser"
 
 
 # ── check_for_update asset extraction ──────────────────────────────────────

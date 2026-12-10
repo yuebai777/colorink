@@ -257,3 +257,22 @@ class TestCopyDiagnosticsButton:
         qapp.processEvents()
         from PyQt6.QtWidgets import QApplication
         assert "Colorink 诊断信息" in QApplication.clipboard().text()
+
+
+def test_diagnostics_reports_frozen_installer_flavor_and_scope(tmp_path, monkeypatch):
+    import sys
+    from core import updater
+
+    app_dir = tmp_path / "Colorink"
+    app_dir.mkdir()
+    (app_dir / "_internal").mkdir()
+    (app_dir / updater.INSTALL_MARKER_NAME).write_text(
+        '{"flavor": "installer", "scope": "allusers"}', encoding="utf-8"
+    )
+    fake_exe = str(app_dir / "Colorink.exe")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", fake_exe)
+
+    report = diagnostics.collect_diagnostics()
+    assert "打包: 是 (installer/allusers)" in report

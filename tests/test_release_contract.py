@@ -381,3 +381,28 @@ def test_version_site_pattern_supports_the_write_path(rel_path, pattern, label, 
     )
     # 版本号已经是当前值时，重写必须是恒等变换。
     assert rewritten == content
+
+
+def test_inno_setup_installer_inputs_and_contract():
+    """Inno Setup 6 安装脚本、语言包、向导图及关键指令必须齐备。"""
+    required = (
+        "installer/Colorink.iss",
+        "installer/ChineseSimplified.isl",
+        "installer/wizard_sidebar_light.png",
+        "installer/wizard_sidebar_dark.png",
+        "installer/wizard_small_light.png",
+        "installer/wizard_small_dark.png",
+    )
+    missing = [rel for rel in required if not (PROJECT_ROOT / rel).is_file()]
+    assert not missing, f"缺少安装包构建文件：{', '.join(missing)}"
+
+    iss = (PROJECT_ROOT / "installer" / "Colorink.iss").read_text(encoding="utf-8-sig")
+    for directive in (
+        "PrivilegesRequired=lowest",
+        "PrivilegesRequiredOverridesAllowed=dialog commandline",
+        "WizardStyle=modern dynamic",
+        "OutputBaseFilename=Colorink-Setup",
+        "RESTARTCOLORINK",
+        ".colorink-install.json",
+    ):
+        assert directive in iss, f"installer/Colorink.iss 缺少关键配置：{directive}"

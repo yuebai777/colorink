@@ -25,8 +25,17 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SPEC_FILES = ("Colorink.spec", "Colorink Onefile.spec")
+INSTALLER_INPUTS = (
+    "installer/Colorink.iss",
+    "installer/ChineseSimplified.isl",
+    "installer/wizard_sidebar_light.png",
+    "installer/wizard_sidebar_dark.png",
+    "installer/wizard_small_light.png",
+    "installer/wizard_small_dark.png",
+)
 ONEDIR_DIR = PROJECT_ROOT / "dist" / "Onedir" / "Colorink"
 ONEFILE_EXE = PROJECT_ROOT / "dist" / "Onefile" / "Colorink.exe"
+INSTALLER_EXE = PROJECT_ROOT / "dist" / "Installer" / "Colorink-Setup.exe"
 
 _DECL_RE = re.compile(r"_add_if_exists\('([^']+)'")
 
@@ -87,6 +96,13 @@ def check_inputs(resources: list[str]) -> None:
     else:
         _ok(f"{len(resources)} 个声明资源全部存在")
 
+    missing_inst = [rel for rel in INSTALLER_INPUTS if not (PROJECT_ROOT / rel).is_file()]
+    if missing_inst:
+        for rel in missing_inst:
+            _fail(f"缺少安装程序构建输入：{rel}")
+    else:
+        _ok(f"安装程序输入全部存在（{len(INSTALLER_INPUTS)} 项）")
+
 
 def check_version_consistency() -> str:
     print("\n[2/4] 版本一致性")
@@ -132,7 +148,7 @@ def _exe_versions(exe: Path) -> tuple[str, str]:
 def check_exe_versions(version: str) -> None:
     print("\n[3/4] EXE 版本资源")
     want = f"{version}.0"
-    for exe in (ONEDIR_DIR / "Colorink.exe", ONEFILE_EXE):
+    for exe in (ONEDIR_DIR / "Colorink.exe", ONEFILE_EXE, INSTALLER_EXE):
         if not exe.is_file():
             _fail(f"缺少 {exe.relative_to(PROJECT_ROOT)}（还没构建？）")
             continue
@@ -190,6 +206,27 @@ def check_onefile(resources: list[str]) -> None:
     print(f"         onefile 体积 {ONEFILE_EXE.stat().st_size / (1024 * 1024):.1f} MB")
 
 
+def check_installer() -> None:
+    if not INSTALLER_EXE.is_file():
+        _fail(f"缺少 {INSTALLER_EXE.relative_to(PROJECT_ROOT)}（还没编译 Inno Setup？）")
+        return
+    setup_size = INSTALLER_EXE.stat().st_size
+    _ok(f"dist/Installer/Colorink-Setup.exe（{setup_size / (1024 * 1024):.1f} MB）")
+    if ONEFILE_EXE.is_file():
+        onefile_size = ONEFILE_EXE.stat().st_size
+        if setup_size < onefile_size:
+            _ok(
+                "兼容旧版单文件更新：Colorink-Setup.exe "
+                f"({setup_size / (1024 * 1024):.1f} MB) < "
+                f"Colorink.exe ({onefile_size / (1024 * 1024):.1f} MB)"
+            )
+        else:
+            _fail(
+                "Colorink-Setup.exe 体积不小于 Colorink.exe —— "
+                "<= v1.8.26 的旧版单文件客户端按最大 EXE 挑包时会误选安装程序！"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Colorink 构建产物一致性校验")
     parser.add_argument(
@@ -209,6 +246,7 @@ def main() -> int:
         check_exe_versions(version)
         check_onedir(resources)
         check_onefile(resources)
+        check_installer()
 
     print("\n" + "=" * 60)
     if _failures:

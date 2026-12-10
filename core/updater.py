@@ -9,6 +9,7 @@ queries the GitHub releases API for the latest release, compares the tag with
 without needing to handle exceptions.
 """
 
+import ctypes
 import hashlib
 import json
 import os
@@ -22,6 +23,11 @@ import urllib.request
 # Bump this when shipping a new release. Must match the Windows file version
 # major.minor.patch (trailing build component is ignored for comparison).
 APP_VERSION = "1.8.26"
+
+# Marker written by the Inno Setup installer into {app} so the running build
+# knows it was installed via the wizard and remembers its install scope
+# ("currentuser" vs "allusers") for seamless in-app upgrades.
+INSTALL_MARKER_NAME = ".colorink-install.json"
 
 # Author's Bilibili homepage — used by the "关于作者" button.
 BILIBILI_URL = (
@@ -170,24 +176,46 @@ def _is_installer_zip_name(name: str) -> bool:
     ))
 
 
+def _is_setup_exe_name(name: str) -> bool:
+    """Return True for EXE names that look like a Windows setup wizard
+    (e.g. ``Colorink-Setup.exe``) rather than the standalone portable app."""
+    lower = (name or "").lower()
+    if not lower.endswith(".exe"):
+        return False
+    return any(token in lower for token in ("setup", "installer"))
+
+
 def find_installer_asset(assets: list[dict], name_hint: str = "colorink", flavor: str = "onefile") -> dict | None:
-    """Pick the Windows installer asset from a release asset list.
+    """Pick the Windows release asset matching *flavor*.
 
-    For *flavor* ``"onedir"`` this prefers a ``*-onedir.zip`` archive, then
-    a zip that looks like a Windows build artifact and mentions *name_hint*,
-    so a directory build can update its whole ``_internal`` payload instead
-    of accidentally grabbing the onefile EXE or a GitHub source archive. If
-    no usable zip exists it falls back to the EXE rules (which lets a onedir
-    user still switch to the onefile build).
+    Supported flavors:
+    - ``"installer"``: selects an Inno Setup installer EXE (name containing
+      ``setup`` or ``installer``, e.g. ``Colorink-Setup.exe``). Returns
+      ``None`` when no setup EXE is published (never feeds a portable EXE to
+      the installer runner).
+    - ``"onedir"``: prefers a ``*-onedir.zip`` archive, then any Windows build
+      zip mentioning *name_hint*; falls back to a portable (non-setup) EXE if
+      no usable zip exists.
+    - ``"onefile"``: excludes setup EXEs so a standalone build can never
+      overwrite itself with an installer wizard, then prefers an explicitly
+      named ``onefile`` EXE, then the largest portable EXE (beating any tiny
+      onedir stub), then any hinted/portable EXE.
 
-    For *flavor* ``"onefile"`` this prefers an explicitly onefile EXE, then
-    the largest EXE (the self-contained build dwarfs the onedir stub, so a
-    name-only match can never hand the stub to a running onefile build), then
-    any EXE whose name mentions *name_hint*, then any EXE. Returns ``None``
-    when no usable asset exists. Entries without a usable ``name`` are
-    skipped so malformed assets never crash the picker.
+    Returns ``None`` when no usable asset exists. Entries without a usable
+    ``name`` are skipped so malformed assets never crash the picker.
     """
     hint = (name_hint or "").lower()
+
+    if flavor == "installer":
+        setups = [a for a in assets if _is_setup_exe_name(a.get("name") or "")]
+        if not setups:
+            return None
+        hinted = [a for a in setups if hint in (a.get("name") or "").lower()]
+        candidates = hinted or setups
+        sized = [a for a in candidates if a.get("size")]
+        if sized:
+            return max(sized, key=lambda a: a["size"])
+        return candidates[0]
 
     if flavor == "onedir":
         zips = [a for a in assets if _is_installer_zip_name(a.get("name") or "")]
@@ -202,7 +230,11 @@ def find_installer_asset(assets: list[dict], name_hint: str = "colorink", flavor
                 return max(sized, key=lambda a: a["size"])
             return candidates[0]
 
-    exes = [a for a in assets if (a.get("name") or "").lower().endswith(".exe")]
+    exes = [
+        a for a in assets
+        if (a.get("name") or "").lower().endswith(".exe")
+        and not _is_setup_exe_name(a.get("name") or "")
+    ]
     if not exes:
         return None
     for a in exes:
@@ -331,9 +363,9 @@ def can_self_replace(current_exe: str | None = None, frozen: bool | None = None)
         frozen = bool(getattr(sys, "frozen", False))
     if not exe or not frozen:
         return False
-    exe_dir = os.path.dirname(exe)
-    if os.path.isdir(os.path.join(exe_dir, "_internal")):
+    if build_flavor(exe) != "onefile":
         return False
+    exe_dir = os.path.dirname(exe)
     return _dir_writable(exe_dir)
 
 
@@ -355,10 +387,12 @@ def _dir_writable(directory: str) -> bool:
 def can_self_update(current_exe: str | None = None, frozen: bool | None = None) -> bool:
     """Return True when the running app can update itself in place.
 
-    Unlike :func:`can_self_replace`, this also allows onedir builds: they can
-    be updated by replacing ``Colorink.exe`` and the ``_internal`` directory
-    after the process exits. The exe's directory must be writable so the
-    helper can remove old files and move the new payload in.
+    Supports all three packaged flavors:
+    - ``"installer"``: always eligible (even under read-only ``Program Files``),
+      because the downloaded Inno Setup installer handles UAC elevation and
+      syncs the Windows Add/Remove Programs metadata cleanly.
+    - ``"onedir"`` / ``"onefile"``: requires the exe directory to be writable
+      so the detached helper can replace files after exit.
 
     ``frozen`` defaults to the real ``sys.frozen`` so the check is a no-op
     under the source tree (nothing to replace), but tests can inject it.
@@ -368,23 +402,135 @@ def can_self_update(current_exe: str | None = None, frozen: bool | None = None) 
         frozen = bool(getattr(sys, "frozen", False))
     if not exe or not frozen:
         return False
+    if build_flavor(exe) == "installer":
+        return True
     exe_dir = os.path.dirname(exe)
     return _dir_writable(exe_dir)
 
 
 def build_flavor(exe: str | None = None) -> str:
-    """Return "onedir" when *exe* sits next to a PyInstaller ``_internal``
-    folder, else "onefile".
+    """Return the distribution flavor of *exe*:
 
-    Lets the updater avoid downloading a onedir stub over a running onefile
-    build (or vice versa). Under the source tree this reports "onefile";
-    callers gate self-replace on ``sys.frozen`` separately.
+    - ``"installer"`` when *exe* sits next to ``.colorink-install.json`` or an
+      Inno Setup uninstaller (``unins000.exe``).
+    - ``"onedir"`` when *exe* sits next to a PyInstaller ``_internal`` folder
+      without installer markers (portable directory extract).
+    - ``"onefile"`` otherwise.
+
+    Under the source tree this reports ``"onefile"``; callers gate self-update
+    on ``sys.frozen`` separately.
     """
     exe = getattr(sys, "executable", "") if exe is None else exe
     exe_dir = os.path.dirname(os.path.abspath(exe)) if exe else ""
-    if exe_dir and os.path.isdir(os.path.join(exe_dir, "_internal")):
-        return "onedir"
+    if exe_dir:
+        if (
+            os.path.isfile(os.path.join(exe_dir, INSTALL_MARKER_NAME))
+            or os.path.isfile(os.path.join(exe_dir, "unins000.exe"))
+        ):
+            return "installer"
+        if os.path.isdir(os.path.join(exe_dir, "_internal")):
+            return "onedir"
     return "onefile"
+
+
+def detect_install_scope(exe: str | None = None) -> str:
+    """Return ``"allusers"`` or ``"currentuser"`` for an installed copy.
+
+    Reads the marker written by Inno Setup first; falls back to writability
+    of the install directory (non-writable such as ``Program Files`` implies
+    an all-users install).
+    """
+    exe = getattr(sys, "executable", "") if exe is None else exe
+    exe_dir = os.path.dirname(os.path.abspath(exe)) if exe else ""
+    if exe_dir:
+        marker_path = os.path.join(exe_dir, INSTALL_MARKER_NAME)
+        if os.path.isfile(marker_path):
+            try:
+                with open(marker_path, "r", encoding="utf-8-sig") as f:
+                    data = json.load(f)
+                scope = data.get("scope") if isinstance(data, dict) else None
+                if scope in ("allusers", "currentuser"):
+                    return scope
+            except Exception:
+                pass
+        if not _dir_writable(exe_dir):
+            return "allusers"
+    return "currentuser"
+
+
+def build_installer_update_args(
+    current_exe: str | None = None,
+    scope: str | None = None,
+) -> list[str]:
+    """Build Inno Setup command-line arguments for a silent in-place upgrade.
+
+    Explicitly passes ``/ALLUSERS`` or ``/CURRENTUSER`` (required when the
+    installer uses ``PrivilegesRequired=lowest`` + ``dialog commandline``),
+    preserves ``/DIR=...``, and passes ``/RESTARTCOLORINK=1`` so the installer
+    relaunches Colorink as the original non-elevated user once finished.
+    """
+    resolved_scope = (
+        scope
+        if scope in ("allusers", "currentuser")
+        else detect_install_scope(current_exe)
+    )
+    args = [
+        "/ALLUSERS" if resolved_scope == "allusers" else "/CURRENTUSER",
+        "/SP-",
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/CLOSEAPPLICATIONS",
+        "/NORESTART",
+        "/RESTARTCOLORINK=1",
+    ]
+    if current_exe:
+        exe_dir = os.path.dirname(os.path.abspath(current_exe))
+        if exe_dir:
+            args.append(f"/DIR={exe_dir}")
+    return args
+
+
+def launch_installer_update(
+    setup_exe: str,
+    current_exe: str | None = None,
+    scope: str | None = None,
+) -> str | None:
+    """Spawn the downloaded Inno Setup installer for a silent upgrade.
+
+    Returns the absolute setup path on success, or ``None`` on failure. The
+    caller is responsible for flushing state and exiting afterwards so the
+    installer can cleanly replace files and relaunch Colorink.
+    """
+    if not setup_exe or not os.path.isfile(setup_exe):
+        return None
+    abs_setup = os.path.abspath(setup_exe)
+    args = build_installer_update_args(current_exe, scope=scope)
+    try:
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        subprocess.Popen(
+            [abs_setup, *args],
+            cwd=os.path.dirname(abs_setup),
+            creationflags=flags,
+            close_fds=True,
+        )
+        return abs_setup
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 740 and sys.platform == "win32":
+            try:
+                rc = ctypes.windll.shell32.ShellExecuteW(
+                    None,
+                    "runas",
+                    abs_setup,
+                    subprocess.list2cmdline(args),
+                    os.path.dirname(abs_setup),
+                    1,
+                )
+                return abs_setup if rc > 32 else None
+            except Exception:
+                return None
+        return None
+    except Exception:
+        return None
 
 
 def build_self_replace_script(new_exe: str, current_exe: str) -> str:

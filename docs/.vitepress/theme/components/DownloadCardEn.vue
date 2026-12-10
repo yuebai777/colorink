@@ -2,37 +2,52 @@
   <div class="ck-download-content">
     <!-- Primary Download Card -->
     <div class="ck-dl-box">
-      <!-- Main Download Action (Standalone) -->
+      <!-- Main Download Action (Windows Installer) -->
       <div class="ck-dl-primary-action">
         <a
           class="ck-dl-btn-huge"
-          href="https://github.com/yuebai777/colorink/releases/latest/download/Colorink.exe"
+          href="https://github.com/yuebai777/colorink/releases/latest/download/Colorink-Setup.exe"
           download
         >
           <span class="ck-btn-icon">🚀</span>
           <span>
-            Download Colorink Standalone
-            <span class="ck-dl-btn-meta">Single portable file · Double-click to run (.exe)</span>
+            Download Colorink Installer (Recommended)
+            <span class="ck-dl-btn-meta">Instant launch · Per-user or all-users setup · Seamless in-app updates (.exe)</span>
           </span>
         </a>
       </div>
 
-      <!-- Secondary note for Onedir -->
+      <!-- Secondary note for Portable packages -->
       <div class="ck-dl-subnote">
-        💡 Prefer faster startup or encountering antivirus false positives? Try
+        💡 Prefer a portable build? Download
+        <a
+          href="https://github.com/yuebai777/colorink/releases/latest/download/Colorink.exe"
+          download
+        >
+          Standalone Onefile (Colorink.exe)
+        </a>
+        or
         <a
           href="https://github.com/yuebai777/colorink/releases/latest/download/Colorink-Onedir.zip"
           download
         >
-          Download Directory Package (Colorink-Onedir.zip)
+          Directory Archive (Colorink-Onedir.zip)
         </a>
-        and extract anywhere.
+        .
       </div>
 
       <!-- Mirror Bar -->
       <div class="ck-mirror-bar">
         <span class="ck-mirror-tag">⚡ Fast Mirror</span>
         <span>If direct GitHub download is slow in your region:</span>
+        <a
+          class="ck-mirror-link"
+          href="https://ghfast.top/https://github.com/yuebai777/colorink/releases/latest/download/Colorink-Setup.exe"
+          download
+        >
+          Installer Mirror
+        </a>
+        <span>·</span>
         <a
           class="ck-mirror-link"
           href="https://ghfast.top/https://github.com/yuebai777/colorink/releases/latest/download/Colorink.exe"

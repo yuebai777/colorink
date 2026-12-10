@@ -13,8 +13,9 @@ Grab the latest build from our download page or GitHub Releases:
 - 👉 **[GitHub Releases](https://github.com/yuebai777/colorink/releases/latest)**
 
 ### Choosing a Package
-- **`Colorink.exe` (Single Portable EXE, recommended)**: drop anywhere and double-click to run — zero setup, zero extraction;
-- **`Colorink-Onedir.zip` (Portable Directory)**: extracts with all dependencies visible for faster startup and antivirus friendliness.
+- **`Colorink-Setup.exe` (Windows Installer, recommended)**: modern Inno Setup 6 wizard with selectable per-user (no UAC) or all-users install, Start Menu/Desktop shortcuts, clean uninstall, fastest launch, and seamless silent in-app upgrades;
+- **`Colorink.exe` (Single Portable EXE)**: drop anywhere and double-click to run — zero setup, zero extraction;
+- **`Colorink-Onedir.zip` (Portable Directory)**: extracts with all dependencies visible for fast portable startup and antivirus friendliness.
 
 > [!NOTE] Requirements
 > - Windows 10 / Windows 11 (64-bit)
