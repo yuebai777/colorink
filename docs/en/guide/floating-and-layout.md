@@ -1,45 +1,60 @@
-# Freeform Panels, Translucent Floating & Theme Customization
+# Floating Panels, Translucency & Per-App Skins
 
-Colorink provides a deeply modular desktop workspace: **drag-to-reorder panels**, **tab stacking**, **tear-off floating wheels & panels**, **0%–100% translucent canvas overlays**, **CSP-style pen-tip popup**, **eyedropper-sampled custom skins**, and a **10-category settings center**.
+Colorink offers a modular desktop workspace that adapts to your screen and painting habits — from **drag-to-reorder panels**, **one-click title-bar grip toggle**, **0%–100% translucent floating**, and **CSP-style pen-tip popups**, to **per-app automatic appearance overrides** and a **frozen full-screen magnifier theme point picker**.
 
-![Colorink 0%–100% Translucent Floating & Detached Panels](/shots/floating-translucent.webp)
-
----
-
-## 1. Modular Panels, Tear-Off Wheels & 4-Edge Docking
-
-Every slider group (RGB, HSV, VHSV, HSL, LAB, OKLab, OKLCh), the **SAI Color Mixer**, **Color History**, and even the **Color Wheel / LAB Views themselves** run on Colorink's modular panel system:
-
-- **Live translucent drag preview**: enable panel grips to reorder or tear panels off — a translucent live preview follows your pointer, and smooth landing animations settle docked panels into place;
-- **Tear-off Wheel & LAB windows + 4-edge docking**: detach your current wheel or LAB pane as a standalone pinned window (with per-window swatch/button toggles), or dock panels onto any of the 4 edges around the main picker;
-- **Tab stacking (Tabs mode)**: collapse slider groups into compact top tabs with anti-jump memory and global tab-cycling hotkeys (`toggleWheelTabGlobalKey` / `toggleSliderTabGlobalKey`);
-- **Fully independent floaters**: 8-way resizing, always-on-top pin, per-floater toggle hotkeys, double-click title bar to snap back to the original slot, and full geometry persistence across restarts.
+![Colorink 0%–100% Translucent Floating & Independent Tear-Off Panels](/shots/floating-translucent.webp)
 
 ---
 
-## 2. Stepless 0%–100% Translucent Floating
+## 1. Modular Panels, Quick Grip Toggle & Layout Memory
 
-Adjust **Settings → Interface → Background Opacity**:
-- **Live preview**: window backdrop, frame, and title bar fade together smoothly so your canvas stays visible underneath;
-- **0% invisible chrome mode**: at `0%`, only the pure wheel, swatches, and sliders float directly over your painting;
-- **100% pure color fidelity**: color wheels, LAB planes, slider gradients, and swatches never become translucent — picked colors are never tinted by artwork beneath;
-- **Still draggable**: transparent background areas remain draggable without passing accidental clicks to the canvas.
+Every slider group (RGB, HSV, VHSV, HSL, LAB, OKLab, OKLCh), the **SAI Color Mixer**, **Color History**, and even **Color Wheel / LAB views** run on Colorink's modular panel engine:
 
----
-
-## 3. CSP-Style Pen-Tip Popup & Menu Auto-Hide
-
-- **Temporary Pen-Tip Popup**: bind a popup hotkey (`popupMainWindowKey` or per-floater `popup_key`) to summon the window centered right at your cursor — **click anywhere outside to auto-hide and snap back**;
-- **Single-press follow-mouse (`Ctrl + Alt + J`)**: summon and move Colorink to your cursor in a single press, even if hidden;
-- **Auto-hide on painting app menus (`hideOnPopupMenu`)**: enable under **Settings → Window** so Colorink temporarily steps aside whenever Photoshop / CSP / SAI2 opens a top menu or right-click dropdown;
-- **No-Focus Mode & Title Bar Toggle**: `WS_EX_NOACTIVATE` keeps your painting app's shortcuts active; press **`Ctrl + Alt + K`** to hide/show the title bar instantly.
+- **One-Click Title-Bar Grip Toggle**: Use the grip toggle button in the top-left title bar to show drag handles when rearranging and hide them immediately when painting;
+- **Live Translucent Tear-Off Preview**: Dragging any module renders a live translucent preview card under your cursor, with smooth landing transitions when docking back;
+- **4-Edge Docking & Independent Floating Wheels**: Tear off wheels, LAB views, or sliders into independent pinned windows with 8-way resize, pin toggle, and dedicated hotkeys; dock panels onto any of the four edges around the picker or stack them as center tabs;
+- **Layout & Hidden-Slot Preservation**: Enable tabbed sliders to save vertical space. Toggling a slider group or mixer off and back on **preserves its exact slot in your custom stacked or tabbed layout**, automatically resizing window height; saving settings in the non-modal Settings window never clobbers live layout or history updates.
 
 ---
 
-## 4. Adaptive Skins & 10-Category Control Center
+## 2. Translucent Canvas Floating (0% – 100%)
 
-![Colorink 4 Themes, Eyedropper Skin & 10-Category Settings Window](/shots/themes-and-settings.webp)
+Drag **Background Opacity** in **Settings → Interface**:
+- **Stepless Live Preview**: Window chrome, borders, and title bar fade smoothly so your line art and canvas remain visible underneath;
+- **0% Invisible Chrome Mode**: At `0%`, only the pure color wheel, sliders, and swatches float over your artwork;
+- **100% Pure Opaque Color Controls**: Color wheels, LAB planes, slider tracks, and swatches stay completely opaque so sampled colors are never tinted by background art;
+- **Still Draggable**: Even at 0% chrome opacity, empty frame areas remain draggable without passing clicks through unexpectedly.
 
-- **Classic themes + Eyedropper custom skin**: choose **Black / Gray / White / Auto-match**, or use the **Screen Eyedropper** to sample your Photoshop, CSP, or SAI2 UI colors — powered by a unified contrast-derivation engine so labels and tracks always stay crisp;
-- **4 slider & border themes**: mix and match **Default / CSP / SAI / PS** slider handles and window frames;
-- **10-Category Settings Center**: neatly structured into Hotkeys, Interface, Window, Picker, Color Wheel, LAB, Sliders, Panels, Grayscale Filter, Sync, and System — with 46+ bilingual tooltips and an integrated Sponsor Hall.
+---
+
+## 3. Pen-Tip Popup & Menu Auto-Hide
+
+- **CSP-Style Pen-Tip Popup**: Bind a temporary popup hotkey for the main window or any floating panel under **Settings → Hotkeys**. Press to summon centered at your pen tip; **click outside onto your canvas to auto-hide** and snap back;
+- **Single-Press Follow Mouse (`Ctrl + Alt + J`)**: Summons and moves Colorink straight to your cursor in one press even if hidden;
+- **Auto-Hide on App Menus (`hideOnPopupMenu`)**: Enable in **Settings → Window** so Colorink automatically steps aside whenever Photoshop, CSP, PhotoCraft, or SAI2 opens a top or right-click dropdown menu, then reappears once closed;
+- **No-Focus Mode & Title Bar Toggle**: Enabled by default (`WS_EX_NOACTIVATE`) so painting hotkeys never lose focus; press **`Ctrl + Alt + K`** to hide or show the title bar.
+
+---
+
+## 4. Per-App Appearance Overrides & Frozen Magnifier Point Picker
+
+If you jump between dark Photoshop, light-gray SAI2, and charcoal CSP, Colorink can match each studio automatically:
+
+![Per-App Automatic Appearance Overrides & Full-Screen Magnifier Theme Point Picker](/shots/per-app-appearance.webp)
+
+- **Per-App Appearance Overrides**: Enable **Per-App Appearance** in **Settings → Interface** to configure independent themes, slider styles, border styles, and sampled screen points for **CSP, Photoshop, SAI2, UDM PAINT, and PhotoCraft**;
+  - Switching foreground painting apps switches Colorink's appearance automatically;
+  - Switching the editing target inside Settings gives an **instant live preview** on the main window, then restores foreground tracking as soon as Settings closes.
+- **Frozen Full-Screen Magnifier Theme Point Picker**: When using the **Sampled (Custom)** theme, clicking pick freezes all monitors at native DPI and opens a guided pixel-grid loupe:
+  - **Scroll wheel** to zoom, **arrow keys** to nudge 1 pixel at a time, **Left Click** to confirm, **Right Click / `Esc`** or window switch to cancel;
+  - Previously saved coordinates are pinned visibly on screen, and you can re-sync your custom skin from saved coordinates with one click whenever your painting app changes theme.
+
+---
+
+## 5. Studio Skins & 10-Category Control Center
+
+![4 Built-In Skins, Eyedropper Theme & 10-Category Settings](/shots/themes-and-settings.webp)
+
+- **Built-In Skins & Auto-Match**: Choose **Black / Gray / White / Auto-Match (detects CSP & PhotoCraft light/dark themes) / Sampled**, backed by a unified contrast derivation engine so text and tracks stay crisp on any surface;
+- **4 Slider & Border Styles**: Mix or pair **Default / CSP / SAI / PS** handles and borders;
+- **10 Organized Settings Categories**: `Hotkeys / Interface / Window / Wheel / LAB / Sliders / Panels / Grayscale / Sync / System`, complete with bilingual tooltips and an integrated Sponsors Hall.

@@ -151,17 +151,21 @@ export default defineConfig({
         logo: '/logo.png',
         siteTitle: 'Colorink',
         nav: [
-          { text: '首页', link: '/' },
-          { text: '快速上手', link: '/guide/getting-started' },
-          { text: '核心功能', link: '/guide/color-picking' },
-          { text: '绘画软件同步', link: '/sync/overview' },
-          { text: '常见问题', link: '/faq/' },
-          { text: '意见反馈', link: '/feedback/' },
-          { text: '⚡ 爱发电', link: 'https://afdian.com/a/touyimoyuebai' },
           {
-            text: '下载',
-            link: '/download/'
-          }
+            text: '使用指南',
+            items: [
+              { text: '3 分钟快速上手', link: '/guide/getting-started' },
+              { text: '全局取色与放大镜', link: '/guide/color-picking' },
+              { text: '色盘与调和配色', link: '/guide/palette-and-harmony' },
+              { text: '自由面板与悬浮布局', link: '/guide/floating-and-layout' },
+              { text: '灰度滤镜与明度检查', link: '/guide/grayscale-filter' },
+              { text: '常见问题', link: '/faq/' }
+            ]
+          },
+          { text: '软件同步', link: '/sync/overview' },
+          { text: '反馈与路线图', link: '/feedback/' },
+          { text: '赞助支持', link: 'https://afdian.com/a/touyimoyuebai' },
+          { text: '下载', link: '/download/' }
         ],
         sidebar: {
           '/guide/': zhSidebarGuide,
@@ -169,7 +173,7 @@ export default defineConfig({
           '/faq/': zhSidebarFaq
         },
         footer: {
-          message: '基于 GPL-3.0 协议开源 · <a href="https://afdian.com/a/touyimoyuebai" target="_blank" rel="noopener">⚡ 爱发电赞助支持</a>',
+          message: '基于 GPL-3.0 协议开源 · <a href="https://afdian.com/a/touyimoyuebai" target="_blank" rel="noopener">在爱发电支持作者</a>',
           copyright: 'Copyright © 2024-present yuebai777 & Colorink Contributors'
         },
         docFooter: {
@@ -194,17 +198,21 @@ export default defineConfig({
         logo: '/logo.png',
         siteTitle: 'Colorink',
         nav: [
-          { text: 'Home', link: '/en/' },
-          { text: 'Quick Start', link: '/en/guide/getting-started' },
-          { text: 'Features', link: '/en/guide/color-picking' },
-          { text: 'App Sync', link: '/en/sync/overview' },
-          { text: 'FAQ', link: '/en/faq/' },
-          { text: 'Feedback', link: '/en/feedback/' },
-          { text: '⚡ Sponsor', link: 'https://afdian.com/a/touyimoyuebai' },
           {
-            text: 'Download',
-            link: '/en/download/'
-          }
+            text: 'Guide',
+            items: [
+              { text: 'Quick Start', link: '/en/guide/getting-started' },
+              { text: 'Global Color Picking', link: '/en/guide/color-picking' },
+              { text: 'Palette & Harmony', link: '/en/guide/palette-and-harmony' },
+              { text: 'Floating Panels', link: '/en/guide/floating-and-layout' },
+              { text: 'Grayscale Filter', link: '/en/guide/grayscale-filter' },
+              { text: 'FAQ', link: '/en/faq/' }
+            ]
+          },
+          { text: 'App Sync', link: '/en/sync/overview' },
+          { text: 'Feedback', link: '/en/feedback/' },
+          { text: 'Sponsor', link: 'https://afdian.com/a/touyimoyuebai' },
+          { text: 'Download', link: '/en/download/' }
         ],
         sidebar: {
           '/en/guide/': enSidebarGuide,
@@ -212,7 +220,7 @@ export default defineConfig({
           '/en/faq/': enSidebarFaq
         },
         footer: {
-          message: 'Released under the GPL-3.0 License · <a href="https://afdian.com/a/touyimoyuebai" target="_blank" rel="noopener">⚡ Sponsor on Afdian</a>',
+          message: 'Released under the GPL-3.0 License · <a href="https://afdian.com/a/touyimoyuebai" target="_blank" rel="noopener">Sponsor on Afdian</a>',
           copyright: 'Copyright © 2024-present yuebai777 & Colorink Contributors'
         },
         docFooter: {

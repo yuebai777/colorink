@@ -1,44 +1,50 @@
-# Global Color Picking & Magnifier Guide
+# Global Color Picking & Pixel Magnifier
 
-Colorink ships with a high-precision full-screen pixel magnifier, multi-pixel average sampling, a focusless shortcut hint HUD, and a persistent color history grid.
+Colorink includes a native-DPI full-screen pixel magnifier, multi-pixel average sampling, a focusless shortcut HUD, and a persistent color history panel supporting **SAI2-style Record on Stroke**.
 
-![Colorink Full-Screen Pixel Magnifier, 3×3 Multi-Pixel Sampling & Shortcut HUD](/shots/magnifier-picking.webp)
-
----
-
-## 1. Summoning the Full-Screen Magnifier
-
-Press the global hotkey **`Ctrl + Alt + Q`** (remappable to mouse side buttons or stylus keys in Settings):
-- The screen freezes off-screen with zero self-interference (Colorink's own window and cursor shadows never enter the capture);
-- The magnifier dynamically dodges your cursor, displaying the **sampled color preview**, **zoom factor**, **sampling grid (`1×1 / 3×3 / 5×5`)**, **HEX code**, and **RGB values** in real time;
-- **Instant stroke sync**: confirming a pick immediately flushes the color to your painting app while preserving WinTab pen pressure.
+![Colorink Full-Screen Pixel Magnifier, 3×3 Averaging & Shortcut HUD](/shots/magnifier-picking.webp)
 
 ---
 
-## 2. Picking View Gestures & Shortcuts
+## 1. Summoning the Magnifier
 
-While picking, a focusless **Shortcut Hint HUD** appears at the bottom left (press `H` to toggle):
+Press **`Ctrl + Alt + Q`** anywhere (customizable to mouse side buttons or stylus keys):
+- Captures the screen off-screen instantaneously and opens a crisp pixel grid around your cursor;
+- Automatically repositions its readout panel away from your cursor, showing the **live color dot**, **zoom factor**, **sampling size (`1×1 / 3×3 / 5×5`)**, **HEX**, and **RGB** values;
+- **Zero Self-Interference**: Colorink excludes its own windows and cursor shadows during capture;
+- **Instant First-Stroke Accuracy**: Immediately wakes the sync bridge and flushes to your painting app while waiting for physical button release before returning focus, eliminating color lag and swallowed first clicks.
 
-| Key / Gesture | Action | Details & Use Cases |
+---
+
+## 2. Magnifier Gestures & Controls
+
+A focusless **Shortcut Hint HUD** appears in the bottom-left corner while picking (press `H` anytime to toggle):
+
+| Key / Gesture | Action | Details |
 | :--- | :--- | :--- |
-| **Mouse wheel** | **Adjust zoom (2×–20×)** | Scale the magnified pixel grid smoothly in real time (configure default zoom in Settings → Color Picker). |
-| **`1` / `2` / `3` or `R`** | **Multi-pixel average sampling** | Switch between **`1×1`**, **`3×3`**, and **`5×5`** averaged sampling grids — ideal for painterly textures and noisy reference photos. |
-| **`Ctrl + Left Click`** | **Continuous multi-pick** | Hold `Ctrl` to pick multiple colors straight into your History palette; release `Ctrl` to exit. |
-| **`Alt` (hold)** | **Freeze frame** | Freeze the sampling buffer to capture video frames, animations, or transient hover states. |
-| **`Shift` (hold)** | **Lock horizontal / vertical axis** | Constrain cursor movement to a straight horizontal or vertical line for clean gradient sampling. |
-| **`Space` (hold)** | **Hide crosshair** | Temporarily hide the center crosshair and sampling dashed box to inspect the raw pixel cleanly. |
-| **`H`** | **Toggle shortcut HUD** | Show or hide the on-screen shortcut hint overlay (state persisted). |
-| **Left click** | **Confirm pick** | Pick the sampled color and sync immediately to your painting app. |
-| **Right click / `Esc`** | **Cancel** | Exit without modifying the current color. |
+| **Mouse Wheel** | **Zoom (`2×` – `20×`)** | Adjust pixel magnification live (configure default zoom in Settings). |
+| **`1` / `2` / `3` or `R`** | **Multi-Pixel Averaging** | Switch between **`1×1`**, **`3×3`** (9-pixel avg), and **`5×5`** (25-pixel avg) — ideal for textured references or noisy paintings. |
+| **`Ctrl + Left Click`** | **Rapid Multi-Pick** | Hold `Ctrl` and click multiple points to push colors straight into your history grid; release `Ctrl` to finish. |
+| **`Alt` (Hold)** | **Freeze Frame** | Temporarily freeze the sampled frame — great for paused video or hover-only UI elements. |
+| **`Shift` (Hold)** | **Axis Lock** | Constrain cursor movement to a strict horizontal or vertical line along gradients. |
+| **`Space` (Hold)** | **Hide Crosshair** | Temporarily hide the center crosshair and sampling outline to inspect raw pixels. |
+| **`H`** | **Toggle Shortcut HUD** | Show or hide the shortcut reminder overlay (remembered automatically). |
+| **Left Click** | **Confirm Pick** | Apply the sampled color and sync immediately to your active painting app. |
+| **Right Click / `Esc`** | **Cancel** | Exit without modifying your current color. |
 
-> [!TIP] Multi-Monitor & Mixed-DPI Native Precision
-> Roam freely across any number of monitors with mixed resolutions and Windows scaling factors (100% / 125% / 150% / 200%) — Colorink always samples exact physical pixels.
+> [!TIP] Mixed-DPI Multi-Monitor Accuracy
+> Whether your displays run at 100%, 125%, 150%, or 200% Windows scaling, the magnifier samples exact native physical pixels on whichever monitor your cursor is on.
 
 ---
 
-## 3. Color History Panel
+## 3. Color History & Record on Stroke
 
-- **Click or drag-scrub selection**: click any swatch to reuse it, or **hold left-click and drag across swatches** to preview and pick continuously;
-- **Right-click quick copy**: copy `HEX` (`#RRGGBB`) or `RGB` (`rgb(r, g, b)`) directly;
-- **Auto-dedupe & promote**: picking an existing color promotes it to the first slot; colors picked inside synced painting apps are recorded too;
-- **Floating & customizable**: double-click the grip to float as an independent panel, and configure columns, rows, and swatch size under **Settings → Color Picker**.
+The history grid records colors sampled from the screen as well as colors synced back from your painting software:
+
+![SAI2-Style Stroke-Committed History & Title-Bar Grips Toggle](/shots/stroke-history-grips.webp)
+
+- **SAI2-Style Record on Stroke (Recommended)**: Enable **Record on Stroke** under **Settings → Sliders → Color History**. Exploring shades on the wheel or clicking older history swatches will no longer clutter the grid — a color is only committed to history when you actually lay down a brush stroke on your canvas (with Wintab fallback and anti-accidental-click filtering).
+- **Click or Click-Drag Scrubbing**: Click any swatch to select it, or **press and drag across the grid** to preview and pick continuously.
+- **Right-Click Quick Copy**: Copy `HEX` (`#RRGGBB`) or `RGB` (`rgb(r, g, b)`) straight from any swatch.
+- **Auto-Deduplication**: Re-picking an existing swatch promotes it cleanly to the first slot.
+- **Floating & Customizable Grid**: Double-click the panel grip to tear history into a floating palette, and customize column/row counts in **Settings → Sliders → Color History**.

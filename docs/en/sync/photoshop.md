@@ -1,50 +1,50 @@
 # Adobe Photoshop (PS) Sync Guide
 
-For Adobe Photoshop, Colorink developed a **unified CEP extension bridge that requires no admin elevation**, supporting every version from CC 2015 to the latest Photoshop 2026+.
+Colorink ships a **privilege-free unified user-directory CEP bridge** for Adobe Photoshop (CC 2015 through 2026+) powered by native **ActionManager `photoshopPicker` events** — delivering **25ms** two-way sync while keeping WinTab stylus pressure completely intact.
+
+![Photoshop Unified User-Directory CEP Bridge & Multi-Instance PID Routing](/shots/sync-photoshop.webp)
 
 ---
 
-## 1. Core Technical Features
+## 1. Key Capabilities
 
-- **Per-user install, no admin UAC**: the plugin deploys fully automatically into the current user's directory (`%APPDATA%\Adobe\CEP\extensions`) — never touches sensitive system-drive files, never asks for administrator rights;
-- **All versions, all flavors**: works with Creative Cloud subscriptions, portable builds, and offline lite editions;
-- **Precise PID routing across multiple windows**: when several Photoshop versions are open at once, Colorink automatically follows the foreground PS window you're actually painting in;
-- **Fully independent two-way FG/BG sync**:
-  - Colors picked in Colorink become PS's foreground (or background) color in real time;
-  - Eyedropping a canvas color in PS sends it back to Colorink instantly and records it in the history panel;
-- **Minimal overhead, peripheral-friendly**: the event stream is carefully optimized and fully compatible with third-party painting extensions like **TourBox** controllers and the **Coolorus** color wheel.
+- **WinTab Pressure-Safe ActionManager Path**: Writes colors through Photoshop's native `setd` (`FrgC` / `BckC`, source `photoshopPicker`) and `Exch` events rather than disruptive ExtendScript property assignments — eliminating first-stroke pressure loss and brush-dynamics glitches on Wacom, Huion, and XP-Pen tablets.
+- **No Admin Privileges Needed**: Automatically installs into `%APPDATA%\Adobe\CEP\extensions` and configures `PlayerDebugMode=1` across CSXS.9–CSXS.16 with zero manual registry edits.
+- **All Editions + Multi-Instance PID Routing**: Works across Creative Cloud, portable, and stripped builds; automatically follows the active foreground Photoshop window or lets you target a specific PID.
+- **25ms Fast Polling, Zero Plugin Conflict**: Disables background timer throttling (`--disable-background-timer-throttling`) while staying featherweight alongside **TourBox**, **Coolorus**, and other panels.
+- **Two-Way FG / BG Sync**: Updates Photoshop slots live from Colorink, and mirrors Photoshop eyedropper picks or `X` swaps back to Colorink (works cleanly with **Record on Stroke** history).
 
 ---
 
-## 2. Deployment & Connection (Fully Automatic)
+## 2. One-Click Setup
 
-### Step 1: One-click CEP extension deployment
-1. Open Colorink and go to **Settings → Sync**;
-2. Select **Photoshop** as the target app (or choose **Auto-detect**);
-3. Click **【Install Photoshop CEP Extension】**;
-4. After the success prompt, **close and restart Photoshop once**.
+### Step 1: Deploy the CEP Extension
+1. Open Colorink → **Settings → Sync**.
+2. Select **Photoshop** (you can switch back to **Auto Detect** afterward).
+3. Click **Install Photoshop CEP Extension**.
+4. Click **Restart Photoshop** (or restart Photoshop manually once).
 
-### Step 2: Enable sync
-1. Launch Photoshop and **create or open a canvas**;
-2. Open Colorink — the status light in Settings turns green: **"Photoshop connected"**;
-3. Now, whether you pick with the `Ctrl+Alt+Q` magnifier or drag the palette, Photoshop's toolbar foreground color follows in real time!
-
----
-
-## 3. One-Click Uninstall & Cleanup
-
-If you no longer need Photoshop color sync:
-1. Open Colorink **Settings → Sync → Photoshop**;
-2. Click **【Uninstall / Clean up CEP Extension】**;
-3. Colorink cleanly removes the extension files from the user directory — no residue left behind.
+### Step 2: Start Painting
+1. Launch Photoshop and **open or create a canvas**.
+2. Status in Colorink turns green (**Photoshop Connected**).
+3. Pick with `Ctrl + Alt + Q`, drag the wheel, or mix in the Color Mixer — Photoshop updates instantaneously.
 
 ---
 
-## 4. Troubleshooting & Notes
+## 3. Clean Uninstall
 
-### 1. Still "Not connected" after installing and restarting?
-- **Is a canvas open? (critical)**: with no canvas or PSD open, Photoshop's internal color engine refuses external injection. Always **create a canvas first** when testing;
-- **Plugin loading switch**: in Photoshop's menu, open **Edit → Preferences → Plug-ins** and make sure generator / extension loading is enabled.
+To remove the bridge at any time:
+1. Open **Settings → Sync → Photoshop**.
+2. Click **Remove Extension** to cleanly delete the user-directory files with zero leftovers.
 
-### 2. Privilege consistency
-If you habitually run Photoshop "as administrator", Colorink must also run as administrator — otherwise Windows' security isolation blocks local IPC between the two apps.
+---
+
+## 4. Troubleshooting
+
+### Still shows "Not Connected" after restarting Photoshop?
+- **Open a canvas first (Critical)**: Photoshop ignores external color commands on an empty welcome screen — create or open any document first.
+- **Verify plugin loading**: Check **Edit → Preferences → Plug-ins** in Photoshop to ensure extensions are enabled.
+- Click **Copy Diagnostics** in the top right of **Settings → Sync** to inspect detailed CEP handshake logs.
+
+### Matching Elevation Privileges
+If you launch Photoshop *As Administrator*, Windows UIPI blocks standard-user apps from communicating with it. Run **both as standard user (recommended)** or both elevated.

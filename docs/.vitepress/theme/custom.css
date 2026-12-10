@@ -161,9 +161,17 @@ body {
   transition: opacity 0.6s ease;
 }
 
-/* 文档页收一点强度，让长文底色更安静 */
+/* 首页与文档页保持克制的极光强度，保证正文与卡片底色干净易读 */
+.ck-aurora.ck-aurora--home {
+  --ck-aurora-strength: 0.62;
+}
+
+.dark .ck-aurora.ck-aurora--home {
+  --ck-aurora-strength: 0.52;
+}
+
 .ck-aurora:not(.ck-aurora--home) {
-  --ck-aurora-strength: 0.85;
+  --ck-aurora-strength: 0.65;
 }
 
 /* 视差容器：指针位置经 JS 缓动后写进 --ck-px / --ck-py（-1 ~ 1），

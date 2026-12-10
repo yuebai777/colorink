@@ -1,6 +1,8 @@
 # PhotoCraft 同步指南
 
-针对原生 Rust 开源图像编辑器 **PhotoCraft**（ArtCraft 套件），Colorink 直接接入其官方本机回环控制协议（`photocraft-control-v1`），无需安装插件、无需内存扫描、无需管理员权限即可实现低延迟双向同步。
+针对原生 Rust 开源图像编辑器 **PhotoCraft**（ArtCraft 套件），Colorink 直接接入其官方本机回环控制协议（`photocraft-control-v1`），无需安装插件、无需内存扫描、无需管理员权限，即可实现浮点级双向双槽同步与明暗主题联动。
+
+![PhotoCraft 本机安全控制协议与一键启用同步桥](/shots/sync-photocraft.webp)
 
 ---
 
@@ -15,7 +17,7 @@
 - **数位板落笔与流畅度优化**：
   - 检测到正在画布落笔时自动暂停状态轮询，并根据文档复杂度自适应调节回读频率；
   - 集成数位板焦点保护（兼容 Windows Ink 与 WinTab），取色后第一笔不丢压感；
-- **体验细节全覆盖**：支持自动识别前台切换（Auto 模式）、仅在绘画软件前台显示、画笔预设选择器/右键菜单打开时自动隐藏，以及自动匹配 PhotoCraft 深/浅主题。
+- **外观与交互细节全覆盖**：支持自动识别前台切换（Auto 模式）、仅在绘画软件前台显示、画笔预设选择器/右键菜单打开时自动隐藏，并支持**自动匹配 PhotoCraft 明暗主题**或为其配置独立软件外观覆盖。
 
 ---
 
@@ -24,11 +26,12 @@
 ### 独立安装 / 便携版 PhotoCraft（默认模式）
 
 1. 打开 Colorink，进入 **设置 → 同步**；
-2. 目标软件选择 **自动识别**（推荐）或 **PhotoCraft**；
+2. 同步目标选择 **自动识别**（推荐）或 **PhotoCraft**；
 3. 若提示尚未启用本地控制通道，点击 **【启用同步桥】**（Colorink 会自动安全修改 PhotoCraft 的 `config.toml`，将 `[integrations]` 下的 `connectAgents` 设为 `true`，保留原有全部设置）；
-4. 如 PhotoCraft 正在运行，点击 **【重启 PhotoCraft】**（Colorink 会先发送正常关闭请求，如有未保存文档 PhotoCraft 会弹出保存提示，不会强杀丢失作品）。重启后状态栏即显示 **`Colorink (PhotoCraft ✓)`**！
+4. 如 PhotoCraft 正在运行，点击 **【重启 PhotoCraft】**（Colorink 会先发送正常关闭请求，如有未保存文档 PhotoCraft 会弹出保存提示，不会强杀丢失作品）。重启后标题栏即显示 **`Colorink (PhotoCraft ✓)`**！
 
-> 便携版（`photocraft.exe` 同目录含 `portable.txt` 或 `PhotoCraft.portable`）会自动识别 `PhotoCraftData` 配置目录，无需任何手动路径设置。
+> [!TIP] 便携版自动识别
+> 便携版（`photocraft.exe` 同目录含 `portable.txt` 或 `PhotoCraft.portable`）会自动识别 `PhotoCraftData` 配置目录，无需任何手动路径配置。
 
 ### 已启用 ArtCraft Launcher（AI-MCP 开关）
 

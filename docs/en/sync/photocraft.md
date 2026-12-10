@@ -1,49 +1,49 @@
 # PhotoCraft Sync Guide
 
-For **PhotoCraft** (the native Rust open-source image editor in the ArtCraft suite), Colorink connects directly to PhotoCraft's official loopback JSON-lines control protocol (`photocraft-control-v1`) — no plugins to install, no memory scanning, and no administrator privileges required.
+For the native Rust open-source image editor **PhotoCraft** (ArtCraft suite), Colorink speaks directly to its official loopback control protocol (`photocraft-control-v1`) — zero plugins, zero memory scanning, and zero admin privileges required.
+
+![PhotoCraft Loopback Control Protocol & One-Click Bridge Setup](/shots/sync-photocraft.webp)
 
 ---
 
 ## 1. Key Capabilities
 
-- **Official Challenge-Authenticated Loopback Protocol**: Connects strictly to `127.0.0.1` using `HMAC-SHA256` challenge-response authentication (the bearer token is never transmitted over the wire);
-- **Active-Slot Foreground Mapping (Paint Directly With Either Swatch)**:
-  - Colorink edits and global eyedropper picks push immediately via `tools.setColors` (preserving floating-point precision and atomically updating both slots on app switch);
-  - Clicking the Background swatch in Colorink atomically promotes it to PhotoCraft's active painting **foreground** (so your brush immediately paints with it and PhotoCraft's Color Panel stays aligned) while parking the other swatch in PhotoCraft's background — keeping Colorink's own two swatches stable in place;
-  - Eyedropper picks, color edits, or pressing `X` inside PhotoCraft sync back cleanly (moving Colorink's active highlight ring between FG and BG just like CSP / UDM) and record into Color History;
-- **Zero Undo History Pollution**: Changing colors never adds entries to PhotoCraft's History panel, and sync works even when no document is open;
-- **Stylus & Smoothness First**:
-  - Automatically pauses read-back polling while you are painting on the canvas and adapts poll cadence to document complexity;
-  - Integrated `StylusFocusGuard` (compatible with Windows Ink and WinTab) keeps first-stroke pressure intact after picking;
-- **Full UX Integration**: Works with Auto-detect foreground switching, "only show when drawing app is focused", auto-hide when PhotoCraft's Brush Preset picker or canvas context menus open, and automatic dark/light theme matching.
+- **Official Local Protocol, No Admin Required**: Connects exclusively over `127.0.0.1` loopback using `HMAC-SHA256` challenge-response authentication (tokens are never sent in plaintext).
+- **Active FG / BG Slot Mapping (Paint with Whichever Swatch You Click)**:
+  - Pushes float-precision RGB updates via `tools.setColors` (atomic dual-slot sync when switching apps);
+  - Clicking Colorink's Background swatch promotes that slot to PhotoCraft's **active foreground brush** (stashing the previous foreground in PhotoCraft's background slot), and clicking back swaps atomically while keeping Colorink's own two swatches stationary;
+  - Eyedropper picks or `X` swaps inside PhotoCraft sync right back to Colorink and highlight the active slot.
+- **Zero Undo History Pollution & Works Without a Canvas**: Color changes never spam PhotoCraft's Undo stack and work even before opening a document.
+- **Stylus-Friendly Polling & Full Studio Integration**:
+  - Automatically pauses polling mid-stroke and adapts readback cadence to document complexity;
+  - Supports Auto-Detect foreground switching, menu/brush-popup auto-hide, **automatic PhotoCraft light/dark theme matching**, and per-app appearance overrides.
 
 ---
 
-## 2. Quick Setup (One Click)
+## 2. One-Click Enablement
 
 ### Standalone / Portable PhotoCraft (Default)
 
-1. Open Colorink and go to **Settings → Sync**;
-2. Choose **Auto-detect** (recommended) or **PhotoCraft**;
-3. If the local control channel is not yet enabled, click **【Enable Bridge】** (Colorink safely sets `connectAgents = true` under `[integrations]` in PhotoCraft's `config.toml` while preserving all other settings);
-4. If PhotoCraft is already running, click **【Restart PhotoCraft】** (Colorink sends a graceful `WM_CLOSE` request first so PhotoCraft prompts to save any unsaved documents). Once PhotoCraft restarts, the title bar shows **`Colorink (PhotoCraft ✓)`**.
+1. Open Colorink → **Settings → Sync**.
+2. Select **Auto Detect** (recommended) or **PhotoCraft**.
+3. Click **Enable Sync Bridge** (safely sets `connectAgents = true` under `[integrations]` in PhotoCraft's `config.toml` while preserving all existing settings).
+4. If PhotoCraft is already open, click **Restart PhotoCraft** (sends a graceful close request so unsaved documents prompt to save). Once restarted, the title bar displays **`Colorink (PhotoCraft ✓)`**.
 
-> Portable installs (`portable.txt` or `PhotoCraft.portable` next to `photocraft.exe`) are detected automatically via `PhotoCraftData`.
+> [!TIP] Portable Auto-Discovery
+> Portable builds (`portable.txt` or `PhotoCraft.portable` next to `photocraft.exe`) are detected automatically with their `PhotoCraftData` config folder.
 
-### ArtCraft Launcher Users (`AI-MCP` Flag Enabled)
+### Using ArtCraft Launcher (`AI-MCP = true`)
 
-If `AI-MCP = true` is enabled in `%LOCALAPPDATA%\ArtCraft\flags.toml`, PhotoCraft follows the ArtCraft Launcher master switch instead:
+If `%LOCALAPPDATA%\ArtCraft\flags.toml` enables `AI-MCP = true`, PhotoCraft follows ArtCraft Launcher's master toggle:
 
-1. Open **ArtCraft Launcher → Settings → AI agents**;
-2. Turn on **Let AI agents use Craft apps**;
-3. No restart needed — Colorink connects automatically within ~2 seconds.
+1. Open **ArtCraft Launcher → Settings → AI agents**.
+2. Turn on **Let AI agents use Craft apps**.
+3. Colorink connects automatically within ~2 seconds — no PhotoCraft restart needed.
 
 ---
 
 ## 3. Disabling the Bridge
 
-To turn off PhotoCraft's local control channel:
-
-1. Go to **Settings → Sync → PhotoCraft**;
-2. Click **【Disable Bridge】** to revert `connectAgents = false` in `config.toml`;
-3. Restart PhotoCraft to stop the local control server completely.
+1. Open **Settings → Sync → PhotoCraft**.
+2. Click **Disable Sync Bridge** (restores `connectAgents = false` in `config.toml`).
+3. Restart PhotoCraft to shut down the local control listener.

@@ -1,75 +1,79 @@
 # Quick Start Guide
 
-Welcome to **Colorink** — a fast, precision desktop color studio crafted for illustration, concept art, and design workflows on Windows. Get running in under 3 minutes.
+Welcome to **Colorink** — a lightweight desktop color picking and mixing studio built for illustration, concept art, and design workflows on Windows. Follow this 3-minute guide to download, explore the workspace, and learn the core shortcuts.
 
-![Colorink v1.8.23 Desktop Color Studio Overview](/shots/hero-stage.webp)
+![Colorink Desktop Color Studio Overview](/shots/hero-stage.webp)
 
 ---
 
-## 1. Download & Run
+## 1. Download & Build Options
 
-Grab the latest build from our download page or GitHub Releases:
-- 👉 **[Official Download Page](/en/download/)** (includes fast mirrors)
+Grab the latest release (**v1.8.27**) from the official download page or GitHub Releases:
+- 👉 **[Official Download Page](/en/download/)** (3 build flavors + mirror links)
 - 👉 **[GitHub Releases](https://github.com/yuebai777/colorink/releases/latest)**
 
-### Choosing a Package
-- **`Colorink-Setup.exe` (Windows Installer, recommended)**: modern Inno Setup 6 wizard with selectable per-user (no UAC) or all-users install, Start Menu/Desktop shortcuts, clean uninstall, fastest launch, and seamless silent in-app upgrades;
-- **`Colorink.exe` (Single Portable EXE)**: drop anywhere and double-click to run — zero setup, zero extraction;
-- **`Colorink-Onedir.zip` (Portable Directory)**: extracts with all dependencies visible for fast portable startup and antivirus friendliness.
+### Choose Your Build
+- **`Colorink-Setup.exe` (Windows Installer, Recommended)**: Modern light/dark adaptive Inno Setup 6 wizard supporting per-user no-admin install (or all-users install), Start Menu/Desktop shortcuts, clean uninstall, fastest startup, and one-click silent in-app updates.
+- **`Colorink.exe` (Single-File Portable)**: One self-contained executable — run from any folder or USB drive with zero installation.
+- **`Colorink-Onedir.zip` (Directory Portable)**: Extract and run immediately with faster cold startup than onefile, ideal for strict antivirus environments.
 
-> [!NOTE] Requirements
+> [!NOTE] System Requirements
 > - Windows 10 / Windows 11 (64-bit)
-> - **No Python required** — every dependency (including the Rust DComp grayscale engine) is bundled.
+> - **No Python or external runtime required** — everything (including the Rust DComp grayscale engine) is bundled.
 
 ---
 
-## 2. First-Run Windows SmartScreen Prompt
+## 2. First-Launch SmartScreen Prompt
 
-Because Colorink is a free open-source project without a commercial code-signing certificate, Windows may show *"Windows protected your PC"* on first launch:
+Because Colorink is a 100% free, independent open-source project without a commercial EV code-signing certificate, Windows SmartScreen may show *"Windows protected your PC"* on first launch:
 1. Click **"More info"**;
 2. Click **"Run anyway"** at the bottom right;
-3. Colorink is 100% open source (GPL-3.0) with SHA-256 verified atomic self-updates.
+3. Colorink is fully open source under GPL-3.0, and every in-app update is verified via SHA-256 checksums.
 
 ---
 
-## 3. Interface Tour
+## 3. Core Workspace Overview
 
-1. **Module Tab Bar**: switch between `HSV / VHSV / HLS / RGB / LCH` wheels and `LAB / OKLab` views via click or scroll, or tear off as a floating window;
-2. **Dual Swatches, Crescent Compare & Transparent Capsule**:
-   - Click FG/BG to switch active slot; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`;
-   - Tuning a color smoothly slides out a **30% Crescent Compare** of your previous color — hover and click to revert cleanly;
-   - Click the checkerboard capsule for transparent-eraser mode (CSP / UDM);
-   - Toggle **SV Lock** (lock button) to preserve visual lightness & saturation across hue sweeps;
-3. **Inline Color Value Readout**: left-click to cycle color spaces, right-click to copy without stealing focus;
-4. **Sliders, Color History & SAI Intermediate Color Mixer**: drag to reorder, stack into tabs, or double-click grips to detach as pinned floating windows;
-5. **10-Category Settings Center**: open from the top-left menu or via the unbindable emergency shortcut `Ctrl + Alt + Shift + ,`.
+1. **Title Bar & Quick Grip Toggle**: Top-left menu plus a **one-click panel grips toggle button** (show drag grips when rearranging panels, hide them while painting). Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
+2. **Module Tab Bar**: Switch instantly between `HSV / VHSV / HLS / RGB / LCH` wheels and `LAB / OKLab` views via click or scroll wheel, or tear off any view into its own floating window.
+3. **Dual Swatches, Color Compare & Transparent Capsule**:
+   - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
+   - Adjusting a color smoothly slides out a **30% seamless crescent compare swatch** (or an angled split in Ringless mode); hover and click to revert to the exact prior anchor color.
+   - Click the checkerboard capsule to toggle **Transparent Eraser** (native sync with CSP / UDM PAINT).
+   - Toggle **SV Lock** with the top-left lock button to keep perceptual lightness & chroma steady across hue sweeps.
+4. **Inline Color Readout**: Displayed right inside the wheel and floating panes — left-click to cycle formats, right-click to copy without stealing focus.
+5. **Modular Sliders, Stroke-Committed History & SAI Color Mixer**: Reorder, fold into tabs, or float independently; enable **Record on Stroke** so history only logs colors you actually paint with.
+6. **10-Category Control Center**: Organized into `Hotkeys / Interface / Window / Wheel / LAB / Sliders / Panels / Grayscale / Sync / System`, featuring **Per-App Appearance Overrides** and **3-Flavor Auto-Update**.
 
 ---
 
-## 4. Default Hotkey Cheat Sheet
+## 4. Default Shortcuts
 
-All defaults use `Ctrl + Alt` to avoid colliding with Photoshop, CSP, or SAI2 shortcuts:
+Colorink uses `Ctrl + Alt` defaults to stay out of the way of Photoshop, CSP, PhotoCraft, and SAI2 hotkeys:
 
-| Action | Default Hotkey | Scope | Notes |
+![Conflict-Free Hotkeys & 3-Flavor Auto-Update Settings](/shots/settings-diagnostics-update.webp)
+
+| Action | Default Shortcut | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| **Full-screen magnifier** | `Ctrl + Alt + Q` | Global | Pixel-perfect picker with `1/2/3` multi-pixel averaging, `Alt` freeze, `Ctrl` multi-pick |
-| **Follow mouse summon** | `Ctrl + Alt + J` | Global | Single-press summon straight to your cursor |
-| **Show / hide window** | `Ctrl + Alt + Y` | Global | Toggle visibility cleanly |
-| **Show / hide title bar** | `Ctrl + Alt + K` | Global | Switch into ultra-clean borderless floating mode |
-| **Fullscreen grayscale** | `Ctrl + Alt + D` | Global | Toggle OKLCh grayscale on all displays or your pen display |
-| **Multi-region grayscale** | `Ctrl + Alt + G` | Global | Toggle up to 64 custom interactive B&W inspection regions |
-| **Switch view / tab (hover)** | `Space` | Local hover | Flips Wheel ⇄ LAB over the picker, or advances tabs over a tab stack |
-| **Switch Wheel ⇄ LAB (global)** | `Ctrl + Alt + L` | Global | Switch views from anywhere |
-| **Open Settings (fallback)** | `Ctrl + Alt + Shift + ,` | Hardcoded | Always works, cannot be unbound |
+| **Global Pixel Magnifier** | `Ctrl + Alt + Q` | Global | Opens full-screen magnifier (`1/2/3` multi-pixel average, `Alt` freeze, `Ctrl` multi-pick) |
+| **Follow Mouse Summon** | `Ctrl + Alt + J` | Global | Summons Colorink directly to your cursor in a single press |
+| **Show / Hide Window** | `Ctrl + Alt + Y` | Global | Toggle window visibility to/from system tray |
+| **Show / Hide Title Bar** | `Ctrl + Alt + K` | Global | Switch to minimal borderless floating mode |
+| **Fullscreen / Monitor Grayscale** | `Ctrl + Alt + D` | Global | Toggle OKLCh perceptual grayscale on all screens or a chosen pen display |
+| **Multi-Region Grayscale** | `Ctrl + Alt + G` | Global | Toggle up to 64 custom hardware B&W value-check regions |
+| **Cycle Tab / View (Hover)** | `Space` | Hover | Hover wheel to toggle Wheel ⇄ LAB; hover tabbed sliders to switch tab |
+| **Toggle LAB View (Global)** | `Ctrl + Alt + L` | Global | Switch between Color Wheel and LAB Disc from anywhere |
+| **Failsafe Open Settings** | `Ctrl + Alt + Shift + ,` | Hardcoded | Cannot be unbound — always opens Settings even if hidden |
 
 > [!TIP] Mouse Side Buttons, Stylus Keys & Pen-Tip Popup
-> Under **Settings → Hotkeys**, remap any shortcut to **mouse side buttons, middle click, or tablet pen keys** (with built-in taskbar/tray zone exclusion so native menus are never covered), or unbind with **None** / **Delete**. You can also assign **CSP-style temporary popup shortcuts** to the main window and every floating panel!
+> In **Settings → Hotkeys**, any action can be bound to **mouse side/middle buttons or stylus keys** (taskbar/tray exclusion is enabled by default so Windows context menus are never blocked). Click **None** or press `Delete` to unbind any hotkey, or bind **CSP-style Pen-Tip Popup** keys for the main window and any floating panel.
 
 ---
 
 ## Next Steps
 
-- Master magnifier gestures & multi-pixel sampling: [Global Color Picking](/en/guide/color-picking)
-- Explore LAB Harmony, Color Mixer & SV Lock: [Palette & Color Harmony](/en/guide/palette-and-harmony)
-- Set up multi-region OKLCh grayscale: [Grayscale Filter](/en/guide/grayscale-filter)
-- Connect your painting software: [App Sync Overview](/en/sync/overview)
+- Learn every magnifier gesture and stroke-committed history? See [Global Color Picking](/en/guide/color-picking)
+- Explore LAB harmony, SAI Color Mixer, crescent compare & SV Lock? See [Palette & Color Harmony](/en/guide/palette-and-harmony)
+- Set up translucent floating & per-app automatic skins? See [Floating Panels & Layout](/en/guide/floating-and-layout)
+- Audit values with multi-region hardware OKLCh grayscale? See [Grayscale Filter](/en/guide/grayscale-filter)
+- Connect CSP, Photoshop, PhotoCraft, SAI2, or UDM? See [App Sync Overview](/en/sync/overview)

@@ -14,129 +14,115 @@ const isEn = computed(() => props.lang === 'en')
 const copy = computed(() => {
   if (isEn.value) {
     return {
-      versionTag: 'v1.8.27 Released',
-      versionHighlights: 'Crescent Compare · SV Lock · SAI Color Mixer',
+      versionTag: 'v1.8.27',
+      versionNote: 'New: Crescent Compare · SV Lock · Color Mixer',
       versionLink: '/en/guide/palette-and-harmony',
       heroTitlePrefix: 'The desktop color studio',
       heroTitleAccent: 'built for painters',
       heroSubtitle:
-        'Pixel-accurate global magnifier, 6 perceptual color spaces, SAI-style intermediate color mixer, multi-region hardware OKLCh grayscale, and sub-6ms painting-app sync — all in one featherweight Windows tool.',
+        'Pixel-accurate magnifier, 6 perceptual color spaces, SAI-style color mixer, and hardware OKLCh grayscale — synced with CSP, Photoshop, and SAI2 in milliseconds.',
       ctaDownload: 'Download for Windows',
       ctaDownloadLink: '/en/download/',
-      ctaStart: '3-Min Quick Start',
+      ctaStart: 'Quick Start',
       ctaStartLink: '/en/guide/getting-started',
       ctaGithub: 'GitHub',
+      heroCaption: 'Live Windows UI · Click preview to inspect in full resolution',
       metrics: [
-        { value: '1.05e-9', label: 'Float RGB Precision' },
-        { value: '< 6 ms', label: 'App Sync Latency' },
-        { value: '64 Zones', label: 'DComp OKLCh Grayscale' },
+        { value: '< 6 ms', label: 'Brush Sync Latency' },
+        { value: '6 Spaces', label: '64-bit Float Precision' },
+        { value: '64 Zones', label: 'Hardware OKLCh Grayscale' },
         { value: 'GPL-3.0', label: 'Installer & Portable' }
       ],
-      heroChips: [
-        { title: 'SV Lock', sub: 'Cross-space OKLCh Value Lock' },
-        { title: 'Crescent Compare', sub: 'One-click exact revert' },
-        { title: 'Color Mixer', sub: 'Smooth & Stepped OKLab' }
-      ],
-      showcaseEyebrow: 'FEATURE SHOWCASE',
-      showcaseTitle: 'Every detail shaped around real painting workflows',
-      showcaseSub:
-        'Captured directly from Colorink v1.8.23. Switch tabs to explore each core capability, or click any preview to inspect full-resolution UI details.',
-      zoomHint: 'Click to inspect HD',
-      readGuide: 'Explore guide',
-      galleryTitle: 'Full Visual Tour',
-      gallerySub: 'Click any frame to open the full-screen HD viewer',
-      bentoEyebrow: 'ENGINEERING & CRAFT',
-      bentoTitle: 'Precision you feel on the very first stroke',
-      bentoSub:
-        'Under the sleek surface lies an obsessively tuned color engine, WinTab pressure protection, and rock-solid Windows architecture.',
-      syncEyebrow: 'SEAMLESS ECOSYSTEM',
-      syncTitle: 'Speaks fluently with your favorite painting apps',
-      syncSub:
-        'Auto-detects your foreground canvas, pushes colors in milliseconds, and preserves WinTab pen pressure on every stroke.',
-      syncMore: 'Read full sync setup guides',
+      showcaseEyebrow: 'Core Workflows',
+      showcaseTitle: 'From color picking to value check, in one calm flow',
+      showcaseSub: 'Select a capability on the left to inspect its real desktop interface.',
+      zoomHint: 'View full size',
+      readGuide: 'Read guide',
+      craftEyebrow: 'Built for Long Sessions',
+      craftTitle: 'Engineering details you feel on the very first stroke',
+      craftSub: 'Quietly tuned under the hood so color, pressure, and shortcuts never get in your way.',
+      syncEyebrow: 'App Sync',
+      syncTitle: 'Works natively with your painting software',
+      syncSub: 'Automatically tracks your active canvas and syncs colors without stealing stylus focus.',
+      syncMore: 'Also supports PhotoCraft — view all sync setup guides',
       syncMoreLink: '/en/sync/overview',
-      sponsorEyebrow: 'OPEN SOURCE & FREE',
-      sponsorTitle: 'Fuel independent toolmaking',
-      sponsorDesc:
-        'Colorink is 100% free and open source under GPL-3.0. If it speeds up your illustration workflow, consider sponsoring on Afdian or buying the author a coffee.',
+      ecoEyebrow: 'Open Source & Community',
+      ecoTitle: 'Free forever, shaped by working artists',
+      ecoSub: 'Colorink is 100% open source under GPL-3.0. Feedback, ideas, and community support keep it evolving.',
+      sponsorTitle: 'Support Development',
+      sponsorDesc: 'If Colorink saves time in your painting workflow, consider sponsoring on Afdian or starring the repo.',
       sponsorAfdian: 'Sponsor on Afdian',
-      sponsorGithub: 'Star on GitHub',
-      sponsorQrCap: 'Buy the author a coffee',
-      feedbackEyebrow: 'PUBLIC ROADMAP',
-      feedbackTitle: 'Shape what ships next',
-      feedbackDesc:
-        'Every milestone comes from real artists. Submit feature ideas, report bugs without a GitHub account, and upvote the live roadmap.',
-      feedbackCta: 'Feedback & Live Roadmap',
+      sponsorQrBtn: 'Alipay QR',
+      sponsorGithub: 'GitHub',
+      sponsorQrTitle: 'Buy the Author a Coffee',
+      sponsorQrDesc: 'Scan with Alipay to support independent open-source development.',
+      feedbackTitle: 'Feedback & Roadmap',
+      feedbackDesc: 'Submit feature requests or bug reports without a GitHub account, and vote on upcoming milestones.',
+      feedbackCta: 'Open Roadmap',
       feedbackLink: '/en/feedback/',
-      communityEyebrow: 'ARTIST COMMUNITY',
-      communityTitle: 'Join the Colorink QQ Group',
-      communityDesc:
-        'Swap color palettes, ask sync setup questions, and get early test builds with fellow digital painters.',
-      copyGroup: 'Copy Group ID',
-      copiedGroup: 'Copied 1108560464'
+      communityTitle: 'Artist QQ Group',
+      communityDesc: 'Swap palettes, ask sync questions, and try early preview builds with fellow illustrators.',
+      copyGroup: 'Copy ID',
+      copiedGroup: 'Copied',
+      communityQrBtn: 'Group QR',
+      communityQrTitle: 'Colorink Artist QQ Group',
+      communityQrDesc: 'Scan with QQ or search Group ID 1108560464 to join.'
     }
   }
   return {
-    versionTag: 'v1.8.27 现已发布',
-    versionHighlights: '月牙对比 · SV Lock · 中间色混色',
+    versionTag: 'v1.8.27',
+    versionNote: '新增月牙对比 · SV Lock · 中间色混色',
     versionLink: '/guide/palette-and-harmony',
     heroTitlePrefix: '专为画师打造的',
     heroTitleAccent: '桌面色彩工作台',
     heroSubtitle:
-      '全屏像素放大镜、六大高精度色空间、SAI 风格中间色混色、多区域硬件 OKLCh 灰度滤镜，以及毫秒级 CSP / PS / SAI2 / PhotoCraft 笔刷同步 —— 安装即用或绿色便携，开箱即画。',
-    ctaDownload: '免费下载 Windows 版',
+      '集像素放大镜、六大色空间、中间色混色与硬件灰度于一体，与 CSP、Photoshop、SAI2 毫秒级同步，开箱即画。',
+    ctaDownload: '下载 Windows 版',
     ctaDownloadLink: '/download/',
-    ctaStart: '3 分钟快速上手',
+    ctaStart: '3 分钟上手',
     ctaStartLink: '/guide/getting-started',
     ctaGithub: 'GitHub',
+    heroCaption: '实机界面展示 · 点击图片可放大查看高清细节',
     metrics: [
-      { value: '1.05e-9', label: 'Float RGB 色彩精度' },
-      { value: '< 6 ms', label: '毫秒级画笔同步' },
-      { value: '64 区域', label: 'DComp 硬件灰度' },
-      { value: 'GPL-3.0', label: '安装版与便携版' }
+      { value: '< 6 ms', label: '画笔同步延迟' },
+      { value: '6 大色空间', label: '浮点无损色彩精度' },
+      { value: '64 区域', label: '硬件 OKLCh 灰度' },
+      { value: 'GPL-3.0', label: '免费开源 · 便携可用' }
     ],
-    heroChips: [
-      { title: 'SV Lock', sub: '跨色空间明度/饱和度锁定' },
-      { title: '月牙对比', sub: '30% 无缝滑出 · 一键还原' },
-      { title: '中间色混色', sub: 'OKLab 平滑与阶梯双模式' }
-    ],
-    showcaseEyebrow: 'FEATURE SHOWCASE',
-    showcaseTitle: '每一处细节，都为真实作画而生',
-    showcaseSub:
-      '以下均为 Colorink v1.8.23 实机高分渲染截图。点击标签切换功能场景，点击图片即可全屏高清查看界面细节。',
-    zoomHint: '点击全屏高清查看',
-    readGuide: '查看完整指南',
-    galleryTitle: '全功能视觉画廊',
-    gallerySub: '点击任意卡片进入全屏高清预览，支持键盘方向键切换',
-    bentoEyebrow: 'ENGINEERING & CRAFT',
-    bentoTitle: '落笔第一笔，就能感受到的工程打磨',
-    bentoSub:
-      '不止于好看的色轮 —— 底层浮点色彩引擎、WinTab 压感零丢失防护与抗休眠全局热键，专为长时间高强度绘画打造。',
-    syncEyebrow: 'SEAMLESS ECOSYSTEM',
-    syncTitle: '与你热爱的绘画软件无缝协作',
-    syncSub:
-      '自动识别前台画布，毫秒级推送前景色 / 背景色 / 透明色，同时守护数位板 WinTab 压感与焦点。',
-    syncMore: '查看完整同步矩阵与配置教程',
+    showcaseEyebrow: '核心工作流',
+    showcaseTitle: '从取色到明度检查，一气呵成',
+    showcaseSub: '点击左侧模块切换实机截图，预览每个场景的真实交互细节。',
+    zoomHint: '查看大图',
+    readGuide: '查看使用指南',
+    craftEyebrow: '工程打磨',
+    craftTitle: '落笔第一笔，就能感受到的顺手',
+    craftSub: '把色准、数位板压感与系统稳定性藏在底层，专注画画本身。',
+    syncEyebrow: '软件同步',
+    syncTitle: '与常用绘画软件无缝协作',
+    syncSub: '自动识别前台画布，实时同步前景色、背景色与透明色，同时守护数位板压感。',
+    syncMore: '同时支持 PhotoCraft 等工作流 · 查看完整同步指南',
     syncMoreLink: '/sync/overview',
-    sponsorEyebrow: 'OPEN SOURCE & FREE',
-    sponsorTitle: '支持开源，让好工具持续进化',
-    sponsorDesc:
-      'Colorink 基于 GPL-3.0 协议完全免费开源。如果它让你的插画与设计更顺手，欢迎通过爱发电赞助或扫码请作者喝杯咖啡。',
-    sponsorAfdian: '前往爱发电赞助',
-    sponsorGithub: '在 GitHub 上 Star',
-    sponsorQrCap: '扫码请作者喝杯咖啡',
-    feedbackEyebrow: 'PUBLIC ROADMAP',
-    feedbackTitle: '提出需求，见证功能落地',
-    feedbackDesc:
-      '无需 GitHub 账号即可直接提交建议或 Bug 反馈，并在实时路线图看板中为你期待的新特性投票。',
-    feedbackCta: '前往反馈与进度看板',
+    ecoEyebrow: '开源与社区',
+    ecoTitle: '完全免费开源，由画师共同塑造',
+    ecoSub: 'Colorink 基于 GPL-3.0 协议开放源码，欢迎提出建议、加入交流群或赞助支持持续维护。',
+    sponsorTitle: '支持开源开发',
+    sponsorDesc: '如果 Colorink 让你的日常调色更顺手，欢迎通过爱发电赞助、支付宝打赏或在 GitHub 点亮 Star。',
+    sponsorAfdian: '爱发电赞助',
+    sponsorQrBtn: '支付宝打赏码',
+    sponsorGithub: 'GitHub',
+    sponsorQrTitle: '请作者喝杯咖啡',
+    sponsorQrDesc: '使用支付宝扫一扫，支持独立开源工具持续更新。',
+    feedbackTitle: '反馈与路线图',
+    feedbackDesc: '无需 GitHub 账号即可直接提交需求建议或 Bug 反馈，并为你期待的新功能投票。',
+    feedbackCta: '前往反馈看板',
     feedbackLink: '/feedback/',
-    communityEyebrow: 'ARTIST COMMUNITY',
-    communityTitle: '加入 Colorink 画师交流群',
-    communityDesc:
-      '交流调色工作流、解决软件同步配置问题、第一时间体验测试新版本。',
+    communityTitle: '画师交流群',
+    communityDesc: '交流配色经验、排查软件同步配置，第一时间体验测试新版本。',
     copyGroup: '复制群号',
-    copiedGroup: '已复制 1108560464'
+    copiedGroup: '已复制',
+    communityQrBtn: '群二维码',
+    communityQrTitle: '加入 Colorink 画师交流群',
+    communityQrDesc: '使用手机 QQ 扫码，或直接搜索群号 1108560464。'
   }
 })
 
@@ -146,85 +132,91 @@ const showcases = computed(() => {
       {
         id: 'engine',
         tab: 'Color Engine & LAB',
+        summary: '5 wheels + smooth Circulant LAB harmony disc',
         badge: '5 Modules · 5 Harmonies',
-        title: 'Five Color Modules & Circulant LAB Harmony',
-        desc: 'Switch effortlessly between HSV, VHSV, HLS, RGB, and OKLCh wheels or flip to the smooth Circulant LAB Disc with five classic harmony skeletons (Complementary, Split, Analogous, Triadic, Rectangle).',
+        title: 'Five Color Wheels & Circulant LAB Harmony',
+        desc: 'Switch cleanly between HSV, VHSV, HLS, RGB, OKLCh, and the Circulant LAB disc with five classic harmony skeletons.',
         bullets: [
-          'Instant module tab bar (HSV / VHSV / HLS / RGB / LCH / LAB / OKLab)',
-          'Inverse-kinematic harmony dragging with 5px stylus anti-jitter',
-          'Smart gamut-boundary snapping & real-time lightness gamut mask'
+          'Draggable module tabs with scroll-wheel switching',
+          'Inverse-kinematic harmony anchors with 5px stylus anti-jitter',
+          'Real-time sRGB gamut boundary snapping & lightness mask'
         ],
         image: '/shots/color-engine.webp',
         link: '/en/guide/palette-and-harmony'
       },
       {
         id: 'mixer',
-        tab: 'Mixer · Compare · SV Lock',
-        badge: 'New in v1.8.21–23',
-        title: 'SAI-Style Color Mixer, Crescent Compare & SV Lock',
-        desc: 'Three flagship painting upgrades working in harmony: mix intermediate tones in OKLab/OKLCh (smooth or stepped), compare & revert edits via the seamless crescent swatch, and sweep hues without shifting perceptual value.',
+        tab: 'Mixer, Compare & SV Lock',
+        summary: 'OKLab intermediate mixing, crescent revert & value lock',
+        badge: 'Color Mixing Suite',
+        title: 'SAI-Style Mixer, Crescent Compare & SV Lock',
+        desc: 'Mix clean intermediate tones in OKLab/OKLCh, compare and one-click revert via the crescent swatch, and lock value while shifting hue.',
         bullets: [
-          'Up to 20 mixer rows with sRGB / OKLab / LAB / OKLCh interpolation & 2–32 steps',
-          '30% seamless crescent color compare with hover one-click exact revert',
-          'Cross-space SV Lock keeps visual lightness & chroma anchored while sweeping hue'
+          'Up to 20 mixer rows with smooth or 2–32 stepped OKLab/OKLCh bands',
+          '30% crescent swatch lets you compare and revert to the exact prior color',
+          'Cross-space SV Lock anchors perceived lightness while sweeping hue'
         ],
         image: '/shots/mixer-compare-svlock.webp',
         link: '/en/guide/palette-and-harmony'
       },
       {
         id: 'magnifier',
-        tab: 'Global Magnifier',
-        badge: '2×–20× · Multi-Pixel',
-        title: 'Full-Screen Pixel Magnifier & Multi-Pixel Averaging',
-        desc: 'Summon anywhere with Ctrl+Alt+Q. Captures off-screen with zero self-interference across mixed-DPI monitors, offering 1×1 / 3×3 / 5×5 average sampling and a clean focusless shortcut HUD.',
+        tab: 'Global Pixel Magnifier',
+        summary: '2×–20× zoom with 1×1 / 3×3 / 5×5 average sampling',
+        badge: 'Ctrl+Alt+Q',
+        title: 'Full-Screen Pixel Magnifier & Multi-Pixel Sampling',
+        desc: 'Summon anywhere across mixed-DPI monitors without self-interference, with live HEX/RGB readouts and focusless shortcuts.',
         bullets: [
-          'Press 1 / 2 / 3 or R to switch 1×1, 3×3, 5×5 multi-pixel average sampling',
-          'Hold Alt to freeze live video/UI, Shift to lock axis, Ctrl+Click for rapid multi-pick',
-          'Live HEX & RGB readout with native per-monitor HiDPI accuracy'
+          'Switch 1×1, 3×3, and 5×5 multi-pixel averaging with keys 1 / 2 / 3',
+          'Hold Alt to freeze live video/UI, Shift to lock axis, Ctrl for multi-pick',
+          'Immediate sync wake-up so your next brush stroke matches accurately'
         ],
         image: '/shots/magnifier-picking.webp',
         link: '/en/guide/color-picking'
       },
       {
         id: 'grayscale',
-        tab: 'Multi-Region Grayscale',
+        tab: 'Hardware OKLCh Grayscale',
+        summary: 'Instant fullscreen or up to 64 custom value-check zones',
         badge: 'Rust DComp · <1ms',
-        title: 'Hardware Multi-Region OKLCh Grayscale Filter',
-        desc: 'Audit your value hierarchy instantly without creating temporary B&W layers. Powered by a zero-allocation Rust DirectComposition engine supporting fullscreen, per-monitor, and up to 64 custom interactive regions.',
+        title: 'Multi-Region Hardware OKLCh Grayscale Filter',
+        desc: 'Inspect your value structure without creating temporary B&W layers. Paint right through the overlay with zero input lag.',
         bullets: [
-          'True OKLCh perceptual lightness accurately reflects yellow vs. blue visual values',
-          'Inspect up to 64 custom canvas regions in B&W while keeping color references intact',
-          'Zero input blocking — paint directly inside the grayscale view (Ctrl+Alt+D / G)'
+          'True OKLCh perceptual lightness reflects human eye value accurately',
+          'Draw up to 64 B&W canvas regions while keeping references in full color',
+          'Complete mouse & stylus passthrough — edit directly in grayscale'
         ],
         image: '/shots/grayscale-regions.webp',
         link: '/en/guide/grayscale-filter'
       },
       {
         id: 'floating',
-        tab: 'Translucent & Floating',
-        badge: '0%–100% Opacity',
-        title: 'Translucent Canvas Floating, Tear-Off Panels & Pen Popup',
-        desc: 'Fade the window chrome all the way to 0% so only the pure opaque color wheel floats over your artwork. Tear off any slider, mixer, history, or wheel into an independent pinned window — or summon it right at your pen tip.',
+        tab: 'Translucent & Floating Panels',
+        summary: '0%–100% chrome opacity, tear-off panels & pen-tip popup',
+        badge: 'Flexible Workspace',
+        title: 'Translucent Floating, Tear-Off Panels & Pen Popup',
+        desc: 'Fade window chrome down to 0% so only the opaque wheel floats over your artwork, or summon any panel right under your pen.',
         bullets: [
-          'Stepless 0%–100% chrome opacity; color wheels & swatches stay 100% pure opaque',
-          'CSP-style temporary pen-tip popup: summon at cursor, click outside to auto-hide',
-          'Live translucent tear-off preview cards, 4-edge docking & auto-hide on app menus'
+          'Chrome fades smoothly to 0% while color wheels stay 100% opaque',
+          'Double-click any module to float it independently with 4-edge docking',
+          'Auto-hides temporarily whenever your painting app opens a menu'
         ],
         image: '/shots/floating-translucent.webp',
         link: '/en/guide/floating-and-layout'
       },
       {
         id: 'themes',
-        tab: 'Themes & 10-Page Settings',
-        badge: 'Custom Skins',
-        title: 'Adaptive Studio Skins & 10-Category Control Center',
-        desc: 'Blend Colorink seamlessly into Photoshop, CSP, or SAI2 with four built-in slider/border styles, auto-matching contrast palettes, or eyedropper-sampled custom UI skins.',
+        tab: 'Per-App Skins & Settings',
+        summary: 'Auto-switch skins per painting app & frozen magnifier point picker',
+        badge: 'Per-App Appearance',
+        title: 'Per-App Automatic Skins & 10-Category Control Center',
+        desc: 'Configure independent themes, slider styles, and sampled screen colors for CSP, Photoshop, SAI2, UDM, and PhotoCraft — Colorink switches automatically as you change apps.',
         bullets: [
-          'Black, Gray, White, Auto-match, and Eyedropper screen-sampled custom themes',
-          '4 slider & border themes (Default / CSP / SAI / PS) with tabbed or stacked layouts',
-          '10 cleanly organized settings categories with bilingual Chinese / English UI'
+          'Per-app appearance overrides with instant live preview while editing',
+          'Frozen full-screen magnifier point picker with arrow-key pixel nudging',
+          '4 slider & border themes (Default / CSP / SAI / PS) + 10 settings categories'
         ],
-        image: '/shots/themes-and-settings.webp',
+        image: '/shots/per-app-appearance.webp',
         link: '/en/guide/floating-and-layout'
       }
     ]
@@ -232,28 +224,30 @@ const showcases = computed(() => {
   return [
     {
       id: 'engine',
-      tab: '色彩引擎 & LAB',
+      tab: '色彩引擎与 LAB 色盘',
+      summary: '5 大色轮模块 + 平滑环状 LAB 和弦配色',
       badge: '5 大模块 · 5 种调和',
-      title: '五大色彩空间模块与 LAB 环形和谐色盘',
-      desc: '内置 HSV、VHSV、HLS、RGB、OKLCh 五种专业色轮模块，一键切换平滑环状 LAB 色盘与五大经典和弦配色骨架（互补、补色分割、类似色、三色、矩形），全精度丝滑渲染。',
+      title: '五大色彩空间与 LAB 环形和谐色盘',
+      desc: '内置 HSV、VHSV、HLS、RGB、OKLCh 五种色轮模块，一键切换环状 LAB 色盘与五大经典配色骨架。',
       bullets: [
-        '取色区顶部多模块标签栏，支持拖拽排序与滚轮快速切换',
-        '副锚点逆向骨架联动 + 5px 数位板防抖，笔尖点按不飘移',
-        '实时有效色域边界吸附与纵向明度色域遮罩双向同步'
+        '顶部模块标签栏支持拖拽排序与滚轮即时切换',
+        '副锚点逆向联动 + 5px 数位板防抖，笔尖点按不飘移',
+        '实时有效色域吸附与纵向明度遮罩双向同步'
       ],
       image: '/shots/color-engine.webp',
       link: '/guide/palette-and-harmony'
     },
     {
       id: 'mixer',
-      tab: '混色 · 月牙 · 锁定',
-      badge: 'v1.8.21–23 重磅新增',
-      title: 'SAI 中间色混色 · 月牙新旧对比 · 跨空间 SV Lock',
-      desc: '三大画师级调色利器协同配合：用 OKLab/OKLCh 调出干净自然的中间色过渡，调色瞬间月牙对比原色并悬停一键还原，锁定明度/饱和度后扫动色相永不破坏素描关系。',
+      tab: '中间色混色 · 月牙 · SV Lock',
+      summary: 'OKLab 混色条、原色月牙还原与跨空间锁明度',
+      badge: '进阶调色套件',
+      title: 'SAI 中间色混色、月牙对比与 SV Lock',
+      desc: '在 OKLab / OKLCh 中调出干净自然的过渡色，调色时实时对比原色并一键还原，锁住明度后扫动色相不破坏素描关系。',
       bullets: [
-        '中间色面板支持最多 20 行、sRGB/OKLab/LAB/OKLCh 插值与 2–32 阶梯分段',
-        '前景色 30% 无缝月牙滑出对比，悬停点击一键恢复调整前精确原色',
-        'SV Lock 跨色彩空间投影求解，宽色域保留目标值不降饱和'
+        '最多 20 行混色条，支持 sRGB / OKLab / OKLCh 平滑或 2–32 阶分段',
+        '前景色 30% 无缝月牙滑出，悬停点击一键还原调整前原色',
+        '跨色彩空间 SV Lock 求解，换色相同时稳住视觉明度与饱和度'
       ],
       image: '/shots/mixer-compare-svlock.webp',
       link: '/guide/palette-and-harmony'
@@ -261,145 +255,131 @@ const showcases = computed(() => {
     {
       id: 'magnifier',
       tab: '全屏像素放大镜',
-      badge: '2×–20× · 多像素采样',
+      summary: '2×–20× 跨屏缩放，1×1 / 3×3 / 5×5 均值采样',
+      badge: 'Ctrl+Alt+Q 呼出',
       title: '全屏像素级放大镜与多像素均值采样',
-      desc: '任意界面按 Ctrl+Alt+Q 零干扰呼出，完美适配多显示器与不同缩放比例（DPR）。支持 1×1 / 3×3 / 5×5 均值采样、Ctrl 连续取色与无焦点快捷键提示浮层。',
+      desc: '在任意窗口与多缩放显示器下零干扰呼出，实时显示 HEX / RGB 数值，支持冻结画面与连续取色。',
       bullets: [
         '按 1 / 2 / 3 或 R 键即时切换 1×1、3×3、5×5 多像素平均采样',
-        '按住 Alt 冻结动态画面，Shift 锁水平/垂直轴，Space 临时隐藏准星',
-        '取色后瞬时唤醒同步线程，下笔第一笔绝不色偏'
+        '按住 Alt 冻结动态画面，Shift 锁定水平/垂直轴，Ctrl 连续取色',
+        '取色后瞬时同步画笔颜色，下笔第一笔不色偏'
       ],
       image: '/shots/magnifier-picking.webp',
       link: '/guide/color-picking'
     },
     {
       id: 'grayscale',
-      tab: '多区域硬件灰度',
+      tab: '多区域硬件灰度滤镜',
+      summary: '亚毫秒切换全屏或最多 64 个自定义黑白检查区',
       badge: 'Rust DComp · <1ms',
-      title: '多区域硬件加速 OKLCh 感知灰度滤镜',
-      desc: '无需在绘画软件中新建临时黑白图层，基于 Rust DirectComposition 零分配引擎，亚毫秒级切换全屏、指定数位屏或最多 64 个自定义局部区域的科学黑白视图。',
+      title: '多区域硬件加速 OKLCh 感知灰度',
+      desc: '无需新建黑白图层，基于 Rust DirectComposition 引擎秒切全屏、指定屏幕或局部画布的科学明度视图。',
       bullets: [
         'OKLCh 感知等明度模型，真实还原纯黄与深蓝的人眼素描明度',
-        '支持在画布上自由框选最多 64 个独立灰度区域，边看全彩参考边查黑白灰',
-        '鼠标与数位板完全穿透，黑白状态下直接落笔修画（Ctrl+Alt+D / G）'
+        '支持在画布上框选最多 64 个黑白区域，边看彩色参考边查素描关系',
+        '鼠标与数位板完全穿透，黑白视图下可直接落笔修改'
       ],
       image: '/shots/grayscale-regions.webp',
       link: '/guide/grayscale-filter'
     },
     {
       id: 'floating',
-      tab: '半透明悬浮 & 浮窗',
-      badge: '0%–100% 透明',
-      title: '半透明画布悬浮 · 独立浮窗 · CSP 式笔尖弹出',
-      desc: '窗口背景 0%–100% 无级调节，0% 时外框完全隐形仅留纯净色盘浮在画布上；色轮、混色、历史、滑条均可双击浮出为独立置顶窗，并支持热键在笔尖临时弹出、点外部自动弹回。',
+      tab: '半透明悬浮与笔尖弹出',
+      summary: '外框 0%–100% 透明，模块自由浮出与四边停靠',
+      badge: '轻量悬浮工作区',
+      title: '半透明画布悬浮、独立浮窗与笔尖弹出',
+      desc: '窗口底板可无级调至 0% 隐形，只留纯净不透明色盘浮在画布上；任意模块均可浮出或随笔尖呼出。',
       bullets: [
-        '仅窗口底板与边框变透，色轮、色块与滑块始终 100% 不透明不掺底色',
-        '实时半透明拖出预览卡片、四向边缘停靠槽与独立浮窗快捷键',
-        '支持绘画软件展开下拉/右键菜单时自动临时隐藏，绝不挡菜单'
+        '仅底板与外框变透，色轮、色块与滑块始终 100% 实色不串色',
+        '双击拆出独立置顶浮窗，支持四向边缘停靠与光标居中弹出',
+        '检测到绘画软件展开菜单时自动暂时让路，绝不遮挡操作'
       ],
       image: '/shots/floating-translucent.webp',
       link: '/guide/floating-and-layout'
     },
     {
       id: 'themes',
-      tab: '主题皮肤 & 10 类设置',
-      badge: '吸管定制皮肤',
-      title: '自适应软件皮肤与 10 大精细分类设置中心',
-      desc: '内置深邃黑、中灰、纯净白、自动跟随与「屏幕吸管定制皮肤」，搭配默认 / CSP / SAI / PS 四套滑块与边框风格，无缝融入你的绘画工作区。',
+      tab: '按软件独立外观与设置',
+      summary: '为每个绘画软件配置专属皮肤，切软件自动换肤',
+      badge: '按软件自动换肤',
+      title: '按绘画软件独立外观与全屏定格取色点',
+      desc: '可为 CSP、Photoshop、SAI2、优动漫与 PhotoCraft 分别配置主题色、滑块/边框风格与取色点，切换前台软件自动匹配对应皮肤。',
       bullets: [
-        '统一对比度衍生引擎，明暗与任意吸管肤色下文字与轨道始终锐利',
-        '支持滑块组分页签（Tabs）叠放与无环极简切片（Ringless）模式',
-        '10 大精细分类设置页 + 46 项悬停提示 + 中英双语即时切换'
+        '按绘画软件独立外观覆盖，编辑目标时主窗实时预览所见即所得',
+        '全屏原生 DPI 定格放大镜取色点，支持滚轮缩放与方向键逐像素微调',
+        '默认 / CSP / SAI / PS 四套控件风格 + 10 大清晰分类设置中心'
       ],
-      image: '/shots/themes-and-settings.webp',
+      image: '/shots/per-app-appearance.webp',
       link: '/guide/floating-and-layout'
     }
   ]
 })
 
-const bentoCards = computed(() => {
+const craftItems = computed(() => {
   if (isEn.value) {
     return [
       {
-        span: 'wide',
-        tag: 'COLOR SCIENCE',
-        title: 'Float RGB Bridge & Unified 6-Space Color Model',
-        desc: 'Upgraded from 8-bit integer truncation to untruncated 64-bit floating-point RGB (~1.05e-9 precision). sRGB, HSV, HSL, CIELAB, OKLab, and OKLCh converge into one immutable snapshot with zero round-trip hue drift.',
-        accent: 'spectrum'
+        icon: 'spectrum',
+        title: '64-Bit Float Color Bridge',
+        desc: 'sRGB, HSV, HSL, CIELAB, OKLab, and OKLCh share one immutable float snapshot (~1.05e-9 precision) with zero round-trip hue drift.'
       },
       {
-        span: 'normal',
-        tag: 'STYLUS & WINTAB',
+        icon: 'pen',
         title: 'Zero First-Stroke Pressure Loss',
-        desc: 'Photoshop writes through ActionManager photoshopPicker events with StylusFocusGuard & MA_NOACTIVATE — preserving Wacom, Huion, and XP-Pen WinTab pressure on your very first stroke.'
+        desc: 'Native ActionManager events and focus-guard windows preserve Wacom, Huion, and XP-Pen WinTab pressure on the very first stroke.'
       },
       {
-        span: 'normal',
-        tag: 'RESILIENT INPUT',
-        title: 'Sleep-Proof Global Hooks & Pen Keys',
-        desc: 'Custom Win32 low-level hook transport recovers cleanly from sleep, lock, and UAC. Bind mouse side buttons or stylus keys with smart taskbar/tray zone filtering.'
+        icon: 'bolt',
+        title: 'Sleep-Proof Global Shortcuts',
+        desc: 'Resilient Win32 hooks recover cleanly from sleep, lock, and UAC, supporting mouse side buttons and stylus keys.'
       },
       {
-        span: 'normal',
-        tag: 'INLINE READOUT',
-        title: 'Click-to-Cycle Readout & Focusless Copy',
-        desc: 'View live RGB, HSV, HLS, LAB, OKLab, OKLCh, or HEX right inside the wheel or floating pane. Right-click to copy any code without stealing keyboard focus.'
+        icon: 'eye',
+        title: 'Inline Readout & Focusless Copy',
+        desc: 'Cycle RGB, HSV, LAB, OKLCh, or HEX directly inside the wheel, and right-click to copy without stealing canvas focus.'
       },
       {
-        span: 'normal',
-        tag: 'WORKFLOW FLOW',
+        icon: 'layers',
         title: 'Pen-Tip Popup & Menu Auto-Hide',
-        desc: 'Summon Colorink or any floating panel straight to your cursor and click outside to dismiss. Automatically hides when your painting app opens a dropdown menu.'
+        desc: 'Summon any panel right at your cursor and click outside to dismiss. Automatically yields when painting apps open menus.'
       },
       {
-        span: 'wide',
-        tag: 'RELIABILITY',
-        title: 'Installer & Portable Builds · No-Admin Setup · SHA-256 Auto-Update',
-        desc: 'Run cleanly on Windows 10/11 with zero Python dependencies — choose the per-user/all-users Windows Installer or portable EXE/ZIP. Includes HKCU no-UAC autostart, atomic config protection, single-instance lock, and SHA-256 verified updates.',
-        accent: 'pills',
-        pills: ['Windows 10 / 11 64-bit', 'No Admin Autostart', 'SHA-256 Verified Update', '1-Click Diagnostics', 'GPL-3.0 Open Source']
+        icon: 'shield',
+        title: 'No-Admin Setup & Verified Updates',
+        desc: 'Choose the Windows Installer or portable ZIP/EXE with zero dependencies, HKCU no-UAC autostart, and SHA-256 verified updates.'
       }
     ]
   }
   return [
     {
-      span: 'wide',
-      tag: 'COLOR SCIENCE',
-      title: 'Float RGB 高精度色彩桥梁 · 六大色空间零漂移',
-      desc: '色彩中转由 8-bit 整数全面升级为未截断高精度浮点 RGB（误差低至 1.05e-9）。sRGB / HSV / HSL / CIELAB / OKLab / OKLCh 收敛为单一不可变快照，彻底消除往返转换导致的色相漂移与灰阶丢色相。',
-      accent: 'spectrum'
+      icon: 'spectrum',
+      title: '高精度浮点色彩桥梁',
+      desc: 'sRGB、HSV、HSL、CIELAB、OKLab 与 OKLCh 共用单一高精度浮点快照，彻底消除来回切换导致的偏色与灰阶丢色相。'
     },
     {
-      span: 'normal',
-      tag: 'STYLUS & WINTAB',
-      title: 'WinTab 首笔压感零丢失防护',
-      desc: 'Photoshop 走内置 ActionManager 取色事件，配合无焦点窗口与笔尖焦点守卫，彻底根治 Wacom / 绘王 / XP-Pen 切色后第一笔丢压感或吃点击。'
+      icon: 'pen',
+      title: 'WinTab 首笔压感零丢失',
+      desc: '结合无焦点窗口与笔尖焦点守卫，彻底解决 Wacom、绘王、XP-Pen 切色回画布后第一笔丢压感或吃点击的问题。'
     },
     {
-      span: 'normal',
-      tag: 'RESILIENT INPUT',
-      title: '抗休眠 Win32 热键 · 支持笔键与侧键',
-      desc: '重构底层钩子传输层，休眠/锁屏/UAC 恢复后热键永不静默失效；支持鼠标侧键与数位笔按键，智能排除任务栏与托盘防遮挡菜单。'
+      icon: 'bolt',
+      title: '抗休眠热键与笔键支持',
+      desc: '底层钩子在休眠、锁屏与 UAC 后自动恢复不失效，支持鼠标侧键与数位笔按键，并智能避开任务栏区域。'
     },
     {
-      span: 'normal',
-      tag: 'INLINE READOUT',
-      title: '内嵌实时色值读数 · 无焦点复制',
-      desc: '在色轮、LAB 与独立浮窗内直接显示实时色值，左键循环切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX，右键无焦点一键复制。'
+      icon: 'eye',
+      title: '色轮内实时读数与无焦点复制',
+      desc: '直接在色轮与浮窗中左键循环切换 RGB / HSV / LAB / OKLCh / HEX，右键一键复制且不打断当前画布焦点。'
     },
     {
-      span: 'normal',
-      tag: 'WORKFLOW FLOW',
-      title: 'CSP 式笔尖弹出 · 菜单自动避让',
-      desc: '主窗与每个浮窗均可绑定独立快捷键在光标居中弹出，点击画布外部自动弹回；检测到绘画软件弹出下拉菜单时自动临时让路。'
+      icon: 'layers',
+      title: '笔尖临时弹出与菜单避让',
+      desc: '主窗与独立浮窗均可随快捷键在光标处弹出、点外部自动收回；绘画软件弹出右键或下拉菜单时自动让位。'
     },
     {
-      span: 'wide',
-      tag: 'RELIABILITY',
-      title: '安装版与绿色便携兼备 · 免提权自启 · SHA-256 自动更新',
-      desc: '无需 Python 与运行库，提供可选作用域 Windows 安装程序及单文件/目录绿色版；采用 HKCU 当前用户自启零 UAC 弹窗；内置单实例锁、原子配置保护、一键复制诊断信息与 SHA-256 校验自动更新。',
-      accent: 'pills',
-      pills: ['Win 10 / 11 64 位', '免管理员自启', 'SHA-256 校验更新', '一键诊断复制', 'GPL-3.0 开源']
+      icon: 'shield',
+      title: '免提权自启与校验更新',
+      desc: '无需 Python 环境，提供安装版与单文件绿色版，支持无 UAC 弹窗开机自启、配置防损坏保护及 SHA-256 校验更新。'
     }
   ]
 })
@@ -411,9 +391,9 @@ const syncApps = computed(() => {
         name: 'CLIP STUDIO PAINT',
         short: 'CSP',
         color: '#6d5ae8',
-        protocol: 'Companion QR · 5.5–7.5ms',
+        protocol: 'Companion QR · ~6ms',
         versions: 'v1.x – v5.x',
-        desc: 'Official smartphone TCP protocol with auto QR scan (auto-hides overlapping windows) & smart reconnect.',
+        desc: 'Official smartphone TCP protocol with auto QR scan and silent reconnect — stays compatible across CSP updates.',
         caps: ['FG & BG Two-Way', 'Transparent Eraser', 'No Admin Rights'],
         link: '/en/sync/csp'
       },
@@ -423,28 +403,28 @@ const syncApps = computed(() => {
         color: '#31a8ff',
         protocol: 'ActionManager CEP · 25ms',
         versions: 'CC 2015 – 2026+',
-        desc: 'Privilege-free user-directory CEP bridge using native photoshopPicker events so WinTab pressure stays intact.',
-        caps: ['FG & BG Two-Way', 'WinTab Safe', 'Multi-Instance PID'],
+        desc: 'User-directory CEP bridge using native picker events so WinTab stylus pressure and brush dynamics stay intact.',
+        caps: ['FG & BG Two-Way', 'WinTab Pressure Safe', 'Multi-Instance PID'],
         link: '/en/sync/photoshop'
       },
       {
         name: 'PaintTool SAI 2',
         short: 'SAI',
         color: '#10b981',
-        protocol: 'Memory Injection',
+        protocol: 'Memory Direct Sync',
         versions: '64-bit / 2026',
-        desc: 'Direct brush-color injection with automatic HSV/VHSV/HSL panel detection and live gradient UI refresh.',
-        caps: ['Live Wheel Sync', 'Auto Mode Detect', 'Zero Plugin Setup'],
+        desc: 'Direct brush-color sync with automatic HSV / VHSV / HSL panel detection and live gradient wheel refresh.',
+        caps: ['Live Wheel & Sliders', 'Auto Mode Detect', 'Zero Plugin Setup'],
         link: '/en/sync/sai2'
       },
       {
         name: 'UDM PAINT',
         short: 'UDM',
         color: '#f59e0b',
-        protocol: 'Memory Dual-Slot',
+        protocol: 'Dual-Slot Sync',
         versions: '4.0 Pro / EX',
-        desc: 'Out-of-the-box detection with full primary & secondary slots, active slot tracking, and transparent color sync.',
-        caps: ['FG & BG Two-Way', 'Transparent Eraser', 'Zero Plugin Setup'],
+        desc: 'Out-of-the-box detection with primary & secondary color slots, active slot tracking, and transparent eraser sync.',
+        caps: ['FG & BG Two-Way', 'Transparent Swatch', 'Zero Plugin Setup'],
         link: '/en/sync/sai2'
       }
     ]
@@ -454,9 +434,9 @@ const syncApps = computed(() => {
       name: 'CLIP STUDIO PAINT',
       short: 'CSP',
       color: '#6d5ae8',
-      protocol: 'Companion 扫码 · 5.5–7.5ms',
+      protocol: 'Companion 扫码 · ~6ms',
       versions: 'v1.x – v5.x 全版本',
-      desc: '官方连接智能手机 TCP 协议，自动避让扫码、断线无焦点重连提示，版本升级终身免折腾。',
+      desc: '走官方连接智能手机 TCP 协议，自动避让扫码与断线无打扰重连，版本升级无需反复折腾。',
       caps: ['前景/背景双向', '原生透明色橡皮', '免提权运行'],
       link: '/sync/csp'
     },
@@ -466,7 +446,7 @@ const syncApps = computed(() => {
       color: '#31a8ff',
       protocol: 'ActionManager CEP · 25ms',
       versions: 'CC 2015 – 2026+',
-      desc: '单一用户级 CEP 扩展通吃正版与便携版，走内置取色通道彻底保护 WinTab 压感与画笔动态。',
+      desc: '单一用户级 CEP 扩展通吃正版与便携版，通过内置取色事件彻底守护 WinTab 压感与画笔动态。',
       caps: ['前景/背景双向', 'WinTab 首笔无损', '多实例 PID 路由'],
       link: '/sync/photoshop'
     },
@@ -474,19 +454,19 @@ const syncApps = computed(() => {
       name: 'PaintTool SAI 2',
       short: 'SAI',
       color: '#10b981',
-      protocol: '内存极速注入',
+      protocol: '内存直写同步',
       versions: '64 位 / 2026 版',
-      desc: '直接写入画笔色槽，自动识别 HSV/VHSV/HSL 面板模式，色轮与滑条渐变实时跟随刷新。',
-      caps: ['色轮与滑条联动', '颜色级模式识别', '零插件开箱即用'],
+      desc: '直接写入画笔色槽，自动识别 HSV / VHSV / HSL 面板模式，色轮与滑条渐变实时跟随刷新。',
+      caps: ['色轮与滑条联动', '自动模式识别', '零插件开箱即用'],
       link: '/sync/sai2'
     },
     {
       name: '优动漫 PAINT (UDM)',
       short: 'UDM',
       color: '#f59e0b',
-      protocol: '内存双色槽同步',
+      protocol: '双色槽实时同步',
       versions: '4.0 Pro / EX',
-      desc: '自动识别国行优动漫，完整支持主副双色槽、当前激活槽位与透明色板双向实时同步。',
+      desc: '自动识别国行优动漫，完整支持主副双色槽、当前激活槽位以及透明色板双向同步。',
       caps: ['前景/背景双向', '透明色板同步', '零插件开箱即用'],
       link: '/sync/sai2'
     }
@@ -496,34 +476,95 @@ const syncApps = computed(() => {
 const activeTab = ref(0)
 const currentShowcase = computed(() => showcases.value[activeTab.value] || showcases.value[0])
 
-// Full-screen HD Lightbox state
-const lightboxIndex = ref(-1)
-const lightboxOpen = computed(() => lightboxIndex.value >= 0)
-const lightboxItem = computed(() =>
-  lightboxIndex.value >= 0 ? showcases.value[lightboxIndex.value] : null
-)
+function stepShowcase(delta) {
+  const total = showcases.value.length
+  activeTab.value = (activeTab.value + delta + total) % total
+}
 
-function openLightbox(idx) {
-  lightboxIndex.value = idx
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = 'hidden'
+// HD Lightbox state (-1 = closed, 0..N-1 = showcase index, 'hero' = hero image)
+const lightboxState = ref(null)
+const lightboxOpen = computed(() => lightboxState.value !== null)
+const lightboxPayload = computed(() => {
+  if (lightboxState.value === null) return null
+  if (lightboxState.value === 'hero') {
+    return {
+      image: '/shots/hero-stage.webp',
+      badge: copy.value.versionTag,
+      title: `${copy.value.heroTitlePrefix} ${copy.value.heroTitleAccent}`,
+      desc: copy.value.heroSubtitle,
+      counter: ''
+    }
   }
+  const item = showcases.value[lightboxState.value]
+  if (!item) return null
+  return {
+    image: item.image,
+    badge: item.badge,
+    title: item.title,
+    desc: item.desc,
+    counter: `${lightboxState.value + 1} / ${showcases.value.length}`
+  }
+})
+
+// QR Modal state (null | 'sponsor' | 'community')
+const qrModal = ref(null)
+const qrPayload = computed(() => {
+  if (qrModal.value === 'sponsor') {
+    return {
+      image: '/buy-me-a-coffee.jpg',
+      title: copy.value.sponsorQrTitle,
+      desc: copy.value.sponsorQrDesc
+    }
+  }
+  if (qrModal.value === 'community') {
+    return {
+      image: '/community-qrcode.jpg',
+      title: copy.value.communityQrTitle,
+      desc: copy.value.communityQrDesc
+    }
+  }
+  return null
+})
+
+function lockScroll(locked) {
+  if (typeof document !== 'undefined') {
+    document.body.style.overflow = locked ? 'hidden' : ''
+  }
+}
+
+function openLightbox(target) {
+  qrModal.value = null
+  lightboxState.value = target
+  lockScroll(true)
 }
 
 function closeLightbox() {
-  lightboxIndex.value = -1
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
-  }
+  lightboxState.value = null
+  lockScroll(false)
 }
 
 function stepLightbox(delta) {
-  if (lightboxIndex.value < 0) return
+  if (typeof lightboxState.value !== 'number') return
   const total = showcases.value.length
-  lightboxIndex.value = (lightboxIndex.value + delta + total) % total
+  lightboxState.value = (lightboxState.value + delta + total) % total
+}
+
+function openQrModal(type) {
+  lightboxState.value = null
+  qrModal.value = type
+  lockScroll(true)
+}
+
+function closeQrModal() {
+  qrModal.value = null
+  lockScroll(false)
 }
 
 function onKeyDown(e) {
+  if (qrModal.value) {
+    if (e.key === 'Escape') closeQrModal()
+    return
+  }
   if (!lightboxOpen.value) return
   if (e.key === 'Escape') closeLightbox()
   else if (e.key === 'ArrowRight') stepLightbox(1)
@@ -552,23 +593,19 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   clearTimeout(copyTimer)
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
-  }
+  lockScroll(false)
 })
 </script>
 
 <template>
   <div class="ck-landing">
-    <!-- ==================== 1. EDITORIAL SPLIT HERO ==================== -->
+    <!-- ==================== 1. CLEAN EDITORIAL HERO ==================== -->
     <section class="ck-hero">
       <div class="ck-hero__grid">
         <div class="ck-hero__copy">
           <a class="ck-release-pill" :href="withBase(copy.versionLink)">
-            <span class="ck-release-pill__dot"></span>
             <span class="ck-release-pill__ver">{{ copy.versionTag }}</span>
-            <span class="ck-release-pill__sep">·</span>
-            <span class="ck-release-pill__note">{{ copy.versionHighlights }}</span>
+            <span class="ck-release-pill__note">{{ copy.versionNote }}</span>
             <svg class="ck-ic-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
@@ -590,15 +627,15 @@ onBeforeUnmount(() => {
               <span>{{ copy.ctaDownload }}</span>
             </a>
 
-            <a class="ck-cta ck-cta--glass" :href="withBase(copy.ctaStartLink)">
+            <a class="ck-cta ck-cta--secondary" :href="withBase(copy.ctaStartLink)">
               <span>{{ copy.ctaStart }}</span>
-              <svg class="ck-ic" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                <path d="M4.5 10H15.5M15.5 10L11 5.5M15.5 10L11 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              <svg class="ck-ic-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </a>
 
             <a
-              class="ck-cta ck-cta--link"
+              class="ck-cta ck-cta--ghost"
               href="https://github.com/yuebai777/colorink"
               target="_blank"
               rel="noopener"
@@ -619,39 +656,24 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="ck-hero__stage">
-          <div class="ck-hero__glow" aria-hidden="true"></div>
-          <img
-            class="ck-hero__img"
-            :src="withBase('/shots/hero-stage.webp')"
-            alt="Colorink v1.8.23 Desktop Studio — LAB Circulant Disc, HSV SV Lock, OKLCh & Intermediate Mixer"
-            @click="openLightbox(1)"
-          />
-          <div class="ck-float-chip ck-float-chip--tl">
-            <span class="ck-chip-dot" style="--dot:#7c65ff"></span>
-            <div>
-              <strong>{{ copy.heroChips[0].title }}</strong>
-              <span>{{ copy.heroChips[0].sub }}</span>
-            </div>
-          </div>
-          <div class="ck-float-chip ck-float-chip--tr">
-            <span class="ck-chip-dot" style="--dot:#f27252"></span>
-            <div>
-              <strong>{{ copy.heroChips[1].title }}</strong>
-              <span>{{ copy.heroChips[1].sub }}</span>
-            </div>
-          </div>
-          <div class="ck-float-chip ck-float-chip--br">
-            <span class="ck-chip-dot" style="--dot:#36bab6"></span>
-            <div>
-              <strong>{{ copy.heroChips[2].title }}</strong>
-              <span>{{ copy.heroChips[2].sub }}</span>
-            </div>
-          </div>
+          <button
+            type="button"
+            class="ck-hero__frame"
+            :aria-label="copy.heroCaption"
+            @click="openLightbox('hero')"
+          >
+            <img
+              class="ck-hero__img"
+              :src="withBase('/shots/hero-stage.webp')"
+              alt="Colorink Desktop Color Studio Interface"
+            />
+          </button>
+          <p class="ck-hero__caption">{{ copy.heroCaption }}</p>
         </div>
       </div>
     </section>
 
-    <!-- ==================== 2. INTERACTIVE FEATURE SHOWCASE ==================== -->
+    <!-- ==================== 2. CORE WORKFLOWS TOUR ==================== -->
     <section class="ck-sec" id="showcase">
       <div class="ck-sec__head">
         <span class="ck-eyebrow">{{ copy.showcaseEyebrow }}</span>
@@ -659,129 +681,139 @@ onBeforeUnmount(() => {
         <p class="ck-sec__sub">{{ copy.showcaseSub }}</p>
       </div>
 
-      <!-- Interactive Pill Switcher -->
-      <div class="ck-tabs" role="tablist">
-        <button
-          v-for="(item, idx) in showcases"
-          :key="item.id"
-          type="button"
-          role="tab"
-          class="ck-tab"
-          :class="{ 'is-active': activeTab === idx }"
-          :aria-selected="activeTab === idx"
-          @click="activeTab = idx"
-        >
-          <span class="ck-tab__idx">0{{ idx + 1 }}</span>
-          <span>{{ item.tab }}</span>
-        </button>
-      </div>
+      <div class="ck-tour">
+        <!-- Left: Scannable 6-Item Workflow Navigator -->
+        <div class="ck-tour__list" role="tablist">
+          <div
+            v-for="(item, idx) in showcases"
+            :key="item.id"
+            class="ck-tour-item"
+            :class="{ 'is-active': activeTab === idx }"
+          >
+            <button
+              type="button"
+              role="tab"
+              class="ck-tour-item__btn"
+              :aria-selected="activeTab === idx"
+              @click="activeTab = idx"
+            >
+              <span class="ck-tour-item__num">0{{ idx + 1 }}</span>
+              <span class="ck-tour-item__text">
+                <strong>{{ item.tab }}</strong>
+                <span class="ck-tour-item__sum">{{ item.summary }}</span>
+              </span>
+            </button>
 
-      <!-- Active Spotlight Frame -->
-      <div class="ck-spotlight">
-        <div class="ck-spotlight__media" @click="openLightbox(activeTab)">
-          <img
-            :key="currentShowcase.image"
-            :src="withBase(currentShowcase.image)"
-            :alt="currentShowcase.title"
-            class="ck-spotlight__img"
-          />
-          <button type="button" class="ck-zoom-pill" :aria-label="copy.zoomHint">
-            <svg class="ck-ic-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path d="M12.5 3.5H16.5V7.5M7.5 16.5H3.5V12.5M16.5 3.5L11.5 8.5M3.5 16.5L8.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>{{ copy.zoomHint }}</span>
-          </button>
+            <div v-if="activeTab === idx" class="ck-tour-item__detail">
+              <ul class="ck-bullet-list">
+                <li v-for="b in item.bullets" :key="b">
+                  <svg class="ck-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>{{ b }}</span>
+                </li>
+              </ul>
+              <a class="ck-inline-link" :href="withBase(item.link)">
+                <span>{{ copy.readGuide }}</span>
+                <svg class="ck-ic-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </a>
+            </div>
+          </div>
         </div>
 
-        <div class="ck-spotlight__info">
-          <span class="ck-badge">{{ currentShowcase.badge }}</span>
-          <h3 class="ck-spotlight__title">{{ currentShowcase.title }}</h3>
-          <p class="ck-spotlight__desc">{{ currentShowcase.desc }}</p>
-          <ul class="ck-bullet-list">
-            <li v-for="b in currentShowcase.bullets" :key="b">
-              <svg class="ck-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M3.5 8.5L6.5 11.5L12.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <span>{{ b }}</span>
-            </li>
-          </ul>
-          <a class="ck-inline-link" :href="withBase(currentShowcase.link)">
-            <span>{{ copy.readGuide }}</span>
-            <svg class="ck-ic-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </a>
-        </div>
-      </div>
+        <!-- Right: Clean Unobstructed Screenshot Stage -->
+        <div class="ck-tour__stage">
+          <div class="ck-stage-card">
+            <button
+              type="button"
+              class="ck-stage-card__media"
+              :aria-label="copy.zoomHint"
+              @click="openLightbox(activeTab)"
+            >
+              <img
+                :key="currentShowcase.image"
+                :src="withBase(currentShowcase.image)"
+                :alt="currentShowcase.title"
+                class="ck-stage-card__img"
+              />
+            </button>
 
-      <!-- Complete 6-Card Visual Gallery Strip -->
-      <div class="ck-gallery-head">
-        <h3>{{ copy.galleryTitle }}</h3>
-        <span>{{ copy.gallerySub }}</span>
-      </div>
-      <div class="ck-gallery-grid">
-        <button
-          v-for="(item, idx) in showcases"
-          :key="item.id"
-          type="button"
-          class="ck-gal-card"
-          :class="{ 'is-selected': activeTab === idx }"
-          @click="activeTab = idx; openLightbox(idx)"
-        >
-          <div class="ck-gal-card__thumb">
-            <img :src="withBase(item.image)" :alt="item.title" loading="lazy" />
-            <span class="ck-gal-card__badge">{{ item.badge }}</span>
+            <div class="ck-stage-card__bar">
+              <div class="ck-stage-card__meta">
+                <span class="ck-badge">{{ currentShowcase.badge }}</span>
+                <h3>{{ currentShowcase.title }}</h3>
+                <p>{{ currentShowcase.desc }}</p>
+              </div>
+              <div class="ck-stage-card__controls">
+                <div class="ck-step-group">
+                  <button type="button" class="ck-icon-btn" aria-label="Previous" @click="stepShowcase(-1)">
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                  <span class="ck-step-count">{{ activeTab + 1 }} / {{ showcases.length }}</span>
+                  <button type="button" class="ck-icon-btn" aria-label="Next" @click="stepShowcase(1)">
+                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </button>
+                </div>
+                <button type="button" class="ck-zoom-btn" @click="openLightbox(activeTab)">
+                  <svg class="ck-ic-sm" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M12.5 3.5H16.5V7.5M7.5 16.5H3.5V12.5M16.5 3.5L11.5 8.5M3.5 16.5L8.5 11.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span>{{ copy.zoomHint }}</span>
+                </button>
+              </div>
+            </div>
           </div>
-          <div class="ck-gal-card__meta">
-            <strong>{{ item.tab }}</strong>
-            <span>{{ item.title }}</span>
-          </div>
-        </button>
+        </div>
       </div>
     </section>
 
-    <!-- ==================== 3. ARCHITECTURAL BENTO GRID ==================== -->
+    <!-- ==================== 3. ENGINEERING & CRAFT (BALANCED 3×2) ==================== -->
     <section class="ck-sec">
       <div class="ck-sec__head">
-        <span class="ck-eyebrow">{{ copy.bentoEyebrow }}</span>
-        <h2 class="ck-sec__title">{{ copy.bentoTitle }}</h2>
-        <p class="ck-sec__sub">{{ copy.bentoSub }}</p>
+        <span class="ck-eyebrow">{{ copy.craftEyebrow }}</span>
+        <h2 class="ck-sec__title">{{ copy.craftTitle }}</h2>
+        <p class="ck-sec__sub">{{ copy.craftSub }}</p>
       </div>
 
-      <div class="ck-bento">
-        <article
-          v-for="(card, idx) in bentoCards"
-          :key="card.title"
-          class="ck-bento-card"
-          :class="{ 'ck-bento-card--wide': card.span === 'wide' }"
-        >
-          <div class="ck-bento-card__top">
-            <span class="ck-bento-tag">{{ card.tag }}</span>
-            <span class="ck-bento-num">0{{ idx + 1 }}</span>
+      <div class="ck-craft-grid">
+        <article v-for="item in craftItems" :key="item.title" class="ck-craft-card">
+          <div class="ck-craft-icon" aria-hidden="true">
+            <svg v-if="item.icon === 'spectrum'" viewBox="0 0 20 20" fill="none">
+              <circle cx="10" cy="10" r="6.5" stroke="currentColor" stroke-width="1.6" />
+              <path d="M10 3.5V16.5M3.5 10H16.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" opacity="0.55" />
+            </svg>
+            <svg v-else-if="item.icon === 'pen'" viewBox="0 0 20 20" fill="none">
+              <path d="M13.8 3.6L16.4 6.2L7.2 15.4L3.8 16.2L4.6 12.8L13.8 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+            <svg v-else-if="item.icon === 'bolt'" viewBox="0 0 20 20" fill="none">
+              <path d="M11 2.5L4.8 11H10L9 17.5L15.2 9H10L11 2.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+            <svg v-else-if="item.icon === 'eye'" viewBox="0 0 20 20" fill="none">
+              <path d="M2.5 10C4.3 6.7 6.9 5 10 5C13.1 5 15.7 6.7 17.5 10C15.7 13.3 13.1 15 10 15C6.9 15 4.3 13.3 2.5 10Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <circle cx="10" cy="10" r="2.3" stroke="currentColor" stroke-width="1.6" />
+            </svg>
+            <svg v-else-if="item.icon === 'layers'" viewBox="0 0 20 20" fill="none">
+              <path d="M10 3.5L16.8 7L10 10.5L3.2 7L10 3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M3.2 10.5L10 14L16.8 10.5M3.2 13.8L10 17.3L16.8 13.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <svg v-else viewBox="0 0 20 20" fill="none">
+              <path d="M10 2.8L15.8 5.2V9.8C15.8 13.5 13.3 16.4 10 17.5C6.7 16.4 4.2 13.5 4.2 9.8V5.2L10 2.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+              <path d="M7.5 10L9.2 11.7L12.7 8.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </div>
-          <h3>{{ card.title }}</h3>
-          <p>{{ card.desc }}</p>
-
-          <div v-if="card.accent === 'spectrum'" class="ck-spectrum-bar" aria-hidden="true">
-            <div class="ck-spectrum-bar__track"></div>
-            <div class="ck-spectrum-bar__labels">
-              <span>sRGB</span>
-              <span>HSV</span>
-              <span>HSL</span>
-              <span>CIELAB</span>
-              <span>OKLab</span>
-              <span>OKLCh</span>
-            </div>
-          </div>
-
-          <div v-if="card.accent === 'pills'" class="ck-pill-row">
-            <span v-for="p in card.pills" :key="p" class="ck-mini-pill">{{ p }}</span>
-          </div>
+          <h3>{{ item.title }}</h3>
+          <p>{{ item.desc }}</p>
         </article>
       </div>
     </section>
 
-    <!-- ==================== 4. PAINTING APP SYNC MATRIX ==================== -->
+    <!-- ==================== 4. PAINTING APP SYNC (AIRY 2×2) ==================== -->
     <section class="ck-sec">
       <div class="ck-sec__head">
         <span class="ck-eyebrow">{{ copy.syncEyebrow }}</span>
@@ -789,22 +821,29 @@ onBeforeUnmount(() => {
         <p class="ck-sec__sub">{{ copy.syncSub }}</p>
       </div>
 
-      <div class="ck-sync-matrix">
+      <div class="ck-sync-grid">
         <a
           v-for="app in syncApps"
           :key="app.name"
           class="ck-app-card"
           :href="withBase(app.link)"
         >
-          <div class="ck-app-card__head">
-            <span class="ck-app-monogram" :style="{ '--app-c': app.color }">{{ app.short }}</span>
-            <div>
-              <h3>{{ app.name }}</h3>
-              <span class="ck-app-ver">{{ app.versions }}</span>
+          <div class="ck-app-card__top">
+            <div class="ck-app-card__id">
+              <span class="ck-app-monogram" :style="{ '--app-c': app.color }">{{ app.short }}</span>
+              <div>
+                <h3>{{ app.name }}</h3>
+                <span class="ck-app-ver">{{ app.versions }}</span>
+              </div>
+            </div>
+            <div class="ck-app-card__right">
+              <span class="ck-app-proto">{{ app.protocol }}</span>
+              <svg class="ck-app-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
             </div>
           </div>
 
-          <div class="ck-app-proto">{{ app.protocol }}</div>
           <p class="ck-app-desc">{{ app.desc }}</p>
 
           <div class="ck-app-caps">
@@ -826,72 +865,66 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <!-- ==================== 5. SUPPORT, ROADMAP & COMMUNITY BENTO ==================== -->
+    <!-- ==================== 5. OPEN SOURCE & COMMUNITY (SYMMETRIC 3-COL) ==================== -->
     <section class="ck-sec ck-sec--last">
+      <div class="ck-sec__head">
+        <span class="ck-eyebrow">{{ copy.ecoEyebrow }}</span>
+        <h2 class="ck-sec__title">{{ copy.ecoTitle }}</h2>
+        <p class="ck-sec__sub">{{ copy.ecoSub }}</p>
+      </div>
+
       <div class="ck-eco-grid">
-        <!-- Left Featured Sponsor Card -->
-        <div class="ck-eco-card ck-eco-card--sponsor">
-          <div class="ck-eco-sponsor-body">
-            <span class="ck-eyebrow">{{ copy.sponsorEyebrow }}</span>
-            <h2>{{ copy.sponsorTitle }}</h2>
+        <!-- Card 1: Sponsor -->
+        <div class="ck-eco-card">
+          <div class="ck-eco-card__body">
+            <h3>{{ copy.sponsorTitle }}</h3>
             <p>{{ copy.sponsorDesc }}</p>
-            <div class="ck-eco-actions">
-              <a
-                class="ck-cta ck-cta--afdian"
-                href="https://afdian.com/a/touyimoyuebai"
-                target="_blank"
-                rel="noopener"
-              >
-                <svg class="ck-ic" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-                  <path d="M11 2.5L4.5 11.2H10L9 17.5L15.5 8.8H10L11 2.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
-                </svg>
-                <span>{{ copy.sponsorAfdian }}</span>
-              </a>
-              <a
-                class="ck-cta ck-cta--glass"
-                href="https://github.com/yuebai777/colorink"
-                target="_blank"
-                rel="noopener"
-              >
-                <span>{{ copy.sponsorGithub }}</span>
-              </a>
-            </div>
           </div>
-          <div class="ck-qr-frame">
-            <img :src="withBase('/buy-me-a-coffee.jpg')" :alt="copy.sponsorQrCap" />
-            <span>{{ copy.sponsorQrCap }}</span>
+          <div class="ck-eco-actions">
+            <a
+              class="ck-btn-sm ck-btn-sm--brand"
+              href="https://afdian.com/a/touyimoyuebai"
+              target="_blank"
+              rel="noopener"
+            >
+              {{ copy.sponsorAfdian }}
+            </a>
+            <button type="button" class="ck-btn-sm ck-btn-sm--outline" @click="openQrModal('sponsor')">
+              {{ copy.sponsorQrBtn }}
+            </button>
           </div>
         </div>
 
-        <!-- Right Column: Feedback + Community -->
-        <div class="ck-eco-stack">
-          <div class="ck-eco-card ck-eco-card--feedback">
-            <span class="ck-eyebrow">{{ copy.feedbackEyebrow }}</span>
+        <!-- Card 2: Roadmap -->
+        <div class="ck-eco-card">
+          <div class="ck-eco-card__body">
             <h3>{{ copy.feedbackTitle }}</h3>
             <p>{{ copy.feedbackDesc }}</p>
-            <a class="ck-cta ck-cta--soft" :href="withBase(copy.feedbackLink)">
+          </div>
+          <div class="ck-eco-actions">
+            <a class="ck-btn-sm ck-btn-sm--outline" :href="withBase(copy.feedbackLink)">
               <span>{{ copy.feedbackCta }}</span>
-              <svg class="ck-ic-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <svg class="ck-ic-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                 <path d="M3.5 8H12.5M12.5 8L8.5 4M12.5 8L8.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </a>
           </div>
+        </div>
 
-          <div class="ck-eco-card ck-eco-card--qq">
-            <div class="ck-qq-info">
-              <span class="ck-eyebrow">{{ copy.communityEyebrow }}</span>
-              <h3>{{ copy.communityTitle }}</h3>
-              <p>{{ copy.communityDesc }}</p>
-              <div class="ck-qq-row">
-                <code class="ck-qq-code">1108560464</code>
-                <button type="button" class="ck-copy-btn" @click="copyGroupId">
-                  {{ copied ? copy.copiedGroup : copy.copyGroup }}
-                </button>
-              </div>
-            </div>
-            <div class="ck-qr-frame ck-qr-frame--sm">
-              <img :src="withBase('/community-qrcode.jpg')" alt="Colorink QQ Group 1108560464" />
-            </div>
+        <!-- Card 3: Community -->
+        <div class="ck-eco-card">
+          <div class="ck-eco-card__body">
+            <h3>{{ copy.communityTitle }}</h3>
+            <p>{{ copy.communityDesc }}</p>
+          </div>
+          <div class="ck-eco-actions">
+            <button type="button" class="ck-btn-sm ck-btn-sm--code" @click="copyGroupId">
+              <code>1108560464</code>
+              <span class="ck-btn-sm__tag">{{ copied ? copy.copiedGroup : copy.copyGroup }}</span>
+            </button>
+            <button type="button" class="ck-btn-sm ck-btn-sm--outline" @click="openQrModal('community')">
+              {{ copy.communityQrBtn }}
+            </button>
           </div>
         </div>
       </div>
@@ -900,11 +933,11 @@ onBeforeUnmount(() => {
     <!-- ==================== HD LIGHTBOX MODAL ==================== -->
     <Teleport to="body">
       <div
-        v-if="lightboxOpen && lightboxItem"
+        v-if="lightboxOpen && lightboxPayload"
         class="ck-lightbox"
         role="dialog"
         aria-modal="true"
-        :aria-label="lightboxItem.title"
+        :aria-label="lightboxPayload.title"
         @click.self="closeLightbox"
       >
         <div class="ck-lightbox__inner">
@@ -914,29 +947,66 @@ onBeforeUnmount(() => {
             </svg>
           </button>
 
-          <button type="button" class="ck-lb-nav ck-lb-nav--prev" aria-label="Previous" @click="stepLightbox(-1)">
+          <button
+            v-if="typeof lightboxState === 'number'"
+            type="button"
+            class="ck-lb-nav ck-lb-nav--prev"
+            aria-label="Previous"
+            @click="stepLightbox(-1)"
+          >
             <svg viewBox="0 0 20 20" fill="none">
               <path d="M12.5 4.5L7 10L12.5 15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
 
           <figure class="ck-lb-figure">
-            <img :src="withBase(lightboxItem.image)" :alt="lightboxItem.title" />
+            <img :src="withBase(lightboxPayload.image)" :alt="lightboxPayload.title" />
             <figcaption>
               <div>
-                <span class="ck-badge">{{ lightboxItem.badge }}</span>
-                <strong>{{ lightboxItem.title }}</strong>
-                <p>{{ lightboxItem.desc }}</p>
+                <span class="ck-badge">{{ lightboxPayload.badge }}</span>
+                <strong>{{ lightboxPayload.title }}</strong>
+                <p>{{ lightboxPayload.desc }}</p>
               </div>
-              <span class="ck-lb-counter">{{ lightboxIndex + 1 }} / {{ showcases.length }}</span>
+              <span v-if="lightboxPayload.counter" class="ck-lb-counter">{{ lightboxPayload.counter }}</span>
             </figcaption>
           </figure>
 
-          <button type="button" class="ck-lb-nav ck-lb-nav--next" aria-label="Next" @click="stepLightbox(1)">
+          <button
+            v-if="typeof lightboxState === 'number'"
+            type="button"
+            class="ck-lb-nav ck-lb-nav--next"
+            aria-label="Next"
+            @click="stepLightbox(1)"
+          >
             <svg viewBox="0 0 20 20" fill="none">
               <path d="M7.5 4.5L13 10L7.5 15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- ==================== CLEAN QR MODAL ==================== -->
+    <Teleport to="body">
+      <div
+        v-if="qrPayload"
+        class="ck-lightbox"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="qrPayload.title"
+        @click.self="closeQrModal"
+      >
+        <div class="ck-qr-modal">
+          <button type="button" class="ck-qr-modal__close" aria-label="Close" @click="closeQrModal">
+            <svg viewBox="0 0 20 20" fill="none">
+              <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+          </button>
+          <div class="ck-qr-modal__img">
+            <img :src="withBase(qrPayload.image)" :alt="qrPayload.title" />
+          </div>
+          <h3>{{ qrPayload.title }}</h3>
+          <p>{{ qrPayload.desc }}</p>
         </div>
       </div>
     </Teleport>
