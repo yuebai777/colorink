@@ -34,6 +34,7 @@ class SettingsWindow(QDialog):
         self._main_window = main_window
         self.sidebar = sidebar
         self._was_visible_before_pick: bool = False
+        self._picking_theme_point: bool = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -125,6 +126,7 @@ class SettingsWindow(QDialog):
         self.setFixedHeight(min(max_h, max(content_h, 320)))
 
     def _on_picking_theme_point(self, active: bool):
+        self._picking_theme_point = bool(active)
         if active:
             self._was_visible_before_pick = self.isVisible()
             self.hide()
@@ -132,6 +134,62 @@ class SettingsWindow(QDialog):
             if self._was_visible_before_pick:
                 self.show()
                 self.raise_()
+
+    def _clear_appearance_preview(self) -> None:
+        """Drop any settings preview so the live foreground app takes over."""
+        set_preview = getattr(
+            self._main_window, "set_appearance_preview_app", None)
+        if callable(set_preview):
+            try:
+                set_preview(None)
+            except Exception:
+                pass
+        sidebar = getattr(self, "sidebar", None)
+        combo = getattr(sidebar, "combo_appearance_target", None)
+        if combo is not None:
+            combo.blockSignals(True)
+            try:
+                idx = combo.findData("")
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+            finally:
+                combo.blockSignals(False)
+        rebuild = getattr(sidebar, "_rebuild_appearance_combos_for_target", None)
+        if callable(rebuild):
+            try:
+                rebuild(None)
+            except Exception:
+                pass
+        refresh_status = getattr(sidebar, "_refresh_theme_status", None)
+        if callable(refresh_status):
+            try:
+                refresh_status()
+            except Exception:
+                pass
+
+    def _should_clear_preview(self) -> bool:
+        """Whether this hide is the user closing settings (not a temp hide).
+
+        Several flows hide the settings window temporarily: eyedropper theme
+        picking, QR capture, the "overlaps CSP QR" guard and grayscale region
+        selection. Those must keep the app being edited selected.
+        """
+        if self._picking_theme_point:
+            return False
+        for flag in ("_qr_scan_hiding", "_qr_hidden_settings",
+                     "_restore_settings_after_select"):
+            if getattr(self._main_window, flag, False):
+                return False
+        return True
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._should_clear_preview():
+            self._clear_appearance_preview()
+
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        if self._should_clear_preview():
+            self._clear_appearance_preview()
 
     # ── Theme ─────────────────────────────────────────────────────────────
 

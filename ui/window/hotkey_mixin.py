@@ -313,6 +313,8 @@ class HotkeyMixin:
             if callable(toggle_popup):
                 toggle_popup(win_id)
         elif hotkey_type == "pickKey":
+            if getattr(self, "_theme_pick_hiding", False):
+                return
             if self.picker_overlay.is_active:
                 self.picker_overlay.stop()
             else:
@@ -328,11 +330,15 @@ class HotkeyMixin:
                 self.picker_overlay.start()
                 print("[Hotkeys] Global Color Picker activated")
         elif hotkey_type == "grayscaleFilterKey":
+            if getattr(self, "_theme_pick_hiding", False):
+                return
             print("[Hotkeys] Grayscale Filter toggled")
             toggle_fs = getattr(self, "toggle_fullscreen_grayscale", None)
             if callable(toggle_fs):
                 toggle_fs()
         elif hotkey_type == "regionGrayscaleKey":
+            if getattr(self, "_theme_pick_hiding", False):
+                return
             print("[Hotkeys] Region Grayscale Filter toggled")
             toggle_fn = getattr(self, "toggle_region_grayscale", None)
             if callable(toggle_fn):

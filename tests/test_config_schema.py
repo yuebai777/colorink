@@ -11,14 +11,21 @@ import pytest
 
 from core import config
 from core.config import (
+    APP_APPEARANCE_IDS,
     CONFIG_SCHEMA_KEY,
     CONFIG_SCHEMA_VERSION,
     SETTINGS_EXPORT_FORMAT,
+    _sanitize_app_appearance_overrides,
+    clear_app_appearance_override,
     export_settings,
     export_settings_to_file,
+    get_app_appearance_override,
+    has_active_app_appearance_overrides,
     import_settings,
     import_settings_from_file,
     migrate_config,
+    normalize_app_appearance_id,
+    set_app_appearance_field,
 )
 
 
@@ -186,3 +193,141 @@ def test_file_round_trip(tmp_path):
 
     assert restored["pickKey"] == "F7"
     assert restored[CONFIG_SCHEMA_KEY] == CONFIG_SCHEMA_VERSION
+
+
+# ── Per-app appearance (schema v8) ────────────────────────────────────────
+
+
+def test_schema_version_is_8_and_v7_migration_is_registered():
+    from core.config import _CONFIG_MIGRATIONS
+
+    assert CONFIG_SCHEMA_VERSION == 8
+    assert 8 in _CONFIG_MIGRATIONS
+
+
+def test_migrate_v7_to_v8_preserves_overrides():
+    cfg = migrate_config({
+        "ui-theme": "gray",
+        "appAppearanceOverrides": {"csp": {"ui-theme": "black"}},
+        CONFIG_SCHEMA_KEY: 7,
+    })
+
+    assert cfg[CONFIG_SCHEMA_KEY] == 8
+    assert cfg["appAppearanceOverrides"] == {"csp": {"ui-theme": "black"}}
+    assert cfg["ui-theme"] == "gray"
+
+
+def test_default_config_has_per_app_appearance_disabled():
+    defaults = config.default_hotkey_config()
+
+    assert defaults["perAppAppearanceEnabled"] is False
+    assert defaults["appAppearanceOverrides"] == {}
+    assert APP_APPEARANCE_IDS == ("csp", "ps", "sai", "udm", "photocraft")
+
+
+def test_normalize_app_appearance_id():
+    assert normalize_app_appearance_id(" CSP ") == "csp"
+    assert normalize_app_appearance_id("companion") == "csp"
+    assert normalize_app_appearance_id(" PS ") == "ps"
+    assert normalize_app_appearance_id("PhotoCraft") == "photocraft"
+    assert normalize_app_appearance_id("notepad") is None
+    assert normalize_app_appearance_id(None) is None
+
+
+def test_sanitize_app_appearance_overrides_drops_unknown_and_invalid():
+    raw = {
+        "csp": {
+            "ui-theme": "black",
+            "sliderStyle": "sai",
+            "borderStyle": "auto",
+            "dropperColorBar": "#AABBCC",
+            "dropperColorBg": "#123456",
+            "dropperPointBar": {"x": "12", "y": 34},
+            "dropperPointBg": {"x": True, "y": 5},
+            "bogus": "ignored",
+        },
+        "ps": {"ui-theme": "neon", "sliderStyle": "nope"},
+        "notepad": {"ui-theme": "black"},
+        "sai": "not-a-dict",
+        "udm": {},
+    }
+
+    clean = _sanitize_app_appearance_overrides(raw)
+
+    assert clean["csp"] == {
+        "ui-theme": "black",
+        "sliderStyle": "sai",
+        "borderStyle": "auto",
+        "dropperColorBar": "#aabbcc",
+        "dropperColorBg": "#123456",
+        "dropperPointBar": {"x": 12, "y": 34},
+    }
+    assert "ps" not in clean
+    assert "notepad" not in clean
+    assert "sai" not in clean
+    assert "udm" not in clean
+
+
+def test_sanitize_non_dict_returns_empty():
+    assert _sanitize_app_appearance_overrides(None) == {}
+    assert _sanitize_app_appearance_overrides([]) == {}
+    assert _sanitize_app_appearance_overrides("x") == {}
+
+
+def test_sparse_override_pruning_and_helpers():
+    cfg = {"appAppearanceOverrides": {}}
+
+    set_app_appearance_field(cfg, "csp", "ui-theme", "black")
+    set_app_appearance_field(cfg, "csp", "sliderStyle", "ps")
+    assert get_app_appearance_override(cfg, " Companion ") == {
+        "ui-theme": "black", "sliderStyle": "ps"}
+
+    # "inherit" / "" / None remove one field only.
+    set_app_appearance_field(cfg, "csp", "ui-theme", "inherit")
+    set_app_appearance_field(cfg, "csp", "sliderStyle", None)
+    assert cfg["appAppearanceOverrides"] == {}
+
+    set_app_appearance_field(cfg, "ps", "borderStyle", "csp")
+    clear_app_appearance_override(cfg, "ps")
+    assert cfg["appAppearanceOverrides"] == {}
+
+    assert get_app_appearance_override(cfg, "notepad") == {}
+    assert get_app_appearance_override(None, "csp") == {}
+
+
+def test_has_active_app_appearance_overrides_requires_toggle_and_style_field():
+    assert has_active_app_appearance_overrides({}) is False
+    assert has_active_app_appearance_overrides({
+        "perAppAppearanceEnabled": True,
+        "appAppearanceOverrides": {"csp": {"dropperColorBar": "#112233"}},
+    }) is False
+    assert has_active_app_appearance_overrides({
+        "perAppAppearanceEnabled": False,
+        "appAppearanceOverrides": {"csp": {"ui-theme": "black"}},
+    }) is False
+    assert has_active_app_appearance_overrides({
+        "perAppAppearanceEnabled": True,
+        "appAppearanceOverrides": {"csp": {"borderStyle": "csp"}},
+    }) is True
+
+
+def test_export_import_round_trip_preserves_app_appearance():
+    source = config.load_hotkey_config()
+    source["perAppAppearanceEnabled"] = True
+    source["appAppearanceOverrides"] = {
+        "csp": {
+            "ui-theme": "eyedropper",
+            "dropperColorBar": "#AABBCC",
+            "dropperPointBar": {"x": "4", "y": 8},
+        },
+        "ps": {"sliderStyle": "sai"},
+    }
+
+    restored = import_settings(export_settings(source))
+
+    assert restored["perAppAppearanceEnabled"] is True
+    assert restored["appAppearanceOverrides"]["csp"]["ui-theme"] == "eyedropper"
+    assert restored["appAppearanceOverrides"]["csp"]["dropperColorBar"] == "#aabbcc"
+    assert restored["appAppearanceOverrides"]["csp"]["dropperPointBar"] == {
+        "x": 4, "y": 8}
+    assert restored["appAppearanceOverrides"]["ps"] == {"sliderStyle": "sai"}

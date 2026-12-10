@@ -1214,20 +1214,61 @@ class PickerActionsMixin:
             or self.cfg.get("hideOnPopupMenu", False)
             or sync_software in ("auto", "companion", "csp")
             or active_mode == "companion"
+            or config.has_active_app_appearance_overrides(self.cfg)
         )
 
     def init_foreground_tracker(self):
         from PyQt6.QtCore import QTimer
+        self._active_theme_app = config.normalize_app_appearance_id(
+            getattr(getattr(self, "sync_thread", None), "software_mode", None))
+        self._pending_theme_app = None
+        self._theme_switch_timer = QTimer(self)
+        self._theme_switch_timer.setSingleShot(True)
+        self._theme_switch_timer.setInterval(180)
+        self._theme_switch_timer.timeout.connect(self._apply_pending_theme_app)
         self.foreground_timer = QTimer(self)
         self.foreground_timer.setInterval(100)
         self.foreground_timer.timeout.connect(self.check_foreground_window)
-        # Poll while onlyShowInCsp, hideOnPopupMenu, auto sync, or CSP companion watch is active
+        # Poll while onlyShowInCsp, hideOnPopupMenu, auto sync, CSP companion
+        # watch, or active per-app appearance overrides are in play.
         if self._needs_foreground_tracker():
             self.foreground_timer.start()
             self.check_foreground_window()
 
+    def _schedule_theme_app_switch(self, detected_app: str | None) -> None:
+        """Debounce app-driven theme changes (180 ms), keeping the last app.
+
+        ``None`` is sticky on purpose: moving to the desktop / a browser must
+        not flip the picker's appearance back to the global look.
+        """
+        norm = config.normalize_app_appearance_id(detected_app)
+        if norm is None:
+            return
+        if norm == getattr(self, "_active_theme_app", None):
+            self._pending_theme_app = None
+            timer = getattr(self, "_theme_switch_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
+            return
+        self._pending_theme_app = norm
+        timer = getattr(self, "_theme_switch_timer", None)
+        if timer is not None:
+            timer.start(180)
+        else:
+            self._apply_pending_theme_app()
+
+    def _apply_pending_theme_app(self) -> None:
+        pending = getattr(self, "_pending_theme_app", None)
+        if pending is None:
+            return
+        self._active_theme_app = pending
+        self._pending_theme_app = None
+        refresh = getattr(self, "refresh_effective_appearance", None)
+        if callable(refresh):
+            refresh()
+
     def check_foreground_window(self):
-        if getattr(self, "_qr_scan_hiding", False):
+        if getattr(self, "_qr_scan_hiding", False) or getattr(self, "_theme_pick_hiding", False):
             return
 
         only_show_in_csp = bool(self.cfg.get("onlyShowInCsp", False))
@@ -1243,8 +1284,10 @@ class PickerActionsMixin:
             or getattr(self, "_qr_obscuring_hidden", False)
             or getattr(self, "_qr_hidden_settings", False)
         )
+        is_per_app_theme = config.has_active_app_appearance_overrides(self.cfg)
         if (not only_show_in_csp and not hide_on_popup_menu
-                and not is_auto_sync and not is_companion_watch):
+                and not is_auto_sync and not is_companion_watch
+                and not is_per_app_theme):
             return
 
         try:
@@ -1303,6 +1346,14 @@ class PickerActionsMixin:
         # A foreground window owned by this process (main window, settings
         # window or picker overlay) means the user is interacting with us.
         is_our_focused = bool(pid and pid == os.getpid())
+
+        # Drive the per-app appearance from the drawing app that actually holds
+        # the foreground. Our own windows and non-drawing apps are sticky: the
+        # last drawing app's look stays until another drawing app takes over.
+        if detected_app is not None and not is_our_focused:
+            schedule = getattr(self, "_schedule_theme_app_switch", None)
+            if callable(schedule):
+                schedule(detected_app)
 
         # Auto-switch sync software channel when a drawing app is active
         if is_auto_sync and detected_app is not None:
@@ -1499,6 +1550,7 @@ class PickerActionsMixin:
             self.cfg.get("onlyShowInCsp", False)
             or self.cfg.get("hideOnPopupMenu", False)
             or (self.cfg.get("syncSoftware", "auto") in ("auto", "companion", "csp"))
+            or config.has_active_app_appearance_overrides(self.cfg)
         )
         if need_tracker:
             if fg_timer is not None and not fg_timer.isActive():
@@ -1536,7 +1588,6 @@ class PickerActionsMixin:
             if callable(check_fg):
                 check_fg()
 
-        
         # Companion mode / CSP: show setup dialog if no saved session
         is_csp = (mode in ("companion", "csp"))
         if mode == "auto":

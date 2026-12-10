@@ -34,6 +34,12 @@ def _parse_css_color(val: object, fallback: str = "#808080") -> QColor:
     return QColor(fallback)
 
 
+def _icon_alpha(fg: QColor, light_surface_alpha: int, dark_surface_alpha: int) -> int:
+    """Choose stroke alpha so light-on-dark icons match text button crispness."""
+    luma = 0.299 * fg.red() + 0.587 * fg.green() + 0.114 * fg.blue()
+    return dark_surface_alpha if luma >= 128.0 else light_surface_alpha
+
+
 class PickerIconButton(QPushButton):
     """A ``QPushButton`` that keeps its stylesheet chrome and ``text()``
     contract while painting a crisp, centred vector icon in ``paintEvent``."""
@@ -178,13 +184,13 @@ class PickerIconButton(QPushButton):
     ) -> None:
         """Draw outer hue ring + inner slice shape for the active wheel module."""
         ring_color = QColor(fg)
-        ring_color.setAlpha(85)
+        ring_color.setAlpha(_icon_alpha(fg, 115, 155))
         p.setPen(QPen(ring_color, sw))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(cx, cy), r, r)
 
         stroke_color = QColor(fg)
-        stroke_color.setAlpha(105)
+        stroke_color.setAlpha(_icon_alpha(fg, 135, 185))
         inner_pen = QPen(
             stroke_color,
             max(0.8, sw * 0.90),
@@ -288,7 +294,7 @@ class PickerIconButton(QPushButton):
         bar_x = left + plane_w + gap
 
         stroke_color = QColor(fg)
-        stroke_color.setAlpha(105)
+        stroke_color.setAlpha(_icon_alpha(fg, 135, 185))
         plane_rect = QRectF(left, top, plane_w, h)
         p.setPen(QPen(stroke_color, sw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -296,7 +302,7 @@ class PickerIconButton(QPushButton):
 
         # Subtle a*/b* centre crosshair inside the plane
         axis_color = QColor(fg)
-        axis_color.setAlpha(65)
+        axis_color.setAlpha(_icon_alpha(fg, 85, 115))
         p.setPen(QPen(axis_color, max(0.75, sw * 0.78), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         pcx = plane_rect.center().x()
         pcy = plane_rect.center().y()
@@ -322,13 +328,13 @@ class PickerIconButton(QPushButton):
         """Icon for switching back to the Colour Wheel view: hue ring + inner
         triangle + small hue indicator dot on the ring."""
         ring_color = QColor(fg)
-        ring_color.setAlpha(90)
+        ring_color.setAlpha(_icon_alpha(fg, 115, 155))
         p.setPen(QPen(ring_color, sw))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(QPointF(cx, cy), r, r)
 
         stroke_color = QColor(fg)
-        stroke_color.setAlpha(105)
+        stroke_color.setAlpha(_icon_alpha(fg, 135, 185))
         # Small hue indicator dot sitting on the ring at -45 deg
         ang = math.radians(-45.0)
         hx = cx + r * math.cos(ang)
@@ -361,7 +367,7 @@ class PickerIconButton(QPushButton):
     ) -> None:
         """Icon for the LAB plane shape toggle (square vs circulant disc)."""
         stroke_color = QColor(fg)
-        stroke_color.setAlpha(105)
+        stroke_color.setAlpha(_icon_alpha(fg, 135, 185))
         p.setPen(QPen(stroke_color, sw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
         if disc:
@@ -371,7 +377,7 @@ class PickerIconButton(QPushButton):
             p.drawRoundedRect(QRectF(cx - half, cy - half, half * 2.0, half * 2.0), 1.0, 1.0)
 
         axis_color = QColor(fg)
-        axis_color.setAlpha(65)
+        axis_color.setAlpha(_icon_alpha(fg, 85, 115))
         p.setPen(QPen(axis_color, max(0.8, sw * 0.78), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         span = r * 0.40
         p.drawLine(QPointF(cx - span, cy), QPointF(cx + span, cy))
@@ -394,7 +400,7 @@ class PickerIconButton(QPushButton):
             core_r = r * 0.48
         else:
             sun_color = QColor(fg)
-            sun_color.setAlpha(120)
+            sun_color.setAlpha(_icon_alpha(fg, 145, 190))
             stroke_w = max(0.85, sw * 0.95)
             core_r = r * 0.44
 

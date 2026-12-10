@@ -74,6 +74,8 @@ class PanelChrome:
     tab_accent_bg: str = ""
     tab_accent_border: str = ""
     button_radius: int = 4
+    mode_btn_bg: str = ""
+    mode_btn_fg: str = ""
     mode_btn_border: str = ""
     swatch_shape: str = "circle"
     swatch_inactive_border: str = ""

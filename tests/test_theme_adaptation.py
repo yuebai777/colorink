@@ -28,6 +28,7 @@ from ui.slider_themes import SLIDER_THEMES, get_slider_theme, resolve_slider_the
 from ui.theme_contrast import (
     build_tab_bar_css,
     derive_chrome_palette,
+    derive_control_surface,
     relative_luma,
 )
 from ui.widgets.color_value_readout import ColorValueReadout
@@ -56,7 +57,9 @@ def test_derive_chrome_palette_keeps_readable_contrast_everywhere(bg, bar_bg):
 
     assert _luma_gap(pal["text"], bg) >= 95.0
     assert _luma_gap(pal["bar_text"], bar_bg) >= 95.0
-    assert _luma_gap(pal["mode_btn_fg"], bar_bg) >= 95.0
+    assert _luma_gap(pal["mode_btn_fg"], pal["mode_btn_bg"]) >= 95.0
+    assert _luma_gap(pal["mode_btn_bg"], bg) <= 80.0
+    assert _luma_gap(pal["mode_btn_bg"], bg) >= 12.0
     assert _luma_gap(pal["channel_text"], bg) >= 65.0
     assert _luma_gap(pal["ps_box_text"], pal["ps_box_bg"]) >= 110.0
     assert _luma_gap(pal["swatch_inactive_border"], bg) >= 24.0
@@ -70,6 +73,68 @@ def test_derive_chrome_palette_preserves_ps_gray_box_colors():
     assert pal["ps_box_bg"] == "#d1d1d1"
     assert pal["ps_box_border"] == "#949494"
     assert pal["ps_box_text"] == "#1e1e1e"
+
+
+def test_derive_control_surface_preserves_normal_themes_and_clamps_extremes():
+    # Mid-gray / dark themes keep bar_bg verbatim (including gray's dark-gray buttons).
+    assert derive_control_surface("#b2b2b2", "#787878") == "#787878"
+    assert derive_control_surface("#1e1e1e", "#2d2d2d") == "#2d2d2d"
+    assert derive_control_surface("#535353", "#383838") == "#383838"
+
+    # Very light / white surfaces use a tighter cap (~30 luma) so controls stay
+    # airy and close to the #eaeaea value boxes rather than heavy mid-gray blocks.
+    white_btn = derive_control_surface("#ffffff", "#b2b2b2")
+    assert 215.0 <= relative_luma(white_btn) <= 232.0
+    light_clamped = derive_control_surface("#f8f8f8", "#2b2b2b")
+    assert 210.0 <= relative_luma(light_clamped) <= 228.0
+    pal_split = derive_chrome_palette("#f8f8f8", "#2b2b2b", "#2b2b2b")
+    assert pal_split["mode_btn_bg"] == light_clamped
+    assert pal_split["mode_btn_fg"] == "#222222"
+
+    # Gray body + pitch-black bar stays a genuine dark-gray button with light ink.
+    gray_dark = derive_control_surface("#b2b2b2", "#1e1e1e")
+    assert relative_luma(gray_dark) < 120.0
+    pal_gray_dark = derive_chrome_palette("#b2b2b2", "#1e1e1e", "#1e1e1e")
+    assert pal_gray_dark["mode_btn_fg"] == "#efefef"
+
+    # Reverse split-polarity (white bar + black body) stays sleek dark-gray.
+    dark_clamped = derive_control_surface("#1e1e1e", "#ffffff")
+    assert 72.0 <= relative_luma(dark_clamped) <= 92.0
+
+    # Identical bg/bar_bg nudges slightly so buttons do not vanish.
+    assert _luma_gap(derive_control_surface("#ffffff", "#ffffff"), "#ffffff") >= 14.0
+    assert _luma_gap(derive_control_surface("#1e1e1e", "#1e1e1e"), "#1e1e1e") >= 14.0
+
+
+def test_picker_icon_button_boosts_stroke_alpha_on_dark_surfaces():
+    from ui.widgets.picker_icon_button import _icon_alpha
+
+    dark_ink = QColor("#222222")
+    light_ink = QColor("#efefef")
+    assert _icon_alpha(light_ink, 135, 185) > _icon_alpha(dark_ink, 135, 185)
+
+
+@pytest.mark.parametrize("tab_style", ["default", "csp", "ps"])
+def test_tab_bar_css_uses_clamped_control_surface_on_split_polarity(tab_style):
+    pal = derive_chrome_palette("#f8f8f8", "#2b2b2b", "#2b2b2b")
+    chrome = PanelChrome(
+        background="#f8f8f8",
+        border_color="#2b2b2b",
+        bar_bg="#2b2b2b",
+        bar_text=pal["bar_text"],
+        text=pal["text"],
+        tab_style=tab_style,
+        mode_btn_bg=pal["mode_btn_bg"],
+        mode_btn_fg=pal["mode_btn_fg"],
+    )
+    css = build_tab_bar_css(
+        chrome,
+        bar_selector="QTabBar#Split",
+        tab_selector="QTabBar#Split::tab",
+    )
+    assert f"background: {pal['mode_btn_bg']};" in css
+    assert f"color: {pal['mode_btn_fg']};" in css
+    assert "background: #2b2b2b;" not in css
 
 
 @pytest.mark.parametrize("key", ["default", "ps", "sai", "csp"])

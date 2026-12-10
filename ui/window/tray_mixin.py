@@ -338,6 +338,13 @@ class TrayMixin:
                 self.region_grayscale_selector.close()
             except Exception:
                 pass
+        sb = getattr(self, "settings_sidebar", None)
+        cancel_pick = getattr(sb, "cancel_eyedropper_pick", None)
+        if callable(cancel_pick):
+            try:
+                cancel_pick()
+            except Exception:
+                pass
         if hasattr(self, 'sync_thread'):
             # Disable sync & reset PS COM ref so the polling loop
             # won't try to make new COM calls to a dead Photoshop.

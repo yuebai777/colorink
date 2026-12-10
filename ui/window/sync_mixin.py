@@ -1048,6 +1048,15 @@ class SyncMixin:
         sync_thread = getattr(self, "sync_thread", None)
         if sync_thread is None:
             return
+        from core.config import normalize_app_appearance_id
+
+        norm = normalize_app_appearance_id(new_mode)
+        if norm is not None:
+            self._active_theme_app = norm
+            self._pending_theme_app = None
+            timer = getattr(self, "_theme_switch_timer", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
         if getattr(sync_thread, "software_mode", None) == new_mode:
             return
 
@@ -1089,10 +1098,17 @@ class SyncMixin:
         except TypeError:
             sync_thread.set_software_mode(new_mode)
 
-        # If user chose "auto" theme, refresh style when crossing into/out of
-        # PhotoCraft so Colorink blends cleanly with PhotoCraft's UI palette.
-        cfg = getattr(self, "cfg", None)
-        if isinstance(cfg, dict) and cfg.get("ui-theme", "auto") == "auto":
+        # Re-resolve the chrome after an app switch. With per-app appearance
+        # enabled this applies the new app's overrides; otherwise the resolver
+        # is a no-op whenever the style fingerprint still matches (the old
+        # "only when ui-theme is auto" guard is subsumed by that check).
+        refresh = getattr(self, "refresh_effective_appearance", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:
+                pass
+        else:
             apply_style = getattr(self, "apply_style", None)
             if callable(apply_style):
                 try:

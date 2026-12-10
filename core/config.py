@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -10,7 +11,17 @@ HOTKEY_CFG_NAME = "hotkey-config.json"
 # when the shape of the config changes and register a migration below; old
 # configs are migrated forward on load instead of relying on ad-hoc key pops.
 CONFIG_SCHEMA_KEY = "schemaVersion"
-CONFIG_SCHEMA_VERSION = 7
+CONFIG_SCHEMA_VERSION = 8
+
+# Built-in drawing apps that may carry their own appearance override. This is
+# deliberately a closed list: per-app appearance is not arbitrary exe matching.
+APP_APPEARANCE_IDS: tuple[str, ...] = ("csp", "ps", "sai", "udm", "photocraft")
+
+_VALID_UI_THEMES = frozenset({"auto", "eyedropper", "gray", "white", "black"})
+_VALID_SLIDER_STYLES = frozenset({"default", "csp", "sai", "ps"})
+_VALID_BORDER_STYLES = frozenset({"auto", "default", "csp", "sai", "ps"})
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 # Envelope marker for the settings backup/restore JSON export.
 SETTINGS_EXPORT_FORMAT = "colorink-settings"
@@ -136,6 +147,10 @@ def default_hotkey_config():
         # 由代码恒定启用、不再提供用户选项，因此配置里没有对应键。
         "udmVersion": "auto",
         "ui-theme": "auto",
+        # Per-app appearance overrides (built-in drawing apps only). Disabled
+        # by default so existing behaviour is untouched.
+        "perAppAppearanceEnabled": False,
+        "appAppearanceOverrides": {},
         "language": "auto",
         "showSlidersRGB": False,
         "showSlidersHSV": True,
@@ -220,6 +235,140 @@ def default_hotkey_config():
         "colorValueReadoutMode": "rgb",
         CONFIG_SCHEMA_KEY: CONFIG_SCHEMA_VERSION,
     }
+
+
+# ── Per-app appearance helpers ─────────────────────────────────────────────
+
+
+def normalize_app_appearance_id(app_id: str | None) -> str | None:
+    """Normalize a drawing-app id, mapping the CSP companion alias to ``csp``.
+
+    Returns ``None`` for anything outside :data:`APP_APPEARANCE_IDS` so callers
+    can never accidentally introduce arbitrary exe matching.
+    """
+    if not isinstance(app_id, str):
+        return None
+    norm = app_id.strip().lower()
+    if norm == "companion":
+        norm = "csp"
+    return norm if norm in APP_APPEARANCE_IDS else None
+
+
+def _coerce_app_point(raw):
+    """Return ``{"x": int, "y": int}`` for a valid point, else ``None``."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        x_raw = raw["x"]
+        y_raw = raw["y"]
+    except (KeyError, TypeError):
+        return None
+    if isinstance(x_raw, bool) or isinstance(y_raw, bool):
+        return None
+    try:
+        return {"x": int(x_raw), "y": int(y_raw)}
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _sanitize_app_appearance_overrides(raw) -> dict[str, dict]:
+    """Validate and normalize the per-app appearance override mapping.
+
+    Unknown apps and unknown/invalid fields are dropped rather than coerced,
+    so a hand-edited config cannot smuggle an unsupported theme into the UI.
+    Empty per-app entries are pruned.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, dict] = {}
+    for app_key, entry in raw.items():
+        app_id = normalize_app_appearance_id(app_key)
+        if app_id is None or not isinstance(entry, dict):
+            continue
+        clean_entry: dict = {}
+        theme = entry.get("ui-theme")
+        if isinstance(theme, str) and theme in _VALID_UI_THEMES:
+            clean_entry["ui-theme"] = theme
+        slider = entry.get("sliderStyle")
+        if isinstance(slider, str) and slider in _VALID_SLIDER_STYLES:
+            clean_entry["sliderStyle"] = slider
+        border = entry.get("borderStyle")
+        if isinstance(border, str) and border in _VALID_BORDER_STYLES:
+            clean_entry["borderStyle"] = border
+        for field in ("dropperColorBar", "dropperColorBg"):
+            value = entry.get(field)
+            if isinstance(value, str) and _HEX_COLOR_RE.fullmatch(value):
+                clean_entry[field] = value.lower()
+        for field in ("dropperPointBar", "dropperPointBg"):
+            point = _coerce_app_point(entry.get(field))
+            if point is not None:
+                clean_entry[field] = point
+        if clean_entry:
+            cleaned[app_id] = clean_entry
+    return cleaned
+
+
+def get_app_appearance_override(cfg: dict | None, app_id: str | None) -> dict:
+    """Return a shallow copy of one app's override, or ``{}``."""
+    norm = normalize_app_appearance_id(app_id)
+    if norm is None or not isinstance(cfg, dict):
+        return {}
+    raw = cfg.get("appAppearanceOverrides")
+    if not isinstance(raw, dict):
+        return {}
+    entry = raw.get(norm)
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def set_app_appearance_field(
+    cfg: dict | None, app_id: str | None, field: str, value
+) -> None:
+    """Set (or clear, for ``None`` / ``""`` / ``"inherit"``) one override field."""
+    if not isinstance(cfg, dict):
+        return
+    norm = normalize_app_appearance_id(app_id)
+    if norm is None:
+        return
+    raw = cfg.get("appAppearanceOverrides")
+    all_overrides = dict(raw) if isinstance(raw, dict) else {}
+    entry = dict(all_overrides.get(norm)) if isinstance(
+        all_overrides.get(norm), dict) else {}
+    if value in (None, "", "inherit"):
+        entry.pop(field, None)
+    else:
+        entry[field] = value
+    if entry:
+        all_overrides[norm] = entry
+    else:
+        all_overrides.pop(norm, None)
+    cfg["appAppearanceOverrides"] = all_overrides
+
+
+def clear_app_appearance_override(cfg: dict | None, app_id: str | None) -> None:
+    """Remove every override field for one app, pruning the entry."""
+    if not isinstance(cfg, dict):
+        return
+    norm = normalize_app_appearance_id(app_id)
+    if norm is None:
+        return
+    raw = cfg.get("appAppearanceOverrides")
+    all_overrides = dict(raw) if isinstance(raw, dict) else {}
+    all_overrides.pop(norm, None)
+    cfg["appAppearanceOverrides"] = all_overrides
+
+
+def has_active_app_appearance_overrides(cfg: dict | None) -> bool:
+    """Whether the master toggle is on and any app overrides a style field."""
+    if not bool((cfg or {}).get("perAppAppearanceEnabled", False)):
+        return False
+    raw = (cfg or {}).get("appAppearanceOverrides")
+    if not isinstance(raw, dict):
+        return False
+    style_fields = ("ui-theme", "sliderStyle", "borderStyle")
+    for entry in raw.values():
+        if isinstance(entry, dict) and any(field in entry for field in style_fields):
+            return True
+    return False
 
 
 def normalize_slider_orders(cfg):
@@ -329,6 +478,17 @@ def _migrate_6_to_7(cfg: dict) -> dict:
     return cfg
 
 
+def _migrate_7_to_8(cfg: dict) -> dict:
+    """Forward migration for the per-app appearance schema.
+
+    v8 only *adds* optional keys (the default-off master toggle and the empty
+    override map), so old configs need no structural rewrite: the normal
+    default back-fill handles them. Kept as an explicit no-op so the schema
+    history stays complete and future v8 cleanups have a home.
+    """
+    return cfg
+
+
 # Registered migrations, keyed by the target schema version they produce.
 _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: _migrate_0_to_1,
@@ -338,6 +498,7 @@ _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     5: _migrate_4_to_5,
     6: _migrate_5_to_6,
     7: _migrate_6_to_7,
+    8: _migrate_7_to_8,
 }
 
 
@@ -385,6 +546,7 @@ _BOOL_KEYS = frozenset({
     "showSvLockButton", "showColorCompare", "svLockEnabled",
     "showLabCheckerboard", "floatingWheelShowSwatches", "floatingWheelShowButtons",
     "showColorValueReadout", "pickerShowShortcutsHint",
+    "perAppAppearanceEnabled",
 })
 _INT_KEYS = frozenset({
     "uiScale", "fontSize", "pickerZoom", "pickerSampleSize", "historyColumns", "historyRows",
@@ -467,6 +629,9 @@ def _sanitize_types(cfg: dict) -> dict:
             cfg["pickerSampleSize"] = 1
     if "floatingWindowHotkeys" in cfg and not isinstance(cfg.get("floatingWindowHotkeys"), dict):
         cfg.pop("floatingWindowHotkeys", None)
+    if "appAppearanceOverrides" in cfg:
+        cfg["appAppearanceOverrides"] = _sanitize_app_appearance_overrides(
+            cfg.get("appAppearanceOverrides"))
     if "grayscaleFilterRegions" in cfg:
         raw_regions = cfg.get("grayscaleFilterRegions")
         if not isinstance(raw_regions, list):

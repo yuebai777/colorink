@@ -69,8 +69,23 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
     def retranslate(self):
         """Rebuild the sidebar UI to reflect the newly active language."""
         row = self.nav.currentRow() if hasattr(self, "nav") else 0
+        target_app = (self._current_appearance_target()
+                      if hasattr(self, "cb_per_app_appearance") else None)
         self.init_ui()
         self.refresh_ui()
+        if target_app is not None:
+            # The rebuild creates a fresh target combo at "全局默认"; restore
+            # the app the user was editing so the preview and the combos match.
+            idx = self.combo_appearance_target.findData(target_app)
+            if idx >= 0:
+                self.combo_appearance_target.blockSignals(True)
+                try:
+                    self.combo_appearance_target.setCurrentIndex(idx)
+                finally:
+                    self.combo_appearance_target.blockSignals(False)
+                self._rebuild_appearance_combos_for_target(target_app)
+                self._set_parent_appearance_preview(target_app)
+                self._refresh_theme_status()
         if 0 <= row < self.nav.count():
             self.nav.setCurrentRow(row)
 
@@ -450,59 +465,24 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cb_zone_filter.setChecked(self.cfg.get("mouseHotkeyZoneFilter", True))
         self.cb_zone_filter.blockSignals(False)
         
-        # 2. Interface
-        _idx = self.combo_theme.findData(self.cfg.get("ui-theme", "auto"))
-        self.combo_theme.blockSignals(True)
-        self.combo_theme.setCurrentIndex(_idx if _idx >= 0 else 0)
-        self.combo_theme.blockSignals(False)
+        # 2. Interface — per-app appearance controls first, then the three
+        # combos rebuilt for the current target (global or one app).
+        self.cb_per_app_appearance.blockSignals(True)
+        self.cb_per_app_appearance.setChecked(
+            bool(self.cfg.get("perAppAppearanceEnabled", False)))
+        self.cb_per_app_appearance.blockSignals(False)
+        self.row_app_appearance_scope.setVisible(
+            self.cb_per_app_appearance.isChecked())
+        self._refresh_appearance_target_items()
+        self._rebuild_appearance_combos_for_target(
+            self._current_appearance_target())
 
         _lang_idx = self.cmb_language.findData(self.cfg.get("language", "auto"))
         self.cmb_language.blockSignals(True)
         self.cmb_language.setCurrentIndex(_lang_idx if _lang_idx >= 0 else 0)
         self.cmb_language.blockSignals(False)
 
-        # Show/hide eyedropper rows and update point labels
-        is_eyedropper = self.cfg.get("ui-theme", "auto") == "eyedropper"
-        for target in ("bar", "bg"):
-            row = getattr(self, f"_eye_row_{target}")
-            lbl = getattr(self, f"_eye_lbl_{target}")
-            row.setVisible(is_eyedropper)
-            if is_eyedropper:
-                key = "uiThemeDropperPointBar" if target == "bar" else "uiThemeDropperPointBg"
-                pt = self.cfg.get(key, None)
-                if pt and isinstance(pt, dict) and "x" in pt and "y" in pt:
-                    lbl.setText(f"({pt['x']}, {pt['y']})")
-                    self._set_label_state(lbl, None)
-                else:
-                    lbl.setText(i18n.tr("未设定"))
-                    self._set_label_state(lbl, "danger")
         self._refresh_theme_status()
-
-        # Slider theme combo (resolve stored key → combo index)
-        slider_style_key = self.cfg.get("sliderStyle", "default")
-        self.combo_slider_style.blockSignals(True)
-        target_idx = -1
-        for i in range(self.combo_slider_style.count()):
-            if self.combo_slider_style.itemData(i) == slider_style_key:
-                target_idx = i
-                break
-        if target_idx < 0:
-            target_idx = 0  # fall back to first item ("default")
-        self.combo_slider_style.setCurrentIndex(target_idx)
-        self.combo_slider_style.blockSignals(False)
-
-        # Border theme combo (stored key → combo index; "auto" = 跟随滑块样式)
-        border_style_key = self.cfg.get("borderStyle", "auto")
-        self.combo_border_style.blockSignals(True)
-        border_idx = -1
-        for i in range(self.combo_border_style.count()):
-            if self.combo_border_style.itemData(i) == border_style_key:
-                border_idx = i
-                break
-        if border_idx < 0:
-            border_idx = 0  # fall back to first item ("auto")
-        self.combo_border_style.setCurrentIndex(border_idx)
-        self.combo_border_style.blockSignals(False)
         
         font_val = self.cfg.get("fontSize", 100)
         self.lbl_font_size.setText(f"{font_val}%")
@@ -1186,15 +1166,34 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         }
 
     def save_settings(self):
-        self.cfg["ui-theme"] = self.combo_theme.currentData() or "auto"
+        target_app = self._current_appearance_target()
+        self.cfg["perAppAppearanceEnabled"] = bool(
+            self.cb_per_app_appearance.isChecked())
+
+        theme_key = self.combo_theme.currentData() or "auto"
 
         # Slider visual theme (key stored as combo item data)
         slider_key = self.combo_slider_style.currentData()
-        self.cfg["sliderStyle"] = slider_key if slider_key else "default"
+        slider_key = slider_key if slider_key else "default"
 
         # Border visual theme ("auto" = follow the slider theme's pairing)
         border_key = self.combo_border_style.currentData()
-        self.cfg["borderStyle"] = border_key if border_key else "auto"
+        border_key = border_key if border_key else "auto"
+
+        if target_app is not None:
+            # Per-app editing: "inherit" removes just that field so the app
+            # follows the global value for it (partial overrides stay partial).
+            config.set_app_appearance_field(
+                self.cfg, target_app, "ui-theme", theme_key)
+            config.set_app_appearance_field(
+                self.cfg, target_app, "sliderStyle", slider_key)
+            config.set_app_appearance_field(
+                self.cfg, target_app, "borderStyle", border_key)
+        else:
+            self.cfg["ui-theme"] = theme_key
+            self.cfg["sliderStyle"] = slider_key
+            self.cfg["borderStyle"] = border_key
+
         
         self.cfg["followMouseEnabled"] = self.cb_follow_mouse.isChecked()
         # settingChanged → on_settings_saved → update_hotkey_bindings 会把
@@ -1348,20 +1347,12 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         
         self._persist_and_emit()
         self.update_version_visibility()
-        is_eye = self.cfg.get("ui-theme", "auto") == "eyedropper"
-        for target in ("bar", "bg"):
-            row = getattr(self, f"_eye_row_{target}")
-            lbl = getattr(self, f"_eye_lbl_{target}")
-            row.setVisible(is_eye)
-            if is_eye:
-                key = "uiThemeDropperPointBar" if target == "bar" else "uiThemeDropperPointBg"
-                pt = self.cfg.get(key, None)
-                if pt and isinstance(pt, dict) and "x" in pt and "y" in pt:
-                    lbl.setText(f"({pt['x']}, {pt['y']})")
-                    self._set_label_state(lbl, None)
-                else:
-                    lbl.setText(i18n.tr("未设定"))
-                    self._set_label_state(lbl, "danger")
+        # Mark apps that have overrides, keep the edited target selected, and
+        # rebuild the combos against the values just saved (an app entry may
+        # have been pruned by "inherit").
+        target_app = self._current_appearance_target()
+        self._refresh_appearance_target_items()
+        self._rebuild_appearance_combos_for_target(target_app)
         self._refresh_theme_status()
         self.apply_theme()
         self._refresh_module_sliders()

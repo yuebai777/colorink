@@ -14,7 +14,6 @@ from core import config
 from ui.border_themes import (
     get_border_theme,
     resolve_border_theme,
-    resolve_border_theme_key,
 )
 from ui.window.color_updates import apply_slider_bleed
 from ui.chrome_opacity import (
@@ -29,7 +28,10 @@ from ui.slider_themes import get_slider_theme, resolve_slider_theme
 from ui.theme_contrast import (
     build_mode_button_css,
     derive_chrome_palette,
-    readable_ink,
+)
+from ui.theme_resolver import (
+    EffectiveAppearance,
+    resolve_effective_appearance,
 )
 from ui.window_layout import snap_border_width
 from ui.widgets import (
@@ -174,18 +176,97 @@ class ThemeMixin:
         finally:
             self._syncing_lab_bar = False
 
+    def effective_appearance(self) -> EffectiveAppearance:
+        """The resolved appearance for the live/foreground state.
+
+        Previewing an app in the settings UI takes precedence over the detected
+        foreground app, but only while the master toggle is enabled; both are
+        normalized by the resolver so this never invents an unknown app.
+        """
+        active_app = getattr(self, "_active_theme_app", None)
+        if active_app is None:
+            active_app = getattr(
+                getattr(self, "sync_thread", None), "software_mode", None)
+        preview_app = getattr(self, "_appearance_preview_app", None)
+        return resolve_effective_appearance(
+            self.cfg, active_app=active_app, preview_app=preview_app)
+
     def _theme_presets(self):
         """(slider theme, border theme) resolved from the current config.
 
         "auto" borderStyle follows the slider theme's `pairs_with` field, so the
         two presets always match unless the user pins one explicitly.
         """
-        slider_style = self.cfg.get("sliderStyle", "default")
+        eff = self.effective_appearance()
         return (
-            get_slider_theme(slider_style),
-            get_border_theme(resolve_border_theme_key(
-                self.cfg.get("borderStyle", "auto"), slider_style)),
+            get_slider_theme(eff.slider_style),
+            get_border_theme(eff.resolved_border_style),
         )
+
+    def _refresh_settings_appearance_status(self) -> None:
+        """Refresh only the settings theme-status label (cheap no-op path)."""
+        if getattr(self, "_syncing_settings_theme", False):
+            return
+        self._syncing_settings_theme = True
+        try:
+            sidebar = getattr(self, "settings_sidebar", None)
+            refresh_status = getattr(sidebar, "_refresh_theme_status", None)
+            if sidebar is not None and callable(refresh_status):
+                refresh_status()
+        finally:
+            self._syncing_settings_theme = False
+
+    def refresh_effective_appearance(self, *, force: bool = False) -> str:
+        """Apply only what changed: ``noop`` / ``style`` / ``theme``.
+
+        The foreground tracker polls every 100 ms. Rebuilding the full chrome
+        on every tick would be wasteful, so the style fingerprint decides
+        whether anything actually moved; a slider/border *layout* change still
+        takes the full pass because geometry depends on those presets.
+        """
+        eff = self.effective_appearance()
+        status_key = (
+            eff.active_app, eff.preview_app, eff.target_app,
+            eff.theme_mode, eff.theme_source,
+        )
+        if (not force
+                and getattr(self, "_last_applied_style_fp", None)
+                == eff.style_fingerprint):
+            # Even an unchanged style may change *which* app supplies it; keep
+            # the settings status label honest when two apps resolve alike.
+            if getattr(self, "_last_applied_status_key", None) != status_key:
+                self._last_applied_status_key = status_key
+                self._refresh_settings_appearance_status()
+            return "noop"
+        self._last_applied_status_key = status_key
+        if (force
+                or getattr(self, "_last_applied_layout_fp", None)
+                != eff.layout_fingerprint):
+            self.apply_theme()
+            action = "theme"
+        else:
+            self.apply_style()
+            action = "style"
+        if not getattr(self, "_syncing_settings_theme", False):
+            self._syncing_settings_theme = True
+            try:
+                settings_window = getattr(self, "settings_window", None)
+                apply_window_theme = getattr(
+                    settings_window, "_apply_window_theme", None)
+                if settings_window is not None and callable(apply_window_theme):
+                    apply_window_theme()
+                sidebar = getattr(self, "settings_sidebar", None)
+                refresh_status = getattr(sidebar, "_refresh_theme_status", None)
+                if sidebar is not None and callable(refresh_status):
+                    refresh_status()
+            finally:
+                self._syncing_settings_theme = False
+        return action
+
+    def set_appearance_preview_app(self, app_id: str | None) -> None:
+        """Preview *app_id*'s overrides (``None`` = live/global appearance)."""
+        self._appearance_preview_app = config.normalize_app_appearance_id(app_id)
+        self.refresh_effective_appearance()
 
     def _device_ratio(self):
         ratio = self.devicePixelRatio() if hasattr(self, "devicePixelRatio") else 1.0
@@ -361,52 +442,15 @@ class ThemeMixin:
             self.cfg, border_theme, title_visible, ratio
         )
 
-        theme_name = self.cfg.get("ui-theme", "auto")
-        if theme_name == "auto":
-            try:
-                t = None
-                sync_thread = getattr(self, "sync_thread", None)
-                active_sw = (
-                    getattr(sync_thread, "software_mode", None)
-                    if sync_thread is not None
-                    else None
-                )
-                if active_sw == "photocraft" or self.cfg.get("syncSoftware") == "photocraft":
-                    from core.photocraft_color_sync import get_photocraft_theme
-                    t = get_photocraft_theme()
-                if t is None:
-                    from core.csp_brush_link import get_csp_theme
-                    t = get_csp_theme()
-                bg = t["bg"]
-                text = t["text"]
-                border_color = t["border"].split(" ")[-1] if "solid" in t["border"] else t["border"]
-                barBg = border_color
-            except Exception:
-                bg, text, border_color = "#b2b2b2", "#222222", "#787878"
-                barBg = border_color
-        elif theme_name == "eyedropper":
-            bar_stored = self.cfg.get("uiThemeDropperColorBar", "#787878")
-            bg_stored = self.cfg.get("uiThemeDropperColorBg", "#b2b2b2")
-            try:
-                c_bar = QColor(bar_stored)
-                bg = QColor(bg_stored).name()
-                barBg = c_bar.name()
-                border_color = c_bar.name()
-                text = readable_ink(bg)
-            except Exception:
-                bg = barBg = border_color = "#787878"
-                text = "#222222"
-        else:
-            themes = {
-                "black": {"bg": "#1e1e1e", "text": "#ffffff", "border": "#2d2d2d"},
-                "white": {"bg": "#ffffff", "text": "#222222", "border": "#b2b2b2"},
-                "gray": {"bg": "#b2b2b2", "text": "#222222", "border": "#787878"}
-            }
-            t = themes.get(theme_name, themes["gray"])
-            bg = t["bg"]
-            text = t["text"]
-            border_color = t["border"]
-            barBg = border_color
+        eff = self.effective_appearance()
+        bg = eff.bg
+        text = eff.text
+        border_color = eff.border
+        barBg = eff.bar_bg
+        # Remember what was painted so a 100 ms foreground poll can skip a
+        # theme pass when nothing appearance-related actually changed.
+        self._last_applied_style_fp = eff.style_fingerprint
+        self._last_applied_layout_fp = eff.layout_fingerprint
 
         # Derive surface-aware chrome colours so both `bg` and `barBg` stay
         # sharp across white, gray, black, auto, and arbitrary eyedropper pairs.
@@ -522,6 +566,8 @@ class ThemeMixin:
             tab_accent_bg=str(palette["tab_accent_bg"]),
             tab_accent_border=str(palette["tab_accent_border"]),
             button_radius=int(border["button_radius"]),
+            mode_btn_bg=str(palette["mode_btn_bg"]),
+            mode_btn_fg=str(palette["mode_btn_fg"]),
             mode_btn_border=str(palette["mode_btn_border"]),
             swatch_shape=str(border["swatch_shape"]),
             swatch_inactive_border=str(palette["swatch_inactive_border"]),
@@ -742,9 +788,10 @@ class ThemeMixin:
         btn_w = int(28 * scale)
         btn_h = int(28 * scale)
         btn_radius = max(0, int(round(int(border["button_radius"]) * scale)))
+        mode_btn_bg = palette["mode_btn_bg"]
         mode_btn_css = build_mode_button_css(
             bg=bg,
-            bar_bg=barBg,
+            bar_bg=mode_btn_bg,
             fg=palette["mode_btn_fg"],
             hover_fg=text,
             border=palette["mode_btn_border"],
@@ -767,7 +814,7 @@ class ThemeMixin:
         if btn_sv_lock is not None and hasattr(btn_sv_lock, "set_circle_theme"):
             btn_sv_lock.set_circle_theme(
                 bg=bg,
-                bar_bg=barBg,
+                bar_bg=mode_btn_bg,
                 fg=palette["mode_btn_fg"],
                 hover_fg=text,
                 border=palette["mode_btn_border"],
@@ -808,7 +855,7 @@ class ThemeMixin:
             _ro = getattr(self, _ro_attr, None)
             if _ro is not None:
                 _ro.set_theme(
-                    bg=bg, bar_bg=barBg, text=text, border=borderColor, scale=scale,
+                    bg=bg, bar_bg=mode_btn_bg, text=text, border=borderColor, scale=scale,
                     corner_radius=0.0 if is_sharp_ps else 3.5,
                     chip_radius=0.5 if is_sharp_ps else 1.5,
                 )
@@ -818,9 +865,9 @@ class ThemeMixin:
         if harmony_menu is not None:
             _set_css(harmony_menu, f"""
                 QMenu {{
-                    background-color: {barBg};
+                    background-color: {mode_btn_bg};
                     border: 1px solid {palette["mode_btn_border"]};
-                    color: {title_text_color};
+                    color: {palette["mode_btn_fg"]};
                 }}
                 QMenu::item {{
                     padding: 4px 12px;

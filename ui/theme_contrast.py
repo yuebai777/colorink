@@ -103,6 +103,54 @@ def muted_ink(ink, alpha: float = MUTED_ALPHA) -> str:
     return f"rgba({r},{g},{b},{alpha:.2f})"
 
 
+def derive_control_surface(
+    bg: str,
+    bar_bg: str,
+    *,
+    min_delta: float = 14.0,
+    max_delta: float = 78.0,
+    light_max_delta: float = 30.0,
+    dark_max_delta: float = 52.0,
+) -> str:
+    """Derive a panel-interior control fill from *bg* and *bar_bg*.
+
+    Preserves *bar_bg* verbatim whenever its perceptual lightness sits within a
+    comfortable step from *bg* (including gray's dark-gray buttons and black /
+    CSP themes). Because the same raw luma drop looks much heavier on pure
+    white than on mid-gray, the upper cap tightens smoothly on very light
+    surfaces (``bg_luma >= 190..235`` → ``light_max_delta``) and on near-black
+    surfaces (``bg_luma <= 45..80`` → ``dark_max_delta``). Extreme pairs are
+    pulled back along *bar_bg*'s direction to that cap, while near-identical
+    pairs are gently nudged so controls stay distinct from the panel body.
+    """
+    bg_luma = relative_luma(bg)
+    bar_luma = relative_luma(bar_bg)
+    delta = abs(bg_luma - bar_luma)
+
+    if bg_luma >= 235.0:
+        cap = light_max_delta
+    elif bg_luma > 190.0:
+        u = (bg_luma - 190.0) / (235.0 - 190.0)
+        cap = max_delta + (light_max_delta - max_delta) * u
+    elif bg_luma <= 45.0:
+        cap = dark_max_delta
+    elif bg_luma < 80.0:
+        u = (80.0 - bg_luma) / (80.0 - 45.0)
+        cap = max_delta + (dark_max_delta - max_delta) * u
+    else:
+        cap = max_delta
+
+    if min_delta <= delta <= cap:
+        return bar_bg
+    if delta > cap:
+        return blend_colors(bg, bar_bg, cap / delta)
+    # Near-zero delta: nudge away from bg so the control doesn't vanish.
+    nudge = 18.0
+    if bg_luma >= 128.0:
+        return blend_colors(bg, "#000000", nudge / max(bg_luma, 1.0))
+    return blend_colors(bg, "#ffffff", nudge / max(255.0 - bg_luma, 1.0))
+
+
 def derive_chrome_palette(
     bg: str,
     bar_bg: str,
@@ -191,12 +239,17 @@ def derive_chrome_palette(
     else:
         title_divider = blend_colors(bar_bg, "#000000", 0.35)
 
-    # Mode buttons sit over `bg` and fill with `bar_bg`.
-    mode_btn_fg = bar_text
-    if bar_light:
-        mode_btn_border = blend_colors(bar_bg, "#000000", 0.24)
+    # Mode buttons and in-body pills sit over `bg`: keep `bar_bg`'s direction
+    # and hue, but clamp extreme lightness gaps so split-polarity themes stay
+    # harmonious while normal palettes (including gray's dark-gray buttons)
+    # remain untouched.
+    mode_btn_bg = derive_control_surface(bg, bar_bg)
+    mode_btn_light = relative_luma(mode_btn_bg) >= 128.0
+    mode_btn_fg = "#222222" if mode_btn_light else "#efefef"
+    if mode_btn_light:
+        mode_btn_border = blend_colors(mode_btn_bg, "#000000", 0.24)
     else:
-        mode_btn_border = blend_colors(bar_bg, "#ffffff", 0.20)
+        mode_btn_border = blend_colors(mode_btn_bg, "#ffffff", 0.20)
 
     # Swatch inactive rim must stay crisp on white, mid-gray, and black.
     if bg_luma >= 220.0:
@@ -262,6 +315,7 @@ def derive_chrome_palette(
         "groove_border": groove_border,
         "groove_inner_border": groove_inner_border,
         "title_divider": title_divider,
+        "mode_btn_bg": mode_btn_bg,
         "mode_btn_fg": mode_btn_fg,
         "mode_btn_border": mode_btn_border,
         "swatch_inactive_border": swatch_inactive_border,
@@ -295,6 +349,20 @@ def build_tab_bar_css(
     bg = getattr(chrome, "background", "") or "transparent"
     text = getattr(chrome, "text", "") or "#222222"
     bar_text = getattr(chrome, "bar_text", "") or text
+    tab_inactive_bg = getattr(chrome, "mode_btn_bg", "") or ""
+    tab_inactive_text = getattr(chrome, "mode_btn_fg", "") or ""
+    if not tab_inactive_bg:
+        if parse_hex(bg) is not None and parse_hex(bar_bg) is not None:
+            tab_inactive_bg = derive_control_surface(bg, bar_bg)
+        else:
+            tab_inactive_bg = bar_bg
+    if not tab_inactive_text:
+        if parse_hex(tab_inactive_bg) is not None:
+            tab_inactive_text = (
+                "#222222" if relative_luma(tab_inactive_bg) >= 128.0 else "#efefef"
+            )
+        else:
+            tab_inactive_text = bar_text
     divider = getattr(chrome, "divider_color", "") or bar_bg
     divider_w = max(1, int(getattr(chrome, "divider_width", 0) or 1))
     tab_style = getattr(chrome, "tab_style", "default") or "default"
@@ -327,7 +395,7 @@ def build_tab_bar_css(
     elif tab_style == "csp":
         tab_css = (
             f"{tab_selector} {{"
-            f" background: {bar_bg}; color: {bar_text};"
+            f" background: {tab_inactive_bg}; color: {tab_inactive_text};"
             f" padding: {pad_y}px {pad_x}px {pb}px {pad_x}px;"
             f" font-size: {font}px;"
             " border: 1px solid transparent;"
@@ -341,7 +409,7 @@ def build_tab_bar_css(
             f" border-bottom: 1px solid {bg};"
             " }"
             f"{tab_selector}:hover:!selected {{"
-            f" color: {bar_text};"
+            f" color: {tab_inactive_text};"
             f" border-top-color: {tab_border};"
             f" border-left-color: {tab_border};"
             f" border-right-color: {tab_border};"
@@ -350,7 +418,7 @@ def build_tab_bar_css(
     elif tab_style == "ps":
         tab_css = (
             f"{tab_selector} {{"
-            f" background: {bar_bg}; color: {bar_text};"
+            f" background: {tab_inactive_bg}; color: {tab_inactive_text};"
             f" padding: {pad_y}px {pad_x}px {pb}px {pad_x}px;"
             f" font-size: {font}px;"
             " border: 1px solid transparent; border-radius: 0px;"
@@ -365,14 +433,14 @@ def build_tab_bar_css(
             " border-radius: 0px;"
             " }"
             f"{tab_selector}:hover:!selected {{"
-            f" color: {bar_text};"
+            f" color: {tab_inactive_text};"
             f" border-top-color: {tab_border};"
             " }"
         )
     else:
         tab_css = (
             f"{tab_selector} {{"
-            f" background: {bar_bg}; color: {bar_text};"
+            f" background: {tab_inactive_bg}; color: {tab_inactive_text};"
             f" padding: {pad_y}px {pad_x}px {pb}px {pad_x}px;"
             f" font-size: {font}px; border: none;"
             " }"
@@ -380,7 +448,7 @@ def build_tab_bar_css(
             f" background: {bg}; color: {text};"
             f" border-top: {divider_w}px solid {divider};"
             " }"
-            f"{tab_selector}:hover:!selected {{ color: {bar_text}; }}"
+            f"{tab_selector}:hover:!selected {{ color: {tab_inactive_text}; }}"
         )
 
     return (

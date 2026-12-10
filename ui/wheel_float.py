@@ -502,10 +502,12 @@ class FloatingWheelPage(QWidget):
                 inner_color=getattr(chrome, "groove_inner_border_color", "") or "#ffffff",
             )
         btn_radius = max(0, int(round(int(getattr(chrome, "button_radius", 4)) * scale)))
+        btn_bg = getattr(chrome, "mode_btn_bg", "") or chrome.bar_bg
+        btn_fg = getattr(chrome, "mode_btn_fg", "") or getattr(chrome, "bar_text", "") or chrome.text
         mode_css = build_mode_button_css(
             bg=chrome.background,
-            bar_bg=chrome.bar_bg,
-            fg=getattr(chrome, "bar_text", "") or chrome.text,
+            bar_bg=btn_bg,
+            fg=btn_fg,
             hover_fg=chrome.text,
             border=getattr(chrome, "mode_btn_border", "") or chrome.border_color,
             accent_border=getattr(chrome, "tab_accent_border", "") or "#5a94e2",
@@ -516,8 +518,8 @@ class FloatingWheelPage(QWidget):
         if hasattr(self, "sv_lock_btn") and hasattr(self.sv_lock_btn, "set_circle_theme"):
             self.sv_lock_btn.set_circle_theme(
                 bg=chrome.background,
-                bar_bg=chrome.bar_bg,
-                fg=getattr(chrome, "bar_text", "") or chrome.text,
+                bar_bg=btn_bg,
+                fg=btn_fg,
                 hover_fg=chrome.text,
                 border=getattr(chrome, "mode_btn_border", "") or chrome.border_color,
                 accent_border=getattr(chrome, "tab_accent_border", "") or "#5a94e2",
@@ -526,7 +528,7 @@ class FloatingWheelPage(QWidget):
         if hasattr(self, "readout"):
             self.readout.set_theme(
                 bg=chrome.background,
-                bar_bg=chrome.bar_bg,
+                bar_bg=btn_bg,
                 text=chrome.text,
                 border=chrome.border_color,
                 scale=scale,

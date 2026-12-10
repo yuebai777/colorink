@@ -118,6 +118,40 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         pass
     add("")
 
+    # ── 外观（按绘画软件独立外观）───────────────────────────────────────
+    add("[外观 Appearance]")
+    try:
+        from core import config as _config
+
+        cfgd = cfg or {}
+        enabled = bool(cfgd.get("perAppAppearanceEnabled", False))
+        active_raw = getattr(mixin, "_active_theme_app", None)
+        if active_raw is None and sync_thread is not None:
+            active_raw = getattr(sync_thread, "software_mode", None)
+        active_app = _config.normalize_app_appearance_id(active_raw)
+        theme_source = "global"
+        override = {}
+        if enabled and active_app is not None:
+            override = _config.get_app_appearance_override(cfgd, active_app)
+            theme = override.get("ui-theme")
+            if isinstance(theme, str) and theme in _config._VALID_UI_THEMES:
+                theme_source = f"app:{active_app}"
+        add(f"perAppAppearanceEnabled: {enabled}")
+        add(f"active_theme_app: {active_app or '-'}")
+        add(f"effective_theme_source: {theme_source}")
+        raw_overrides = cfgd.get("appAppearanceOverrides")
+        parts = []
+        if isinstance(raw_overrides, dict):
+            for app_id in sorted(raw_overrides):
+                entry = raw_overrides.get(app_id)
+                if isinstance(entry, dict) and entry:
+                    fields = ", ".join(sorted(str(key) for key in entry))
+                    parts.append(f"{app_id}={fields}")
+        add(f"appAppearanceOverrides: {'; '.join(parts) if parts else '(空)'}")
+    except Exception as exc:  # noqa: BLE001 — diagnostics must never raise
+        add(f"外观信息: <获取失败: {exc}>")
+    add("")
+
     # ── 同步 ─────────────────────────────────────────────────────────────
     add("[同步 Sync]")
     if sync_thread is None:

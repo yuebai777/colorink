@@ -116,6 +116,43 @@ class TestCollectDiagnostics:
     def test_tail_never_raises_on_missing_file(self):
         assert diagnostics._tail("/nonexistent/no.log") is None
 
+    def test_includes_per_app_appearance_diagnostics(self):
+        mixin = FakeMixin()
+        mixin._active_theme_app = "csp"
+        cfg = {
+            "syncSoftware": "csp",
+            "perAppAppearanceEnabled": True,
+            "appAppearanceOverrides": {
+                "csp": {"ui-theme": "black", "sliderStyle": "ps"},
+                "ps": {"borderStyle": "csp"},
+            },
+        }
+
+        report = diagnostics.collect_diagnostics(
+            _fake_sync_thread(), cfg, mixin)
+
+        assert "[外观 Appearance]" in report
+        assert "perAppAppearanceEnabled: True" in report
+        assert "active_theme_app: csp" in report
+        assert "effective_theme_source: app:csp" in report
+        assert "appAppearanceOverrides:" in report
+        assert "csp=sliderStyle, ui-theme" in report
+        assert "ps=borderStyle" in report
+
+    def test_per_app_appearance_source_is_global_when_disabled(self):
+        mixin = FakeMixin()
+        mixin._active_theme_app = "csp"
+        cfg = {
+            "perAppAppearanceEnabled": False,
+            "appAppearanceOverrides": {"csp": {"ui-theme": "black"}},
+        }
+
+        report = diagnostics.collect_diagnostics(
+            _fake_sync_thread(), cfg, mixin)
+
+        assert "perAppAppearanceEnabled: False" in report
+        assert "effective_theme_source: global" in report
+
 
 class TestWriteReport:
     def test_writes_file(self, tmp_path):

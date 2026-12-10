@@ -22,7 +22,15 @@ from PyQt6.QtWidgets import (
 )
 
 from core import autostart, i18n
+from core.config import (
+    APP_APPEARANCE_IDS,
+    clear_app_appearance_override,
+    get_app_appearance_override,
+    normalize_app_appearance_id,
+    set_app_appearance_field,
+)
 from ui.border_themes import list_border_theme_names
+from ui.theme_resolver import resolve_effective_appearance
 from ui.chrome_opacity import (
     CHROME_OPACITY_KEY,
     CHROME_OPACITY_MAX,
@@ -43,7 +51,30 @@ from ui.settings.settings_helpers import (
 from ui.settings.tooltips import SLIDER_SHOW_TIPS
 from ui.slider_themes import list_slider_theme_names
 from ui.theme_contrast import DARK_INK, muted_ink, readable_ink
+from ui.theme_point_picker import (
+    ThemePickContext,
+    ThemePointPickerSession,
+    grab_single_screen_pixel,
+)
 from ui.window.module_defs import ALL_SLIDERS
+
+# Display names for the five built-in drawing apps. These are product names,
+# not translated UI copy, so they stay identical in every language.
+_APP_DISPLAY_NAMES: dict[str, str] = {
+    "csp": "CLIP Studio Paint",
+    "ps": "Photoshop",
+    "sai": "SAI2",
+    "udm": "UDM Paint",
+    "photocraft": "PhotoCraft",
+}
+
+_THEME_CHOICE_LABELS: tuple[tuple[str, str], ...] = (
+    ("auto", "自动（匹配 CSP）"),
+    ("eyedropper", "取色"),
+    ("gray", "灰"),
+    ("white", "白"),
+    ("black", "黑"),
+)
 
 
 class AppearancePanelMixin:
@@ -54,18 +85,31 @@ class AppearancePanelMixin:
         widget.setObjectName(f"EyedropperRow_{target}")
         row = QHBoxLayout(widget)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(4)
-        row.addWidget(QLabel(label_text))
+        row.setSpacing(6)
+
+        title_lbl = QLabel(label_text)
+        title_lbl.setMinimumWidth(62)
+        row.addWidget(title_lbl)
+
+        swatch = QFrame()
+        swatch.setObjectName(f"EyedropperSwatch_{target}")
+        swatch.setFixedSize(16, 16)
+        swatch.setToolTip(tooltip)
+        row.addWidget(swatch)
 
         lbl = QLabel(i18n.tr("未设定"))
         self._set_label_state(lbl, "muted")
-        row.addWidget(lbl)
+        row.addWidget(lbl, 1)
 
-        btn_set = QPushButton(i18n.tr("设定"))
-        btn_set.setToolTip(tooltip + " — " + i18n.tr("点击后窗口隐藏3秒，移鼠标到目标位置"))
+        btn_set = QPushButton(i18n.tr("取色"))
+        btn_set.setToolTip(
+            tooltip
+            + " — "
+            + i18n.tr("点击后定格屏幕并显示放大镜与提示：左键确认，方向键微调，右键或 Esc 取消")
+        )
         btn_set.clicked.connect(lambda: self.start_eyedropper_pick(target))
         btn_sync = QPushButton(i18n.tr("同步"))
-        btn_sync.setToolTip(i18n.tr("从已设定的取色点立即同步颜色"))
+        btn_sync.setToolTip(i18n.tr("从已保存坐标重新采样颜色"))
         btn_sync.clicked.connect(lambda: self.do_eyedropper_sync(target))
         row.addWidget(btn_set)
         row.addWidget(btn_sync)
@@ -79,6 +123,7 @@ class AppearancePanelMixin:
         widget.setVisible(False)
 
         setattr(self, f"_eye_row_{target}", widget)
+        setattr(self, f"_eye_swatch_{target}", swatch)
         setattr(self, f"_eye_lbl_{target}", lbl)
         setattr(self, f"_eye_btn_set_{target}", btn_set)
         setattr(self, f"_eye_btn_sync_{target}", btn_sync)
@@ -432,49 +477,18 @@ class AppearancePanelMixin:
         bg, text, border_color, barBg = "#b2b2b2", "#222222", "#787878", "#787878"
         if hasattr(self, "_parent") and self._parent is not None:
             p = self._parent
-            theme_name = p.cfg.get("ui-theme", "auto")
-            if theme_name == "auto":
-                try:
-                    t = None
-                    st = getattr(p, "sync_thread", None)
-                    active_sw = getattr(st, "software_mode", None) if st is not None else None
-                    if active_sw == "photocraft" or p.cfg.get("syncSoftware") == "photocraft":
-                        from core.photocraft_color_sync import get_photocraft_theme
-                        t = get_photocraft_theme()
-                    if t is None:
-                        from core.csp_brush_link import get_csp_theme
-                        t = get_csp_theme()
-                    bg = t["bg"]
-                    text = t["text"]
-                    border_color = t["border"].split(" ")[-1] if "solid" in t["border"] else t["border"]
-                    barBg = border_color
-                except Exception:
-                    pass
-            elif theme_name == "eyedropper":
-                bar_stored = p.cfg.get("uiThemeDropperColorBar", "#787878")
-                bg_stored = p.cfg.get("uiThemeDropperColorBg", "#b2b2b2")
-                try:
-                    c_bar = QColor(bar_stored)
-                    bg = QColor(bg_stored).name()
-                    barBg = c_bar.name()
-                    border_color = c_bar.name()
-                    # Perceptual luma, not HSL lightness: a saturated pick
-                    # (yellow sits at lightness 127) would otherwise ask for
-                    # white text on a colour the eye reads as bright.
-                    text = readable_ink(bg)
-                except Exception:
-                    pass
-            else:
-                themes = {
-                    "black": {"bg": "#1e1e1e", "text": "#ffffff", "border": "#2d2d2d"},
-                    "white": {"bg": "#ffffff", "text": "#222222", "border": "#b2b2b2"},
-                    "gray": {"bg": "#b2b2b2", "text": "#222222", "border": "#787878"}
-                }
-                t = themes.get(theme_name, themes["gray"])
-                bg = t["bg"]
-                text = t["text"]
-                border_color = t["border"]
-                barBg = border_color
+            try:
+                active_app = getattr(p, "_active_theme_app", None)
+                if active_app is None:
+                    active_app = getattr(
+                        getattr(p, "sync_thread", None), "software_mode", None)
+                preview_app = getattr(p, "_appearance_preview_app", None)
+                eff = resolve_effective_appearance(
+                    p.cfg, active_app=active_app, preview_app=preview_app)
+                bg, text = eff.bg, eff.text
+                border_color, barBg = eff.border, eff.bar_bg
+            except Exception:
+                pass
 
         # Muted = primary text at ~45% alpha (de-emphasized / disabled-like)
         muted = muted_ink(text)
@@ -990,106 +1004,674 @@ class AppearancePanelMixin:
         self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
         self.save_settings()
 
-    def _refresh_theme_status(self):
-        if not hasattr(self, "lbl_theme_status"):
-            return
-        theme = self.cfg.get("ui-theme", "auto")
+    def _describe_theme_mode(self, theme: str) -> str:
         if theme == "auto":
             try:
                 dark = QColor(self.theme_colors()["bg"]).lightness() < 128
-                self.lbl_theme_status.setText(
-                    i18n.tr("自动匹配：{dark}主题", dark=(i18n.tr("深色") if dark else i18n.tr("浅色")))
-                )
+                return i18n.tr(
+                    "自动匹配：{dark}主题",
+                    dark=(i18n.tr("深色") if dark else i18n.tr("浅色")))
             except Exception:
-                self.lbl_theme_status.setText(i18n.tr("自动匹配绘画软件主题"))
-        elif theme == "eyedropper":
-            self.lbl_theme_status.setText(i18n.tr("取色主题：从屏幕两个位置取色"))
+                return i18n.tr("自动匹配绘画软件主题")
+        if theme == "eyedropper":
+            return i18n.tr("取色主题：从屏幕两个位置取色")
+        names = {"black": i18n.tr("黑"), "white": i18n.tr("白"), "gray": i18n.tr("灰")}
+        return i18n.tr("固定主题：{name}", name=names.get(theme, theme))
+
+    def _refresh_theme_status(self):
+        if not hasattr(self, "lbl_theme_status"):
+            return
+        combo = getattr(self, "combo_theme", None)
+        theme = combo.currentData() if combo is not None else None
+        if theme in (None, "", "inherit"):
+            theme = self.cfg.get("ui-theme", "auto")
+        base = self._describe_theme_mode(str(theme))
+
+        target_app = self._current_appearance_target()
+        parent = getattr(self, "_parent", None)
+        if target_app is not None:
+            name = _APP_DISPLAY_NAMES.get(target_app, target_app)
+            preview_app = normalize_app_appearance_id(
+                getattr(parent, "_appearance_preview_app", None))
+            if preview_app == target_app:
+                self.lbl_theme_status.setText(i18n.tr(
+                    "预览：{app} 独立外观 · {theme}", app=name, theme=base))
+            else:
+                self.lbl_theme_status.setText(i18n.tr(
+                    "独立外观：{app} · {theme}", app=name, theme=base))
+            return
+
+        active_app = normalize_app_appearance_id(
+            getattr(parent, "_active_theme_app", None))
+        if active_app is not None:
+            self.lbl_theme_status.setText(i18n.tr(
+                "{theme} · 当前绘画软件：{app}",
+                theme=base,
+                app=_APP_DISPLAY_NAMES.get(active_app, active_app)))
         else:
-            names = {"black": i18n.tr("黑"), "white": i18n.tr("白"), "gray": i18n.tr("灰")}
-            self.lbl_theme_status.setText(i18n.tr("固定主题：{name}", name=names.get(theme, theme)))
+            self.lbl_theme_status.setText(base)
+
+    # ── Per-app appearance controls ─────────────────────────────────────
+
+    def _refresh_appearance_target_items(self) -> None:
+        """Repopulate the target combo, marking apps that have overrides."""
+        combo = getattr(self, "combo_appearance_target", None)
+        if combo is None:
+            return
+        current = combo.currentData()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem(i18n.tr("全局默认"), "")
+            for app_id in APP_APPEARANCE_IDS:
+                display = _APP_DISPLAY_NAMES[app_id]
+                ov = get_app_appearance_override(self.cfg, app_id)
+                if any(k in ov for k in ("ui-theme", "sliderStyle", "borderStyle")):
+                    display += " ●"
+                combo.addItem(display, app_id)
+            idx = combo.findData(current)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            combo.blockSignals(False)
+
+    def _current_appearance_target(self) -> str | None:
+        """Normalized app id being edited, or ``None`` for global settings."""
+        cb = getattr(self, "cb_per_app_appearance", None)
+        combo = getattr(self, "combo_appearance_target", None)
+        if cb is None or combo is None or not cb.isChecked():
+            return None
+        return normalize_app_appearance_id(combo.currentData())
+
+    @staticmethod
+    def _select_combo_data(combo, key, fallback_index=0) -> None:
+        idx = combo.findData(key)
+        combo.setCurrentIndex(idx if idx >= 0 else fallback_index)
+
+    def _global_theme_label(self) -> str:
+        key = self.cfg.get("ui-theme", "auto")
+        labels = dict(_THEME_CHOICE_LABELS)
+        return i18n.tr(labels.get(key, str(key)))
+
+    def _global_slider_label(self) -> str:
+        key = self.cfg.get("sliderStyle", "default")
+        return dict(list_slider_theme_names()).get(key, str(key))
+
+    def _global_border_label(self) -> str:
+        key = self.cfg.get("borderStyle", "auto")
+        return dict(list_border_theme_names()).get(key, str(key))
+
+    def _rebuild_appearance_combos_for_target(
+            self, target_app: str | None) -> None:
+        """Rebuild the three appearance combos for global / one app target.
+
+        When an app is selected, index 0 of every combo is the explicit
+        ``inherit`` choice so a partial override can follow the global value
+        for the fields it does not set.
+        """
+        combos = (
+            getattr(self, "combo_theme", None),
+            getattr(self, "combo_slider_style", None),
+            getattr(self, "combo_border_style", None),
+        )
+        if any(combo is None for combo in combos):
+            return
+        override = (get_app_appearance_override(self.cfg, target_app)
+                    if target_app else {})
+        theme_combo, slider_combo, border_combo = combos
+        for combo in combos:
+            combo.blockSignals(True)
+        try:
+            theme_combo.clear()
+            slider_combo.clear()
+            border_combo.clear()
+
+            if target_app:
+                theme_combo.addItem(i18n.tr(
+                    "跟随全局（{val}）", val=self._global_theme_label()), "inherit")
+                slider_combo.addItem(i18n.tr(
+                    "跟随全局（{val}）", val=self._global_slider_label()), "inherit")
+                border_combo.addItem(i18n.tr(
+                    "跟随全局（{val}）", val=self._global_border_label()), "inherit")
+
+            for key, label in _THEME_CHOICE_LABELS:
+                theme_combo.addItem(i18n.tr(label), key)
+            for key, label in list_slider_theme_names():
+                slider_combo.addItem(label, key)
+            for key, label in list_border_theme_names():
+                border_combo.addItem(label, key)
+
+            if target_app:
+                self._select_combo_data(
+                    theme_combo, override.get("ui-theme", "inherit"))
+                self._select_combo_data(
+                    slider_combo, override.get("sliderStyle", "inherit"))
+                self._select_combo_data(
+                    border_combo, override.get("borderStyle", "inherit"))
+            else:
+                self._select_combo_data(
+                    theme_combo, self.cfg.get("ui-theme", "auto"))
+                self._select_combo_data(
+                    slider_combo, self.cfg.get("sliderStyle", "default"))
+                self._select_combo_data(
+                    border_combo, self.cfg.get("borderStyle", "auto"))
+        finally:
+            for combo in combos:
+                combo.blockSignals(False)
+
+        self._refresh_eyedropper_rows(target_app)
+        has_override = bool(override)
+        btn = getattr(self, "btn_reset_app_appearance", None)
+        if btn is not None:
+            btn.setVisible(has_override)
+            btn.setEnabled(has_override)
+
+    def _resolved_eyedropper_hex(self, target: str, target_app: str | None) -> str:
+        """Return the effective saved hex color for *target* ('bar' or 'bg')."""
+        override = (
+            get_app_appearance_override(self.cfg, target_app)
+            if target_app
+            else {}
+        )
+        app_key = "dropperColorBar" if target == "bar" else "dropperColorBg"
+        global_key = (
+            "uiThemeDropperColorBar" if target == "bar" else "uiThemeDropperColorBg"
+        )
+        default_hex = "#787878" if target == "bar" else "#b2b2b2"
+        raw = (
+            override.get(app_key) or self.cfg.get(global_key) or default_hex
+            if target_app
+            else self.cfg.get(global_key) or default_hex
+        )
+        col = QColor(str(raw))
+        return col.name() if col.isValid() else default_hex
+
+    def _resolved_eyedropper_point(
+        self, target: str, target_app: str | None
+    ) -> dict | None:
+        """Return the saved coordinate dict ``{"x": int, "y": int}`` or None."""
+        override = (
+            get_app_appearance_override(self.cfg, target_app)
+            if target_app
+            else {}
+        )
+        app_key = "dropperPointBar" if target == "bar" else "dropperPointBg"
+        global_key = (
+            "uiThemeDropperPointBar" if target == "bar" else "uiThemeDropperPointBg"
+        )
+        pt = override.get(app_key) if target_app else self.cfg.get(global_key)
+        if isinstance(pt, dict) and "x" in pt and "y" in pt:
+            return pt
+        return None
+
+    @staticmethod
+    def _style_eyedropper_swatch(swatch: QFrame, hex_color: str) -> None:
+        col = QColor(hex_color)
+        if not col.isValid():
+            col = QColor("#787878")
+        border_col = (
+            "rgba(255, 255, 255, 130)"
+            if col.lightness() < 128
+            else "rgba(0, 0, 0, 110)"
+        )
+        swatch.setStyleSheet(
+            f"background-color: {col.name()};"
+            f"border: 1px solid {border_col};"
+            f"border-radius: 3px;"
+        )
+
+    def _refresh_eyedropper_rows(self, target_app: str | None) -> None:
+        """Show/hide and label the two eyedropper point rows for the target."""
+        combo = getattr(self, "combo_theme", None)
+        mode = combo.currentData() if combo is not None else "auto"
+        if target_app is not None:
+            # Only show per-app eyedropper points when this app explicitly
+            # selects "eyedropper" (inheriting global uses global points).
+            is_eyedropper = mode == "eyedropper"
+        else:
+            if mode in (None, "", "inherit"):
+                mode = self.cfg.get("ui-theme", "auto")
+            is_eyedropper = mode == "eyedropper"
+
+        hint_lbl = getattr(self, "_eye_hint_lbl", None)
+        if hint_lbl is not None:
+            hint_lbl.setVisible(is_eyedropper)
+
+        for target in ("bar", "bg"):
+            row = getattr(self, f"_eye_row_{target}", None)
+            lbl = getattr(self, f"_eye_lbl_{target}", None)
+            swatch = getattr(self, f"_eye_swatch_{target}", None)
+            btn_sync = getattr(self, f"_eye_btn_sync_{target}", None)
+            if row is None or lbl is None:
+                continue
+            row.setVisible(is_eyedropper)
+            if not is_eyedropper:
+                continue
+
+            hex_color = self._resolved_eyedropper_hex(target, target_app)
+            if swatch is not None:
+                self._style_eyedropper_swatch(swatch, hex_color)
+                swatch.setToolTip(
+                    i18n.tr("当前颜色：{color}", color=hex_color.upper())
+                )
+
+            pt = self._resolved_eyedropper_point(target, target_app)
+            if pt is not None:
+                lbl.setText(f"{hex_color.upper()} · ({pt['x']}, {pt['y']})")
+                lbl.setToolTip(
+                    i18n.tr(
+                        "已保存采样点 ({x}, {y})，当前颜色 {color}",
+                        x=pt["x"],
+                        y=pt["y"],
+                        color=hex_color.upper(),
+                    )
+                )
+                self._set_label_state(lbl, None)
+                if btn_sync is not None:
+                    btn_sync.setEnabled(True)
+                    btn_sync.setToolTip(
+                        i18n.tr(
+                            "从已保存坐标 ({x}, {y}) 重新采样颜色",
+                            x=pt["x"],
+                            y=pt["y"],
+                        )
+                    )
+            else:
+                lbl.setText(i18n.tr("未设定"))
+                lbl.setToolTip(i18n.tr("尚未设定屏幕采样点"))
+                self._set_label_state(lbl, "danger")
+                if btn_sync is not None:
+                    btn_sync.setEnabled(False)
+                    btn_sync.setToolTip(i18n.tr("请先点击「取色」设定屏幕采样点"))
+
+    def _set_parent_appearance_preview(self, target_app: str | None) -> None:
+        parent = getattr(self, "_parent", None)
+        preview = getattr(parent, "set_appearance_preview_app", None)
+        if callable(preview):
+            try:
+                preview(target_app)
+            except Exception:
+                pass
+
+    def _on_per_app_appearance_toggled(self, checked) -> None:
+        checked = bool(checked)
+        row = getattr(self, "row_app_appearance_scope", None)
+        if row is not None:
+            row.setVisible(checked)
+        target_app = self._current_appearance_target() if checked else None
+        self._rebuild_appearance_combos_for_target(target_app)
+        self.save_settings()
+        self._set_parent_appearance_preview(target_app)
+
+    def _on_appearance_target_changed(self, _index=None) -> None:
+        target_app = self._current_appearance_target()
+        self._rebuild_appearance_combos_for_target(target_app)
+        self._set_parent_appearance_preview(target_app)
+        self._refresh_theme_status()
+
+    def _on_reset_app_appearance(self) -> None:
+        target_app = self._current_appearance_target()
+        if target_app is None:
+            return
+        clear_app_appearance_override(self.cfg, target_app)
+        parent = getattr(self, "_parent", None)
+        parent_cfg = getattr(parent, "cfg", None)
+        if isinstance(parent_cfg, dict) and parent_cfg is not self.cfg:
+            clear_app_appearance_override(parent_cfg, target_app)
+        self._rebuild_appearance_combos_for_target(target_app)
+        self.save_settings()
+
+    def _build_theme_pick_context(self, target: str) -> ThemePickContext:
+        """Assemble an immutable display context for ``ThemePointPickerSession``."""
+        target_app = self._current_appearance_target()
+        scope_label = (
+            _APP_DISPLAY_NAMES.get(target_app, target_app)
+            if target_app
+            else i18n.tr("全局默认")
+        )
+        if target == "bar":
+            target_label = i18n.tr("边框颜色")
+            guidance_text = i18n.tr("点击绘画软件的标题栏或边框区域")
+            other_target = "bg"
+            other_label = i18n.tr("背景点")
+        else:
+            target_label = i18n.tr("背景颜色")
+            guidance_text = i18n.tr("点击绘画软件的面板或界面背景区域")
+            other_target = "bar"
+            other_label = i18n.tr("边框点")
+
+        existing_dict = self._resolved_eyedropper_point(target, target_app)
+        other_dict = self._resolved_eyedropper_point(other_target, target_app)
+        existing_pt = (
+            (int(existing_dict["x"]), int(existing_dict["y"]))
+            if existing_dict is not None
+            else None
+        )
+        other_pt = (
+            (int(other_dict["x"]), int(other_dict["y"]))
+            if other_dict is not None
+            else None
+        )
+        return ThemePickContext(
+            target=target,
+            target_label=target_label,
+            scope_label=scope_label,
+            guidance_text=guidance_text,
+            current_bar_hex=self._resolved_eyedropper_hex("bar", target_app),
+            current_bg_hex=self._resolved_eyedropper_hex("bg", target_app),
+            existing_point=existing_pt,
+            other_point=other_pt,
+            other_label=other_label,
+        )
+
+    def _suspend_for_theme_pick(self) -> None:
+        """Hide ColorInk surfaces and pause grayscale overlays before screen capture."""
+        parent = getattr(self, "_parent", None)
+        self._theme_pick_suspended = True
+        self._theme_pick_resume_grayscale = None
+        self._theme_pick_parent_was_visible = False
+
+        if parent is not None:
+            # Stop the global brush picker if it happens to be up (avoid hook clash).
+            brush_picker = getattr(parent, "picker_overlay", None)
+            if brush_picker is not None and getattr(brush_picker, "is_active", False):
+                try:
+                    brush_picker.stop()
+                except Exception:
+                    pass
+
+            # Pause grayscale overlays so the captured screen shows true colors.
+            region_ctrl = getattr(parent, "region_grayscale_overlay", None)
+            fs_ctrl = getattr(parent, "grayscale_overlay", None)
+            if region_ctrl is not None and getattr(region_ctrl, "is_active", False):
+                self._theme_pick_resume_grayscale = "region"
+                try:
+                    region_ctrl.set_active(False)
+                except Exception:
+                    pass
+            elif fs_ctrl is not None and getattr(fs_ctrl, "is_active", False):
+                self._theme_pick_resume_grayscale = "fullscreen"
+                try:
+                    fs_ctrl.set_active(False)
+                except Exception:
+                    pass
+
+            # Prevent foreground tracker and global hotkeys from interfering mid-pick.
+            parent._theme_pick_hiding = True
+            try:
+                self._theme_pick_parent_was_visible = bool(parent.isVisible())
+                if self._theme_pick_parent_was_visible:
+                    parent.hide()
+            except RuntimeError:
+                self._theme_pick_parent_was_visible = False
+
+        # Hides SettingsWindow (and SponsorHallDialog via its eventFilter) while
+        # preserving per-app appearance preview state.
+        self.pickingThemePoint.emit(True)
+
+    def _restore_after_theme_pick(self) -> None:
+        """Idempotently restore windows, grayscale filters, and button state."""
+        launch_timer = getattr(self, "_theme_pick_launch_timer", None)
+        if launch_timer is not None:
+            try:
+                launch_timer.stop()
+            except RuntimeError:
+                pass
+            self._theme_pick_launch_timer = None
+
+        was_suspended = getattr(self, "_theme_pick_suspended", False)
+        self._theme_pick_suspended = False
+        self._theme_pick_active = False
+
+        for target in ("bar", "bg"):
+            btn = getattr(self, f"_eye_btn_set_{target}", None)
+            if btn is not None:
+                try:
+                    btn.setEnabled(True)
+                    btn.setText(i18n.tr("取色"))
+                except RuntimeError:
+                    pass
+
+        if not was_suspended:
+            return
+
+        parent = getattr(self, "_parent", None)
+        resume_gs = getattr(self, "_theme_pick_resume_grayscale", None)
+        self._theme_pick_resume_grayscale = None
+        parent_was_visible = getattr(self, "_theme_pick_parent_was_visible", False)
+        self._theme_pick_parent_was_visible = False
+
+        if parent is not None:
+            parent._theme_pick_hiding = False
+            if resume_gs == "region":
+                region_ctrl = getattr(parent, "region_grayscale_overlay", None)
+                if region_ctrl is not None and not getattr(region_ctrl, "is_active", False):
+                    try:
+                        region_ctrl.set_active(True)
+                    except Exception:
+                        pass
+            elif resume_gs == "fullscreen":
+                fs_ctrl = getattr(parent, "grayscale_overlay", None)
+                if fs_ctrl is not None and not getattr(fs_ctrl, "is_active", False):
+                    try:
+                        fs_ctrl.set_active(True)
+                    except Exception:
+                        pass
+
+            if parent_was_visible:
+                try:
+                    no_focus = bool(self.cfg.get("noFocusMode", False))
+                    has_attr = hasattr(parent, "testAttribute") and hasattr(parent, "setAttribute")
+                    prev_no_act = (
+                        parent.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                        if (no_focus and has_attr)
+                        else None
+                    )
+                    if no_focus and has_attr and not prev_no_act:
+                        parent.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                    try:
+                        parent.show()
+                    finally:
+                        if no_focus and has_attr and prev_no_act is False:
+                            parent.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+                except RuntimeError:
+                    pass
+
+        self.pickingThemePoint.emit(False)
+        self._refresh_eyedropper_rows(self._current_appearance_target())
+
+    def _ensure_theme_picker_session(self) -> ThemePointPickerSession:
+        session = getattr(self, "_theme_picker_session", None)
+        if session is None:
+            session = ThemePointPickerSession(self)
+            session.pointPicked.connect(self._on_theme_point_picked_interactive)
+            session.canceled.connect(self._on_theme_point_pick_canceled)
+            self._theme_picker_session = session
+        return session
+
+    def cancel_eyedropper_pick(self) -> None:
+        """Abort any pending or active interactive theme-point pick cleanly."""
+        session = getattr(self, "_theme_picker_session", None)
+        if session is not None and session.is_active:
+            session.cancel()
+            return
+        if getattr(self, "_theme_pick_active", False) or getattr(
+            self, "_theme_pick_suspended", False
+        ):
+            self._restore_after_theme_pick()
 
     def start_eyedropper_pick(self, target):
-        """Hide palette → 3s countdown → capture cursor for 'bar' or 'bg'."""
-        self.pickingThemePoint.emit(True)
+        """Suspend ColorInk surfaces and launch the interactive theme-point picker."""
+        if target not in ("bar", "bg"):
+            return
+        if getattr(self, "_theme_pick_active", False):
+            return
+
+        self._theme_pick_active = True
         self._eye_target = target
-        self._eye_countdown = 3
-        btn_set = getattr(self, f"_eye_btn_set_{target}")
-        btn_set.setEnabled(False)
-        btn_set.setText("3...")
-        if self._parent is not None:
-            self._parent.hide()
-        self._eye_countdown_timer = QTimer(self)
-        self._eye_countdown_timer.timeout.connect(self._on_countdown_tick)
-        self._eye_countdown_timer.start(1000)
+        btn_set = getattr(self, f"_eye_btn_set_{target}", None)
+        if btn_set is not None:
+            btn_set.setEnabled(False)
 
-    def _on_countdown_tick(self):
-        self._eye_countdown -= 1
-        target = self._eye_target
-        btn_set = getattr(self, f"_eye_btn_set_{target}")
-        if self._eye_countdown > 0:
-            btn_set.setText(f"{self._eye_countdown}...")
+        context = self._build_theme_pick_context(target)
+        self._suspend_for_theme_pick()
+
+        def _launch() -> None:
+            self._theme_pick_launch_timer = None
+            if not getattr(self, "_theme_pick_active", False):
+                return
+            session = self._ensure_theme_picker_session()
+            capture_fn = getattr(self, "_theme_pick_capture_fn", None)
+            try:
+                session.start(context, capture_fn=capture_fn)
+            except Exception:
+                self._restore_after_theme_pick()
+
+        delay_ms = int(getattr(self, "_theme_pick_capture_delay_ms", 60))
+        if delay_ms <= 0:
+            _launch()
         else:
-            self._eye_countdown_timer.stop()
-            btn_set.setText(i18n.tr("设定"))
-            btn_set.setEnabled(True)
-            if self._parent is not None:
-                self._parent.show()
-            self.pickingThemePoint.emit(False)
-            pos = QCursor.pos()
-            self._on_eyedropper_point_picked(pos.x(), pos.y())
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(_launch)
+            self._theme_pick_launch_timer = timer
+            timer.start(delay_ms)
 
-    def _on_eyedropper_point_picked(self, x: int, y: int):
+    def _on_theme_point_picked_interactive(self, x: int, y: int, hex_color: str) -> None:
+        """Apply the coordinate + pre-sampled color before windows reappear."""
+        try:
+            self._on_eyedropper_point_picked(x, y, hex_color=hex_color)
+        finally:
+            self._restore_after_theme_pick()
+
+    def _on_theme_point_pick_canceled(self) -> None:
+        self._restore_after_theme_pick()
+
+    def _write_eyedropper_color(
+        self, target: str, target_app: str | None, hex_color: str
+    ) -> None:
+        normalized = str(hex_color).lower()
+        if target_app is not None:
+            color_key = "dropperColorBar" if target == "bar" else "dropperColorBg"
+            set_app_appearance_field(self.cfg, target_app, color_key, normalized)
+        else:
+            global_color_key = (
+                "uiThemeDropperColorBar"
+                if target == "bar"
+                else "uiThemeDropperColorBg"
+            )
+            self.cfg[global_color_key] = normalized
+
+    def _on_eyedropper_point_picked(
+        self, x: int, y: int, hex_color: str | None = None
+    ):
         target = self._eye_target
-        point_key = "uiThemeDropperPointBar" if target == "bar" else "uiThemeDropperPointBg"
-        self.cfg[point_key] = {"x": x, "y": y}
+        target_app = self._current_appearance_target()
+        if target_app is not None:
+            field = "dropperPointBar" if target == "bar" else "dropperPointBg"
+            set_app_appearance_field(
+                self.cfg, target_app, field, {"x": int(x), "y": int(y)}
+            )
+        else:
+            point_key = (
+                "uiThemeDropperPointBar"
+                if target == "bar"
+                else "uiThemeDropperPointBg"
+            )
+            self.cfg[point_key] = {"x": int(x), "y": int(y)}
+
+        if hex_color is not None:
+            self._write_eyedropper_color(target, target_app, hex_color)
+            self._persist_and_emit()
+            self._refresh_eyedropper_rows(target_app)
+            return
+
         self._persist_config()
-        lbl = getattr(self, f"_eye_lbl_{target}")
-        lbl.setText(f"({x}, {y})")
-        self._set_label_state(lbl, None)
+        self._refresh_eyedropper_rows(target_app)
         self.do_eyedropper_sync(target)
 
     @staticmethod
     def _grab_pixel_color(x, y):
-        """Grab the exact pixel color from screen at logical coords (x, y) via GDI.
+        """Grab the exact pixel color at logical coords ``(x, y)`` safely across DPIs."""
+        return grab_single_screen_pixel(int(x), int(y))
 
-        Reads only the single pixel under the cursor (no 3×3 median averaging),
-        so the result matches the on-screen color at that point as closely as
-        the framebuffer allows.
-        """
-        import ctypes
-        # Convert logical → physical pixels (Qt uses logical, GDI needs physical);
-        # round() instead of int() avoids off-by-one drift on fractional DPI.
-        screen = QApplication.screenAt(QPoint(x, y))
-        dpr = screen.devicePixelRatio() if screen is not None else 1.0
-        if dpr < 0.1:
-            dpr = 1.0
-        px, py = round(x * dpr), round(y * dpr)
-
-        hdc = ctypes.windll.gdi32.CreateDCW("DISPLAY", None, None, None)
+    def _is_point_obscured_by_app(self, x: int, y: int) -> bool:
+        """Return True if ``(x, y)`` falls inside a visible ColorInk window."""
+        pt = QPoint(int(x), int(y))
+        candidates: list = []
+        parent = getattr(self, "_parent", None)
+        if parent is not None:
+            candidates.append(parent)
+            sw = getattr(parent, "settings_window", None)
+            if sw is not None:
+                candidates.append(sw)
+            unique_fn = getattr(parent, "_unique_floating_windows", None)
+            if callable(unique_fn):
+                try:
+                    candidates.extend(unique_fn())
+                except Exception:
+                    pass
         try:
-            pixel = ctypes.windll.gdi32.GetPixel(hdc, px, py)
-        finally:
-            ctypes.windll.gdi32.DeleteDC(hdc)
-        if pixel == -1:  # CLR_INVALID — GetPixel failed (e.g. off-screen)
-            raise OSError("GetPixel failed")
-        r = pixel & 0xFF
-        g = (pixel >> 8) & 0xFF
-        b = (pixel >> 16) & 0xFF
-        return f"#{r:02x}{g:02x}{b:02x}"
+            top = self.window()
+            if top is not None and top is not self:
+                candidates.append(top)
+        except Exception:
+            pass
+
+        for win in candidates:
+            try:
+                if win is not None and win.isVisible() and win.frameGeometry().contains(pt):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _apply_eyedropper_sync_now(
+        self, target: str, target_app: str | None, pt: dict
+    ) -> None:
+        try:
+            hex_color = self._grab_pixel_color(pt["x"], pt["y"])
+            self._write_eyedropper_color(target, target_app, hex_color)
+            self._persist_and_emit()
+            self._refresh_eyedropper_rows(target_app)
+        except Exception:
+            pass
 
     def do_eyedropper_sync(self, target):
         """Sync color from the fixed pick point for 'bar' or 'bg'."""
-        point_key = "uiThemeDropperPointBar" if target == "bar" else "uiThemeDropperPointBg"
-        color_key = "uiThemeDropperColorBar" if target == "bar" else "uiThemeDropperColorBg"
-        pt = self.cfg.get(point_key, None)
-        if not pt or not isinstance(pt, dict) or "x" not in pt or "y" not in pt:
+        target_app = self._current_appearance_target()
+        pt = self._resolved_eyedropper_point(target, target_app)
+        if pt is None:
             return
-        try:
-            hex_color = self._grab_pixel_color(pt["x"], pt["y"])
-            self.cfg[color_key] = hex_color
-            self._persist_and_emit()
-        except Exception:
-            pass
+
+        # If a ColorInk window currently covers the saved coordinate, briefly
+        # suspend our windows so we sample the underlying painting software
+        # instead of sampling ColorInk's own chrome.
+        if (
+            not getattr(self, "_theme_pick_active", False)
+            and self._is_point_obscured_by_app(pt["x"], pt["y"])
+        ):
+            self._theme_pick_active = True
+            self._suspend_for_theme_pick()
+
+            def _sync_and_restore() -> None:
+                self._theme_pick_launch_timer = None
+                try:
+                    self._apply_eyedropper_sync_now(target, target_app, pt)
+                finally:
+                    self._restore_after_theme_pick()
+
+            delay_ms = int(getattr(self, "_theme_pick_capture_delay_ms", 60))
+            if delay_ms <= 0:
+                _sync_and_restore()
+            else:
+                timer = QTimer(self)
+                timer.setSingleShot(True)
+                timer.timeout.connect(_sync_and_restore)
+                self._theme_pick_launch_timer = timer
+                timer.start(delay_ms)
+            return
+
+        self._apply_eyedropper_sync_now(target, target_app, pt)
 
     def refresh_floating_panel_list(self):
         """Show which panels are currently out in their own windows.
@@ -1460,6 +2042,42 @@ class AppearancePanelMixin:
         card_appear, cl_appear = self._begin_card(page_interface, i18n.tr("外观与主题"))
         self._card_layout_interface_bg = cl_appear  # stored for _make_eyedropper_row
 
+        # ── Per-app appearance (optional, off by default) ──
+        self.cb_per_app_appearance = QCheckBox(i18n.tr("按绘画软件独立外观"))
+        self.cb_per_app_appearance.setToolTip(i18n.tr(
+            "为每个内置绘画软件单独覆盖主题颜色、滑块样式和边框样式；"
+            "关闭时完全跟随全局设置"))
+        self.cb_per_app_appearance.toggled.connect(
+            self._on_per_app_appearance_toggled)
+        cl_appear.addWidget(self.cb_per_app_appearance)
+
+        self.row_app_appearance_scope = QWidget()
+        scope_row = QHBoxLayout(self.row_app_appearance_scope)
+        scope_row.setContentsMargins(0, 0, 0, 0)
+        scope_row.setSpacing(6)
+        scope_row.addWidget(QLabel(i18n.tr("配置对象")))
+        self.combo_appearance_target = NonScrollComboBox()
+        self.combo_appearance_target.setToolTip(i18n.tr(
+            "选择要单独配置的绘画软件；带 ● 的软件已有覆盖"))
+        self.combo_appearance_target.addItem(i18n.tr("全局默认"), "")
+        for _app_id in APP_APPEARANCE_IDS:
+            self.combo_appearance_target.addItem(
+                _APP_DISPLAY_NAMES[_app_id], _app_id)
+        self.combo_appearance_target.currentIndexChanged.connect(
+            self._on_appearance_target_changed)
+        scope_row.addWidget(self.combo_appearance_target, 1)
+        self.btn_reset_app_appearance = QPushButton(i18n.tr("恢复跟随全局"))
+        self.btn_reset_app_appearance.setToolTip(i18n.tr(
+            "清除该绘画软件的所有独立外观覆盖，恢复跟随全局设置"))
+        self.btn_reset_app_appearance.clicked.connect(
+            self._on_reset_app_appearance)
+        self.btn_reset_app_appearance.setVisible(False)
+        self.btn_reset_app_appearance.setEnabled(False)
+        scope_row.addWidget(self.btn_reset_app_appearance)
+        cl_appear.addWidget(self.row_app_appearance_scope)
+        self.row_app_appearance_scope.setVisible(
+            bool(self.cfg.get("perAppAppearanceEnabled", False)))
+
         grid_appear = QGridLayout()
         grid_appear.setSpacing(8)
         grid_appear.setColumnMinimumWidth(0, 110)
@@ -1517,9 +2135,17 @@ class AppearancePanelMixin:
         self.lbl_theme_status.setObjectName("StatusHint")
         cl_appear.addWidget(self.lbl_theme_status)
 
-        # Eyedropper control rows (visible only when "取色" theme is selected)
-        self._make_eyedropper_row("bar", i18n.tr("边框颜色"), i18n.tr("绘画软件标题栏/边框的深色"))
-        self._make_eyedropper_row("bg",  i18n.tr("背景颜色"), i18n.tr("绘画软件画布区域的浅色"))
+        # Eyedropper guidance & control rows (visible only when "取色" theme is selected)
+        self._eye_hint_lbl = QLabel(i18n.tr(
+            "点击「取色」定格屏幕并显示放大镜与提示；「同步」可从已保存坐标重新取色"
+        ))
+        self._eye_hint_lbl.setObjectName("StatusHint")
+        self._eye_hint_lbl.setWordWrap(True)
+        self._eye_hint_lbl.setVisible(False)
+        cl_appear.addWidget(self._eye_hint_lbl)
+
+        self._make_eyedropper_row("bar", i18n.tr("边框颜色"), i18n.tr("绘画软件标题栏/边框的颜色"))
+        self._make_eyedropper_row("bg",  i18n.tr("背景颜色"), i18n.tr("绘画软件面板/界面的背景颜色"))
 
         page_interface.addWidget(card_appear)
 
