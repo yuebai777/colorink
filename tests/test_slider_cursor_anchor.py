@@ -491,6 +491,9 @@ class _RowHost(ColorUpdatesMixin, QWidget):
     def on_rgb_slider_changed(self):
         pass
 
+    def _on_channel_slider_changed(self, group, chan):
+        pass
+
 
 def _row(style, scale=1.0, width=ROW_WIDTH, bleed=None):
     """Lay out a real RGB slider row, exactly as create_group_sliders does."""
