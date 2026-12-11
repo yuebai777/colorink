@@ -14,7 +14,7 @@ const isEn = computed(() => props.lang === 'en')
 const copy = computed(() => {
   if (isEn.value) {
     return {
-      versionTag: 'v1.8.28',
+      versionTag: 'v1.8.29',
       versionNote: 'New: Crescent Compare · SV Lock · Color Mixer',
       versionLink: '/en/guide/palette-and-harmony',
       heroTitlePrefix: 'The desktop color studio',
@@ -70,7 +70,7 @@ const copy = computed(() => {
     }
   }
   return {
-    versionTag: 'v1.8.28',
+    versionTag: 'v1.8.29',
     versionNote: '新增月牙对比 · SV Lock · 中间色混色',
     versionLink: '/guide/palette-and-harmony',
     heroTitlePrefix: '专为画师打造的',
