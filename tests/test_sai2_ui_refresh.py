@@ -1010,5 +1010,50 @@ def test_a_misidentified_content_target_is_dropped_and_not_reprobed():
     assert len(backend.clicked) <= MAX_CLICK_FAILURES
 
 
+# ── swatch-only refresh (SAI2 swap / transparent path) ───────────────────
+def test_refresh_swatch_only_repaints_without_clicking_the_preview():
+    backend = FakeBackend()
+    clock = FakeClock()
+    refresher = prime(make_refresher(backend, clock=clock), backend, clock)
+
+    assert refresher.refresh_swatch_only(4321) is True
+    assert backend.invalidated == [SWATCH.hwnd]
+    assert backend.clicked == []
+
+
+def test_refresh_swatch_only_never_mutates_write_cadence():
+    backend = FakeBackend()
+    clock = FakeClock()
+    refresher = prime(make_refresher(backend, clock=clock), backend, clock)
+    refresher._dirty_rgb = (1, 2, 3)
+    refresher._dirty_previous = (9, 9, 9)
+    write_times = list(refresher._write_times)
+    last_write = refresher._last_write
+
+    assert refresher.refresh_swatch_only(4321) is True
+    assert refresher._dirty_rgb == (1, 2, 3)
+    assert refresher._dirty_previous == (9, 9, 9)
+    assert list(refresher._write_times) == write_times
+    assert refresher._last_write == last_write
+
+
+def test_refresh_swatch_only_is_a_noop_without_a_resolution():
+    backend = FakeBackend()
+    refresher = make_refresher(backend)
+    assert refresher.refresh_swatch_only(4321) is False
+    assert refresher.refresh_swatch_only(0) is False
+    assert backend.invalidated == []
+
+
+def test_refresh_swatch_only_clears_a_stale_resolution():
+    backend = FakeBackend()
+    clock = FakeClock()
+    refresher = prime(make_refresher(backend, clock=clock), backend, clock)
+    backend.dead.add(SWATCH.hwnd)
+
+    assert refresher.refresh_swatch_only(4321) is False
+    assert refresher.status()["swatch"] is None
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -126,3 +126,189 @@ class TestUnifiedBridge:
 
         assert ps.assume_drawing_active() is True
         mock_bridge.assume_drawing_active.assert_called_once()
+
+
+class _FakeAsyncBridge:
+    """In-memory stand-in for PhotoshopScriptBridge with controllable apply lag."""
+
+    def __init__(self, fg=(220, 40, 40), bg=(30, 100, 230)):
+        self.fg = fg
+        self.bg = bg
+        self.pending = None  # (fg, bg) queued until flush()
+        self.cmds = []
+        self._deployed = True
+        self._assume_until = 0.0
+
+    def is_deployed(self):
+        return self._deployed
+
+    def is_alive(self, pid):
+        return True
+
+    def panel_version(self, pid):
+        from core.photoshop_script_bridge import PANEL_VERSION
+        return PANEL_VERSION
+
+    def read_state(self, pid):
+        return {
+            "fg": {"r": self.fg[0], "g": self.fg[1], "b": self.fg[2]},
+            "bg": {"r": self.bg[0], "g": self.bg[1], "b": self.bg[2]},
+        }
+
+    def send_color(self, token, pid, color_index, r, g, b):
+        self.cmds.append(("color", color_index, (r, g, b)))
+        if color_index == 0:
+            self.pending = ((r, g, b), self.bg)
+        else:
+            self.pending = (self.fg, (r, g, b))
+        return True
+
+    def send_both_colors(self, token, pid, fg_r, fg_g, fg_b, bg_r, bg_g, bg_b):
+        self.cmds.append(("both", (fg_r, fg_g, fg_b), (bg_r, bg_g, bg_b)))
+        self.pending = ((fg_r, fg_g, fg_b), (bg_r, bg_g, bg_b))
+        return True
+
+    def send_swap(self, token, pid):
+        self.cmds.append(("swap",))
+        self.pending = (self.bg, self.fg)
+        return True
+
+    def flush(self):
+        if self.pending is not None:
+            self.fg, self.bg = self.pending
+            self.pending = None
+
+    def touch_client_alive(self):
+        pass
+
+    def set_drawing(self, is_drawing):
+        pass
+
+    def note_color_applied(self, window_ms=1500):
+        import time
+        self._assume_until = time.monotonic() + window_ms / 1000.0
+
+    def assume_drawing_active(self):
+        import time
+        return time.monotonic() < self._assume_until
+
+    def cleanup_runtime_flags(self):
+        pass
+
+
+def _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230)):
+    from core.photoshop_instances import SCRIPT_BRIDGE_KIND
+    ps = PhotoshopSync()
+    bridge = _FakeAsyncBridge(fg=fg, bg=bg)
+    ps._pid = 4242
+    ps._bridge = bridge
+    ps.backend = SCRIPT_BRIDGE_KIND
+    ps._is_process_alive = lambda: True
+    return ps, bridge
+
+
+class TestPhotoshopSwapSlotCoordinator:
+    """Photoshop shares the exact same virtual active-slot UX as SAI2 & PhotoCraft:
+    clicking BG paints with BG immediately, and pressing X in PS moves only
+    Colorink's active highlight ring without swapping FG/BG swatch positions."""
+
+    def test_click_bg_promotes_bg_to_ps_foreground_and_suppresses_stale_echo(self):
+        ps, bridge = _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230))
+        first = ps.poll_slots()
+        assert first is not None and first.active_slot == 0
+
+        # User clicks BG (slot 1) in Colorink -> atomic both-write puts BG in PS fg
+        assert ps.set_slot_color(30, 100, 230, color_index=1, slot_change=True)
+        assert ps.active_slot == 1
+        assert bridge.cmds[-1] == ("both", (30, 100, 230), (220, 40, 40))
+
+        # Before CEP applies cmd.txt, state.txt STILL shows (Red, Blue) — must be
+        # suppressed and NEVER mistaken for an external X-swap back to slot 0!
+        assert ps.poll_slots() is None
+        assert ps.active_slot == 1
+
+        # Once CEP applies cmd.txt -> target lands, inflight guard clears cleanly
+        bridge.flush()
+        landed = ps.poll_slots()
+        assert landed is not None
+        assert landed.active_slot == 1
+        assert landed.active_slot_changed is False
+
+        # Editing BG while active writes ONLY PS physical foreground (slot 0)
+        assert ps.set_slot_color(40, 200, 80, color_index=1)
+        assert bridge.cmds[-1] == ("color", 0, (40, 200, 80))
+        bridge.flush()
+        ps.poll_slots()
+
+        # User presses X in Photoshop -> physical fg/bg swap, Colorink flips
+        # active_slot 1 -> 0 WITHOUT swapping slot 0 / slot 1 swatch colours!
+        bridge.fg, bridge.bg = bridge.bg, bridge.fg
+        swapped = ps.poll_slots()
+        assert swapped is not None
+        assert swapped.active_slot_changed is True
+        assert swapped.active_slot == 0
+        by_idx = {c["index"]: (c["r"], c["g"], c["b"]) for c in swapped.colors}
+        assert by_idx[0] == (220, 40, 40)
+        assert by_idx[1] == (40, 200, 80)
+
+    def test_same_slot_identical_slot_change_is_noop(self):
+        ps, bridge = _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230))
+        ps.poll_slots()
+        assert ps.set_slot_color(220, 40, 40, color_index=0, slot_change=True)
+        assert ps.last_write_was_noop is True
+        assert bridge.cmds == []
+
+    def test_set_both_colors_respects_active_slot_and_suppresses_pre_switch_state(self):
+        ps, bridge = _wired_ps(fg=(1, 2, 3), bg=(4, 5, 6))
+        assert ps.set_both_colors(200, 10, 20, 10, 200, 250, active_slot=1)
+        # Active slot 1 (BG) goes into PS physical foreground
+        assert bridge.cmds[-1] == ("both", (10, 200, 250), (200, 10, 20))
+        assert ps.active_slot == 1
+        # Stale pre-switch state (1,2,3)/(4,5,6) is suppressed while in flight
+        assert ps.poll_slots() is None
+        bridge.flush()
+        res = ps.poll_slots()
+        assert res is not None and res.active_slot == 1
+
+    def test_memory_sync_thread_ps_x_swap_moves_active_slot_not_swatches(self):
+        import time
+        from PyQt6.QtWidgets import QApplication
+        from core.memory_sync import MemorySyncThread
+
+        app = QApplication.instance() or QApplication([])
+        ps, bridge = _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230))
+        thread = MemorySyncThread()
+        thread.software_mode = "ps"
+        thread.ps_sync = ps
+        events = []
+        thread.signals.color_changed.connect(
+            lambda r, g, b, i: events.append(f"color({r},{g},{b},{i})")
+        )
+        thread.signals.active_slot_changed.connect(
+            lambda i: events.append(f"active({i})")
+        )
+        thread.start()
+        try:
+            t0 = time.time()
+            while time.time() - t0 < 2.0:
+                app.processEvents()
+                if "color(220,40,40,0)" in events and "color(30,100,230,1)" in events:
+                    break
+                time.sleep(0.02)
+            events.clear()
+
+            # Simulate user pressing X in Photoshop
+            bridge.fg, bridge.bg = bridge.bg, bridge.fg
+            t0 = time.time()
+            while time.time() - t0 < 2.0:
+                app.processEvents()
+                if "active(1)" in events:
+                    break
+                time.sleep(0.02)
+
+            assert "active(1)" in events, events
+            # Swatches MUST NOT swap positions!
+            assert not any(e.startswith("color(") for e in events), events
+        finally:
+            thread.stop()
+

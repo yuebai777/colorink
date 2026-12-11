@@ -184,9 +184,13 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
             sai2 = getattr(sync_thread, "sai2_sync", None)
             if sai2 is not None and hasattr(sai2, "status"):
                 s = sai2.status() or {}
+                caps = s.get("capabilities") or []
+                caps_text = ",".join(str(c) for c in caps) if caps else "-"
                 add(f"SAI2 解析: {s.get('resolvedBy') or '-'}"
                     f" | 原因: {s.get('reason') or '-'}"
-                    f" | 颜色槽: {s.get('colorAddr') or '-'}")
+                    f" | 颜色槽: {s.get('colorAddr') or '-'}"
+                    f" | 副色槽 subAddr: {s.get('subAddr') or '-'}"
+                    f" | 能力 capabilities: {caps_text}")
         except Exception:
             pass
 

@@ -92,6 +92,60 @@ def test_external_active_slot_change_projects_full_state(qapp):
     assert color.rgb == (0, 0, 255)
 
 
+class _FakeSyncThread:
+    def __init__(self):
+        self.software_mode = "sai"
+        self.writes = []
+
+    def isRunning(self):
+        return True
+
+    def write_color(self, *args, **kwargs):
+        self.writes.append((args, kwargs))
+
+
+class _ProjectingFakeSync(_FakeSync):
+    """Fake whose _project_color exercises the real push path."""
+
+    def __init__(self):
+        super().__init__()
+        self.sync_thread = _FakeSyncThread()
+        self.compare_calls = []
+        self._suppress_external_slot_push = False
+
+    def _project_color(self, color, source=""):
+        self.projected = (color, source)
+        SyncMixin._push_color_to_sync(
+            self, *color.rgb, source=source, hsv=None)
+
+    def _sync_preview_compare(self, *, animate=True):
+        self.compare_calls.append(animate)
+
+
+def test_external_slot_change_does_not_echo_a_write(qapp):
+    sync = _ProjectingFakeSync()
+
+    SyncMixin.on_external_active_slot_changed(sync, 1)
+
+    assert sync.projected is not None
+    assert sync.projected[1] == "slot_change"
+    assert sync.sync_thread.writes == []
+    assert sync.compare_calls == [False]
+    # The suppression flag must always be restored.
+    assert sync._suppress_external_slot_push is False
+
+
+def test_suppressed_external_push_returns_early(qapp):
+    sync = _ProjectingFakeSync()
+    sync._suppress_external_slot_push = True
+    try:
+        SyncMixin._push_color_to_sync(
+            sync, 1, 2, 3, source="slot_change", hsv=None)
+    finally:
+        sync._suppress_external_slot_push = False
+    assert sync.sync_thread.writes == []
+
+
 def test_switch_sync_software_mode_pushes_initial_palette(qapp):
     class FakeSyncThread:
         def __init__(self):
@@ -171,4 +225,24 @@ def test_maybe_prompt_companion_connection_skips_when_session_exists(monkeypatch
     win.maybe_prompt_companion_connection()
     assert win._csp_companion_prompted is False
     assert scheduled == []
+
+
+def test_external_transparent_clear_on_off_slot_does_not_hijack_active_slot(qapp):
+    """Clearing a lingering transparent badge on an inactive slot must NOT
+    switch active_slot away from the newly active slot."""
+    sync = _FakeSync()
+    sync.active_slot = "bg"
+    sync._fg_transparent = True
+    sync.sync_thread = type("_T", (), {"software_mode": "sai"})()
+    selected = []
+    sync.select_fg_slot = lambda: selected.append("fg")
+    sync.select_bg_slot = lambda: selected.append("bg")
+
+    SyncMixin.on_external_transparent_changed(sync, 0, False)
+
+    assert sync._fg_transparent is False
+    assert sync.preview_box.fg_transparent is False
+    assert sync.active_slot == "bg"
+    assert selected == []
+
 

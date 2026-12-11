@@ -414,9 +414,23 @@ class HotkeyMixin:
     def _on_picker_sample_size_changed(self, new_size: int):
         """Persist sampling box size (1, 3, 5) changed during global picking."""
         self.cfg["pickerSampleSize"] = new_size
+        sidebar = getattr(self, "settings_sidebar", None)
+        combo = getattr(sidebar, "combo_picker_sample_size", None)
+        if combo is not None:
+            idx = combo.findData(int(new_size))
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
         self._schedule_picker_cfg_save()
 
     def _on_picker_shortcuts_hint_changed(self, visible: bool):
         """Persist bottom-left shortcut hint visibility toggled during picking."""
         self.cfg["pickerShowShortcutsHint"] = bool(visible)
+        sidebar = getattr(self, "settings_sidebar", None)
+        cb = getattr(sidebar, "cb_picker_shortcuts_hint", None)
+        if cb is not None:
+            cb.blockSignals(True)
+            cb.setChecked(bool(visible))
+            cb.blockSignals(False)
         self._schedule_picker_cfg_save()

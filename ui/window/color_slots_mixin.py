@@ -53,6 +53,9 @@ class ColorSlotsMixin:
         # state so its highlight returns immediately.
         self._set_slot_transparent("fg", False)
         if self.active_slot != "fg":
+            # SAI2 restores both slots to opaque when its active slot changes;
+            # clear the previous (bg) highlight without an extra write.
+            ColorSlotsMixin._clear_previous_slot_transparent_for_sai(self, "bg")
             # Save current source to bg slot
             self._bg_source_space = self._source_space
             self._bg_source_values = self._source_values
@@ -91,6 +94,8 @@ class ColorSlotsMixin:
         # Clicking the bg swatch restores an opaque bg (see select_fg_slot).
         self._set_slot_transparent("bg", False)
         if self.active_slot != "bg":
+            # See select_fg_slot: SAI2's switch clears the old fg highlight.
+            ColorSlotsMixin._clear_previous_slot_transparent_for_sai(self, "fg")
             # Save current source to fg slot
             self._fg_source_space = self._source_space
             self._fg_source_values = self._source_values
@@ -171,6 +176,42 @@ class ColorSlotsMixin:
         slot = self.active_slot
         is_transparent = self._fg_transparent if slot == "fg" else self._bg_transparent
         self._set_slot_transparent(slot, not is_transparent)
+
+    def _clear_previous_slot_transparent_for_sai(self, slot):
+        """Clear a slot's local transparent UI after a SAI2 slot switch.
+
+        SAI2 physically restores both slots to opaque whenever it swaps
+        main/sub, so the old slot's highlight must go away.  This is a local
+        UI update only: the pending ``slot_change`` write already carries the
+        correct opaque state, and a second ``write_color`` would race it.
+        """
+        sync_thread = getattr(self, "sync_thread", None)
+        if getattr(sync_thread, "software_mode", None) != "sai":
+            return
+        if slot == "fg":
+            was_transparent = bool(getattr(self, "_fg_transparent", False))
+        else:
+            was_transparent = bool(getattr(self, "_bg_transparent", False))
+        if not was_transparent:
+            return
+        if slot == "fg":
+            self._fg_transparent = False
+        else:
+            self._bg_transparent = False
+        try:
+            self.preview_box.set_transparent(slot, False)
+        except (AttributeError, RuntimeError):
+            pass
+        iter_previews = getattr(self, "_iter_floating_previews", None)
+        if callable(iter_previews):
+            for box in iter_previews():
+                try:
+                    box.set_transparent(slot, False)
+                except RuntimeError:
+                    continue
+        sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
+        if callable(sync_cap):
+            sync_cap()
 
     def _set_slot_transparent(self, slot, transparent):
         """Set *slot*'s transparent state and push it to the drawing software.

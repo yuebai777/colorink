@@ -123,6 +123,7 @@ class MemorySyncThread(QThread):
         self.ps_sync.set_version(getattr(self, 'ps_version', 'auto'))
         
     def set_software_mode(self, mode, initial_palette: dict | None = None):
+        previous_mode = self.software_mode
         if self.software_mode == 'ps' and mode != 'ps':
             try:
                 if hasattr(self.ps_sync, "cleanup_runtime_flags"):
@@ -151,6 +152,26 @@ class MemorySyncThread(QThread):
         self._last_companion_connect_try = 0.0
         self._last_photocraft_connect_try = 0.0
         self._companion_reconnect_notified = False
+
+        # The virtual FG/BG mapping belongs to one SAI / PS session; entering or
+        # leaving must start from a clean coordinator.
+        active_hint = 0
+        if initial_palette:
+            active_hint = 0 if int(initial_palette.get("active_slot", 0)) == 0 else 1
+        if previous_mode == 'sai' or mode == 'sai':
+            reset_fn = getattr(self.sai2_sync, "reset_slot_mapping", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn(active_hint)
+                except Exception:
+                    pass
+        if previous_mode == 'ps' or mode == 'ps':
+            reset_fn = getattr(self.ps_sync, "reset_slot_mapping", None)
+            if callable(reset_fn):
+                try:
+                    reset_fn(active_hint)
+                except Exception:
+                    pass
 
         if initial_palette:
             active_idx = int(initial_palette.get("active_slot", 0))
@@ -427,9 +448,17 @@ class MemorySyncThread(QThread):
                 if self._pending_writes:
                     self._is_writing = True
                     try:
-                        # Atomic dual-write optimization (PS CEP bridge & PhotoCraft control):
-                        # If both slot 0 (fg) and slot 1 (bg) are queued, write both in one command.
-                        if self.software_mode in ('ps', 'photocraft') and 0 in self._pending_writes and 1 in self._pending_writes:
+                        # Atomic dual-write optimization (PS CEP bridge,
+                        # PhotoCraft control, and SAI2's physical main/sub):
+                        # If both slot 0 (fg) and slot 1 (bg) are queued, write
+                        # both in one command.
+                        sai_dual = (
+                            self.software_mode == 'sai'
+                            and hasattr(self.sai2_sync, "set_both_colors")
+                        )
+                        if ((self.software_mode in ('ps', 'photocraft') or sai_dual)
+                                and 0 in self._pending_writes
+                                and 1 in self._pending_writes):
                             p0 = self._pending_writes.pop(0)
                             p1 = self._pending_writes.pop(1)
                             r0, g0, b0 = p0["rgb"]
@@ -444,12 +473,62 @@ class MemorySyncThread(QThread):
                                 self._last_synced_color[idx] = (r, g, b)
                                 self._last_write_ts[idx] = now
                             if self.software_mode == 'ps':
+                                desired_slot = self._desired_active_slot
+                                if desired_slot not in (0, 1):
+                                    desired_slot = self._last_active_slot
+                                if desired_slot not in (0, 1):
+                                    desired_slot = 0
+                                self._desired_active_slot = desired_slot
+                                self._last_active_slot = desired_slot
+                                self._pending_active_slot = None
                                 if hasattr(self.ps_sync, "set_both_colors"):
-                                    self.ps_sync.set_both_colors(r0, g0, b0, r1, g1, b1)
+                                    try:
+                                        self.ps_sync.set_both_colors(
+                                            r0, g0, b0, r1, g1, b1,
+                                            active_slot=desired_slot,
+                                        )
+                                    except TypeError:
+                                        self.ps_sync.set_both_colors(r0, g0, b0, r1, g1, b1)
                                 else:
                                     self.ps_sync.set_color(r1, g1, b1, color_index=1)
                                     self.ps_sync.set_color(r0, g0, b0, color_index=0)
                                 self._note_ps_write()
+                            elif self.software_mode == 'sai':
+                                desired_slot = self._desired_active_slot
+                                if desired_slot not in (0, 1):
+                                    desired_slot = self._last_active_slot
+                                if desired_slot not in (0, 1):
+                                    desired_slot = 0
+                                self._desired_active_slot = desired_slot
+                                self._last_active_slot = desired_slot
+                                self._pending_active_slot = None
+                                try:
+                                    self.sai2_sync.set_both_colors(
+                                        r0, g0, b0, r1, g1, b1,
+                                        active_slot=desired_slot,
+                                        fg_transparent=bool(p0.get("transparent", False)),
+                                        bg_transparent=bool(p1.get("transparent", False)),
+                                    )
+                                except TypeError:
+                                    # Partial test stub: fall back to per-slot
+                                    # writes rather than dropping the colours.
+                                    for idx, (r, g, b) in ((1, (r1, g1, b1)),
+                                                           (0, (r0, g0, b0))):
+                                        try:
+                                            self.sai2_sync.set_color(r, g, b)
+                                        except TypeError:
+                                            self.sai2_sync.set_color(
+                                                r, g, b, color_index=idx)
+                                # The seed plan parks the off slot opaque
+                                # (sub alpha is always written 0xFF), so only
+                                # the active slot may stay transparent.
+                                active_flags = (
+                                    bool(p0.get("transparent", False)),
+                                    bool(p1.get("transparent", False)),
+                                )
+                                self._last_read_transparent[desired_slot] = (
+                                    active_flags[desired_slot])
+                                self._last_read_transparent[1 - desired_slot] = False
                             else:
                                 desired_slot = self._desired_active_slot
                                 if desired_slot in (0, 1):
@@ -496,7 +575,7 @@ class MemorySyncThread(QThread):
                         if old_color is None:
                             old_color = self._last_write_old_color.get(
                                 color_index, self._last_synced_color.get(color_index))
-                        if transparent and self.software_mode not in ("companion", "udm"):
+                        if transparent and self.software_mode not in ("companion", "udm", "sai"):
                             print(f"[Sync] transparent write unsupported in mode '{self.software_mode}' — skipped")
                             continue
                         self._last_write_old_color[color_index] = old_color
@@ -530,6 +609,23 @@ class MemorySyncThread(QThread):
                                     color_index=color_index,
                                 )
                                 self._last_read_transparent[0] = True
+                            elif self.software_mode == 'sai':
+                                previous_slot = self._last_active_slot
+                                setter = getattr(self.sai2_sync, "set_slot_color", None)
+                                if callable(setter):
+                                    setter(
+                                        r, g, b, color_index=color_index,
+                                        transparent=True,
+                                        slot_change=bool(pending.get("slot_change", False)),
+                                    )
+                                else:
+                                    self.sai2_sync.set_color(r, g, b)
+                                self._last_read_transparent[color_index] = True
+                                self._last_active_slot = color_index
+                                if previous_slot is not None and previous_slot != color_index:
+                                    # A slot switch in SAI2 always restores the
+                                    # old slot to opaque.
+                                    self._last_read_transparent[1 - color_index] = False
                             continue
 
                         if self.software_mode == 'csp':
@@ -540,7 +636,25 @@ class MemorySyncThread(QThread):
                             self._last_synced_color[color_index] = (r, g, b)
                             self._last_read_transparent[color_index] = False
                         elif self.software_mode == 'sai':
-                            self.sai2_sync.set_color(r, g, b)
+                            previous_slot = self._last_active_slot
+                            switched = bool(pending.get("slot_change", False))
+                            if previous_slot is not None and previous_slot != color_index:
+                                switched = True
+                            setter = getattr(self.sai2_sync, "set_slot_color", None)
+                            if callable(setter):
+                                setter(
+                                    r, g, b, color_index=color_index,
+                                    transparent=False,
+                                    slot_change=bool(pending.get("slot_change", False)),
+                                )
+                            else:
+                                self.sai2_sync.set_color(r, g, b)
+                            self._last_active_slot = color_index
+                            self._last_read_transparent[color_index] = False
+                            if switched:
+                                # Native SAI2 rule: swapping / switching slots
+                                # exits transparent mode on BOTH slots.
+                                self._last_read_transparent[1 - color_index] = False
                         elif self.software_mode == 'udm':
                             self.udm_sync.set_color(
                                 r, g, b, source_space=src_space,
@@ -549,8 +663,18 @@ class MemorySyncThread(QThread):
                             self._last_synced_color[color_index] = (r, g, b)
                             self._last_read_transparent[color_index] = False
                         elif self.software_mode == 'ps':
-                            self.ps_sync.set_color(r, g, b, color_index=color_index)
-                            self._note_ps_write()
+                            setter = getattr(self.ps_sync, "set_slot_color", None)
+                            if callable(setter):
+                                setter(
+                                    r, g, b,
+                                    color_index=color_index,
+                                    slot_change=bool(pending.get("slot_change", False)),
+                                )
+                            else:
+                                self.ps_sync.set_color(r, g, b, color_index=color_index)
+                            self._last_active_slot = color_index
+                            if not getattr(self.ps_sync, "last_write_was_noop", False):
+                                self._note_ps_write()
                         elif self.software_mode == 'photocraft':
                             force_slot = bool(pending.get("slot_change", False))
                             if self._pending_active_slot == color_index:
@@ -604,6 +728,28 @@ class MemorySyncThread(QThread):
                                     self._last_active_slot = target_slot
                             finally:
                                 self._is_writing = False
+                    elif self.software_mode == 'ps':
+                        set_slot_fn = getattr(self.ps_sync, "sync_active_slot", None)
+                        if callable(set_slot_fn):
+                            self._is_writing = True
+                            try:
+                                if set_slot_fn(target_slot):
+                                    self._last_active_slot = target_slot
+                                    if not getattr(self.ps_sync, "last_write_was_noop", False):
+                                        self._note_ps_write()
+                            finally:
+                                self._is_writing = False
+                    elif self.software_mode == 'sai':
+                        if target_slot != self._last_active_slot:
+                            set_slot_fn = getattr(
+                                self.sai2_sync, "sync_active_slot", None)
+                            if callable(set_slot_fn):
+                                self._is_writing = True
+                                try:
+                                    set_slot_fn(target_slot)
+                                    self._last_active_slot = target_slot
+                                finally:
+                                    self._is_writing = False
                     continue
                 
                 # 2) Handle read request (polling)
@@ -628,16 +774,61 @@ class MemorySyncThread(QThread):
                         self.signals.error_changed.emit(
                             self.software_mode, csp_unsupported, False)
                 elif self.software_mode == 'sai':
-                    color = self.sai2_sync.get_color()
-                    if color is not None:
-                        colors = [color]
-                        self._note_sai_observation(color)
+                    # Dual-slot polling is preferred: it detects SAI's own X
+                    # swap and the native transparent flag.  Minimal fake
+                    # backends in older tests only implement get_color(), so
+                    # fall back to the legacy single-slot read.
+                    poll_fn = getattr(self.sai2_sync, "poll_slots", None)
+                    result = poll_fn() if callable(poll_fn) else None
+                    if result is not None:
+                        colors = list(result.colors)
+                        # Emit transparent clears BEFORE active_slot_changed so
+                        # clearing the old slot's transparent badge arrives
+                        # while that slot is still active (never hijacking focus
+                        # back to the old slot after an X swap).
+                        for t_idx, t_flag in result.transparent_updates:
+                            if t_flag != self._last_read_transparent.get(t_idx, False):
+                                self._last_read_transparent[t_idx] = bool(t_flag)
+                                self.signals.transparent_changed.emit(
+                                    t_idx, bool(t_flag))
+                        prev_active = self._last_active_slot
+                        self._last_active_slot = result.active_slot
+                        slot_realigned = (
+                            prev_active is not None
+                            and prev_active != result.active_slot
+                        )
+                        if result.active_slot_changed or slot_realigned:
+                            self._desired_active_slot = result.active_slot
+                            self._last_write_ts.pop(0, None)
+                            self._last_write_ts.pop(1, None)
+                            self.signals.active_slot_changed.emit(
+                                result.active_slot)
+                        # Physical main is always the active slot.  Feed every
+                        # read as preview evidence, but only arm the immediate
+                        # rediscovery for a genuinely external change (not the
+                        # echo of our own write and not transparent mode).
+                        raw_rgb = result.raw_main_rgb
+                        note_fn = getattr(self.sai2_sync, "note_colour", None)
+                        if callable(note_fn):
+                            note_fn(raw_rgb)
+                        if result.raw_main_changed:
+                            external_fn = getattr(
+                                self.sai2_sync, "on_external_colour", None)
+                            if callable(external_fn):
+                                external_fn(raw_rgb)
+                    else:
+                        color = self.sai2_sync.get_color()
+                        if color is not None:
+                            colors = [color]
+                            self._note_sai_observation(color)
                     status = self.sai2_sync.status()
                     connected = status.get('connected', False)
                     # Land a UI refresh that the write path had to throttle or
                     # defer (drag bursts, or SAI mid-interaction), so the last
                     # colour of a drag still reaches SAI's widgets.
-                    self.sai2_sync.tick_ui_refresh()
+                    tick_fn = getattr(self.sai2_sync, "tick_ui_refresh", None)
+                    if callable(tick_fn):
+                        tick_fn()
                 elif self.software_mode == 'udm':
                     main_color = self.udm_sync.get_color()
                     sub_color = self.udm_sync.get_sub_color()
@@ -658,7 +849,7 @@ class MemorySyncThread(QThread):
 
                     # Painting protection: detect if the user is actively painting in Photoshop
                     # (Photoshop is foreground and stylus / left mouse button is pressed).
-                    is_painting = False
+                    is_physically_painting = False
                     try:
                         ps_pid = getattr(self.ps_sync, "pid", None)
                         if ps_pid and ctypes is not None:
@@ -672,7 +863,7 @@ class MemorySyncThread(QThread):
                                         # VK_MENU = 0x12 (Alt key: Photoshop temporary eyedropper)
                                         is_alt = bool(ctypes.windll.user32.GetAsyncKeyState(0x12) & 0x8000)
                                         if not is_alt:
-                                            is_painting = True
+                                            is_physically_painting = True
                     except Exception:
                         pass
                     # Driver-agnostic fallback (Wintab + Huion/XP-Pen): some
@@ -682,6 +873,7 @@ class MemorySyncThread(QThread):
                     # the short post-write window as "painting" too and keep
                     # the panel's periodic state ExtendScript quiet while the
                     # first stroke's pressure packets are being delivered.
+                    is_painting = is_physically_painting
                     if not is_painting:
                         active = getattr(self.ps_sync, "assume_drawing_active", None)
                         if callable(active):
@@ -694,23 +886,37 @@ class MemorySyncThread(QThread):
 
                     # Single sync path for every Photoshop edition: the
                     # user-level CEP bridge. read_state() is a plain local
-                    # file read, so no throttling is needed — the only
-                    # latency is the panel's own write cadence.
-                    # Writes (pending_writes above) are never throttled.
-                    if not is_painting:
+                    # file read (never touches Photoshop's main thread).
+                    # Dual-slot SwapSlotCoordinator polling runs whenever the
+                    # user is not physically dragging a brush so applyScript's
+                    # immediate state_<pid>.txt write clears the async echo
+                    # guard right away; legacy test stubs without poll_slots()
+                    # keep the original get_color()/get_bg_color() path.
+                    poll_fn = getattr(self.ps_sync, "poll_slots", None)
+                    if callable(poll_fn):
+                        if not is_physically_painting:
+                            result = poll_fn()
+                            if result is not None:
+                                colors = list(result.colors)
+                                prev_active = self._last_active_slot
+                                self._last_active_slot = result.active_slot
+                                slot_realigned = (
+                                    prev_active is not None
+                                    and prev_active != result.active_slot
+                                )
+                                if result.active_slot_changed or slot_realigned:
+                                    self._desired_active_slot = result.active_slot
+                                    self._last_write_ts.pop(0, None)
+                                    self._last_write_ts.pop(1, None)
+                                    self.signals.active_slot_changed.emit(
+                                        result.active_slot)
+                    elif not is_painting:
                         fg = self.ps_sync.get_color()
                         bg = self.ps_sync.get_bg_color()
                         if fg is not None:
                             colors.append(fg)
                         if bg is not None:
                             colors.append(bg)
-                        # External X-swap detection: the user pressed X in
-                        # Photoshop, so each slot now holds the OTHER slot's
-                        # previous value. Without clearing the write-echo
-                        # suppression here, the slot whose write timestamp is
-                        # still fresh keeps its stale swatch while the other
-                        # slot updates — both swatches then end up showing the
-                        # same color ("把前景色背景色同步成一样的").
                         if fg is not None and bg is not None:
                             prev_fg = self._last_synced_color.get(0)
                             prev_bg = self._last_synced_color.get(1)
@@ -720,8 +926,6 @@ class MemorySyncThread(QThread):
                                 fg_is_old_bg = _rgb_close(fg_rgb, prev_bg)
                                 bg_is_old_fg = _rgb_close(bg_rgb, prev_fg)
                                 if fg_is_old_bg and bg_is_old_fg:
-                                    # Genuine external swap, not a write echo:
-                                    # let both slots refresh immediately.
                                     self._last_write_ts.pop(0, None)
                                     self._last_write_ts.pop(1, None)
                     # status() is cheap (file/process checks) — keep the

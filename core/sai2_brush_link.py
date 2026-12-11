@@ -14,9 +14,16 @@ import os
 import struct
 import sys
 from ctypes import wintypes
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 from core import sai2_ui_refresh
+from core.swap_slot_coordinator import (
+    PhysicalPaletteSnapshot,
+    SwapPollResult,
+    SwapSlotCoordinator,
+    SwapWritePlan,
+)
 
 # Windows API constants for process memory access
 PROCESS_VM_READ = 0x0010
@@ -246,6 +253,247 @@ def _read_chunk_resilient(handle, base: int, offset: int, read_size: int) -> tup
     return None
 
 
+@dataclass
+class SAI2MemoryLayout:
+    """Physical colour-block layout verified from SAI2's own swap routine.
+
+    ``main_addr`` is always known; every other field is set only when the
+    corresponding structure was actually verified in the binary.  Writing an
+    unverified offset could corrupt an unknown future build, so unknowns stay
+    ``None`` and :meth:`capabilities` reports only what is safe to use.
+    """
+
+    main_addr: int
+    sub_addr: int | None = None
+    main_alpha_addr: int | None = None
+    sub_alpha_addr: int | None = None
+    main_picker_addr: int | None = None
+    sub_picker_addr: int | None = None
+    main_picker_alpha_addr: int | None = None
+    sub_picker_alpha_addr: int | None = None
+    verified_by: str = "main-only"
+
+    def capabilities(self) -> list[str]:
+        """Subset of ``sub, transparent, picker, sub_picker, picker_alpha``."""
+        out: list[str] = []
+        if self.sub_addr is not None:
+            out.append("sub")
+        if self.main_alpha_addr is not None:
+            out.append("transparent")
+        if self.main_picker_addr is not None:
+            out.append("picker")
+        if self.sub_picker_addr is not None:
+            out.append("sub_picker")
+        if self.main_picker_alpha_addr is not None:
+            out.append("picker_alpha")
+        return out
+
+
+def _i32(data: bytes, offset: int) -> int:
+    return struct.unpack_from("<i", data, offset)[0]
+
+
+def _u32(data: bytes, offset: int) -> int:
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def _x64_has_slot_writeback(
+    data: bytes, chunk_base: int, start: int, main_addr: int, sub_addr: int,
+    window: int = 48,
+) -> bool:
+    """True when a store to main/sub appears within *window* bytes of *start*.
+
+    This is what separates the real ``SwapMainSubColor`` code site from the
+    2026 x64 false positive at RVA ``0x1FA31C``, which loads the same two
+    globals but never writes them back.
+    """
+    end = min(len(data) - 5, start + window + 1)
+    for pos in range(max(0, start), max(0, end)):
+        if data[pos:pos + 2] not in (b"\x89\x05", b"\x89\x0D"):
+            continue
+        target = chunk_base + pos + 6 + _i32(data, pos + 2)
+        if target in (main_addr, sub_addr):
+            return True
+    return False
+
+
+def _x86_has_slot_writeback(
+    data: bytes, main_addr: int, sub_addr: int, start: int,
+) -> bool:
+    end = min(len(data) - 3, start + 41)
+    for pos in range(max(0, start), max(0, end)):
+        if data[pos:pos + 2] in (
+            b"\x89\x05", b"\x89\x0D", b"\x89\x15", b"\x89\x1D",
+            b"\x89\x25", b"\x89\x2D", b"\x89\x35", b"\x89\x3D",
+        ) and pos + 6 <= len(data):
+            target = _u32(data, pos + 2)
+            if target in (main_addr, sub_addr):
+                return True
+        elif data[pos] == 0xA3 and pos + 5 <= len(data):
+            target = _u32(data, pos + 1)
+            if target in (main_addr, sub_addr):
+                return True
+    return False
+
+
+def _layout_from_x64_site(
+    data: bytes, chunk_base: int, pos: int, main_addr: int,
+) -> SAI2MemoryLayout:
+    main_picker = sub_picker = None
+    main_alpha = sub_alpha = None
+    main_picker_alpha = sub_picker_alpha = None
+    start = max(0, pos - 32)
+    end = min(len(data), pos + 96)
+
+    for off in range(start, end):
+        if off + 7 <= len(data) and data[off:off + 3] in (
+            b"\x0F\x10\x0D", b"\x0F\x28\x05", b"\x0F\x29\x05", b"\x0F\x11\x0D",
+        ):
+            target = chunk_base + off + 7 + _i32(data, off + 3)
+            if target == main_addr - 0x20:
+                main_picker = target
+            elif target == main_addr - 0x10:
+                sub_picker = target
+        if (off + 7 <= len(data) and data[off:off + 2] == b"\xC6\x05"
+                and data[off + 6] == 0xFF):
+            target = chunk_base + off + 7 + _i32(data, off + 2)
+            if target == main_addr + 3:
+                main_alpha = target
+            elif target == main_addr + 7:
+                sub_alpha = target
+        if off + 8 <= len(data) and data[off:off + 4] == b"\xF3\x0F\x11\x05":
+            target = chunk_base + off + 8 + _i32(data, off + 4)
+            if target == main_addr - 0x14:
+                main_picker_alpha = target
+            elif target == main_addr - 0x04:
+                sub_picker_alpha = target
+
+    return SAI2MemoryLayout(
+        main_addr=main_addr,
+        sub_addr=main_addr + 4,
+        main_alpha_addr=main_alpha,
+        sub_alpha_addr=sub_alpha,
+        main_picker_addr=main_picker,
+        sub_picker_addr=sub_picker,
+        main_picker_alpha_addr=main_picker_alpha,
+        sub_picker_alpha_addr=sub_picker_alpha,
+        verified_by="signature:x64-swap",
+    )
+
+
+def _layout_from_x86_site(
+    data: bytes, pos: int, main_addr: int,
+) -> SAI2MemoryLayout:
+    main_picker = sub_picker = None
+    main_picker_alpha = sub_picker_alpha = None
+    start = max(0, pos - 32)
+    end = min(len(data), pos + 96)
+
+    for off in range(start, end):
+        if off + 7 <= len(data) and data[off:off + 3] in (
+            b"\x0F\x10\x0D", b"\x0F\x28\x05", b"\x0F\x29\x05", b"\x0F\x11\x0D",
+        ):
+            target = _u32(data, off + 3)
+            if target == main_addr - 0x20:
+                main_picker = target
+            elif target == main_addr - 0x10:
+                sub_picker = target
+        if off + 8 <= len(data) and data[off:off + 4] == b"\xF3\x0F\x11\x05":
+            target = _u32(data, off + 4)
+            if target == main_addr - 0x14:
+                main_picker_alpha = target
+            elif target == main_addr - 0x04:
+                sub_picker_alpha = target
+
+    return SAI2MemoryLayout(
+        main_addr=main_addr,
+        sub_addr=main_addr + 4,
+        main_alpha_addr=main_addr + 3,
+        sub_alpha_addr=main_addr + 7,
+        main_picker_addr=main_picker,
+        sub_picker_addr=sub_picker,
+        main_picker_alpha_addr=main_picker_alpha,
+        sub_picker_alpha_addr=sub_picker_alpha,
+        verified_by="signature:x86-swap",
+    )
+
+
+def _probe_layout_from_binary(
+    handle, base: int, size: int, main_addr: int,
+) -> SAI2MemoryLayout:
+    """Verify SAI2's 40-byte colour block from its swap routine.
+
+    Scans the module for the ``SwapMainSubColor`` code site (x64 RIP-relative
+    or x86 absolute).  A match must load ``main_addr`` and ``main_addr + 4``
+    *and* write at least one of them back, which rejects the unrelated 2026
+    x64 site at RVA ``0x1FA31C``.  When no site matches, only offsets proven
+    by the 8-byte slot block itself are reported; unknown picker offsets are
+    left ``None`` so they can never be written on an unknown build.
+    """
+    CHUNK_SIZE = 0x100000
+    OVERLAP = 0x100
+    step = max(1, CHUNK_SIZE - OVERLAP)
+    sub_addr = main_addr + 4
+
+    for offset in range(0, size, step):
+        read_size = min(CHUNK_SIZE, size - offset)
+        if read_size < 16:
+            continue
+        res = _read_chunk_resilient(handle, base, offset, read_size)
+        if not res:
+            continue
+        eff_offset, data = res
+        chunk_base = base + eff_offset
+        if len(data) < 16:
+            continue
+
+        # x64: 8B 05 [main] 8B 0D [sub]
+        start = 0
+        while True:
+            pos = data.find(b"\x8B\x05", start)
+            if pos == -1 or pos + 14 > len(data):
+                break
+            if data[pos + 6:pos + 8] == b"\x8B\x0D":
+                m_addr = chunk_base + pos + 6 + _i32(data, pos + 2)
+                s_addr = chunk_base + pos + 12 + _i32(data, pos + 8)
+                if (m_addr == main_addr and s_addr == sub_addr
+                        and _x64_has_slot_writeback(
+                            data, chunk_base, pos, m_addr, s_addr)):
+                    return _layout_from_x64_site(
+                        data, chunk_base, pos, main_addr)
+            start = pos + 1
+
+        # x86: A1 [abs main] 8B 0D [abs main+4]
+        start = 0
+        while True:
+            pos = data.find(b"\xA1", start)
+            if pos == -1 or pos + 11 > len(data):
+                break
+            if data[pos + 5:pos + 7] == b"\x8B\x0D":
+                m_addr = _u32(data, pos + 1)
+                s_addr = _u32(data, pos + 7)
+                if (m_addr == main_addr and s_addr == sub_addr
+                        and _x86_has_slot_writeback(
+                            data, m_addr, s_addr, pos)):
+                    return _layout_from_x86_site(data, pos, main_addr)
+            start = pos + 1
+
+    # No verified swap routine: use only what the slot block itself proves.
+    try:
+        raw = _read_memory(handle, main_addr, 8)
+    except Exception:
+        raw = None
+    if raw is not None and len(raw) == 8 and raw[3] in (0x00, 0xFF) and raw[7] in (0x00, 0xFF):
+        return SAI2MemoryLayout(
+            main_addr=main_addr,
+            sub_addr=sub_addr,
+            main_alpha_addr=main_addr + 3,
+            sub_alpha_addr=main_addr + 7,
+            verified_by="heuristic:8b-slot",
+        )
+    return SAI2MemoryLayout(main_addr=main_addr, verified_by="main-only")
+
+
 def _scan_pattern_masked(handle, base: int, size: int, pattern: list[int | None]) -> int | None:
     """Scan a memory region for a byte pattern that allows wildcard bytes (None)."""
     CHUNK_SIZE = 0x100000  # 1MB
@@ -357,13 +605,21 @@ def _scan_universal_fallbacks(
             if pos == -1 or pos + 15 > len(data):
                 break
             if data[pos + 6:pos + 8] == b"\x8B\x0D":
+                d1 = struct.unpack_from("<i", data, pos + 2)[0]
+                d2 = struct.unpack_from("<i", data, pos + 8)[0]
+                m_addr = chunk_base + pos + 6 + d1
+                s_addr = chunk_base + pos + 12 + d2
                 tail2 = data[pos + 12:pos + 14]
                 tail3 = data[pos + 12:pos + 15]
-                if tail2 == b"\x89\x0D" or tail3 == b"\x48\x8B\x15":
-                    d1 = struct.unpack_from("<i", data, pos + 2)[0]
-                    d2 = struct.unpack_from("<i", data, pos + 8)[0]
-                    m_addr = chunk_base + pos + 6 + d1
-                    s_addr = chunk_base + pos + 12 + d2
+                acceptable = tail2 == b"\x89\x0D" or tail3 == b"\x48\x8B\x15"
+                if not acceptable and tail3 == b"\x0F\x29\x05":
+                    # 2026 stores the picker first (0F 29 05), then swaps the
+                    # colour slots.  Require a real write-back so the
+                    # unrelated 0x1FA31C site (same load pair, no store) is
+                    # not mistaken for the X-key handler.
+                    acceptable = _x64_has_slot_writeback(
+                        data, chunk_base, pos, m_addr, s_addr, window=40)
+                if acceptable:
                     if s_addr == m_addr + 4 and base <= m_addr < base + size and m_addr not in seen:
                         seen.add(m_addr)
                         if _read_memory(handle, m_addr, 3):
@@ -450,6 +706,19 @@ class SAI2Sync:
         # every failure is swallowed.
         self.panel_mode: str = "auto"
         self._ui_picker = None
+        # Verified physical colour-block layout (main + sub + pickers).  The
+        # coordinator maps Colorink's virtual FG/BG slots onto SAI2's physical
+        # main/sub swap model (see core.swap_slot_coordinator).
+        self._layout: SAI2MemoryLayout | None = None
+        self.coordinator = SwapSlotCoordinator()
+        self.supports_transparent = True
+
+    @property
+    def layout(self) -> SAI2MemoryLayout | None:
+        """Verified layout, or a minimal main-only one for direct test setups."""
+        if self._layout is None and self._color_addr:
+            self._layout = SAI2MemoryLayout(main_addr=self._color_addr)
+        return self._layout
 
     def set_ui_refresh(self, mode: object) -> bool:
         """Configure how aggressively SAI's own widgets get refreshed."""
@@ -541,6 +810,11 @@ class SAI2Sync:
         self._color_addr = None
         self._base = None
         self._size = None
+        self._layout = None
+        try:
+            self.coordinator.reset(0)
+        except Exception:
+            pass
         # SAI restarting (or a signature switch) invalidates the resolved
         # control handles as well, so discovery has to run again.
         refresher = getattr(self, "ui_refresher", None)
@@ -607,10 +881,20 @@ class SAI2Sync:
         self._base = base
         self._size = size
         self.resolve_method = how
+        # Verify the neighbouring sub slot / pickers from SAI2's own swap
+        # routine before anything is allowed to write them.
+        try:
+            self._layout = _probe_layout_from_binary(
+                handle, base, size, color_addr)
+        except Exception as exc:  # noqa: BLE001 - layout probing is best effort
+            _log(f"layout probe failed: {exc!r}")
+            self._layout = SAI2MemoryLayout(main_addr=color_addr)
+        self.supports_transparent = self._layout.main_alpha_addr is not None
         self.last_error = ""
 
         _log(f"Connected to SAI2 (PID: {pid}, Version: {self.version}, "
-             f"Color: 0x{color_addr:X}, via {how})")
+             f"Color: 0x{color_addr:X}, via {how}, "
+             f"capabilities: {self._layout.capabilities()})")
         return True
 
     def _resolve_color_address(self, handle, base: int, size: int):
@@ -664,6 +948,276 @@ class SAI2Sync:
                 _log(f"Using fixed offset {name} -> 0x{color_addr:X}")
                 return color_addr, f"offset:{name}"
         return None
+
+    # -- verified layout / dual-slot support -----------------------------
+    def read_palette(self) -> PhysicalPaletteSnapshot | None:
+        """Read SAI2's physical main/sub colour block (``None`` on failure)."""
+        if not self._handle or not self._color_addr:
+            if not self._connect():
+                return None
+        layout = self.layout
+        if layout is None:
+            return None
+        try:
+            if layout.sub_addr is not None and layout.sub_addr == layout.main_addr + 4:
+                data = _read_memory(self._handle, layout.main_addr, 8)
+            else:
+                data = _read_memory(self._handle, layout.main_addr, 3)
+        except Exception:
+            data = None
+        if not data or len(data) < 3:
+            self._reset_cache(close_handle=True)
+            return None
+
+        main_rgb = (data[2], data[1], data[0])
+        if len(data) >= 8 and layout.sub_addr is not None:
+            sub_rgb = (data[6], data[5], data[4])
+            main_transparent = (
+                data[3] == 0x00 if layout.main_alpha_addr is not None else False
+            )
+            sub_transparent = (
+                data[7] == 0x00 if layout.sub_alpha_addr is not None else False
+            )
+        else:
+            sub_rgb = None
+            main_transparent = False
+            sub_transparent = False
+        return PhysicalPaletteSnapshot(
+            main_rgb=main_rgb,
+            sub_rgb=sub_rgb,
+            main_transparent=bool(main_transparent),
+            sub_transparent=bool(sub_transparent),
+        )
+
+    def _write_verified(self, handle, address: int, data: bytes) -> bool:
+        """Write *data* and verify the read-back, retrying exactly once."""
+        payload = bytes(data)
+        try:
+            ok = _write_memory(handle, address, payload)
+        except Exception:
+            self._reset_cache(close_handle=True)
+            return False
+        if not ok:
+            return False
+        try:
+            current = _read_memory(handle, address, len(payload))
+        except Exception:
+            current = None
+        if current == payload:
+            return True
+
+        _log("write read-back mismatch, retrying once")
+        try:
+            ok = _write_memory(handle, address, payload)
+        except Exception:
+            self._reset_cache(close_handle=True)
+            return False
+        if not ok:
+            return False
+        try:
+            current = _read_memory(handle, address, len(payload))
+        except Exception:
+            current = None
+        if current == payload:
+            return True
+        self.last_error = "write_verify_failed"
+        _log("write read-back still mismatched")
+        return False
+
+    def apply_write_plan(self, plan: SwapWritePlan) -> bool:
+        """Execute a :class:`SwapWritePlan` and commit it on success."""
+        if plan.is_noop:
+            return True
+        if not self._handle or not self._color_addr:
+            if not self._connect():
+                return False
+        layout = self.layout
+        if layout is None or self._handle is None:
+            return False
+        handle = self._handle
+        self.supports_transparent = layout.main_alpha_addr is not None
+
+        picker = self.ui_picker()
+
+        previous: tuple[int, int, int] | None = None
+        if plan.refresh_scope == "full":
+            try:
+                wants_previous = self.ui_refresher.wants_previous_color()
+            except Exception:
+                wants_previous = False
+            if wants_previous:
+                current = self.get_color()
+                if current is not None:
+                    previous = (current["r"], current["g"], current["b"])
+                elif not self._connect():
+                    return False
+                else:
+                    handle = self._handle
+                    layout = self.layout
+                    if layout is None or handle is None:
+                        return False
+
+        # Panel-mode detection must observe SAI's own colour before our write.
+        if plan.write_main and not plan.main_transparent and picker is not None:
+            try:
+                picker.observe(self)
+            except Exception:
+                pass
+
+        old_main_picker_16b: bytes | None = None
+        if plan.swap_picker and layout.sub_picker_addr and layout.main_picker_addr:
+            old_main_picker_16b = None
+            if picker is not None:
+                try:
+                    old_main_picker_16b = picker.read_main_picker_raw(self)
+                except Exception:
+                    old_main_picker_16b = None
+            if old_main_picker_16b is None:
+                try:
+                    candidate = _read_memory(handle, layout.main_picker_addr, 16)
+                    if candidate is not None and len(candidate) == 16:
+                        old_main_picker_16b = candidate
+                except Exception:
+                    old_main_picker_16b = None
+
+        ok = False
+        wrote_sub = False
+        try:
+            if (plan.write_main and plan.write_sub
+                    and layout.sub_addr == layout.main_addr + 4
+                    and plan.main_rgb is not None and plan.sub_rgb is not None):
+                r0, g0, b0 = plan.main_rgb
+                r1, g1, b1 = plan.sub_rgb
+                buf = bytes((
+                    b0 & 0xFF, g0 & 0xFF, r0 & 0xFF,
+                    0x00 if plan.main_transparent else 0xFF,
+                    b1 & 0xFF, g1 & 0xFF, r1 & 0xFF, 0xFF,
+                ))
+                ok = self._write_verified(handle, layout.main_addr, buf)
+                wrote_sub = ok
+            elif plan.write_main:
+                if plan.main_rgb is None:
+                    return False
+                r0, g0, b0 = plan.main_rgb
+                alpha = 0x00 if plan.main_transparent else 0xFF
+                if layout.main_alpha_addr == layout.main_addr + 3:
+                    buf = bytes((b0 & 0xFF, g0 & 0xFF, r0 & 0xFF, alpha))
+                else:
+                    buf = bytes((b0 & 0xFF, g0 & 0xFF, r0 & 0xFF))
+                ok = self._write_verified(handle, layout.main_addr, buf)
+            elif plan.main_transparent:
+                if layout.main_alpha_addr is not None:
+                    ok = self._write_verified(
+                        handle, layout.main_alpha_addr, b"\x00")
+            elif (plan.write_sub and layout.sub_addr is not None
+                  and plan.sub_rgb is not None):
+                r1, g1, b1 = plan.sub_rgb
+                ok = self._write_verified(
+                    handle, layout.sub_addr,
+                    bytes((b1 & 0xFF, g1 & 0xFF, r1 & 0xFF, 0xFF)))
+                wrote_sub = ok
+        except Exception:
+            self._reset_cache(close_handle=True)
+            return False
+
+        if not ok:
+            return False
+
+        # Never record a sub colour the backend did not actually write: on an
+        # unknown layout with no verified contiguous sub slot, the main-only
+        # write above is all that happened.
+        effective_plan = plan
+        if plan.write_sub and not wrote_sub:
+            effective_plan = replace(plan, write_sub=False, sub_rgb=None)
+        self.coordinator.commit_write(effective_plan)
+
+        # Picker alpha is a float, not the slot's alpha byte: keep it in step
+        # with the native transparent state on the active slot.
+        if layout.main_picker_alpha_addr is not None and picker is not None:
+            try:
+                picker.write_picker_alpha(self, plan.main_transparent)
+            except Exception:
+                pass
+
+        if (plan.swap_picker and wrote_sub and old_main_picker_16b is not None
+                and layout.sub_picker_addr is not None and picker is not None):
+            try:
+                picker.write_sub_picker_raw(self, old_main_picker_16b)
+            except Exception:
+                pass
+        elif (plan.write_sub and not plan.swap_picker and wrote_sub
+              and plan.sub_rgb is not None and layout.sub_picker_addr is not None
+              and picker is not None):
+            try:
+                picker.sync_sub_picker(self, plan.sub_rgb)
+            except Exception:
+                pass
+
+        # UI refresh is best effort: the colour itself is already committed.
+        try:
+            if plan.refresh_scope == "full" and plan.main_rgb is not None and self._pid:
+                self.ui_refresher.refresh(
+                    self._pid, plan.main_rgb, previous=previous)
+                if picker is not None:
+                    picker.sync(self, plan.main_rgb)
+            elif plan.refresh_scope == "swatch_only" and self._pid:
+                self.ui_refresher.refresh_swatch_only(self._pid)
+        except Exception:
+            pass
+        return ok
+
+    def poll_slots(self) -> SwapPollResult | None:
+        """Read the physical palette and fold it into the virtual mapping."""
+        snapshot = self.read_palette()
+        if snapshot is None:
+            return None
+        layout = self.layout
+        supports = bool(layout is not None and layout.main_alpha_addr is not None)
+        self.supports_transparent = supports
+        return self.coordinator.ingest_poll(
+            snapshot, supports_transparent=supports)
+
+    def set_slot_color(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        *,
+        color_index: int = 0,
+        transparent: bool = False,
+        slot_change: bool = False,
+    ) -> bool:
+        """Write one virtual slot's colour through the swap coordinator."""
+        plan = self.coordinator.plan_write(
+            0 if int(color_index) == 0 else 1,
+            (_clamp8(r), _clamp8(g), _clamp8(b)),
+            transparent=bool(transparent),
+            slot_change=bool(slot_change),
+        )
+        return self.apply_write_plan(plan)
+
+    def set_both_colors(
+        self,
+        fg_r: int, fg_g: int, fg_b: int,
+        bg_r: int, bg_g: int, bg_b: int,
+        *,
+        active_slot: int = 0,
+        fg_transparent: bool = False,
+        bg_transparent: bool = False,
+    ) -> bool:
+        """Atomically seed both virtual slots (initial app attach/switch)."""
+        plan = self.coordinator.seed_palette(
+            (_clamp8(fg_r), _clamp8(fg_g), _clamp8(fg_b)),
+            (_clamp8(bg_r), _clamp8(bg_g), _clamp8(bg_b)),
+            active_slot=0 if int(active_slot) == 0 else 1,
+            slot0_transparent=bool(fg_transparent),
+            slot1_transparent=bool(bg_transparent),
+        )
+        return self.apply_write_plan(plan)
+
+    def reset_slot_mapping(self, active_slot: int = 0) -> None:
+        """Forget the virtual slot mapping (software switch / reconnect)."""
+        self.coordinator.reset(0 if int(active_slot) == 0 else 1)
 
     def get_color(self) -> dict[str, int] | None:
         if not self._handle or not self._color_addr:
@@ -724,8 +1278,18 @@ class SAI2Sync:
             except Exception:
                 pass
 
+        # A real colour write always exits transparent mode.  Only do this
+        # when the verified layout exposed the alpha byte; a 3-byte legacy
+        # mock / unknown build keeps the exact old write shape.
+        payload = [b, g, r]
+        layout = self.layout
+        if (layout is not None
+                and layout.main_alpha_addr == address + 3):
+            payload.append(0xFF)
+        payload_bytes = bytes(payload)
+
         try:
-            ok = _write_memory(handle, address, [b, g, r])
+            ok = _write_memory(handle, address, payload_bytes)
         except Exception:
             self._reset_cache(close_handle=True)
             return False
@@ -735,13 +1299,13 @@ class SAI2Sync:
             # overwriting the slot (user dragging its picker) would leave the
             # wrong colour in memory. One retry, then report the failure —
             # the caller keeps painting with whatever SAI actually has.
-            if _read_memory(handle, address, 3) != bytes((b, g, r)):
+            if _read_memory(handle, address, len(payload_bytes)) != payload_bytes:
                 _log("write read-back mismatch, retrying once")
                 try:
-                    ok = _write_memory(handle, address, [b, g, r])
+                    ok = _write_memory(handle, address, payload_bytes)
                 except Exception:
                     ok = False
-                if ok and _read_memory(handle, address, 3) != bytes((b, g, r)):
+                if ok and _read_memory(handle, address, len(payload_bytes)) != payload_bytes:
                     self.last_error = "write_verify_failed"
                     _log("write read-back still mismatched")
                     ok = False
@@ -775,11 +1339,20 @@ class SAI2Sync:
         if connected:
             if self.get_color() is None:
                 connected = False
+        layout = self.layout if connected else None
 
         return {
             "connected": connected,
             "pid": self._pid if connected else None,
             "colorAddr": f"0x{self._color_addr:X}" if connected and self._color_addr else None,
+            "subAddr": (
+                f"0x{layout.sub_addr:X}"
+                if connected and layout is not None and layout.sub_addr is not None
+                else None
+            ),
+            "capabilities": (
+                layout.capabilities() if connected and layout is not None else []
+            ),
             "version": self.version,
             # Machine-readable outcome for the diagnostics panel:
             # "ok" | not_running | access_denied | open_failed:N |

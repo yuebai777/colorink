@@ -629,6 +629,87 @@ class SAI2UiSync:
         self._controls_pid = None
         self._fail_streak = 0
 
+    # -- dual-slot / transparent picker helpers --------------------------
+    @staticmethod
+    def _sync_layout(sync):
+        return getattr(sync, "_layout", None)
+
+    def write_picker_alpha(self, sync, transparent: bool) -> bool:
+        """Write the main picker alpha float (``-0x14``).
+
+        The native transparent flag has two mirrors: the colour slot's alpha
+        byte and this float.  Unlike :meth:`sync` this helper never raises and
+        never touches the panel mode.
+        """
+        layout = self._sync_layout(sync)
+        addr = getattr(layout, "main_picker_alpha_addr", None)
+        if not addr:
+            return False
+        try:
+            return bool(sai2_brush_link._write_memory(
+                sync._handle, addr,
+                pack_field(0.0 if transparent else 1.0),
+            ))
+        except Exception:  # noqa: BLE001 - a UI mirror must never break a write
+            return False
+
+    def read_main_picker_raw(self, sync) -> bytes | None:
+        """Read SAI's 16-byte main picker block (``None`` when unavailable)."""
+        layout = self._sync_layout(sync)
+        addr = getattr(layout, "main_picker_addr", None)
+        if not addr:
+            return None
+        try:
+            raw = sai2_brush_link._read_memory(sync._handle, addr, 16)
+        except Exception:  # noqa: BLE001
+            return None
+        if raw is None or len(raw) != 16:
+            return None
+        return bytes(raw)
+
+    def write_sub_picker_raw(self, sync, raw16: bytes) -> bool:
+        """Park a previously-read main picker block into the sub picker.
+
+        The trailing alpha float is forced to ``1.0``: physically swapping
+        pickers must not leave a transparent ghost on the parked slot.
+        """
+        layout = self._sync_layout(sync)
+        addr = getattr(layout, "sub_picker_addr", None)
+        if not addr:
+            return False
+        try:
+            raw = bytes(raw16)
+            if len(raw) < 16:
+                raw = raw.ljust(16, b"\x00")
+            payload = raw[:12] + pack_field(1.0)
+            return bool(sai2_brush_link._write_memory(
+                sync._handle, addr, payload))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def sync_sub_picker(self, sync, rgb: Iterable[int]) -> bool:
+        """Write picker fields for the parked (sub) colour, alpha opaque."""
+        layout = self._sync_layout(sync)
+        addr = getattr(layout, "sub_picker_addr", None)
+        if not addr:
+            return False
+        try:
+            rgb = tuple(int(c) for c in rgb)[:3]
+            if len(rgb) != 3:
+                return False
+            mode = self._resolve_mode(sync)
+            if mode is None:
+                return False
+            fields = fields_for(mode, rgb)
+            if fields is None:
+                return False
+            payload = b"".join(pack_field(value) for value in fields)
+            payload += pack_field(1.0)
+            return bool(sai2_brush_link._write_memory(
+                sync._handle, addr, payload))
+        except Exception:  # noqa: BLE001
+            return False
+
     # -- internals --------------------------------------------------------
     def _fail(self, why: str) -> bool:
         self._fail_streak += 1
@@ -757,6 +838,13 @@ class SAI2UiSync:
         the active brush color slot. If color_addr is unavailable, falls back to
         the image base + ZONE_BASE for backwards compatibility.
         """
+        # Prefer the picker address verified from SAI2's own swap routine;
+        # fall back to the historical fixed offset for older / minimal
+        # layouts where only the colour slot itself is known.
+        layout = getattr(sync, "_layout", None)
+        picker_addr = getattr(layout, "main_picker_addr", None)
+        if picker_addr:
+            return picker_addr, picker_addr + 4, picker_addr + 8
         color_addr = getattr(sync, "_color_addr", None)
         if color_addr:
             return color_addr - 0x20, color_addr - 0x1C, color_addr - 0x18

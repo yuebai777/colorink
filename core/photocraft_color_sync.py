@@ -42,6 +42,12 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from core.swap_slot_coordinator import (
+    PhysicalPaletteSnapshot,
+    SwapSlotCoordinator,
+    rgb_close,
+)
+
 import psutil
 
 try:
@@ -156,13 +162,7 @@ def _rgb_close_8(
     b: tuple[int, int, int] | None,
     tolerance: int = 2,
 ) -> bool:
-    if a is None or b is None:
-        return False
-    return (
-        abs(a[0] - b[0]) <= tolerance
-        and abs(a[1] - b[1]) <= tolerance
-        and abs(a[2] - b[2]) <= tolerance
-    )
+    return rgb_close(a, b, tol=tolerance)
 
 
 def rgb_to_unit_list(
@@ -747,15 +747,14 @@ class PhotoCraftSync:
         self._last_inspect_rtt: float = 0.0
         self._cached_fg: dict[str, int] | None = None
         self._cached_bg: dict[str, int] | None = None
-        # Active-slot foreground mapping: PhotoCraft's brush ALWAYS paints with
-        # `session.foreground`. We keep Colorink's active slot (0=fg or 1=bg)
-        # mapped onto PhotoCraft's `foreground` and the inactive slot onto
-        # `background`, so clicking BG in Colorink immediately makes PhotoCraft's
-        # brush paint with BG without shuffling Colorink's own two swatches.
-        self._active_slot: int = 0
+        # Shared virtual active-slot coordinator (same state machine as SAI2 &
+        # Photoshop): PhotoCraft's brush ALWAYS paints with `session.foreground`.
+        # We keep Colorink's active slot (0=fg or 1=bg) mapped onto PhotoCraft's
+        # `foreground` and the inactive slot onto `background`, so clicking BG
+        # in Colorink immediately makes PhotoCraft's brush paint with BG without
+        # shuffling Colorink's own two swatches.
+        self.coordinator = SwapSlotCoordinator()
         self._cached_slot_units: dict[int, list[float]] = {}
-        self._cached_raw_fg: tuple[int, int, int] | None = None
-        self._cached_raw_bg: tuple[int, int, int] | None = None
         self._popup_menu_open: bool = False
         self._theme_dark: bool | None = None
         self._theme_id: str = ""
@@ -783,12 +782,10 @@ class PhotoCraftSync:
     def disconnect(self) -> None:
         """Drop the current TCP connection while preserving discovered metadata."""
         self._close_socket()
-        self._active_slot = 0
+        self.coordinator.reset(0)
         self._cached_fg = None
         self._cached_bg = None
         self._cached_slot_units = {}
-        self._cached_raw_fg = None
-        self._cached_raw_bg = None
         self._popup_menu_open = False
 
     def _close_socket(self) -> None:
@@ -821,12 +818,10 @@ class PhotoCraftSync:
         self._pid = None
         self._port = None
         self._token = ""
-        self._active_slot = 0
+        self.coordinator.reset(0)
         self._cached_fg = None
         self._cached_bg = None
         self._cached_slot_units = {}
-        self._cached_raw_fg = None
-        self._cached_raw_bg = None
         self._popup_menu_open = False
 
     # -- process & config discovery -----------------------------------------
@@ -1162,27 +1157,12 @@ class PhotoCraftSync:
         if not isinstance(session, dict):
             return (self._cached_fg, self._cached_bg)
 
-        prev_raw_fg = self._cached_raw_fg
-        prev_raw_bg = self._cached_raw_bg
+        prev_raw_fg = self.coordinator._raw_main
+        prev_raw_bg = self.coordinator._raw_sub
         raw_fg_rgb = float_rgba_to_rgb8(session.get("foreground"))
         raw_bg_rgb = float_rgba_to_rgb8(session.get("background"))
         raw_fg_unit = _raw_unit_list(session.get("foreground"))
         raw_bg_unit = _raw_unit_list(session.get("background"))
-
-        # Detect an external X-swap (or toolbar ⇄ click) inside PhotoCraft:
-        # PhotoCraft's foreground and background exchanged values while distinct,
-        # so flip our active-slot mapping so Colorink moves its active highlight
-        # ring cleanly between FG and BG without shuffling either swatch colour.
-        if (
-            raw_fg_rgb is not None
-            and raw_bg_rgb is not None
-            and prev_raw_fg is not None
-            and prev_raw_bg is not None
-            and not _rgb_close_8(prev_raw_fg, prev_raw_bg)
-            and _rgb_close_8(raw_fg_rgb, prev_raw_bg)
-            and _rgb_close_8(raw_bg_rgb, prev_raw_fg)
-        ):
-            self._active_slot = 1 - self._active_slot
 
         if (prev_raw_fg is not None and raw_fg_rgb != prev_raw_fg) or (
             prev_raw_bg is not None and raw_bg_rgb != prev_raw_bg
@@ -1191,31 +1171,41 @@ class PhotoCraftSync:
             # panel active-well state so Colorink's next write re-aligns it.
             self._last_color_panel_bg = None
 
-        self._cached_raw_fg = raw_fg_rgb
-        self._cached_raw_bg = raw_bg_rgb
-
-        if self._active_slot == 0:
-            slot0_rgb, slot0_unit = raw_fg_rgb, raw_fg_unit
-            slot1_rgb, slot1_unit = raw_bg_rgb, raw_bg_unit
+        if raw_fg_rgb is not None:
+            poll_res = self.coordinator.ingest_poll(
+                PhysicalPaletteSnapshot(main_rgb=raw_fg_rgb, sub_rgb=raw_bg_rgb),
+                supports_transparent=False,
+            )
+            active = poll_res.active_slot
+            by_idx = {
+                int(entry["index"]): {
+                    "r": int(entry["r"]),
+                    "g": int(entry["g"]),
+                    "b": int(entry["b"]),
+                    "index": int(entry["index"]),
+                }
+                for entry in poll_res.colors
+            }
+            self._cached_fg = by_idx.get(0)
+            self._cached_bg = by_idx.get(1)
+            if raw_fg_unit is not None:
+                self._cached_slot_units[active] = raw_fg_unit
+            if raw_bg_unit is not None:
+                self._cached_slot_units[1 - active] = raw_bg_unit
         else:
-            slot0_rgb, slot0_unit = raw_bg_rgb, raw_bg_unit
-            slot1_rgb, slot1_unit = raw_fg_rgb, raw_fg_unit
-
-        if slot0_unit is not None:
-            self._cached_slot_units[0] = slot0_unit
-        if slot1_unit is not None:
-            self._cached_slot_units[1] = slot1_unit
-
-        self._cached_fg = (
-            {"r": slot0_rgb[0], "g": slot0_rgb[1], "b": slot0_rgb[2], "index": 0}
-            if slot0_rgb is not None
-            else None
-        )
-        self._cached_bg = (
-            {"r": slot1_rgb[0], "g": slot1_rgb[1], "b": slot1_rgb[2], "index": 1}
-            if slot1_rgb is not None
-            else None
-        )
+            active = self.coordinator.active_slot
+            if raw_bg_rgb is not None:
+                bg_idx = 1 - active
+                bg_dict = {
+                    "r": raw_bg_rgb[0], "g": raw_bg_rgb[1], "b": raw_bg_rgb[2],
+                    "index": bg_idx,
+                }
+                if bg_idx == 0:
+                    self._cached_fg = bg_dict
+                else:
+                    self._cached_bg = bg_dict
+                if raw_bg_unit is not None:
+                    self._cached_slot_units[bg_idx] = raw_bg_unit
         return (self._cached_fg, self._cached_bg)
 
     def get_color(self) -> dict[str, int] | None:
@@ -1269,11 +1259,11 @@ class PhotoCraftSync:
                 clamp_unit(float(cached["g"]) / 255.0),
                 clamp_unit(float(cached["b"]) / 255.0),
             ]
-        if self._cached_raw_fg is not None:
+        if self.coordinator._raw_main is not None:
             return [
-                clamp_unit(float(self._cached_raw_fg[0]) / 255.0),
-                clamp_unit(float(self._cached_raw_fg[1]) / 255.0),
-                clamp_unit(float(self._cached_raw_fg[2]) / 255.0),
+                clamp_unit(float(self.coordinator._raw_main[0]) / 255.0),
+                clamp_unit(float(self.coordinator._raw_main[1]) / 255.0),
+                clamp_unit(float(self.coordinator._raw_main[2]) / 255.0),
             ]
         return None
 
@@ -1286,7 +1276,7 @@ class PhotoCraftSync:
         keeping PhotoCraft's Color panel focused on ``foreground``.
         """
         idx = 0 if int(color_index) == 0 else 1
-        if idx != self._active_slot:
+        if idx != self.coordinator.active_slot:
             other_idx = 1 - idx
             new_fg_unit = self._cached_slot_units.get(idx)
             new_bg_unit = self._other_slot_unit(other_idx)
@@ -1302,20 +1292,38 @@ class PhotoCraftSync:
                     },
                     allow_retry=False,
                 )
+                if not ok:
+                    return False
+                fg_rgb = float_rgba_to_rgb8(new_fg_unit)
+                bg_rgb = float_rgba_to_rgb8(new_bg_unit)
+                if fg_rgb is not None and bg_rgb is not None:
+                    plan = self.coordinator.seed_palette(
+                        fg_rgb if idx == 0 else bg_rgb,
+                        bg_rgb if idx == 0 else fg_rgb,
+                        active_slot=idx,
+                    )
+                    self.coordinator.commit_write(plan)
+                else:
+                    self.coordinator.reset(idx)
             else:
                 ok, _ = self._rpc(
                     "engine.execute",
                     {"command": "tools.swapColors", "params": {}},
                     allow_retry=False,
                 )
-            if not ok:
-                return False
-            self._active_slot = idx
-            if new_fg_unit is not None and new_bg_unit is not None:
-                self._cached_raw_fg = float_rgba_to_rgb8(new_fg_unit)
-                self._cached_raw_bg = float_rgba_to_rgb8(new_bg_unit)
-            else:
-                self._cached_raw_fg, self._cached_raw_bg = self._cached_raw_bg, self._cached_raw_fg
+                if not ok:
+                    return False
+                prev_main = self.coordinator._raw_main
+                prev_sub = self.coordinator._raw_sub
+                if prev_main is not None and prev_sub is not None:
+                    plan = self.coordinator.seed_palette(
+                        prev_sub if idx == 0 else prev_main,
+                        prev_main if idx == 0 else prev_sub,
+                        active_slot=idx,
+                    )
+                    self.coordinator.commit_write(plan)
+                else:
+                    self.coordinator.reset(idx)
             self.note_color_applied()
             self._ensure_color_panel_foreground(force=False)
             return True
@@ -1338,8 +1346,17 @@ class PhotoCraftSync:
         r8, g8, b8 = clamp8(r), clamp8(g), clamp8(b)
         idx = 0 if int(color_index) == 0 else 1
         unit = rgb_to_unit_list(r, g, b, source_space, source_values)
+        plan = self.coordinator.plan_write(
+            idx, (r8, g8, b8), transparent=False, slot_change=bool(force_slot_sync),
+        )
 
-        if idx != self._active_slot:
+        # Same active slot: if this is an unchanged slot-change echo (e.g.
+        # after an external X-swap updated Colorink's UI), avoid redundant RPCs.
+        if plan.is_noop and self.is_connected:
+            self._ensure_color_panel_foreground(force=False)
+            return True
+
+        if idx != self.coordinator.active_slot:
             # Slot switch: move the newly selected slot to PhotoCraft's
             # foreground (active brush colour) and park the previous slot in
             # PhotoCraft's background — in one atomic tools.setColors call.
@@ -1365,29 +1382,16 @@ class PhotoCraftSync:
                 allow_retry=False,
             )
             if ok:
-                self._active_slot = idx
+                self.coordinator.commit_write(plan)
                 rgb_dict = {"r": r8, "g": g8, "b": b8, "index": idx}
                 if idx == 0:
                     self._cached_fg = rgb_dict
                 else:
                     self._cached_bg = rgb_dict
                 self._cached_slot_units[idx] = list(unit)
-                self._cached_raw_fg = (r8, g8, b8)
-                if other_unit is not None:
-                    self._cached_raw_bg = float_rgba_to_rgb8(other_unit)
                 self.note_color_applied()
                 self._ensure_color_panel_foreground(force=False)
             return ok
-
-        # Same active slot: if this is an unchanged slot-change echo (e.g.
-        # after an external X-swap updated Colorink's UI), avoid redundant RPCs.
-        if (
-            force_slot_sync
-            and self.is_connected
-            and self._cached_raw_fg == (r8, g8, b8)
-        ):
-            self._ensure_color_panel_foreground(force=False)
-            return True
 
         ok, _ = self._rpc(
             "engine.execute",
@@ -1395,13 +1399,13 @@ class PhotoCraftSync:
             allow_retry=False,
         )
         if ok:
+            self.coordinator.commit_write(plan)
             rgb_dict = {"r": r8, "g": g8, "b": b8, "index": idx}
             if idx == 0:
                 self._cached_fg = rgb_dict
             else:
                 self._cached_bg = rgb_dict
             self._cached_slot_units[idx] = list(unit)
-            self._cached_raw_fg = (r8, g8, b8)
             self.note_color_applied()
             self._ensure_color_panel_foreground(force=False)
         return ok
@@ -1425,16 +1429,19 @@ class PhotoCraftSync:
         bg_sp, bg_vals = bg_source if bg_source else (None, None)
         slot0_unit = rgb_to_unit_list(fg_r, fg_g, fg_b, fg_sp, fg_vals)
         slot1_unit = rgb_to_unit_list(bg_r, bg_g, bg_b, bg_sp, bg_vals)
-        target_slot = self._active_slot if active_slot is None else (0 if int(active_slot) == 0 else 1)
-
-        if target_slot == 0:
-            raw_fg_unit, raw_bg_unit = slot0_unit, slot1_unit
-            raw_fg_rgb = (clamp8(fg_r), clamp8(fg_g), clamp8(fg_b))
-            raw_bg_rgb = (clamp8(bg_r), clamp8(bg_g), clamp8(bg_b))
-        else:
-            raw_fg_unit, raw_bg_unit = slot1_unit, slot0_unit
-            raw_fg_rgb = (clamp8(bg_r), clamp8(bg_g), clamp8(bg_b))
-            raw_bg_rgb = (clamp8(fg_r), clamp8(fg_g), clamp8(fg_b))
+        target_slot = (
+            self.coordinator.active_slot
+            if active_slot is None
+            else (0 if int(active_slot) == 0 else 1)
+        )
+        plan = self.coordinator.seed_palette(
+            (clamp8(fg_r), clamp8(fg_g), clamp8(fg_b)),
+            (clamp8(bg_r), clamp8(bg_g), clamp8(bg_b)),
+            active_slot=target_slot,
+        )
+        raw_fg_unit, raw_bg_unit = (
+            (slot0_unit, slot1_unit) if target_slot == 0 else (slot1_unit, slot0_unit)
+        )
 
         params = {
             "foreground": raw_fg_unit,
@@ -1446,12 +1453,10 @@ class PhotoCraftSync:
             allow_retry=False,
         )
         if ok:
-            self._active_slot = target_slot
+            self.coordinator.commit_write(plan)
             self._cached_fg = {"r": clamp8(fg_r), "g": clamp8(fg_g), "b": clamp8(fg_b), "index": 0}
             self._cached_bg = {"r": clamp8(bg_r), "g": clamp8(bg_g), "b": clamp8(bg_b), "index": 1}
             self._cached_slot_units = {0: list(slot0_unit), 1: list(slot1_unit)}
-            self._cached_raw_fg = raw_fg_rgb
-            self._cached_raw_bg = raw_bg_rgb
             self.note_color_applied()
             if active_slot is not None:
                 self._ensure_color_panel_foreground(force=False)
@@ -1465,7 +1470,6 @@ class PhotoCraftSync:
             allow_retry=False,
         )
         if ok:
-            self._cached_raw_fg, self._cached_raw_bg = self._cached_raw_bg, self._cached_raw_fg
             self._cached_fg, self._cached_bg = self._cached_bg, self._cached_fg
             if self._cached_fg is not None:
                 self._cached_fg = dict(self._cached_fg, index=0)
@@ -1480,6 +1484,15 @@ class PhotoCraftSync:
                 if u0 is not None:
                     new_units[1] = u0
                 self._cached_slot_units = new_units
+            if self._cached_fg is not None and self._cached_bg is not None:
+                plan = self.coordinator.seed_palette(
+                    (self._cached_fg["r"], self._cached_fg["g"], self._cached_fg["b"]),
+                    (self._cached_bg["r"], self._cached_bg["g"], self._cached_bg["b"]),
+                    active_slot=self.coordinator.active_slot,
+                )
+                self.coordinator.commit_write(plan)
+            else:
+                self.coordinator.reset(self.coordinator.active_slot)
             self._last_color_panel_bg = None
             self.note_color_applied()
         return ok
@@ -1549,7 +1562,7 @@ class PhotoCraftSync:
     @property
     def active_slot(self) -> int:
         """Active Colorink slot (0 = fg, 1 = bg) mapped to PhotoCraft's painting foreground."""
-        return self._active_slot
+        return self.coordinator.active_slot
 
     @property
     def is_connected(self) -> bool:

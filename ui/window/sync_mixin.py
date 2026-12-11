@@ -15,7 +15,13 @@ from core.foreground import (
     is_csp_running,
     rects_overlap,
 )
-from ui.color_conversions import lab_to_rgb, oklab_to_rgb, oklch_to_rgb, vhsv_to_rgb
+from ui.color_conversions import (
+    lab_to_rgb,
+    oklab_to_rgb,
+    oklch_to_rgb,
+    rgb_to_hsv,
+    vhsv_to_rgb,
+)
 
 
 def _show_without_stealing_focus(widget, *, raise_win: bool = True) -> None:
@@ -233,7 +239,17 @@ class SyncMixin:
             self._source_space, self._source_values,
             (col.red(), col.green(), col.blue()),
         )
-        self._project_color(color, source="slot_change")
+        # The drawing app already performed the slot switch; projecting the
+        # new active colour must never be echoed back as a write (that would
+        # make SAI2 swap again or overwrite the colour it just activated).
+        self._suppress_external_slot_push = True
+        try:
+            self._project_color(color, source="slot_change")
+        finally:
+            self._suppress_external_slot_push = False
+        sync_compare = getattr(self, "_sync_preview_compare", None)
+        if callable(sync_compare):
+            sync_compare(animate=False)
         sync_sel = getattr(self, "_sync_history_selection_in_place", None)
         if callable(sync_sel):
             sync_sel()
@@ -280,7 +296,7 @@ class SyncMixin:
                 box.set_transparent(slot, transparent)
             except RuntimeError:
                 continue
-        if slot != self.active_slot:
+        if transparent and slot != self.active_slot:
             if slot == "fg":
                 self.select_fg_slot()
             else:
@@ -925,6 +941,8 @@ class SyncMixin:
         echo loop) or when a slider is still being dragged (the final push
         happens on release in on_interaction_finished).
         """
+        if getattr(self, "_suppress_external_slot_push", False):
+            return
         if source == "sync" or not hasattr(self, 'sync_thread') or not self.sync_thread.isRunning():
             return
         is_dragging = False

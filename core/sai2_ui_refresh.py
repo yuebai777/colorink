@@ -1194,6 +1194,30 @@ class SAIUiRefresher:
             self.reset()
             return False
 
+    def refresh_swatch_only(self, pid: int) -> bool:
+        """Repaint only the already-resolved brush swatch.
+
+        Used by swap-mode writes (X swap, transparent toggle) where the RGB
+        slot did not change as a normal full refresh would, so the stroke
+        preview must not be clicked.  Never mutates the write cadence state
+        (``_write_times`` / ``_dirty_rgb``): those belong to real colour
+        writes, and changing them here would distort drag detection.
+        """
+        if not self.enabled or not pid:
+            return False
+        resolved = self._resolved
+        if resolved is None or resolved.pid != pid or resolved.swatch is None:
+            return False
+        try:
+            backend = self._get_backend()
+            if backend is not None and backend.invalidate(resolved.swatch):
+                return True
+        except Exception:  # noqa: BLE001 - a refresh must never break a write
+            pass
+        # The cached handle went stale: let the next tick rediscover it.
+        self._resolved = None
+        return False
+
     def _rediscover_preview(self, pid: int) -> None:
         """Re-run stroke-preview discovery on a swatch-only resolution.
 

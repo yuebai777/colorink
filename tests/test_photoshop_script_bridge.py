@@ -385,6 +385,18 @@ class TestRuntimeFlags:
         # Fallback panel_version matches PANEL_VERSION
         assert f"pv.write('{PANEL_VERSION}')" in html
 
+    def test_apply_script_syncs_last_state_str_and_fallback_supports_both(self, bridge):
+        """applyScript must return the applied state so lastStateStr updates in
+        lockstep (preventing X-swap-back dropped updates), and the non-Node-fs
+        fallback must support atomic 'both' commands."""
+        bridge.deploy()
+        with open(os.path.join(_bridge_dir(bridge), INDEX_FILENAME),
+                  encoding="utf-8") as f:
+            html = f.read()
+        assert "return out;" in html
+        assert "lastStateStr = result;" in html
+        assert "parts[2]=='both'&&parts.length>=9" in html
+
 
 class TestCepDebugMode:
     def test_ensure_cep_debug_mode_sets_player_debug_mode(self):

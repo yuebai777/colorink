@@ -57,7 +57,7 @@ DRAWING_FILENAME: Final = "drawing.txt"
 # new" — only the latter clears the "restart Photoshop" hint.
 # NOTE: keep the two hardcoded '…' literals inside _INDEX_TEMPLATE in sync
 # (the Node-fs panel_version write and the fallback pv.write(...)).
-PANEL_VERSION: Final = 17
+PANEL_VERSION: Final = 18
 
 # Focus-restore trigger file (<base>_<pid>.txt). Colorink drops it next to
 # cmd.txt when it wants Photoshop to pull input focus back itself via the
@@ -387,11 +387,14 @@ function applyScript(d, parts) {
         var isBg = (parseInt(parts[2], 10) === 1);
         s += "_setAM(" + (isBg ? "true" : "false") + "," + parseInt(parts[3], 10) + "," + parseInt(parts[4], 10) + "," + parseInt(parts[5], 10) + ");";
     }
-    // Apply writes the state back immediately.
+    // Apply writes the state back immediately and returns it so the JS side
+    // updates lastStateStr in lockstep (otherwise an external X-swap back to
+    // the pre-write color would match the stale lastStateStr and be dropped).
     s += "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
+        "var out=Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue);" +
         "var st=new File(d+'/state" + suff + ".txt');st.open('w');" +
-        "st.write(Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue));" +
-        "st.close();}catch(e){}})()";
+        "st.write(out);" +
+        "st.close();return out;}catch(e){return '';}})()";
     return s;
 }
 function poll() {
@@ -407,7 +410,7 @@ function poll() {
         if (useNodeFs) {
             if (doBeat) {
                 try {
-                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '17');
+                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '18');
                     fs.writeFileSync(d + '/heartbeat' + suff + '.txt', String(Date.now()));
                 } catch (eBeat) {}
             }
@@ -438,12 +441,19 @@ function poll() {
                     if (forUs && parts.length >= 3 && parts[0] !== lastToken) {
                         lastToken = parts[0];
                         evalScript(applyScript(d, parts), function (result) {
-                            // Diagnostics: surface any apply failure.
+                            // Keep lastStateStr synchronized with what applyScript
+                            // just wrote to state_<pid>.txt so a subsequent X-swap
+                            // back to the previous color is never silently skipped.
                             try {
                                 if (result && typeof result === 'string' && result.indexOf("EvalScript error") !== -1) {
                                     fs.writeFileSync(d + '/apply_error.txt', "error=" + result + " cmd=" + raw);
-                                } else if (useNodeFs && fs.existsSync(d + '/apply_error.txt')) {
-                                    try { fs.unlinkSync(d + '/apply_error.txt'); } catch (e) {}
+                                } else {
+                                    if (result && typeof result === 'string' && result.indexOf('|') !== -1) {
+                                        lastStateStr = result;
+                                    }
+                                    if (useNodeFs && fs.existsSync(d + '/apply_error.txt')) {
+                                        try { fs.unlinkSync(d + '/apply_error.txt'); } catch (e) {}
+                                    }
                                 }
                             } catch (e3) {}
                         });
@@ -535,6 +545,20 @@ function poll() {
                 "fg.rgb.red=br;fg.rgb.green=bg3;fg.rgb.blue=bb;" +
                 "bg.rgb.red=fr;bg.rgb.green=fg2;bg.rgb.blue=fb;}" +
                 "applied=true;" +
+                "}else if(parts[2]=='both'&&parts.length>=9){" +
+                "function _setAMFb(isBg,r,g,b){try{" +
+                "var d0=new ActionDescriptor();var r0=new ActionReference();" +
+                "r0.putProperty(charIDToTypeID('Clr '),isBg?charIDToTypeID('BckC'):charIDToTypeID('FrgC'));" +
+                "d0.putReference(charIDToTypeID('null'),r0);" +
+                "var cd=new ActionDescriptor();" +
+                "cd.putDouble(charIDToTypeID('Rd  '),r);cd.putDouble(charIDToTypeID('Grn '),g);cd.putDouble(charIDToTypeID('Bl  '),b);" +
+                "d0.putObject(charIDToTypeID('T   '),charIDToTypeID('RGBC'),cd);" +
+                "d0.putString(charIDToTypeID('Srce'),'photoshopPicker');" +
+                "executeAction(charIDToTypeID('setd'),d0,DialogModes.NO);" +
+                "}catch(eAM){var c=isBg?app.backgroundColor:app.foregroundColor;c.rgb.red=r;c.rgb.green=g;c.rgb.blue=b;}}" +
+                "_setAMFb(false,parseInt(parts[3],10),parseInt(parts[4],10),parseInt(parts[5],10));" +
+                "_setAMFb(true,parseInt(parts[6],10),parseInt(parts[7],10),parseInt(parts[8],10));" +
+                "applied=true;" +
                 "}else if(parts.length>=6){" +
                 "var isBg=(parseInt(parts[2],10)==1);" +
                 "var r=parseInt(parts[3],10),g=parseInt(parts[4],10),b=parseInt(parts[5],10);" +
@@ -563,7 +587,7 @@ function poll() {
                 "}" +
                 (doBeat ?
                 "var pv=new File(d+'/panel_version" + suff + ".txt');pv.open('w');" +
-                "pv.write('17');pv.close();" +
+                "pv.write('18');pv.close();" +
                 "var h=new File(d+'/heartbeat" + suff + ".txt');h.open('w');" +
                 "h.write(String(new Date().getTime()));h.close();" : "") +
                 "}catch(e){}return __ckDidFocus?'FOCUS':'';})()";

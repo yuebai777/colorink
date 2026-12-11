@@ -586,3 +586,122 @@ def test_sync_succeeds_when_only_wheel_is_visible(monkeypatch):
     assert posted[0][0] == 0x2000
 
 
+# ── verified dual-slot picker helpers ─────────────────────────────────────
+class _LayoutSync:
+    _handle = 0x1234
+    _pid = 4321
+    _color_addr = 0x140321700
+    _base = 0x140000000
+    _layout = None
+
+
+def _picker_layout():
+    from core import sai2_brush_link
+    main = _LayoutSync._color_addr
+    return sai2_brush_link.SAI2MemoryLayout(
+        main_addr=main,
+        sub_addr=main + 4,
+        main_alpha_addr=main + 3,
+        sub_alpha_addr=main + 7,
+        main_picker_addr=main - 0x20,
+        sub_picker_addr=main - 0x10,
+        main_picker_alpha_addr=main - 0x14,
+        sub_picker_alpha_addr=main - 0x04,
+        verified_by="signature:x64-swap",
+    )
+
+
+def test_field_addresses_prefer_the_verified_layout():
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    fv, fs, fh = ui.SAI2UiSync._field_addresses(fake)
+    assert (fv, fs, fh) == (
+        fake._layout.main_picker_addr,
+        fake._layout.main_picker_addr + 4,
+        fake._layout.main_picker_addr + 8,
+    )
+
+
+def test_write_picker_alpha_uses_the_verified_float_address(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    written = []
+
+    def write(_handle, address, data):
+        written.append((address, bytes(data)))
+        return True
+
+    monkeypatch.setattr(sai2_brush_link, "_write_memory", write)
+    s = ui.SAI2UiSync("hsv")
+    assert s.write_picker_alpha(fake, True) is True
+    assert s.write_picker_alpha(fake, False) is True
+    assert written == [
+        (fake._layout.main_picker_alpha_addr, struct.pack("<f", 0.0)),
+        (fake._layout.main_picker_alpha_addr, struct.pack("<f", 1.0)),
+    ]
+
+
+def test_write_picker_alpha_without_layout_is_a_noop():
+    s = ui.SAI2UiSync("hsv")
+    assert s.write_picker_alpha(_FakeSync(), True) is False
+
+
+def test_read_main_picker_raw_reads_sixteen_bytes(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    raw = bytes(range(16))
+    monkeypatch.setattr(
+        sai2_brush_link, "_read_memory",
+        lambda _h, address, size: raw[:size]
+        if address == fake._layout.main_picker_addr else None,
+    )
+    s = ui.SAI2UiSync("hsv")
+    assert s.read_main_picker_raw(fake) == raw
+
+
+def test_read_main_picker_raw_rejects_partial_reads(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    monkeypatch.setattr(sai2_brush_link, "_read_memory",
+                        lambda _h, _a, _s: b"\x00" * 8)
+    s = ui.SAI2UiSync("hsv")
+    assert s.read_main_picker_raw(fake) is None
+
+
+def test_write_sub_picker_raw_forces_opaque_alpha(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    written = []
+    monkeypatch.setattr(
+        sai2_brush_link, "_write_memory",
+        lambda _h, address, data: written.append((address, bytes(data))) or True,
+    )
+    s = ui.SAI2UiSync("hsv")
+    raw = b"\x11" * 12 + b"\x22" * 4
+    assert s.write_sub_picker_raw(fake, raw) is True
+    assert written[0][0] == fake._layout.sub_picker_addr
+    assert written[0][1][:12] == b"\x11" * 12
+    assert struct.unpack("<f", written[0][1][12:16])[0] == pytest.approx(1.0)
+
+
+def test_sync_sub_picker_writes_fields_and_opaque_alpha(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    written = []
+    monkeypatch.setattr(
+        sai2_brush_link, "_write_memory",
+        lambda _h, address, data: written.append((address, bytes(data))) or True,
+    )
+    s = ui.SAI2UiSync("hsv")
+    rgb = (128, 61, 27)
+    assert s.sync_sub_picker(fake, rgb) is True
+    expected = b"".join(ui.pack_field(v) for v in ui.fields_for("hsv", rgb))
+    expected += ui.pack_field(1.0)
+    assert written == [(fake._layout.sub_picker_addr, expected)]
+
+

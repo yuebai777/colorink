@@ -27,10 +27,21 @@ from core.photoshop_script_bridge import (
     PANEL_VERSION,
     PhotoshopScriptBridge,
 )
+from core.swap_slot_coordinator import (
+    PhysicalPaletteSnapshot,
+    SwapPollResult,
+    SwapSlotCoordinator,
+    SwapWritePlan,
+    rgb_close,
+)
 
 # ---- constants -----------------------------------------------------------
 
 PROCESS_NAME = "Photoshop.exe"
+# CEP commands apply asynchronously (~25–150 ms) and the Wintab silence shield
+# spans 1.5 s; keep the pre-write physical echo guard slightly wider so a stale
+# state_<pid>.txt read-back can never be misread as an external X-swap.
+ASYNC_ECHO_WINDOW_S = 1.8
 DEBUG = False
 
 
@@ -74,6 +85,14 @@ class PhotoshopSync:
         # User-facing reason for the last failed connect / read / write.
         self.last_error: str = ""
         self.permission_issue: bool = False
+        # Shared virtual-slot state machine (same UX as SAI2 / PhotoCraft / CSP):
+        # Colorink slot 0 (FG) and slot 1 (BG) keep their swatch positions;
+        # physical PS foreground always holds Colorink's active slot so clicking
+        # BG paints with BG immediately and pressing X in PS moves only the
+        # highlight ring.
+        self.coordinator = SwapSlotCoordinator()
+        self._inflight: dict | None = None
+        self.last_write_was_noop: bool = False
 
     # -- instance discovery -----------------------------------------------------
 
@@ -193,7 +212,74 @@ class PhotoshopSync:
             return True
         return self.connect() and self._bridge is not None
 
-    # -- slot readers ---------------------------------------------------------------
+    # -- slot readers & swap coordinator ----------------------------------------
+
+    @property
+    def active_slot(self) -> int:
+        return self.coordinator.active_slot
+
+    def reset_slot_mapping(self, active_slot: int = 0) -> None:
+        """Reset the virtual FG/BG slot mapping and any in-flight echo guard."""
+        self.coordinator.reset(0 if int(active_slot) == 0 else 1)
+        self._inflight = None
+        self.last_write_was_noop = False
+
+    def read_palette(self) -> PhysicalPaletteSnapshot | None:
+        """Read Photoshop's physical foreground/background pair atomically."""
+        if not self._ensure_bridge() or self._bridge is None:
+            return None
+        state = self._bridge.read_state(self._pid)
+        if state is None:
+            return None
+        fg = state.get("fg")
+        bg = state.get("bg")
+        if fg is None or bg is None:
+            return None
+        return PhysicalPaletteSnapshot(
+            main_rgb=(int(fg["r"]), int(fg["g"]), int(fg["b"])),
+            sub_rgb=(int(bg["r"]), int(bg["g"]), int(bg["b"])),
+            main_transparent=False,
+            sub_transparent=False,
+        )
+
+    def poll_slots(self) -> SwapPollResult | None:
+        """Poll Photoshop and fold physical FG/BG into Colorink's virtual slots.
+
+        Suppresses stale pre-write CEP read-backs while an async command is in
+        flight so switching slots in Colorink can never be mistaken for an
+        external X-swap in Photoshop.
+        """
+        snapshot = self.read_palette()
+        if snapshot is None:
+            return None
+
+        inflight = self._inflight
+        if inflight is not None:
+            age = time.monotonic() - inflight["ts"]
+            if age >= ASYNC_ECHO_WINDOW_S:
+                self._inflight = None
+            else:
+                target_main = inflight["target_main"]
+                target_sub = inflight["target_sub"]
+                pre_main = inflight["pre_main"]
+                pre_sub = inflight["pre_sub"]
+                main_landed = target_main is None or rgb_close(snapshot.main_rgb, target_main)
+                sub_landed = target_sub is None or rgb_close(snapshot.sub_rgb, target_sub)
+                if main_landed and sub_landed:
+                    # CEP applied our write — close the echo guard immediately.
+                    self._inflight = None
+                else:
+                    # Stale pre-write read-back (or pre-switch PS colors when
+                    # seeded without prior observation): ignore until applied.
+                    main_is_pre = pre_main is None or rgb_close(snapshot.main_rgb, pre_main)
+                    sub_is_pre = pre_sub is None or rgb_close(snapshot.sub_rgb, pre_sub)
+                    if main_is_pre and sub_is_pre:
+                        return None
+                    # Genuinely new external change (e.g. user eyedropped or
+                    # pressed X right after our write): let it through now.
+                    self._inflight = None
+
+        return self.coordinator.ingest_poll(snapshot, supports_transparent=False)
 
     def get_color(self) -> dict[str, int] | None:
         """Read the current Photoshop foreground colour (slot 0)."""
@@ -217,6 +303,104 @@ class PhotoshopSync:
 
     # -- slot writers ---------------------------------------------------------------
 
+    def _apply_write_plan(self, plan: SwapWritePlan) -> bool:
+        self.last_write_was_noop = False
+        if plan.is_noop:
+            self.last_write_was_noop = True
+            return True
+        if not self._ensure_bridge() or self._bridge is None:
+            return False
+
+        now = time.monotonic()
+        # Preserve the original pre-write physical snapshot if a previous write
+        # is still settling so rapid drags keep suppressing stale CEP echoes.
+        if (
+            self._inflight is not None
+            and (now - self._inflight["ts"]) < ASYNC_ECHO_WINDOW_S
+        ):
+            pre_main = self._inflight["pre_main"]
+            pre_sub = self._inflight["pre_sub"]
+        else:
+            pre_main = self.coordinator._raw_main
+            pre_sub = self.coordinator._raw_sub
+
+        token = str(time.time_ns())
+        ok = False
+        target_main = plan.main_rgb if plan.write_main else self.coordinator._raw_main
+        target_sub = plan.sub_rgb if plan.write_sub else self.coordinator._raw_sub
+
+        if plan.write_main and plan.write_sub and plan.main_rgb is not None and plan.sub_rgb is not None:
+            ok = self._bridge.send_both_colors(
+                token, self._pid,
+                plan.main_rgb[0], plan.main_rgb[1], plan.main_rgb[2],
+                plan.sub_rgb[0], plan.sub_rgb[1], plan.sub_rgb[2],
+            )
+        elif plan.write_main and plan.main_rgb is not None:
+            if plan.swap_picker and not plan.write_sub:
+                # Switching slots before the previous slot's colour was known:
+                # swap first so PS preserves its existing foreground in bg.
+                self._bridge.send_swap(str(time.time_ns()), self._pid)
+                token = str(time.time_ns())
+            ok = self._bridge.send_color(
+                token, self._pid, 0,
+                plan.main_rgb[0], plan.main_rgb[1], plan.main_rgb[2],
+            )
+        elif plan.write_sub and plan.sub_rgb is not None:
+            ok = self._bridge.send_color(
+                token, self._pid, 1,
+                plan.sub_rgb[0], plan.sub_rgb[1], plan.sub_rgb[2],
+            )
+
+        if ok:
+            self.coordinator.commit_write(plan)
+            self._inflight = {
+                "pre_main": pre_main,
+                "pre_sub": pre_sub,
+                "target_main": target_main,
+                "target_sub": target_sub,
+                "ts": time.monotonic(),
+            }
+        return ok
+
+    def set_slot_color(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        *,
+        color_index: int = 0,
+        slot_change: bool = False,
+    ) -> bool:
+        """Write Colorink virtual slot 0 (FG) or 1 (BG) and make it Photoshop's
+        active painting foreground (parking the other slot in background)."""
+        plan = self.coordinator.plan_write(
+            0 if int(color_index) == 0 else 1,
+            (clamp8(r), clamp8(g), clamp8(b)),
+            transparent=False,
+            slot_change=bool(slot_change),
+        )
+        return self._apply_write_plan(plan)
+
+    def sync_active_slot(self, color_index: int) -> bool:
+        """Ensure virtual slot *color_index* is active in Photoshop's foreground."""
+        idx = 0 if int(color_index) == 0 else 1
+        if idx == self.coordinator.active_slot:
+            self.last_write_was_noop = True
+            return True
+        target_rgb = self.coordinator._slot_rgb.get(idx)
+        if target_rgb is not None:
+            return self.set_slot_color(
+                target_rgb[0], target_rgb[1], target_rgb[2],
+                color_index=idx, slot_change=True,
+            )
+        if not self._ensure_bridge() or self._bridge is None:
+            return False
+        ok = self._bridge.send_swap(str(time.time_ns()), self._pid)
+        if ok:
+            self.coordinator.reset(idx)
+            self._inflight = None
+        return ok
+
     def swap_slots(self) -> bool:
         """Swap Photoshop's foreground/background (like pressing X)."""
         if not self._ensure_bridge() or self._bridge is None:
@@ -231,16 +415,24 @@ class PhotoshopSync:
         return self._bridge.send_color(
             str(time.time_ns()), self._pid, color_index, r, g, b)
 
-    def set_both_colors(self, fg_r: int, fg_g: int, fg_b: int,
-                        bg_r: int, bg_g: int, bg_b: int) -> bool:
-        """Write both foreground and background colours in a single atomic command."""
-        fg_r, fg_g, fg_b = clamp8(fg_r), clamp8(fg_g), clamp8(fg_b)
-        bg_r, bg_g, bg_b = clamp8(bg_r), clamp8(bg_g), clamp8(bg_b)
-        if not self._ensure_bridge() or self._bridge is None:
-            return False
-        return self._bridge.send_both_colors(
-            str(time.time_ns()), self._pid,
-            fg_r, fg_g, fg_b, bg_r, bg_g, bg_b)
+    def set_both_colors(
+        self,
+        fg_r: int, fg_g: int, fg_b: int,
+        bg_r: int, bg_g: int, bg_b: int,
+        *,
+        active_slot: int | None = None,
+    ) -> bool:
+        """Atomically write both virtual slots, placing whichever slot is
+        active into Photoshop's painting foreground."""
+        fg = (clamp8(fg_r), clamp8(fg_g), clamp8(fg_b))
+        bg = (clamp8(bg_r), clamp8(bg_g), clamp8(bg_b))
+        target_slot = (
+            self.coordinator.active_slot
+            if active_slot is None
+            else (0 if int(active_slot) == 0 else 1)
+        )
+        plan = self.coordinator.seed_palette(fg, bg, active_slot=target_slot)
+        return self._apply_write_plan(plan)
 
     # -- status / meta -----------------------------------------------------------
 
@@ -367,3 +559,6 @@ class PhotoshopSync:
         self._pid = None
         self._bridge = None
         self.backend = ""
+        self.coordinator.reset(0)
+        self._inflight = None
+        self.last_write_was_noop = False
