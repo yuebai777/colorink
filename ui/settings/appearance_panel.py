@@ -2563,8 +2563,8 @@ class AppearancePanelMixin:
 
     def _build_picker_page(self, page_picker):
         # ═══════════════════ Page: 色环 ═══════════════════
-        # ── Card 1: 色环与切片 ──
-        card_wheel, cl_wheel = self._begin_card(page_picker, i18n.tr("色环与切片"))
+        # ── Card 1: 基础与布局 ──
+        card_wheel, cl_wheel = self._begin_card(page_picker, i18n.tr("基础与布局"))
         grid_wheel = QGridLayout()
         grid_wheel.setSpacing(8)
         grid_wheel.setColumnMinimumWidth(0, 110)
@@ -2585,49 +2585,6 @@ class AppearancePanelMixin:
 
         cl_wheel.addLayout(grid_wheel)
 
-        self.cb_show_module_btn = QCheckBox(i18n.tr("显示色环模块标签栏"))
-        self.cb_show_module_btn.setToolTip(i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"))
-        self.cb_show_module_btn.stateChanged.connect(self.save_settings)
-        cl_wheel.addWidget(self._make_setting_row(
-            i18n.tr("显示模块标签栏"),
-            i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"),
-            self.cb_show_module_btn
-        ))
-
-        # Which wheel modules appear as tabs (at least one stays checked)
-        row_tabs = QHBoxLayout()
-        row_tabs.setSpacing(8)
-        row_tabs.addWidget(QLabel(i18n.tr("标签栏显示的模块")))
-        self.wheel_tab_checks = {}
-        for key, label in (("hsv", "HSV"), ("vhsv", "VHSV"), ("hls", "HLS"),
-                           ("rgb", "RGB"), ("lch", "LCH")):
-            cb = QCheckBox(label)
-            cb.stateChanged.connect(self._on_wheel_tab_check_changed)
-            row_tabs.addWidget(cb)
-            self.wheel_tab_checks[key] = cb
-        row_tabs.addStretch()
-        cl_wheel.addLayout(row_tabs)
-
-        # What travels with a wheel page when it is torn off. The wheel is
-        # always there; these two decorations can be switched off.
-        row_float = QHBoxLayout()
-        row_float.setSpacing(8)
-        row_float.addWidget(QLabel(i18n.tr("浮出色图窗口")))
-        self.cb_floating_wheel_swatches = QCheckBox(
-            i18n.tr("浮出色图显示前景/背景色"))
-        self.cb_floating_wheel_buttons = QCheckBox(
-            i18n.tr("浮出色图显示模式按钮"))
-        self.cb_floating_wheel_swatches.setToolTip(
-            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
-        self.cb_floating_wheel_buttons.setToolTip(
-            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
-        self.cb_floating_wheel_swatches.stateChanged.connect(self.save_settings)
-        self.cb_floating_wheel_buttons.stateChanged.connect(self.save_settings)
-        row_float.addWidget(self.cb_floating_wheel_swatches)
-        row_float.addWidget(self.cb_floating_wheel_buttons)
-        row_float.addStretch()
-        cl_wheel.addLayout(row_float)
-
         self.cb_flip_wheel = QCheckBox(i18n.tr("水平翻转色环"))
         self.cb_flip_wheel.setToolTip(i18n.tr("水平镜像色环（颜色排列左右翻转）"))
         self.cb_flip_wheel.stateChanged.connect(self.save_settings)
@@ -2637,13 +2594,23 @@ class AppearancePanelMixin:
             self.cb_flip_wheel
         ))
 
+        # Ringless mode settings
+        self.ringless_settings = RinglessSettingsWidget()
+        self.ringless_settings.changed.connect(self.save_settings)
+        cl_wheel.addWidget(self.ringless_settings)
+
+        page_picker.addWidget(card_wheel)
+
+        # ── Card 2: 取色辅助 ──
+        card_assist, cl_assist = self._begin_card(page_picker, i18n.tr("取色辅助"))
+
         self.cb_show_color_readout = QCheckBox(i18n.tr("显示颜色数值"))
         _readout_tip = i18n.tr(
             "在色轮与 LAB 视图显示当前颜色数值（点击可切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX）"
         )
         self.cb_show_color_readout.setToolTip(_readout_tip)
         self.cb_show_color_readout.stateChanged.connect(self.save_settings)
-        cl_wheel.addWidget(self._make_setting_row(
+        cl_assist.addWidget(self._make_setting_row(
             i18n.tr("显示颜色数值"),
             _readout_tip,
             self.cb_show_color_readout,
@@ -2655,7 +2622,7 @@ class AppearancePanelMixin:
         )
         self.cb_show_color_compare.setToolTip(_color_compare_tip)
         self.cb_show_color_compare.stateChanged.connect(self.save_settings)
-        cl_wheel.addWidget(self._make_setting_row(
+        cl_assist.addWidget(self._make_setting_row(
             i18n.tr("显示颜色对比"),
             _color_compare_tip,
             self.cb_show_color_compare,
@@ -2665,15 +2632,16 @@ class AppearancePanelMixin:
         _sv_lock_btn_tip = i18n.tr("在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮")
         self.cb_show_sv_lock_btn.setToolTip(_sv_lock_btn_tip)
         self.cb_show_sv_lock_btn.stateChanged.connect(self.save_settings)
-        cl_wheel.addWidget(self._make_setting_row(
+        cl_assist.addWidget(self._make_setting_row(
             i18n.tr("显示明度/饱和度锁定按钮"),
             _sv_lock_btn_tip,
             self.cb_show_sv_lock_btn,
         ))
 
         grid_sv_lock = QGridLayout()
+        grid_sv_lock.setContentsMargins(12, 0, 0, 0)
         grid_sv_lock.setSpacing(8)
-        grid_sv_lock.setColumnMinimumWidth(0, 110)
+        grid_sv_lock.setColumnMinimumWidth(0, 98)
         grid_sv_lock.setColumnStretch(1, 1)
         grid_sv_lock.addWidget(QLabel(i18n.tr("锁定色彩空间")), 0, 0)
         self.combo_sv_lock_space = NonScrollComboBox()
@@ -2687,17 +2655,83 @@ class AppearancePanelMixin:
             self.combo_sv_lock_space.addItem(_sv_label, _sv_key)
         self.combo_sv_lock_space.currentIndexChanged.connect(self.save_settings)
         grid_sv_lock.addWidget(self.combo_sv_lock_space, 0, 1)
-        cl_wheel.addLayout(grid_sv_lock)
+        cl_assist.addLayout(grid_sv_lock)
 
-        # Ringless mode settings
-        self.ringless_settings = RinglessSettingsWidget()
-        self.ringless_settings.changed.connect(self.save_settings)
-        cl_wheel.addWidget(self.ringless_settings)
+        page_picker.addWidget(card_assist)
 
-        page_picker.addWidget(card_wheel)
+        # ── Card 3: 模块标签栏 ──
+        card_tabs, cl_tabs = self._begin_card(page_picker, i18n.tr("模块标签栏"))
 
-        # ── Card 2: 全局屏幕取色 ──
-        card_pz, cl_pz = self._begin_card(page_picker, i18n.tr("全局屏幕取色"))
+        self.cb_show_module_btn = QCheckBox(i18n.tr("显示色环模块标签栏"))
+        self.cb_show_module_btn.setToolTip(i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"))
+        self.cb_show_module_btn.stateChanged.connect(self.save_settings)
+        cl_tabs.addWidget(self._make_setting_row(
+            i18n.tr("显示模块标签栏"),
+            i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"),
+            self.cb_show_module_btn
+        ))
+
+        # Which wheel modules appear as tabs (at least one stays checked)
+        tabs_block = QVBoxLayout()
+        tabs_block.setContentsMargins(2, 2, 2, 2)
+        tabs_block.setSpacing(6)
+        lbl_tabs_title = QLabel(i18n.tr("标签栏显示的模块"))
+        lbl_tabs_title.setObjectName("RowTitle")
+        tabs_block.addWidget(lbl_tabs_title)
+        lbl_tabs_sub = QLabel(i18n.tr("至少保留一个模块；勾选后显示在取色区顶部标签栏"))
+        lbl_tabs_sub.setObjectName("RowSubtitle")
+        lbl_tabs_sub.setWordWrap(True)
+        tabs_block.addWidget(lbl_tabs_sub)
+
+        row_tabs = QHBoxLayout()
+        row_tabs.setContentsMargins(2, 2, 0, 0)
+        row_tabs.setSpacing(14)
+        self.wheel_tab_checks = {}
+        for key, label in (("hsv", "HSV"), ("vhsv", "VHSV"), ("hls", "HLS"),
+                           ("rgb", "RGB"), ("lch", "LCH")):
+            cb = QCheckBox(label)
+            cb.stateChanged.connect(self._on_wheel_tab_check_changed)
+            row_tabs.addWidget(cb)
+            self.wheel_tab_checks[key] = cb
+        row_tabs.addStretch()
+        tabs_block.addLayout(row_tabs)
+        cl_tabs.addLayout(tabs_block)
+
+        page_picker.addWidget(card_tabs)
+
+        # ── Card 4: 浮出色图窗口 ──
+        # What travels with a wheel page when it is torn off. The wheel is
+        # always there; these two decorations can be switched off.
+        card_float, cl_float = self._begin_card(page_picker, i18n.tr("浮出色图窗口"))
+
+        self.cb_floating_wheel_swatches = QCheckBox(
+            i18n.tr("浮出色图显示前景/背景色"))
+        self.cb_floating_wheel_swatches.setToolTip(
+            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
+        self.cb_floating_wheel_swatches.stateChanged.connect(self.save_settings)
+        cl_float.addWidget(self._make_setting_row(
+            i18n.tr("显示前景/背景色"),
+            i18n.tr("拖出后的色图浮窗保留前景/背景色块与透明色块"),
+            self.cb_floating_wheel_swatches,
+        ))
+
+        self.cb_floating_wheel_buttons = QCheckBox(
+            i18n.tr("浮出色图显示模式按钮"))
+        self.cb_floating_wheel_buttons.setToolTip(
+            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
+        self.cb_floating_wheel_buttons.stateChanged.connect(self.save_settings)
+        cl_float.addWidget(self._make_setting_row(
+            i18n.tr("显示模式按钮"),
+            i18n.tr("拖出后的色图浮窗保留 LAB 切换、形状与调和等模式按钮"),
+            self.cb_floating_wheel_buttons,
+        ))
+
+        page_picker.addWidget(card_float)
+
+    def _build_eyedropper_page(self, page_eyedropper):
+        # ═══════════════════ Page: 屏幕取色 ═══════════════════
+        # ── Card 1: 全局屏幕取色 ──
+        card_pz, cl_pz = self._begin_card(page_eyedropper, i18n.tr("全局屏幕取色"))
         grid_pz = QGridLayout()
         grid_pz.setSpacing(8)
         grid_pz.setColumnMinimumWidth(0, 110)
@@ -2720,14 +2754,58 @@ class AppearancePanelMixin:
         row_picker_zoom.addStretch()
         grid_pz.addLayout(row_picker_zoom, 0, 1)
 
+        grid_pz.addWidget(QLabel(i18n.tr("默认采样范围")), 1, 0)
+        self.combo_picker_sample_size = NonScrollComboBox()
+        self.combo_picker_sample_size.addItem(i18n.tr("1×1（单像素）"), 1)
+        self.combo_picker_sample_size.addItem(i18n.tr("3×3（平均）"), 3)
+        self.combo_picker_sample_size.addItem(i18n.tr("5×5（平均）"), 5)
+        self.combo_picker_sample_size.currentIndexChanged.connect(self.save_settings)
+        grid_pz.addWidget(self.combo_picker_sample_size, 1, 1)
+
         cl_pz.addLayout(grid_pz)
-        lbl_pz_hint = QLabel(i18n.tr(
-            "按下「全局取色」快捷键取色时，鼠标跟随放大镜的默认缩放倍率（取色时也可滚轮调节 2× ~ 20×）"
+
+        self.cb_picker_shortcuts_hint = QCheckBox(i18n.tr("显示快捷操作提示"))
+        self.cb_picker_shortcuts_hint.stateChanged.connect(self.save_settings)
+        cl_pz.addWidget(self._make_setting_row(
+            i18n.tr("显示快捷操作提示"),
+            i18n.tr("取色时在屏幕左下角显示快捷键提示栏（取色中按 H 也可切换）"),
+            self.cb_picker_shortcuts_hint,
         ))
-        lbl_pz_hint.setObjectName("TipDesc")
+
+        lbl_pz_hint = QLabel(i18n.tr(
+            "按下「全局取色」快捷键取色时生效，取色中也可直接滚轮调倍率或按 1/2/3 切换采样范围（快捷键可在「快捷键」页设置）"
+        ))
+        lbl_pz_hint.setObjectName("RowSubtitle")
         lbl_pz_hint.setWordWrap(True)
         cl_pz.addWidget(lbl_pz_hint)
-        page_picker.addWidget(card_pz)
+        page_eyedropper.addWidget(card_pz)
+
+        # ── Card 2: 取色视窗快捷操作 ──
+        card_tips, cl_tips = self._begin_card(page_eyedropper, i18n.tr("取色视窗快捷操作"))
+        grid_tips = QGridLayout()
+        grid_tips.setSpacing(8)
+        grid_tips.setColumnMinimumWidth(0, 84)
+        grid_tips.setColumnStretch(1, 1)
+        tips_data = [
+            (i18n.tr("滚轮"), i18n.tr("上下滚动调节放大镜倍率 (2× ~ 20×)")),
+            ("1~3 / R", i18n.tr("切换采样范围 1×1 / 3×3 / 5×5")),
+            (i18n.tr("Ctrl + 左键"), i18n.tr("连续取色（松开 Ctrl 退出）")),
+            ("Alt", i18n.tr("按住或松开临时冻结取色画面")),
+            ("Shift", i18n.tr("按住锁定水平或垂直采样轴")),
+            (i18n.tr("空格"), i18n.tr("按住临时隐藏准星，查看底层像素")),
+            ("H", i18n.tr("显示 / 隐藏左下角快捷操作提示")),
+            (i18n.tr("右键 / Esc"), i18n.tr("取消并退出取色")),
+        ]
+        for idx, (key_label, tip_desc) in enumerate(tips_data):
+            lbl_k = QLabel(key_label)
+            lbl_k.setObjectName("TipKey")
+            lbl_d = QLabel(tip_desc)
+            lbl_d.setObjectName("TipDesc")
+            lbl_d.setWordWrap(True)
+            grid_tips.addWidget(lbl_k, idx, 0)
+            grid_tips.addWidget(lbl_d, idx, 1)
+        cl_tips.addLayout(grid_tips)
+        page_eyedropper.addWidget(card_tips)
 
     def _build_lab_page(self, page_lab):
         # ═══════════════════ Page: LAB ═══════════════════

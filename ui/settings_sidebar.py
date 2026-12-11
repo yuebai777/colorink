@@ -120,6 +120,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             ("LAB", "lab"),
             ("滑块", "sliders"),
             ("面板", "panels"),
+            ("屏幕取色", "eyedropper"),
             ("灰度滤镜", "filter"),
             ("同步", "software"),
             ("系统", "about"),
@@ -139,17 +140,18 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
         self._page_layouts = {}
 
-        # Create 10 categorized pages
-        page_hotkeys   = self._make_page("快捷键")
-        page_interface = self._make_page("界面")
-        page_window    = self._make_page("窗口")
-        page_picker    = self._make_page("色环")
-        page_lab       = self._make_page("LAB")
-        page_sliders   = self._make_page("滑块")
-        page_panels    = self._make_page("面板")
-        page_filter    = self._make_page("灰度滤镜")
-        page_sync      = self._make_page("同步")
-        page_about     = self._make_page("系统")
+        # Create 11 categorized pages
+        page_hotkeys    = self._make_page("快捷键")
+        page_interface  = self._make_page("界面")
+        page_window     = self._make_page("窗口")
+        page_picker     = self._make_page("色环")
+        page_lab        = self._make_page("LAB")
+        page_sliders    = self._make_page("滑块")
+        page_panels     = self._make_page("面板")
+        page_eyedropper = self._make_page("屏幕取色")
+        page_filter     = self._make_page("灰度滤镜")
+        page_sync       = self._make_page("同步")
+        page_about      = self._make_page("系统")
 
         # ═══════════════════ Page 1: 快捷键 ═══════════════════
         self._conflict_banner = QFrame()
@@ -310,36 +312,13 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         cl_popup_hk.addWidget(self._lbl_popup_empty_hint)
         page_hotkeys.addWidget(self.card_popup_hotkeys)
 
-        # ── Card 2: 取色视窗快捷操作 ──
-        card_tips, cl_tips = self._begin_card(page_hotkeys, i18n.tr("取色视窗快捷操作"))
-        grid_tips = QGridLayout()
-        grid_tips.setSpacing(8)
-        grid_tips.setColumnMinimumWidth(0, 80)
-        grid_tips.setColumnStretch(1, 1)
-        tips_data = [
-            ("Alt", i18n.tr("按住或松开临时冻结取色画面")),
-            (i18n.tr("滚轮"), i18n.tr("上下滚动调节放大镜倍率 (2× ~ 20×)")),
-            ("Shift", i18n.tr("按住锁定水平或垂直采样轴")),
-            (i18n.tr("空格"), i18n.tr("按住临时隐藏准星，查看底层像素")),
-        ]
-        for idx, (key_label, tip_desc) in enumerate(tips_data):
-            lbl_k = QLabel(key_label)
-            lbl_k.setObjectName("TipKey")
-            lbl_d = QLabel(tip_desc)
-            lbl_d.setObjectName("TipDesc")
-            lbl_d.setWordWrap(True)
-            grid_tips.addWidget(lbl_k, idx, 0)
-            grid_tips.addWidget(lbl_d, idx, 1)
-        cl_tips.addLayout(grid_tips)
-        page_hotkeys.addWidget(card_tips)
-
         # ═══════════════════ Page 2: 界面 ═══════════════════
         self._build_interface_page(page_interface)
 
         # ═══════════════════ Page 3: 窗口 ═══════════════════
         self._build_window_page(page_window)
 
-        # ═══════════════════ Page 4: 取色器 ═══════════════════
+        # ═══════════════════ Page 4: 色环 ═══════════════════
         self._build_picker_page(page_picker)
 
         # ═══════════════════ Page 5: LAB ═══════════════════
@@ -351,13 +330,16 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         # ═══════════════════ Page 7: 面板 ═══════════════════
         self._build_panels_page(page_panels)
 
-        # ═══════════════════ Page 8: 灰度滤镜 ═══════════════════
+        # ═══════════════════ Page 8: 屏幕取色 ═══════════════════
+        self._build_eyedropper_page(page_eyedropper)
+
+        # ═══════════════════ Page 9: 灰度滤镜 ═══════════════════
         self._build_filter_page(page_filter)
 
-        # ═══════════════════ Page 9: 同步 ═══════════════════
+        # ═══════════════════ Page 10: 同步 ═══════════════════
         self._build_sync_page(page_sync)
 
-        # ═══════════════════ Page 10: 系统 ═══════════════════
+        # ═══════════════════ Page 11: 系统 ═══════════════════
         self._build_about_page(page_about)
         # Keep section cards at their natural size, top-aligned: one trailing
         # stretch absorbs the fixed window's leftover height on short pages.
@@ -489,6 +471,23 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         
         zoom_val = self.cfg.get("pickerZoom", 6)
         self.lbl_picker_zoom.setText(f"{zoom_val}×")
+
+        if hasattr(self, "combo_picker_sample_size"):
+            _sample_idx = self.combo_picker_sample_size.findData(
+                int(self.cfg.get("pickerSampleSize", 1))
+            )
+            self.combo_picker_sample_size.blockSignals(True)
+            self.combo_picker_sample_size.setCurrentIndex(
+                _sample_idx if _sample_idx >= 0 else 0
+            )
+            self.combo_picker_sample_size.blockSignals(False)
+
+        if hasattr(self, "cb_picker_shortcuts_hint"):
+            self.cb_picker_shortcuts_hint.blockSignals(True)
+            self.cb_picker_shortcuts_hint.setChecked(
+                bool(self.cfg.get("pickerShowShortcutsHint", True))
+            )
+            self.cb_picker_shortcuts_hint.blockSignals(False)
         
         self.zoom_slider.blockSignals(True)
         self.zoom_slider.setValue(self.cfg.get("uiScale", 100))
@@ -1321,6 +1320,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             self.cfg["showSvLockButton"] = self.cb_show_sv_lock_btn.isChecked()
         if hasattr(self, "combo_sv_lock_space"):
             self.cfg["svLockSpace"] = self.combo_sv_lock_space.currentData() or "oklch"
+        if hasattr(self, "combo_picker_sample_size"):
+            _sample_data = self.combo_picker_sample_size.currentData()
+            self.cfg["pickerSampleSize"] = int(_sample_data) if _sample_data in (1, 3, 5) else 1
+        if hasattr(self, "cb_picker_shortcuts_hint"):
+            self.cfg["pickerShowShortcutsHint"] = self.cb_picker_shortcuts_hint.isChecked()
         
         self.cfg.update(self._grayscale_filter_config())
 

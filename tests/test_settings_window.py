@@ -266,10 +266,10 @@ class TestTabStructure:
     def test_pages_exist(self, sidebar):
         assert hasattr(sidebar, "stack")
         assert sidebar.stack is not None
-        assert sidebar.stack.count() == 10
+        assert sidebar.stack.count() == 11
 
     def test_nav_labels(self, sidebar):
-        expected = ["快捷键", "界面", "窗口", "色环", "LAB", "滑块", "面板", "灰度滤镜", "同步", "系统"]
+        expected = ["快捷键", "界面", "窗口", "色环", "LAB", "滑块", "面板", "屏幕取色", "灰度滤镜", "同步", "系统"]
         for i, text in enumerate(expected):
             assert sidebar.nav.item(i).text() == text
 
@@ -290,12 +290,12 @@ class TestTabStructure:
 
     def test_language_combo_in_system_page(self, sidebar):
         # 语言放在“系统”页
-        system_page = sidebar.stack.widget(9)
+        system_page = sidebar.stack.widget(10)
         assert system_page.isAncestorOf(sidebar.cmb_language)
 
     def test_grayscale_in_filter_page(self, sidebar):
-        # Page index 7 = "灰度滤镜"
-        filter_page = sidebar.stack.widget(7)
+        # Page index 8 = "灰度滤镜"
+        filter_page = sidebar.stack.widget(8)
         assert filter_page.isAncestorOf(sidebar.combo_grayscale_backend)
 
     def test_btn_pick_in_hotkeys_page(self, sidebar):
@@ -363,9 +363,39 @@ class TestReorganizedSettings:
         assert hotkeys_page.isAncestorOf(sidebar.btn_follow)
         assert hotkeys_page.isAncestorOf(sidebar.cb_follow_mouse)
 
-    def test_picker_zoom_in_picker_page(self, sidebar):
-        picker_page = sidebar.stack.widget(3)
-        assert picker_page.isAncestorOf(sidebar.btn_zoom_dec)
+    def test_picker_zoom_in_eyedropper_page(self, sidebar):
+        wheel_page = sidebar.stack.widget(3)
+        eyedropper_page = sidebar.stack.widget(7)
+        assert not wheel_page.isAncestorOf(sidebar.btn_zoom_dec)
+        assert eyedropper_page.isAncestorOf(sidebar.btn_zoom_dec)
+        assert eyedropper_page.isAncestorOf(sidebar.combo_picker_sample_size)
+        assert eyedropper_page.isAncestorOf(sidebar.cb_picker_shortcuts_hint)
+
+    def test_wheel_page_is_grouped_into_four_cards(self, sidebar):
+        from PyQt6.QtWidgets import QLabel
+        wheel_page = sidebar.stack.widget(3)
+        headers = [
+            lbl.text() for lbl in wheel_page.findChildren(QLabel)
+            if lbl.objectName() == "SectionHeader"
+        ]
+        assert headers == ["基础与布局", "取色辅助", "模块标签栏", "浮出色图窗口"]
+
+    def test_eyedropper_settings_round_trip(self, sidebar):
+        idx = sidebar.combo_picker_sample_size.findData(5)
+        assert idx >= 0
+        sidebar.combo_picker_sample_size.setCurrentIndex(idx)
+        sidebar.cb_picker_shortcuts_hint.setChecked(False)
+        sidebar.save_settings()
+        assert sidebar.cfg["pickerSampleSize"] == 5
+        assert sidebar.cfg["pickerShowShortcutsHint"] is False
+
+        sidebar.cfg["pickerSampleSize"] = 3
+        sidebar.cfg["pickerShowShortcutsHint"] = True
+        from core import config as core_config
+        core_config.save_hotkey_config(sidebar.cfg)
+        sidebar.refresh_ui()
+        assert sidebar.combo_picker_sample_size.currentData() == 3
+        assert sidebar.cb_picker_shortcuts_hint.isChecked() is True
 
     def test_history_settings_merged(self, sidebar):
         assert "History" not in sidebar.slider_rows
@@ -439,7 +469,7 @@ class TestReorganizedSettings:
         assert not hasattr(sidebar, "btn_hist_down")
 
     def test_sync_and_versions_share_one_card(self, sidebar):
-        software_page = sidebar.stack.widget(8)
+        software_page = sidebar.stack.widget(9)
         assert software_page.isAncestorOf(sidebar.combo_software)
         assert software_page.isAncestorOf(sidebar.combo_csp)
 

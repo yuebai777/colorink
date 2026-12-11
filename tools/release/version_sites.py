@@ -27,15 +27,9 @@ VERSION_SITES: list[tuple[str, str, str, int]] = [
     ),
     (
         "docs/.vitepress/theme/components/HomeLanding.vue",
-        r"(versionTag: 'v)(\d+\.\d+\.\d+)( 现已发布')",
-        "docs 首页版本标签",
-        1,
-    ),
-    (
-        "docs/.vitepress/theme/components/HomeLanding.vue",
-        r"(versionTag: 'v)(\d+\.\d+\.\d+)( Released')",
-        "docs 英文首页版本标签",
-        1,
+        r"(versionTag: 'v)(\d+\.\d+\.\d+)(')",
+        "docs 中英首页版本标签",
+        2,
     ),
     (
         "docs/download/index.md",

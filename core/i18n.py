@@ -895,6 +895,47 @@ _EN: dict[str, str] = {
     "将 PhotoCraft 的 connectAgents 恢复为 false；如正在运行，重启 PhotoCraft 后停止控制服务": (
         "Revert PhotoCraft's connectAgents back to false; if running, restart PhotoCraft to stop the control server"
     ),
+    # ── Color wheel reorganization & Eyedropper tab ──────────────────────
+    "屏幕取色": "Eyedropper",
+    "基础与布局": "Basics & layout",
+    "隐藏外圈色环以放大取色切片，适合紧凑窗口": (
+        "Hide the outer hue ring to enlarge the color slice for compact windows"
+    ),
+    "取色辅助": "Picking assists",
+    "模块标签栏": "Module tab bar",
+    "至少保留一个模块；勾选后显示在取色区顶部标签栏": (
+        "Keep at least one module checked; selected modules appear in the top tab bar"
+    ),
+    "拖出后的色图浮窗保留前景/背景色块与透明色块": (
+        "Keep foreground/background and transparent swatches in torn-off color wheel windows"
+    ),
+    "拖出后的色图浮窗保留 LAB 切换、形状与调和等模式按钮": (
+        "Keep LAB toggle, shape, and harmony mode buttons in torn-off color wheel windows"
+    ),
+    "默认采样范围": "Default sample size",
+    "1×1（单像素）": "1×1 (single pixel)",
+    "3×3（平均）": "3×3 (average)",
+    "5×5（平均）": "5×5 (average)",
+    "显示快捷操作提示": "Show shortcut hints",
+    "取色时在屏幕左下角显示快捷键提示栏（取色中按 H 也可切换）": (
+        "Show a shortcut hint bar in the bottom-left corner while picking (press H during picking to toggle)"
+    ),
+    "按下「全局取色」快捷键取色时生效，取色中也可直接滚轮调倍率或按 1/2/3 切换采样范围（快捷键可在「快捷键」页设置）": (
+        "Applied when starting global color picking via hotkey; you can also scroll to adjust zoom or press 1/2/3 to change sample size while picking (configure the hotkey under Hotkeys)"
+    ),
+    "取色视窗快捷操作": "Eyedropper overlay shortcuts",
+    "切换采样范围 1×1 / 3×3 / 5×5": "Switch sample size between 1×1 / 3×3 / 5×5",
+    "Ctrl + 左键": "Ctrl + Left click",
+    "连续取色（松开 Ctrl 退出）": "Pick multiple colors continuously (release Ctrl to exit)",
+    "显示 / 隐藏左下角快捷操作提示": "Show / hide bottom-left shortcut hints",
+    "右键 / Esc": "Right click / Esc",
+    "取消并退出取色": "Cancel and exit picking",
+    "设置全局屏幕取色时的默认像素采样范围（1×1 单像素或 3×3 / 5×5 区域平均）": (
+        "Set the default pixel sampling area for global screen picking (1×1 single pixel or 3×3 / 5×5 average)"
+    ),
+    "开启后，全局屏幕取色时在屏幕左下角显示快捷操作提示栏": (
+        "Show the shortcut hint overlay in the bottom-left corner during global screen picking"
+    ),
 }
 
 

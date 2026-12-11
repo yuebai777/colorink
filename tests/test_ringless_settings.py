@@ -200,8 +200,9 @@ class TestRinglessSettingsWidget:
         widget = RinglessSettingsWidget()
         layout = widget.layout()
         assert layout is not None
+        assert widget.enabled_row.isAncestorOf(widget.enabled_checkbox)
         assert layout.indexOf(widget.control_bar_position_row) == (
-            layout.indexOf(widget.enabled_checkbox) + 1
+            layout.indexOf(widget.enabled_row) + 1
         )
 
     def test_rgb_slice_module_option_is_available(self, qapp):

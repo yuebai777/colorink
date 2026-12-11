@@ -296,6 +296,22 @@ class SettingsHelpersMixin:
             p.drawRoundedRect(4, 5, 28, 10, 2, 2)
             p.drawRoundedRect(4, 19, 12, 12, 2, 2)
             p.drawRoundedRect(20, 19, 12, 12, 2, 2)
+        elif kind == "eyedropper":
+            # Diagonal eyedropper / pipette pointing bottom-left
+            p.drawPolygon(QPolygonF([
+                QPointF(19.0, 13.0),
+                QPointF(9.5, 22.5),
+                QPointF(7.5, 28.5),
+                QPointF(13.5, 26.5),
+                QPointF(23.0, 17.0),
+            ]))
+            p.drawLine(QPointF(17.5, 11.5), QPointF(24.5, 18.5))
+            bulb_pen = QPen(c)
+            bulb_pen.setWidthF(5.6)
+            bulb_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(bulb_pen)
+            p.drawLine(QPointF(23.0, 13.0), QPointF(26.5, 9.5))
+            p.setPen(pen)
         elif kind == "filter":
             # Grayscale contrast circle (half-shaded)
             p.drawEllipse(QPointF(cx, cy), 14, 14)
