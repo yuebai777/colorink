@@ -82,6 +82,7 @@ class RinglessLayout:
     control_bar_position: ControlBarPosition = "top"
     swatch_padding: int = _SWATCH_PAD
     swatch_offset_y: int = _SWATCH_OFFSET_Y
+    swatches_visible: bool = True
 
 
 def centered_control_offset(container_size: int, content_size: int) -> int:
@@ -109,24 +110,30 @@ def resolve_ringless_layout(
     config: RinglessConfig,
     wheel_page_active: bool,
     ui_scale: float,
+    *,
+    swatches_visible: bool = True,
+    bar_has_controls: bool = True,
 ) -> RinglessLayout:
     """Produce a RinglessLayout from config, page state, and UI scale.
 
     ``wheel_page_active`` is retained for API compatibility. The wheel layout
     stays enabled while its page is hidden so cached slice images survive LAB
-    round-trips. ``controls_enabled`` follows the dedicated control-bar setting.
+    round-trips. ``controls_enabled`` follows the dedicated control-bar setting,
+    collapsing to ``False`` (with ``control_bar_height=0``) when neither
+    overlay swatches nor any top-bar buttons/readout are enabled.
 
     ``ui_scale`` is clamped to a minimum of 0.01 to avoid zero/negative
     dimensions.
     """
     scale = max(0.01, ui_scale)
+    show_bar = bool(config.enabled) and (bool(swatches_visible) or bool(bar_has_controls))
     return RinglessLayout(
         # Keep the wheel layout stable while the LAB page is visible so page
         # switches do not invalidate the cached slice/ring images.
         wheel_enabled=config.enabled,
-        controls_enabled=config.enabled,
+        controls_enabled=show_bar,
         controls_side=config.controls_side,
-        control_bar_height=max(1, round(_BAR_H * scale)),
+        control_bar_height=max(1, round(_BAR_H * scale)) if show_bar else 0,
         margin=max(1, round(_MARGIN * scale)),
         swatch_width=max(1, round(_SWATCH_W * scale)),
         swatch_height=max(1, round(_SWATCH_H * scale)),
@@ -136,4 +143,5 @@ def resolve_ringless_layout(
         control_bar_position=config.control_bar_position,
         swatch_padding=max(1, round(_SWATCH_PAD * scale)),
         swatch_offset_y=max(1, round(_SWATCH_OFFSET_Y * scale)),
+        swatches_visible=bool(swatches_visible),
     )

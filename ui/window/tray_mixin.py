@@ -113,6 +113,12 @@ class TrayMixin:
         sw = getattr(self, "settings_window", None)
         if sw is not None and hasattr(sw, "_title_bar"):
             sw._title_bar._label.setText(i18n.tr("设置"))
+        iter_ro = getattr(self, "_iter_readouts", None)
+        if callable(iter_ro):
+            for ro in iter_ro():
+                retranslate = getattr(ro, "retranslate", None)
+                if callable(retranslate):
+                    retranslate()
 
     def on_tray_activated(self, reason):
         """Handle tray icon click.
@@ -231,6 +237,9 @@ class TrayMixin:
             self.cfg["showTitleBar"] = visible
             config.save_hotkey_config(self.cfg)
             self.title_bar.setVisible(visible)
+            guard = getattr(self, "_sync_empty_main_window_guard", None)
+            if callable(guard):
+                guard()
             apply_style = getattr(self, "apply_style", None)
             if callable(apply_style):
                 apply_style()

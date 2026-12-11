@@ -133,7 +133,7 @@ def test_a_dragged_arrangement_survives_the_next_refresh(host):
     groups = host._slider_groups_in_layout_order()
     derived = host._slider_column_tree_for(groups)
     dragged = rearrange.move_panel(derived, registry.HISTORY,
-                                   registry.slider_panel_id("RGB"),
+                                   registry.panel_id_for_group(groups[0]),
                                    rearrange.TOP)
     assert dragged != derived, "前提：这一拖确实改变了排布"
     host.save_panel_layout(dragged)
@@ -165,7 +165,7 @@ def test_reset_forgets_the_saved_arrangement(host):
     groups = host._slider_groups_in_layout_order()
     dragged = rearrange.move_panel(host._slider_column_tree_for(groups),
                                    registry.HISTORY,
-                                   registry.slider_panel_id("RGB"),
+                                   registry.panel_id_for_group(groups[0]),
                                    rearrange.TOP)
     host.save_panel_layout(dragged)
     assert host._slider_groups_in_layout_order()[0] == "History"

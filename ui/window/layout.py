@@ -343,6 +343,24 @@ def _compute_content_height_state(win):
 
     if not stack_visible:
         visualizer_h = 0
+        # Hidden picker: side/center docks are the only thing in the middle
+        # band, so their height must keep the content height from collapsing
+        # them to zero.
+        has_docks_fn = getattr(pdrop, "has_any_docks", None) if pdrop is not None else None
+        if callable(has_docks_fn) and has_docks_fn():
+            for _attr in ("left_container", "right_container", "center_container"):
+                cont = getattr(pdrop, _attr, None)
+                if cont is None:
+                    continue
+                try:
+                    if not cont.isVisible():
+                        continue
+                    h = int(cont.height())
+                    if h <= 0:
+                        h = int(cont.sizeHint().height())
+                except (RuntimeError, TypeError, ValueError, AttributeError):
+                    continue
+                visualizer_h = max(visualizer_h, h)
     elif has_real_cfg:
         visualizer_h = _target_picker_height(
             eff_width,
@@ -369,10 +387,14 @@ def _compute_content_height_state(win):
         )
 
     hint, _sliders_visible = _measured_sliders_height(win)
-    band_fn = getattr(win, "_band_spacing", None)
-    band_sp = band_fn() if callable(band_fn) else win.main_layout.spacing()
-    top_fn = getattr(win, "_top_stack_spacing", None)
-    top_sp = top_fn() if callable(top_fn) else band_sp
+    eff_spacers_fn = getattr(win, "_effective_band_spacers", None)
+    if not stack_visible and callable(eff_spacers_fn):
+        top_sp, band_sp = eff_spacers_fn(scale)
+    else:
+        band_fn = getattr(win, "_band_spacing", None)
+        band_sp = band_fn() if callable(band_fn) else win.main_layout.spacing()
+        top_fn = getattr(win, "_top_stack_spacing", None)
+        top_sp = top_fn() if callable(top_fn) else band_sp
     top_chrome_h = (
         _visible_title_bar_height(win.title_bar)
         + visible_picker_chrome_height(win)
@@ -386,6 +408,7 @@ def _compute_content_height_state(win):
         margins.bottom(),
         band_sp,
         top_spacing=top_sp,
+        min_height=240 if stack_visible else max(44, int(44 * scale)),
     )
     avail_kwargs = {
         "margins": margins,
@@ -413,10 +436,11 @@ class LayoutMixin:
     @staticmethod
     def _required_content_height(title_height, stack_min_height, sliders_height,
                                  margins_top, margins_bottom, spacing,
-                                 top_spacing=None):
+                                 top_spacing=None, min_height: int = 240):
         top = int(spacing) if top_spacing is None else int(top_spacing)
+        floor = int(min_height) if min_height is not None else 240
         return max(
-            240,
+            floor,
             int(title_height) + int(stack_min_height) + int(sliders_height)
             + int(margins_top) + int(margins_bottom) + top + int(spacing),
         )
@@ -440,18 +464,128 @@ class LayoutMixin:
             return 0
         return self._band_spacing(scale)
 
+    def _has_any_visible_main_content(self) -> bool:
+        """Whether the main window still shows any content of its own."""
+        stack = getattr(self, "stack", None)
+        if stack is not None:
+            try:
+                if stack.isHidden() is not True:
+                    return True
+            except RuntimeError:
+                pass
+
+        sliders = getattr(self, "sliders_container", None)
+        host = getattr(self, "panel_host", None)
+        if sliders is not None and sliders.isHidden() is not True:
+            if host is None:
+                return True
+            try:
+                if host.visible_panels():
+                    return True
+            except (RuntimeError, AttributeError):
+                return True
+
+        pdrop = getattr(self, "picker_drop", None)
+        if pdrop is not None:
+            for container_attr, host_attr in (
+                ("top_container", "top_host"),
+                ("left_container", "left_host"),
+                ("right_container", "right_host"),
+                ("center_container", "center_host"),
+            ):
+                container = getattr(pdrop, container_attr, None)
+                dock_host = getattr(pdrop, host_attr, None)
+                if container is None or container.isHidden() is True:
+                    continue
+                if dock_host is None:
+                    return True
+                try:
+                    if dock_host.visible_panels():
+                        return True
+                except (RuntimeError, AttributeError):
+                    return True
+        return False
+
+    def _sync_empty_main_window_guard(self) -> None:
+        """Never leave an invisible 0x0 ghost window with no content.
+
+        With the picker collapsed and every slider/dock hidden there is no
+        clickable content at all. If the title bar is configured hidden the
+        user would have no drag handle, no Settings and no Close button, so it
+        is forced on until any content returns.
+        """
+        title_bar = getattr(self, "title_bar", None)
+        if title_bar is None:
+            return
+        cfg = getattr(self, "cfg", None) or {}
+        if self._has_any_visible_main_content():
+            if getattr(self, "_empty_window_forced_title_bar", False):
+                self._empty_window_forced_title_bar = False
+                title_bar.setVisible(bool(cfg.get("showTitleBar", True)))
+            return
+        if not bool(cfg.get("showTitleBar", True)):
+            if title_bar.isHidden() is True:
+                title_bar.show()
+                self._empty_window_forced_title_bar = True
+
+    def _effective_band_spacers(self, scale=None) -> tuple[int, int]:
+        """Return ``(top_spacer_h, bot_spacer_h)`` for the current band stack.
+
+        Single source of truth shared by ``_sync_band_spacers`` and
+        ``_compute_content_height_state`` so the measured height budget and
+        the physical spacer widgets can never drift apart.
+
+        When the picker stack is collapsed, ``_stack_sliders_gap`` drops to 0
+        (no stack to separate from sliders), while ``_top_stack_gap`` keeps a
+        single band gap whenever content sits directly under the title bar /
+        top chrome, a dock is active, or ``sliders_layout`` has 0 top margin
+        (e.g. ``slidersTabs=True`` or ``panelTopGap=0``). With the title bar
+        hidden and positive symmetric ``sliders_layout`` margins, the outer
+        window border already mirrors the bottom edge, so ``top_spacer`` stays
+        0 for top/bottom symmetry.
+        """
+        base = max(0, int(self._band_spacing(scale)))
+        stack = getattr(self, "stack", None)
+        stack_visible = stack is not None and stack.isHidden() is not True
+        sc = getattr(self, "sliders_container", None)
+        sliders_visible = sc is None or sc.isHidden() is not True
+        if stack_visible:
+            top_gap = max(0, int(self._top_stack_spacing(scale)))
+            bot_gap = base if sliders_visible else 0
+            return top_gap, bot_gap
+
+        pdrop = getattr(self, "picker_drop", None)
+        has_docks = bool(
+            pdrop is not None
+            and callable(getattr(pdrop, "has_any_docks", None))
+            and pdrop.has_any_docks()
+        )
+        if has_docks:
+            return max(0, int(self._top_stack_spacing(scale))), 0
+
+        if not sliders_visible:
+            return 0, 0
+
+        title_bar = getattr(self, "title_bar", None)
+        title_visible = title_bar is not None and title_bar.isHidden() is not True
+        ptc = getattr(self, "picker_tab_container", None)
+        ptc_visible = ptc is not None and ptc.isHidden() is not True
+        sl = getattr(self, "sliders_layout", None)
+        sliders_top_margin = sl.contentsMargins().top() if sl is not None else 0
+        if title_visible or ptc_visible or sliders_top_margin <= 0:
+            return base, 0
+        return 0, 0
+
     def _sync_band_spacers(self, scale=None) -> None:
-        base = self._band_spacing(scale)
-        top_gap = self._top_stack_spacing(scale)
+        top_val, bot_val = self._effective_band_spacers(scale)
         top_spacer = getattr(self, "_top_stack_gap", None)
-        if top_spacer is not None:
-            top_spacer.setFixedHeight(max(0, top_gap))
-            top_spacer.setVisible(top_gap > 0)
         bot_spacer = getattr(self, "_stack_sliders_gap", None)
+        if top_spacer is not None:
+            top_spacer.setFixedHeight(max(0, top_val))
+            top_spacer.setVisible(top_val > 0)
         if bot_spacer is not None:
-            bot_spacer.setFixedHeight(max(0, base))
-            sc = getattr(self, "sliders_container", None)
-            bot_spacer.setVisible(base > 0 and (sc is None or not sc.isHidden()))
+            bot_spacer.setFixedHeight(max(0, bot_val))
+            bot_spacer.setVisible(bot_val > 0)
 
     # Kept as a thin alias: the rule itself lives in ui.window_layout.
     _picker_square_height = staticmethod(window_layout.picker_square_height)
@@ -542,25 +676,25 @@ class LayoutMixin:
         except AttributeError:
             return
 
-        if self.minimumHeight() != required:
-            self.setMinimumHeight(required)
-        self._last_required_height = required
-        if self.height() < required:
-            cur_avail = _available_picker_height(self, **avail_kwargs)
+        self._adjusting_content_height = True
+        try:
+            if self.minimumHeight() != required:
+                self.setMinimumHeight(required)
+            self._last_required_height = required
+            if self.height() < required:
+                cur_avail = _available_picker_height(self, **avail_kwargs)
+                _apply_stack_height_bounds(
+                    self, visualizer_h, ringless,
+                    available_height=cur_avail, active=picker_active,
+                )
+                self.resize(self.width(), required)
+            final_avail = _available_picker_height(self, **avail_kwargs)
             _apply_stack_height_bounds(
                 self, visualizer_h, ringless,
-                available_height=cur_avail, active=picker_active,
+                available_height=final_avail, active=picker_active,
             )
-            self._adjusting_content_height = True
-            try:
-                self.resize(self.width(), required)
-            finally:
-                self._adjusting_content_height = False
-        final_avail = _available_picker_height(self, **avail_kwargs)
-        _apply_stack_height_bounds(
-            self, visualizer_h, ringless,
-            available_height=final_avail, active=picker_active,
-        )
+        finally:
+            self._adjusting_content_height = False
 
     def _adjust_content_height(self):
         if getattr(self, "_adjusting_content_height", False):
@@ -581,43 +715,43 @@ class LayoutMixin:
         except AttributeError:
             return
 
-        self.setMinimumHeight(required)
-        # What the content asks for right now — the yardstick a manually set
-        # height is measured against (see mouseReleaseEvent).
-        self._last_required_height = required
-        # Height policy lives in _resolve_content_height: grow to fit; keep a
-        # height the user chose as long as the content still needs the same
-        # room; otherwise follow the content back down. Following it down is
-        # what makes the window close up again after panels are torn off or
-        # hidden — without it the picker sits above a band of nothing that
-        # only a manual drag can remove.
-        target, manual = self._resolve_content_height(
-            self.height(), required, getattr(self, "_last_auto_height", None),
-            getattr(self, "_manual_height_override", False))
-        self._manual_height_override = manual
-        if target != self.height():
-            # Bound stack height to min(current, target) first so growing never
-            # overlaps sliders for a frame and shrinking is never blocked.
-            pre_avail = _available_picker_height(
-                self,
-                window_height=min(int(self.height()), int(target)),
-                **avail_kwargs,
-            )
+        self._adjusting_content_height = True
+        try:
+            self.setMinimumHeight(required)
+            # What the content asks for right now — the yardstick a manually set
+            # height is measured against (see mouseReleaseEvent).
+            self._last_required_height = required
+            # Height policy lives in _resolve_content_height: grow to fit; keep a
+            # height the user chose as long as the content still needs the same
+            # room; otherwise follow the content back down. Following it down is
+            # what makes the window close up again after panels are torn off or
+            # hidden — without it the picker sits above a band of nothing that
+            # only a manual drag can remove.
+            target, manual = self._resolve_content_height(
+                self.height(), required, getattr(self, "_last_auto_height", None),
+                getattr(self, "_manual_height_override", False))
+            self._manual_height_override = manual
+            if target != self.height():
+                # Bound stack height to min(current, target) first so growing never
+                # overlaps sliders for a frame and shrinking is never blocked.
+                pre_avail = _available_picker_height(
+                    self,
+                    window_height=min(int(self.height()), int(target)),
+                    **avail_kwargs,
+                )
+                _apply_stack_height_bounds(
+                    self, visualizer_h, ringless,
+                    available_height=pre_avail, active=picker_active,
+                )
+                self.resize(self.width(), target)
+
+            final_avail = _available_picker_height(self, **avail_kwargs)
             _apply_stack_height_bounds(
                 self, visualizer_h, ringless,
-                available_height=pre_avail, active=picker_active,
+                available_height=final_avail, active=picker_active,
             )
-            self._adjusting_content_height = True
-            try:
-                self.resize(self.width(), target)
-            finally:
-                self._adjusting_content_height = False
-
-        final_avail = _available_picker_height(self, **avail_kwargs)
-        _apply_stack_height_bounds(
-            self, visualizer_h, ringless,
-            available_height=final_avail, active=picker_active,
-        )
+        finally:
+            self._adjusting_content_height = False
 
     def _sync_ringless_mode(self, wheel_size: int | None = None,
                             title_bar_height: int | None = None) -> None:
@@ -646,9 +780,53 @@ class LayoutMixin:
             enabled, raw_side, self.cfg.get("ringlessControlBarPosition", "top")
         )
 
-        wheel_page_active = self.stack.currentIndex() == 0
+        stack = getattr(self, "stack", None)
+        cfg_dict = self.cfg if isinstance(getattr(self, "cfg", None), dict) else {}
+        views_disabled = (
+            not bool(cfg_dict.get("showColorWheel", True))
+            and not bool(cfg_dict.get("showLabVisualizer", True))
+        )
+        # "Collapsed" means the picker was intentionally folded away (the
+        # explicit 0/0 bounds from _sync_main_picker_visibility, or both views
+        # disabled). A bare hidden child that merely has not been shown yet
+        # must keep the normal ringless minimum path.
+        stack_hidden = (
+            stack is not None
+            and stack.isHidden()
+            and (stack.maximumHeight() == 0 or views_disabled)
+        )
+        wheel_page_active = stack is not None and stack.currentIndex() == 0
+        swatches_enabled_fn = getattr(self, "_is_picker_swatches_enabled", None)
+        if callable(swatches_enabled_fn):
+            swatches_enabled = bool(swatches_enabled_fn())
+        else:
+            swatches_enabled = bool(cfg_dict.get("showPickerSwatches", True))
+        wheel_enabled = bool(cfg_dict.get("showColorWheel", True))
+        lab_enabled = bool(cfg_dict.get("showLabVisualizer", True))
+        can_switch_mode = wheel_enabled and lab_enabled
+        if wheel_page_active:
+            bar_has_controls = bool(
+                (cfg_dict.get("showLabToggleButton", True) and can_switch_mode)
+                or cfg_dict.get("showSvLockButton", True)
+                or cfg_dict.get("showColorValueReadout", True)
+                or (getattr(self, "btn_module", None) is not None
+                    and cfg_dict.get("showModuleSwitchButton", True))
+            )
+        else:
+            bar_has_controls = bool(
+                (cfg_dict.get("showLabToggleButton", True) and can_switch_mode)
+                or cfg_dict.get("showLabShapeButton", True)
+                or cfg_dict.get("showLabHarmonyButton", True)
+                or cfg_dict.get("showColorValueReadout", True)
+            )
         scale = self.cfg.get("uiScale", 100) / 100.0
-        layout = resolve_ringless_layout(config, wheel_page_active, scale)
+        layout = resolve_ringless_layout(
+            config,
+            wheel_page_active,
+            scale,
+            swatches_visible=swatches_enabled,
+            bar_has_controls=bar_has_controls,
+        )
 
         # ── Push layout to every ringless-aware component ──
         _wheel_panels = getattr(self, "wheel_panels", None)
@@ -683,8 +861,16 @@ class LayoutMixin:
             # legacy fit cache whenever entering or leaving ringless mode.
             self._preview_fit_signature = None
         self.preview_box.set_ringless_layout(
-            layout, self.width(), _tbh, self.stack.height()
+            layout, self.width(), _tbh,
+            stack.height() if stack is not None else 0,
         )
+        swatches_enabled_fn = getattr(self, "_is_picker_swatches_enabled", None)
+        if callable(swatches_enabled_fn):
+            swatches_enabled = bool(swatches_enabled_fn())
+        else:
+            swatches_enabled = bool(self.cfg.get("showPickerSwatches", True))
+        if stack_hidden or not swatches_enabled:
+            self.preview_box.hide()
 
         self.pane_wheel.set_ringless_layout(layout)
         self.pane_lab.set_ringless_layout(layout)
@@ -696,14 +882,15 @@ class LayoutMixin:
             self.lab_layout.setContentsMargins(0, control_margin, 0, 0)
 
         # ── Stack minimum height ──
-        if not getattr(self, "_skip_ringless_stack_min", False):
+        if (not getattr(self, "_skip_ringless_stack_min", False)
+                and not stack_hidden and stack is not None):
             if layout.controls_enabled:
                 self.stack.setMinimumHeight(max(1, _ws + layout.control_bar_height))
                 self.stack.setMaximumHeight(16777215)
             else:
                 self.stack.setMinimumHeight(0)
 
-        if was_ringless_preview and not layout.controls_enabled:
+        if was_ringless_preview and not layout.controls_enabled and not stack_hidden:
             place_chrome = getattr(self, "_place_floating_chrome", None)
             if callable(place_chrome):
                 place_chrome(scale)
@@ -1344,10 +1531,9 @@ class LayoutMixin:
         # In ringless mode the guard inside _update_lab_avoid skips legacy
         # avoidance because the LAB layout margin owns the top spacing.
         self._update_lab_avoid()
-
-        # ── Step 5: settings window positioning (independent window) ──
-        if hasattr(self, 'settings_window') and self.settings_window is not None and self.settings_window.isVisible():
-            self.settings_window.position_near_main_window()
+        # SettingsWindow is an independent top-level window positioned on open
+        # (show_near_main_window); never yank it during MainWindow resizes or
+        # clicking settings that grow/shrink MainWindow would dodge the cursor.
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

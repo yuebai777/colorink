@@ -46,7 +46,14 @@ class ColorSlotsMixin:
         lab_page = getattr(self, "_floating_lab_page", None)
         lab_box = getattr(lab_page, "preview", None) if lab_page is not None else None
         if lab_box is not None and id(lab_box) not in seen:
+            seen.add(id(lab_box))
             yield lab_box
+        # The standalone swatch bar speaks the same broadcast API, so it rides
+        # the same loop and can never drift from the picker swatches.
+        swatch_bar = getattr(self, "swatch_bar", None)
+        if swatch_bar is not None and id(swatch_bar) not in seen:
+            seen.add(id(swatch_bar))
+            yield swatch_bar
 
     def select_fg_slot(self):
         # Clicking the fg swatch restores an opaque fg: clear any transparent

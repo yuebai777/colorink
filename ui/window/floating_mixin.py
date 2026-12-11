@@ -1054,6 +1054,7 @@ class FloatingPanelsMixin:
             self.float_lab_view(persist=False, state=lab_state)
         if not saved:
             self._refresh_after_wheel_float()
+            self.sync_floating_picker_visibility()
             return
 
         restored_wheel = any(registry.is_wheel_panel(pid) for pid in saved)
@@ -1178,6 +1179,9 @@ class FloatingPanelsMixin:
         if restored_wheel:
             self._refresh_after_wheel_float()
         self._refresh_floating_hotkeys_state()
+        # Startup must immediately honor hideWheelAffectsFloating instead of
+        # showing restored wheel/LAB windows for a scope already switched off.
+        self.sync_floating_picker_visibility()
 
     # ── bookkeeping ──────────────────────────────────────────────────────
 
@@ -1788,6 +1792,185 @@ class FloatingPanelsMixin:
         if picked is not None:
             self.run_panel_action(panel_id, choices[picked])
 
+    @staticmethod
+    def _window_panel_ids(window) -> tuple[str, ...]:
+        """Read a floating window's panel ids (property or test double method)."""
+        raw = getattr(window, "panel_ids", ())
+        if callable(raw):
+            try:
+                raw = raw()
+            except TypeError:
+                return ()
+        try:
+            return tuple(raw or ())
+        except TypeError:
+            return ()
+
+    @staticmethod
+    def _apply_floating_wheel_scope(page, wheel_enabled: bool, lab_enabled: bool,
+                                    affects_floating: bool) -> None:
+        """Force a floating wheel page out of a scope the user switched off.
+
+        When LAB is disabled but the wheel is still enabled, the page keeps
+        existing (the wheel scope is enabled) but must not offer or show a LAB
+        view.  The page's own preference is remembered so re-enabling the LAB
+        visualizer restores it, rather than permanently disabling the toggle.
+        """
+        if not getattr(page, "is_floating_wheel_page", False):
+            return
+        if not affects_floating:
+            if hasattr(page, "_scope_lab_previous"):
+                was_enabled = bool(page._scope_lab_previous)
+                del page._scope_lab_previous
+                if was_enabled:
+                    page.set_lab_enabled(True)
+            return
+        if not lab_enabled and wheel_enabled:
+            if not hasattr(page, "_scope_lab_previous"):
+                page._scope_lab_previous = bool(getattr(page, "lab_enabled", True))
+            if page._scope_lab_previous:
+                if getattr(page, "view_mode", "") == "lab":
+                    page.set_view_mode("wheel")
+                page.set_lab_enabled(False)
+        elif lab_enabled and hasattr(page, "_scope_lab_previous"):
+            was_enabled = bool(page._scope_lab_previous)
+            del page._scope_lab_previous
+            if was_enabled:
+                page.set_lab_enabled(True)
+
+    def _main_window_allows_floating_restore(self, window) -> bool:
+        """Whether a soft-hidden floating window may come back right now."""
+        visible_fn = getattr(self, "isVisible", None)
+        main_visible = bool(visible_fn()) if callable(visible_fn) else True
+        return (
+            main_visible
+            and not getattr(window, "_foreground_hidden", False)
+            and not getattr(window, "_qr_hidden", False)
+        )
+
+    def _sync_restored_floating_color(self, window) -> None:
+        """Push the current colour into pages that just came back on screen."""
+        color = getattr(getattr(self, "color_state", None), "current", None)
+        rgb = tuple(color.rgb) if color is not None else getattr(
+            self, "current_rgb", None)
+        if rgb is None:
+            return
+        for panel_id in self._window_panel_ids(window):
+            try:
+                page = window.panel(panel_id)
+            except (RuntimeError, AttributeError):
+                continue
+            if page is None:
+                continue
+            wheel = getattr(getattr(page, "panel", None), "wheel", None)
+            if wheel is not None:
+                try:
+                    wheel.set_color(*rgb, block_signals=True)
+                except (RuntimeError, AttributeError, TypeError):
+                    pass
+            square = getattr(page, "lab_square", None)
+            if square is not None:
+                try:
+                    square.set_color(*rgb, block_signals=True)
+                except (RuntimeError, AttributeError, TypeError):
+                    pass
+                slider = getattr(page, "lab_slider", None)
+                if slider is not None:
+                    try:
+                        slider.set_lightness(square.L)
+                    except (RuntimeError, AttributeError):
+                        pass
+
+    def sync_floating_picker_visibility(self) -> None:
+        """Non-destructively soft-hide floating wheel/LAB scopes.
+
+        The window and its panel records stay exactly where they are: a
+        window whose every panel is in a disabled scope is merely hidden and
+        flagged, so re-enabling the scope restores it without recreating
+        windows, remapping panels or rewriting ``floatingPanels`` /
+        ``floatingWindowHotkeys``.  Mixed windows keep their sliders visible
+        and only soft-hide the suppressed wheel/LAB pages inside them.
+        """
+        from ui.lab_float import LAB_FLOAT_ID
+
+        cfg = getattr(self, "cfg", None) or {}
+        affects_floating = bool(cfg.get("hideWheelAffectsFloating", False))
+        wheel_enabled = bool(cfg.get("showColorWheel", True))
+        lab_enabled = bool(cfg.get("showLabVisualizer", True))
+        disabled_fn = getattr(self, "_disabled_slider_panel_ids", None)
+        disabled_ids = set(disabled_fn()) if callable(disabled_fn) else set()
+
+        for window in self._unique_floating_windows():
+            if self._floating_window_dead(window):
+                continue
+            try:
+                panel_ids = self._window_panel_ids(window)
+            except (RuntimeError, AttributeError):
+                continue
+            if not panel_ids:
+                continue
+
+            suppressed: set[str] = set()
+            if affects_floating:
+                for panel_id in panel_ids:
+                    if registry.is_wheel_panel(panel_id) and not wheel_enabled:
+                        suppressed.add(panel_id)
+                    elif panel_id == LAB_FLOAT_ID and not lab_enabled:
+                        suppressed.add(panel_id)
+
+            for panel_id in panel_ids:
+                try:
+                    page = window.panel(panel_id)
+                except (RuntimeError, AttributeError):
+                    continue
+                if page is not None:
+                    self._apply_floating_wheel_scope(
+                        page, wheel_enabled, lab_enabled, affects_floating)
+
+            if suppressed and suppressed.issuperset(panel_ids):
+                # Every panel in this window belongs to a disabled scope.
+                window._visibility_suppressed = True
+                try:
+                    if window.isVisible():
+                        window.hide()
+                except RuntimeError:
+                    continue
+                try:
+                    window.force_native_visible(False)
+                except (RuntimeError, AttributeError):
+                    pass
+                continue
+
+            was_suppressed = getattr(window, "_visibility_suppressed", False) is True
+            window._visibility_suppressed = False
+
+            host = getattr(window, "panel_host", None)
+            if host is not None and hasattr(host, "set_hidden_panels"):
+                try:
+                    host.set_hidden_panels(disabled_ids | suppressed)
+                except (RuntimeError, AttributeError):
+                    pass
+
+            if (was_suppressed or suppressed) and self._main_window_allows_floating_restore(window):
+                if not was_suppressed and window.isVisible():
+                    # A still-visible mixed window needs no wake-up, only the
+                    # hidden page ids applied above.
+                    continue
+                should_show = True
+                has_content = getattr(self, "_floating_window_has_visible_content", None)
+                if callable(has_content):
+                    try:
+                        should_show = bool(has_content(window))
+                    except RuntimeError:
+                        should_show = True
+                if should_show:
+                    try:
+                        window.show_without_stealing_focus()
+                        window.force_native_visible(True)
+                    except (RuntimeError, AttributeError):
+                        continue
+                    self._sync_restored_floating_color(window)
+
     def set_floating_foreground_visible(self, visible: bool) -> None:
         """Follow the main window's "only while the drawing app is focused".
 
@@ -1805,6 +1988,11 @@ class FloatingPanelsMixin:
         """
         for window in list(set(self.floating_windows().values())):
             try:
+                if visible and getattr(window, "_visibility_suppressed", False) is True:
+                    # A scope the user switched off stays parked: the global
+                    # foreground restore must not wake it.
+                    window.set_foreground_hidden(False)
+                    continue
                 window.set_foreground_hidden(not visible)
                 if visible:
                     if getattr(window, "_qr_hidden", False):

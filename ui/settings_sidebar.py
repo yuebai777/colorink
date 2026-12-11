@@ -698,6 +698,20 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.combo_pos.blockSignals(True)
         self.combo_pos.setCurrentIndex(_idx if _idx >= 0 else 0)
         self.combo_pos.blockSignals(False)
+
+        # ── Picker visibility & standalone swatch bar ──
+        for _attr, _key, _default in (
+            ("cb_show_color_wheel", "showColorWheel", True),
+            ("cb_show_lab_visualizer", "showLabVisualizer", True),
+            ("cb_hide_wheel_affects_floating", "hideWheelAffectsFloating", False),
+            ("cb_show_picker_swatches", "showPickerSwatches", True),
+            ("cb_swatch_bar", "showSlidersSwatchBar", False),
+        ):
+            _cb = getattr(self, _attr, None)
+            if _cb is not None:
+                _cb.blockSignals(True)
+                _cb.setChecked(bool(self.cfg.get(_key, _default)))
+                _cb.blockSignals(False)
         
         # Migrate legacy CSP version keys to simplified 4.x / 5.x scheme;
         # csp5.1 memory sync was removed → force back to auto.
@@ -733,6 +747,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.apply_theme()
         self._refresh_module_sliders()
         self._refresh_autostart_status()
+        self._sync_picker_visibility_dependent_controls()
 
     def _sync_hotkey_none_buttons(self):
         """Show each「无」button only while its hotkey is bound.
@@ -1320,6 +1335,18 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             self.cfg["showSvLockButton"] = self.cb_show_sv_lock_btn.isChecked()
         if hasattr(self, "combo_sv_lock_space"):
             self.cfg["svLockSpace"] = self.combo_sv_lock_space.currentData() or "oklch"
+        # ── Picker visibility & standalone swatch bar ──
+        for _attr, _key in (
+            ("cb_show_color_wheel", "showColorWheel"),
+            ("cb_show_lab_visualizer", "showLabVisualizer"),
+            ("cb_hide_wheel_affects_floating", "hideWheelAffectsFloating"),
+            ("cb_show_picker_swatches", "showPickerSwatches"),
+            ("cb_swatch_bar", "showSlidersSwatchBar"),
+        ):
+            _cb = getattr(self, _attr, None)
+            if _cb is not None:
+                self.cfg[_key] = _cb.isChecked()
+        self._sync_picker_visibility_dependent_controls()
         if hasattr(self, "combo_picker_sample_size"):
             _sample_data = self.combo_picker_sample_size.currentData()
             self.cfg["pickerSampleSize"] = int(_sample_data) if _sample_data in (1, 3, 5) else 1

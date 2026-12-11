@@ -371,14 +371,15 @@ class TestReorganizedSettings:
         assert eyedropper_page.isAncestorOf(sidebar.combo_picker_sample_size)
         assert eyedropper_page.isAncestorOf(sidebar.cb_picker_shortcuts_hint)
 
-    def test_wheel_page_is_grouped_into_four_cards(self, sidebar):
+    def test_wheel_page_is_grouped_into_five_cards(self, sidebar):
         from PyQt6.QtWidgets import QLabel
         wheel_page = sidebar.stack.widget(3)
         headers = [
             lbl.text() for lbl in wheel_page.findChildren(QLabel)
             if lbl.objectName() == "SectionHeader"
         ]
-        assert headers == ["基础与布局", "取色辅助", "模块标签栏", "浮出色图窗口"]
+        assert headers == ["取色区显示", "基础与布局", "取色辅助",
+                           "模块标签栏", "浮出色图窗口"]
 
     def test_eyedropper_settings_round_trip(self, sidebar):
         idx = sidebar.combo_picker_sample_size.findData(5)
@@ -638,6 +639,16 @@ def test_software_changed_prompts_companion_in_english_locale(sidebar, stub_main
     assert len(scheduled) == 1
     scheduled[0]()
     assert called == [True]
+
+
+def test_update_geometries_does_not_reposition_open_settings_window():
+    """MainWindow resizes (e.g. toggling picker visibility) must not yank SettingsWindow."""
+    import inspect
+    from ui.window.layout import LayoutMixin
+
+    src = inspect.getsource(LayoutMixin.update_geometries)
+    assert "position_near_main_window" not in src
+
 
 
 

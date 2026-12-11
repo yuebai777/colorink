@@ -71,6 +71,8 @@ class PopupPanelMixin:
             win = resolver(target_id)
             if win is None:
                 return None
+            if getattr(win, "_visibility_suppressed", False) is True:
+                return None
             has_content = getattr(self, "_floating_window_has_visible_content", None)
             if callable(has_content) and not has_content(win):
                 return None

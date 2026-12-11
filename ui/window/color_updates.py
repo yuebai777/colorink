@@ -32,6 +32,7 @@ from ui.color_conversions import (
 from ui.color_history import ColorHistoryWidget
 from ui.color_mixer import ColorMixerWidget
 from ui.color_model import Color
+from ui.swatch_bar import SwatchBarPanel
 from ui.color_wheel import hsv_to_rgb, rgb_to_hsv
 from ui.widgets import GradientSlider, SliderValueLabel
 from ui.window.module_defs import _C_SCALE, _C_SLIDER_MAX
@@ -221,6 +222,26 @@ class ColorUpdatesMixin:
             self.color_mixer.interactionFinished.connect(session.end_interaction)
         mixer_lay.addWidget(self.color_mixer)
         self.sliders_layout.addWidget(self.slider_containers["Mixer"])
+
+        # 9. Standalone fg/bg swatch bar — its own dockable panel. The
+        # container is the layout unit the panel host mounts; the bar itself
+        # stays a compact content-sized row.
+        self.slider_containers["SwatchBar"] = QWidget()
+        bar_lay = QVBoxLayout(self.slider_containers["SwatchBar"])
+        bar_lay.setContentsMargins(0, 0, 0, 0)
+        bar_lay.setSpacing(0)
+        bar_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.swatch_bar = SwatchBarPanel(
+            self, self.slider_containers["SwatchBar"])
+        self.swatch_bar.set_colors(
+            QColor(*self.current_rgb), QColor(255, 255, 255))
+        self.swatch_bar.readout.set_mode(
+            self.cfg.get("colorValueReadoutMode", "rgb"))
+        self.swatch_bar.readout.modeChanged.connect(
+            self._on_readout_mode_changed)
+        self.swatch_bar.btn_sv_lock.clicked.connect(self.toggle_sv_lock)
+        bar_lay.addWidget(self.swatch_bar)
+        self.sliders_layout.addWidget(self.slider_containers["SwatchBar"])
 
     def create_group_sliders(self, group, channels, layout):
         for chan in channels:
@@ -1294,6 +1315,9 @@ class ColorUpdatesMixin:
             _ro = getattr(self, _ro_attr, None)
             if _ro is not None:
                 yield _ro
+        _swatch_ro = getattr(getattr(self, "swatch_bar", None), "readout", None)
+        if _swatch_ro is not None:
+            yield _swatch_ro
         pages = getattr(self, "_floating_wheel_pages", None) or {}
         for _wpage in pages.values():
             _ro = getattr(_wpage, "readout", None)

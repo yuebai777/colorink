@@ -681,6 +681,9 @@ class AppearancePanelMixin:
                 color: {bar_text};
                 spacing: 6px;
             }}
+            QCheckBox:disabled {{
+                color: {disabled_color};
+            }}
             QCheckBox::indicator {{
                 width: 14px;
                 height: 14px;
@@ -706,6 +709,9 @@ class AppearancePanelMixin:
             }}
             QComboBox:hover {{
                 border-color: {accent};
+            }}
+            QComboBox:disabled {{
+                color: {disabled_color};
             }}
             QComboBox::drop-down {{
                 border: none;
@@ -1974,6 +1980,20 @@ class AppearancePanelMixin:
         cl_mix.addLayout(grid_mix_steps)
         page_sliders.addWidget(card_mix)
 
+        # ── Card 5: 前景/背景色条 ──
+        card_bar, cl_bar = self._begin_card(
+            page_sliders, i18n.tr("前景/背景色条"))
+
+        self.cb_swatch_bar = QCheckBox(
+            i18n.tr("显示独立前景/背景色条"))
+        self.cb_swatch_bar.stateChanged.connect(self.save_settings)
+        cl_bar.addWidget(self._make_setting_row(
+            i18n.tr("显示独立前景/背景色条"),
+            i18n.tr("作为独立面板显示前景/背景色、透明色、对比月牙、SV 锁定与数值读数，支持自由拖拽停靠与浮出独立窗口"),
+            self.cb_swatch_bar,
+        ))
+        page_sliders.addWidget(card_bar)
+
     def _build_panels_page(self, page_panels):
         # ═══════════════════ Page: 面板 ═══════════════════
         # ── Card 1: 排布模式 ──
@@ -2561,8 +2581,93 @@ class AppearancePanelMixin:
             enabled, self.cfg.get("wheelModuleOrder"),
             self.cfg.get("colorSpaceModule", "hsv"))
 
+    def _sync_picker_visibility_dependent_controls(self) -> None:
+        """Dim/disable controls the picker visibility switches make moot.
+
+        Wheel-only controls follow ``showColorWheel``; the overlay swatch
+        controls only lose meaning when both the wheel and the LAB view are
+        off. Disabling (rather than unchecking) keeps every stored choice, so
+        turning the wheel back on restores the user's module tabs untouched.
+        """
+        wheel_cb = getattr(self, "cb_show_color_wheel", None)
+        lab_cb = getattr(self, "cb_show_lab_visualizer", None)
+        if wheel_cb is None or lab_cb is None:
+            return
+
+        wheel_on = bool(wheel_cb.isChecked())
+        lab_on = bool(lab_cb.isChecked())
+
+        wheel_only = [
+            getattr(self, "combo_module", None),
+            getattr(self, "cb_flip_wheel", None),
+            getattr(self, "ringless_settings", None),
+        ]
+        wheel_only.extend((getattr(self, "wheel_tab_checks", {}) or {}).values())
+        for widget in wheel_only:
+            if widget is not None:
+                widget.setEnabled(wheel_on)
+
+        both_off = not wheel_on and not lab_on
+        for attr in ("cb_show_picker_swatches", "combo_pos",
+                     "cb_show_module_btn"):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setEnabled(not both_off)
+
+        hint = getattr(self, "lbl_picker_visibility_hint", None)
+        if hint is not None:
+            hint.setVisible(both_off)
+
     def _build_picker_page(self, page_picker):
         # ═══════════════════ Page: 色环 ═══════════════════
+        # ── Card 0: 取色区显示 ──
+        card_visibility, cl_visibility = self._begin_card(
+            page_picker, i18n.tr("取色区显示"))
+
+        self.cb_show_color_wheel = QCheckBox(i18n.tr("显示色轮"))
+        self.cb_show_color_wheel.stateChanged.connect(self.save_settings)
+        cl_visibility.addWidget(self._make_setting_row(
+            i18n.tr("显示色轮"),
+            i18n.tr("在主窗口取色区显示色轮视图（关闭时保留已勾选的色轮模块记忆）"),
+            self.cb_show_color_wheel,
+        ))
+
+        self.cb_show_lab_visualizer = QCheckBox(i18n.tr("显示 LAB / OKLab 视图"))
+        self.cb_show_lab_visualizer.stateChanged.connect(self.save_settings)
+        cl_visibility.addWidget(self._make_setting_row(
+            i18n.tr("显示 LAB / OKLab 视图"),
+            i18n.tr("启用 LAB / OKLab 平面与明度条视图；仅关闭色轮时主窗口将直接停留在 LAB 视图"),
+            self.cb_show_lab_visualizer,
+        ))
+
+        self.cb_hide_wheel_affects_floating = QCheckBox(
+            i18n.tr("隐藏时同步作用于浮出/停靠面板"))
+        self.cb_hide_wheel_affects_floating.stateChanged.connect(
+            self.save_settings)
+        cl_visibility.addWidget(self._make_setting_row(
+            i18n.tr("隐藏时同步作用于浮出/停靠面板"),
+            i18n.tr("关闭色轮或 LAB 时一并隐藏已浮出或停靠的对应面板（保留窗口位置与快捷键，重开后原位恢复）"),
+            self.cb_hide_wheel_affects_floating,
+        ))
+
+        self.cb_show_picker_swatches = QCheckBox(
+            i18n.tr("在取色区叠加前景/背景色块"))
+        self.cb_show_picker_swatches.stateChanged.connect(self.save_settings)
+        cl_visibility.addWidget(self._make_setting_row(
+            i18n.tr("在取色区叠加前景/背景色块"),
+            i18n.tr("在色轮/LAB 画面角落或无色环顶栏显示前景/背景色块；可关闭后改用独立「前景/背景色条」面板自由摆放"),
+            self.cb_show_picker_swatches,
+        ))
+
+        self.lbl_picker_visibility_hint = QLabel(i18n.tr(
+            "独立「前景/背景色条」面板可在「滑块 / 面板」页开启，自由停靠或浮出。"))
+        self.lbl_picker_visibility_hint.setObjectName("RowSubtitle")
+        self.lbl_picker_visibility_hint.setWordWrap(True)
+        self.lbl_picker_visibility_hint.setVisible(False)
+        cl_visibility.addWidget(self.lbl_picker_visibility_hint)
+
+        page_picker.addWidget(card_visibility)
+
         # ── Card 1: 基础与布局 ──
         card_wheel, cl_wheel = self._begin_card(page_picker, i18n.tr("基础与布局"))
         grid_wheel = QGridLayout()

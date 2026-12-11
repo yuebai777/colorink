@@ -90,6 +90,18 @@ def _resolve_color(owner, color) -> Color | None:
     return None
 
 
+def show_color_context_menu(owner, color) -> None:
+    """Build and execute the copy menu for *color* at the current cursor.
+
+    Mirrors ``ColorPreviewBox``'s right-click behaviour so every fg/bg swatch
+    surface (the picker cluster and the standalone swatch bar) offers the
+    same menu.
+    """
+    from PyQt6.QtGui import QCursor
+
+    build_color_menu(owner, color).exec(QCursor.pos())
+
+
 def build_color_menu(owner, color) -> QMenu:
     """Build the right-click copy menu for a swatch colour.
 

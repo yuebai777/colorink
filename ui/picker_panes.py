@@ -260,7 +260,7 @@ class PaneWithModeButton(QWidget):
                     2 * layout.swatch_padding
                     + 3 * layout.swatch_width
                     + 2 * layout.swatch_gap
-                )
+                ) if getattr(layout, "swatches_visible", True) else 0
                 base_btns = [
                     b for b in (self._extra_btn, self._module_btn, self._mode_btn)
                     if b is not None and not b.isHidden()
@@ -349,7 +349,7 @@ class PaneWithModeButton(QWidget):
             2 * layout.swatch_padding
             + 3 * layout.swatch_width
             + 2 * layout.swatch_gap
-        )
+        ) if getattr(layout, "swatches_visible", True) else 0
         visible = [b for b in order if b is not None and not b.isHidden()]
         def _local_x(btn) -> int:
             bp = btn.parentWidget()

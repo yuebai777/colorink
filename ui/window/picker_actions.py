@@ -32,7 +32,37 @@ from ui.window.module_defs import (
 )
 
 
+def _cfg_flag(owner, key: str, default: bool) -> bool:
+    """Read a boolean picker flag, tolerating lightweight test harnesses."""
+    cfg = getattr(owner, "cfg", None)
+    if isinstance(cfg, dict):
+        return bool(cfg.get(key, default))
+    return bool(default)
+
+
 class PickerActionsMixin:
+
+    # ── orthogonal picker visibility ─────────────────────────────────────
+
+    def _is_wheel_enabled(self) -> bool:
+        """The main wheel view is enabled by the user."""
+        return bool((getattr(self, "cfg", None) or {}).get("showColorWheel", True))
+
+    def _is_lab_enabled(self) -> bool:
+        """The main LAB/OKLab view is enabled by the user."""
+        return bool((getattr(self, "cfg", None) or {}).get("showLabVisualizer", True))
+
+    def _is_picker_swatches_enabled(self) -> bool:
+        """The fg/bg swatch cluster over the picker is enabled."""
+        return bool((getattr(self, "cfg", None) or {}).get("showPickerSwatches", True))
+
+    def _hide_wheel_affects_floating(self) -> bool:
+        """Whether hiding the main wheel also soft-hides floating wheel/LAB pages."""
+        return bool((getattr(self, "cfg", None) or {}).get("hideWheelAffectsFloating", False))
+
+    def _is_picker_explicitly_hidden(self) -> bool:
+        """Both main picker views are switched off."""
+        return not self._is_wheel_enabled() and not self._is_lab_enabled()
 
     def _init_picker_tab_bar(self):
         """Wire the top picker tab bar for wheel-module and LAB/OKLab switching."""
@@ -55,6 +85,8 @@ class PickerActionsMixin:
 
     def _wheel_visible_keys(self) -> list[str]:
         """Enabled module keys whose page is not currently floating."""
+        if not _cfg_flag(self, "showColorWheel", True):
+            return []
         cfg = getattr(self, "cfg", {})
         keys = normalize_wheel_module_tabs(
             cfg.get("wheelModuleTabs"),
@@ -115,6 +147,44 @@ class PickerActionsMixin:
             stack.setCurrentWidget(panels[target])
         return keys
 
+    def _sync_picker_view_constraints(self) -> None:
+        """Never leave the picker stack on a view the user switched off.
+
+        The wheel and LAB pages are orthogonal settings now: with only one
+        enabled the stack has to follow it without any mode toggle being
+        available.  This is also what keeps a stale saved index from showing
+        a disabled page on startup/settings reload.
+        """
+        stack = getattr(self, "stack", None)
+        if stack is None:
+            return
+        wheel_enabled = _cfg_flag(self, "showColorWheel", True)
+        lab_enabled = _cfg_flag(self, "showLabVisualizer", True)
+        if not wheel_enabled and lab_enabled:
+            if stack.currentIndex() != 1:
+                stack.setCurrentIndex(1)
+                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
+                lab_square = getattr(self, "lab_square", None)
+                if lab_square is not None:
+                    lab_square.set_color(r, g, b, block_signals=True)
+                    lab_slider = getattr(self, "lab_slider", None)
+                    if lab_slider is not None:
+                        lab_slider.set_lightness(lab_square.L)
+        elif wheel_enabled and not lab_enabled:
+            if stack.currentIndex() != 0:
+                stack.setCurrentIndex(0)
+            wheel = getattr(self, "color_wheel", None)
+            if wheel is not None:
+                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
+                try:
+                    wheel_rgb = wheel.get_color()
+                except (AttributeError, RuntimeError):
+                    wheel_rgb = None
+                if wheel_rgb != (r, g, b):
+                    set_color = getattr(wheel, "set_color", None)
+                    if callable(set_color):
+                        set_color(r, g, b, block_signals=True)
+
     def _sync_wheel_grip(self) -> None:
         """Show the grip strip for the docked wheel page or docked LAB page."""
         from ui.lab_float import LAB_FLOAT_ID
@@ -126,10 +196,12 @@ class PickerActionsMixin:
         on_wheel = stack is not None and stack.currentIndex() == 0
         on_lab = stack is not None and stack.currentIndex() == 1
         active = str(getattr(self, "_current_module", "hsv")).lower()
-        lab_visible = (on_lab and getattr(self, "pane_lab", None) is not None
+        lab_visible = (on_lab and _cfg_flag(self, "showLabVisualizer", True)
+                       and getattr(self, "pane_lab", None) is not None
                        and self.pane_lab.isVisible())
         show = (bool(cfg.get("panelDrag", False))
-                and ((on_wheel and active in self._wheel_visible_keys())
+                and ((on_wheel and _cfg_flag(self, "showColorWheel", True)
+                      and active in self._wheel_visible_keys())
                      or lab_visible))
         if show:
             if on_lab:
@@ -148,6 +220,11 @@ class PickerActionsMixin:
 
     def _sync_picker_tab_bar(self) -> bool:
         """Populate and show/hide the top tabs for the current picker page."""
+        # Enforce the orthogonal page constraints before reading the index:
+        # a disabled page must never keep the stack (or the bar) on it.
+        constraints = getattr(self, "_sync_picker_view_constraints", None)
+        if callable(constraints):
+            constraints()
         tab_bar = getattr(self, "picker_tab_bar", None)
         if tab_bar is None:
             return False
@@ -158,12 +235,15 @@ class PickerActionsMixin:
         items = []
         active_key = ""
         if on_lab:
-            # LAB/OKLab switching keeps its existing click/scroll behaviour.
-            order = normalize_lab_visualizer_order(cfg.get("labVisualizerOrder"))
-            items = [(k, _LAB_VIZ_NAMES[k]) for k in order]
-            active_key = str(cfg.get("visualizerMode", "lab")).lower()
-            if active_key not in _LAB_VIZ_NAMES:
-                active_key = "lab"
+            if not _cfg_flag(self, "showLabVisualizer", True):
+                items = []
+            else:
+                # LAB/OKLab switching keeps its existing click/scroll behaviour.
+                order = normalize_lab_visualizer_order(cfg.get("labVisualizerOrder"))
+                items = [(k, _LAB_VIZ_NAMES[k]) for k in order]
+                active_key = str(cfg.get("visualizerMode", "lab")).lower()
+                if active_key not in _LAB_VIZ_NAMES:
+                    active_key = "lab"
         else:
             visible = self._sync_wheel_stack()
             active_key = str(
@@ -181,7 +261,8 @@ class PickerActionsMixin:
                 active_key = visible[0]
             items = [(k, _MODULE_NAMES[k]) for k in visible]
         tab_bar.set_tabs(items, active_key)
-        host_owned = self._host_owned_wheel() if not on_lab else False
+        host_owned = (_cfg_flag(self, "showColorWheel", True) and self._host_owned_wheel()
+                      if not on_lab else False)
         show_bar = show_tabs and (bool(items) or host_owned)
         was_visible = not tab_bar.isHidden()
         tab_bar.setVisible(show_bar)
@@ -216,7 +297,12 @@ class PickerActionsMixin:
         if stack is None:
             return
         on_lab = stack.currentIndex() == 1
-        show = on_lab or bool(self._wheel_visible_keys())
+        wheel_enabled = _cfg_flag(self, "showColorWheel", True)
+        lab_enabled = _cfg_flag(self, "showLabVisualizer", True)
+        show = (
+            (on_lab and lab_enabled)
+            or (not on_lab and wheel_enabled and bool(self._wheel_visible_keys()))
+        )
         container = getattr(self, "picker_tab_container", None)
         preview = getattr(self, "preview_box", None)
         tab_bar = getattr(self, "picker_tab_bar", None)
@@ -230,7 +316,8 @@ class PickerActionsMixin:
                 # If the pages live in the slider host, keep the (empty) tab
                 # strip as the drop target that brings them back. With all
                 # pages floating there is nothing to drop on, so hide it.
-                keep_return_strip = (self._host_owned_wheel()
+                keep_return_strip = (wheel_enabled
+                                     and self._host_owned_wheel()
                                      and tab_bar is not None
                                      and not tab_bar.isHidden())
                 container.setVisible(keep_return_strip)
@@ -241,7 +328,7 @@ class PickerActionsMixin:
                 stack.show()
                 stack.setMaximumHeight(16777215)
             if preview is not None:
-                preview.show()
+                preview.setVisible(_cfg_flag(self, "showPickerSwatches", True))
             if container is not None:
                 has_chrome = ((tab_bar is not None and not tab_bar.isHidden())
                               or (grip is not None and not grip.isHidden())
@@ -251,6 +338,9 @@ class PickerActionsMixin:
         sync_spacers = getattr(self, "_sync_band_spacers", None)
         if callable(sync_spacers):
             sync_spacers()
+        guard = getattr(self, "_sync_empty_main_window_guard", None)
+        if callable(guard):
+            guard()
         self._adjust_content_height()
 
     def _on_picker_tab_changed(self, index: int) -> None:
@@ -582,6 +672,9 @@ class PickerActionsMixin:
             btn.blockSignals(False)
             btn.setToolTip(tip)
             btn.update()
+        swatch_bar = getattr(self, "swatch_bar", None)
+        if swatch_bar is not None:
+            swatch_bar.set_sv_lock_state(bool(sv_lock.enabled), tip)
         for page in (getattr(self, "_floating_wheel_pages", None) or {}).values():
             sync_fn = getattr(page, "sync_sv_lock", None)
             if callable(sync_fn):
@@ -606,9 +699,17 @@ class PickerActionsMixin:
         self._update_sv_lock_button()
 
     def update_mode_buttons_visibility(self):
+        sync_constraints = getattr(self, "_sync_picker_view_constraints", None)
+        if callable(sync_constraints):
+            sync_constraints()
         idx = self.stack.currentIndex()
         show_module = self.cfg.get("showModuleSwitchButton", True)
-        show_lab_toggle = self.cfg.get("showLabToggleButton", True)
+        can_switch_mode = (_cfg_flag(self, "showColorWheel", True)
+                           and _cfg_flag(self, "showLabVisualizer", True))
+        # The wheel/LAB toggle only makes sense while both views exist. With
+        # one switched off the pane is fixed, so both toggle buttons hide.
+        effective_lab_toggle = bool(
+            self.cfg.get("showLabToggleButton", True)) and can_switch_mode
         show_lab_shape_btn = self.cfg.get("showLabShapeButton", True)
         show_lab_harmony_btn = self.cfg.get("showLabHarmonyButton", True)
         if hasattr(self, "pane_wheel"):
@@ -623,8 +724,8 @@ class PickerActionsMixin:
             self.pane_lab.set_module_slot_reserved(True)
         if idx == 0:
             if hasattr(self, 'btn_mode_wheel'):
-                self.btn_mode_wheel.setVisible(show_lab_toggle)
-                if show_lab_toggle:
+                self.btn_mode_wheel.setVisible(effective_lab_toggle)
+                if effective_lab_toggle:
                     self.btn_mode_wheel.raise_()
             if hasattr(self, 'btn_mode_lab'):
                 self.btn_mode_lab.hide()
@@ -638,8 +739,8 @@ class PickerActionsMixin:
                     getattr(self, _btn).hide()
         else:
             if hasattr(self, 'btn_mode_lab'):
-                self.btn_mode_lab.setVisible(show_lab_toggle)
-                if show_lab_toggle:
+                self.btn_mode_lab.setVisible(effective_lab_toggle)
+                if effective_lab_toggle:
                     self.btn_mode_lab.raise_()
             if hasattr(self, 'btn_mode_wheel'):
                 self.btn_mode_wheel.hide()
@@ -689,6 +790,12 @@ class PickerActionsMixin:
         sync_ro = getattr(self, "_sync_readout_clearance", None)
         if callable(sync_ro):
             sync_ro()
+        swatch_bar = getattr(self, "swatch_bar", None)
+        if swatch_bar is not None:
+            swatch_bar.set_controls_visibility(
+                show_sv_lock=bool(self.cfg.get("showSvLockButton", True)),
+                show_readout=bool(self.cfg.get("showColorValueReadout", True)),
+            )
 
     def _on_readout_mode_changed(self, mode: str) -> None:
         """Persist the inline numeric readout format and sync all panes."""
@@ -713,13 +820,30 @@ class PickerActionsMixin:
 
     def toggle_lab_global(self):
         """The system-wide LAB shortcut: main pane plus opted-in floats."""
-        self.toggle_picker_mode()
+        both_enabled = (_cfg_flag(self, "showColorWheel", True)
+                        and _cfg_flag(self, "showLabVisualizer", True))
+        if both_enabled:
+            self.toggle_picker_mode()
         stack = getattr(self, "stack", None)
-        target = "lab" if (stack is not None and stack.currentIndex() == 1) else "wheel"
+        target = None
+        if both_enabled:
+            target = "lab" if (stack is not None and stack.currentIndex() == 1) else "wheel"
         pages = getattr(self, "_floating_wheel_pages", None) or {}
         for page in list(pages.values()):
             try:
-                if page.follow_global_lab and page.lab_enabled:
+                if not page.follow_global_lab or not page.lab_enabled:
+                    continue
+                try:
+                    window = page.window()
+                except (RuntimeError, AttributeError):
+                    window = None
+                if getattr(window, "_visibility_suppressed", False) is True:
+                    continue
+                if target is None:
+                    # The main picker cannot toggle (one view disabled), so
+                    # each opted-in floating page toggles on its own.
+                    page.toggle_view()
+                else:
                     page.set_view_mode(target)
             except RuntimeError:
                 continue
@@ -736,6 +860,8 @@ class PickerActionsMixin:
         advance_fn = getattr(self, "_advance_floating_window_tabs", None)
         if callable(unique_fn) and callable(classify_fn) and callable(advance_fn):
             for win_obj in unique_fn():
+                if getattr(win_obj, "_visibility_suppressed", False) is True:
+                    continue
                 win_id = getattr(win_obj, "panel_id", "")
                 pages, _labs, _sliders = classify_fn(win_obj)
                 if not pages:
@@ -767,7 +893,8 @@ class PickerActionsMixin:
         advance_fn = getattr(self, "_advance_floating_window_tabs", None)
         if callable(find_fn) and callable(advance_fn):
             win_obj = find_fn(window_id)
-            if win_obj is not None:
+            if win_obj is not None and getattr(
+                    win_obj, "_visibility_suppressed", False) is not True:
                 return advance_fn(win_obj)
         return False
 
@@ -778,7 +905,8 @@ class PickerActionsMixin:
         if not (callable(find_fn) and callable(classify_fn)):
             return False
         win_obj = find_fn(window_id)
-        if win_obj is None:
+        if win_obj is None or getattr(
+                win_obj, "_visibility_suppressed", False) is True:
             return False
         pages, _labs, _sliders = classify_fn(win_obj)
         toggled = False
@@ -790,6 +918,11 @@ class PickerActionsMixin:
 
     def toggle_picker_mode(self):
         """Switch picker panes without re-running the full theme/layout pass."""
+        # A fixed pane is not a toggle: with only one view enabled the
+        # wheel/LAB switch (button, local key, global key) is a no-op.
+        if not (_cfg_flag(self, "showColorWheel", True)
+                and _cfg_flag(self, "showLabVisualizer", True)):
+            return
         new_index = (self.stack.currentIndex() + 1) % 2
         self.stack.setCurrentIndex(new_index)
         self.update_mode_buttons_visibility()
@@ -982,16 +1115,23 @@ class PickerActionsMixin:
             allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
             vis_map = {}
             for group in config.SLIDER_GROUPS:
-                if group in ("History", "Mixer") or group in allowed:
+                if group in ("SwatchBar", "History", "Mixer"):
+                    vis_map[group] = bool(cfg.get(
+                        f"showSliders{group}", group != "SwatchBar"))
+                elif group in allowed:
                     vis_map[group] = bool(cfg.get(f"showSliders{group}", True))
                 else:
                     vis_map[group] = False
         desired_visibility = {g: bool(vis_map.get(g, True)) for g in groups}
-        hidden_ids = {
-            registry.panel_id_for_group(g)
-            for g, visible in desired_visibility.items()
-            if not visible
-        }
+        hidden_fn = getattr(self, "_disabled_slider_panel_ids", None)
+        if callable(hidden_fn):
+            hidden_ids = set(hidden_fn())
+        else:
+            hidden_ids = {
+                registry.panel_id_for_group(g)
+                for g, visible in desired_visibility.items()
+                if not visible
+            }
 
         title_bar = getattr(self, "title_bar", None)
         sync_grips = getattr(title_bar, "sync_panel_grips", None)
@@ -1099,7 +1239,10 @@ class PickerActionsMixin:
             allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
             vis = {}
             for group in config.SLIDER_GROUPS:
-                if group in ("History", "Mixer") or group in allowed:
+                if group in ("SwatchBar", "History", "Mixer"):
+                    vis[group] = bool(cfg.get(
+                        f"showSliders{group}", group != "SwatchBar"))
+                elif group in allowed:
                     vis[group] = bool(cfg.get(f"showSliders{group}", True))
                 else:
                     vis[group] = False
@@ -1519,6 +1662,8 @@ class PickerActionsMixin:
                 sync_floating(palette_visible)
 
     def on_settings_saved(self):
+        prev_wheel_enabled = PickerActionsMixin._is_wheel_enabled(self)
+        prev_lab_enabled = PickerActionsMixin._is_lab_enabled(self)
         # Reload configs
         self.cfg = config.load_hotkey_config()
         if hasattr(self, "picker_overlay"):
@@ -1663,9 +1808,13 @@ class PickerActionsMixin:
             show_btn = self.cfg.get("showModuleSwitchButton", True)
             self.btn_module.setVisible(show_btn)
             self._update_module_button_label()
+        PickerActionsMixin._sync_picker_view_constraints(self)
         _sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
         if callable(_sync_tabs):
             _sync_tabs()
+        sync_scope = getattr(self, "sync_floating_picker_visibility", None)
+        if callable(sync_scope):
+            sync_scope()
 
         readout_mode = self.cfg.get("colorValueReadoutMode", "rgb")
         iter_ro = getattr(self, "_iter_readouts", None)
@@ -1716,6 +1865,25 @@ class PickerActionsMixin:
         # Reapply ringless layout after config/settings reload.
         # Mode OFF restores full ring/circles/bottom-right immediately.
         self._sync_ringless_mode()
+        # A view that was just switched back on needs its rendered art and
+        # its current colour immediately, not on the next unrelated repaint.
+        if PickerActionsMixin._is_wheel_enabled(self) and not prev_wheel_enabled:
+            wheel = getattr(self, "color_wheel", None)
+            if wheel is not None:
+                wheel.schedule_slice_prewarm(100)
+                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
+                wheel.set_color(r, g, b, block_signals=True)
+        if PickerActionsMixin._is_lab_enabled(self) and not prev_lab_enabled:
+            schedule_lab = getattr(self, "_schedule_lab_prerender", None)
+            if callable(schedule_lab):
+                schedule_lab(50)
+            lab_square = getattr(self, "lab_square", None)
+            if lab_square is not None:
+                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
+                lab_square.set_color(r, g, b, block_signals=True)
+                lab_slider = getattr(self, "lab_slider", None)
+                if lab_slider is not None:
+                    lab_slider.set_lightness(lab_square.L)
         update_lab_avoid = getattr(self, "_update_lab_avoid", None)
         if callable(update_lab_avoid):
             update_lab_avoid()

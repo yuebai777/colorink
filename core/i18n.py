@@ -936,6 +936,32 @@ _EN: dict[str, str] = {
     "开启后，全局屏幕取色时在屏幕左下角显示快捷操作提示栏": (
         "Show the shortcut hint overlay in the bottom-left corner during global screen picking"
     ),
+    # ── Batch 2: swatch bar & picker visibility settings ─────────────────
+    "前景/背景色条": "Foreground/background swatch bar",
+    "取色区显示": "Picker visibility",
+    "显示色轮": "Show color wheel",
+    "在主窗口取色区显示色轮视图（关闭时保留已勾选的色轮模块记忆）": (
+        "Show the color wheel in the main picker area (the checked wheel modules are remembered while it is off)"
+    ),
+    "显示 LAB / OKLab 视图": "Show LAB / OKLab view",
+    "启用 LAB / OKLab 平面与明度条视图；仅关闭色轮时主窗口将直接停留在 LAB 视图": (
+        "Enable the LAB / OKLab plane and lightness bar; with only the wheel off, the main window stays on the LAB view"
+    ),
+    "隐藏时同步作用于浮出/停靠面板": "Apply hiding to floating/docked panels",
+    "关闭色轮或 LAB 时一并隐藏已浮出或停靠的对应面板（保留窗口位置与快捷键，重开后原位恢复）": (
+        "Also hide the matching floating or docked panels when the wheel or LAB is turned off (window position and shortcuts are kept and restored in place when re-enabled)"
+    ),
+    "在取色区叠加前景/背景色块": "Overlay foreground/background swatches on the picker",
+    "在色轮/LAB 画面角落或无色环顶栏显示前景/背景色块；可关闭后改用独立「前景/背景色条」面板自由摆放": (
+        "Draw the foreground/background swatches in a corner of the wheel/LAB view or in a ringless top bar; turn this off to use the standalone Foreground/background swatch bar panel instead"
+    ),
+    "独立「前景/背景色条」面板可在「滑块 / 面板」页开启，自由停靠或浮出。": (
+        "The standalone Foreground/background swatch bar can be enabled on the Sliders / Panels page and freely docked or floated."
+    ),
+    "显示独立前景/背景色条": "Show standalone foreground/background swatch bar",
+    "作为独立面板显示前景/背景色、透明色、对比月牙、SV 锁定与数值读数，支持自由拖拽停靠与浮出独立窗口": (
+        "Show foreground/background colors, the transparent tile, compare crescent, SV lock and numeric readout as a standalone panel that can be docked or floated in its own window"
+    ),
 }
 
 

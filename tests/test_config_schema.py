@@ -195,14 +195,15 @@ def test_file_round_trip(tmp_path):
     assert restored[CONFIG_SCHEMA_KEY] == CONFIG_SCHEMA_VERSION
 
 
-# ── Per-app appearance (schema v8) ────────────────────────────────────────
+# ── Per-app appearance (schema v8) and picker visibility (v9) ──────────────
 
 
-def test_schema_version_is_8_and_v7_migration_is_registered():
+def test_schema_version_is_9_and_v8_migration_is_registered():
     from core.config import _CONFIG_MIGRATIONS
 
-    assert CONFIG_SCHEMA_VERSION == 8
+    assert CONFIG_SCHEMA_VERSION == 9
     assert 8 in _CONFIG_MIGRATIONS
+    assert 9 in _CONFIG_MIGRATIONS
 
 
 def test_migrate_v7_to_v8_preserves_overrides():
@@ -212,7 +213,7 @@ def test_migrate_v7_to_v8_preserves_overrides():
         CONFIG_SCHEMA_KEY: 7,
     })
 
-    assert cfg[CONFIG_SCHEMA_KEY] == 8
+    assert cfg[CONFIG_SCHEMA_KEY] == CONFIG_SCHEMA_VERSION
     assert cfg["appAppearanceOverrides"] == {"csp": {"ui-theme": "black"}}
     assert cfg["ui-theme"] == "gray"
 

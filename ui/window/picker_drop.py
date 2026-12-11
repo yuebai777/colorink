@@ -500,13 +500,34 @@ class PickerDropController(QObject):
         has_wheel_or_lab = any(
             registry.is_wheel_panel(p) or p == registry.LAB_FLOAT_ID for p in panel_ids
         )
-        bounds = self._picker_bounds_in_owner(allow_collapsed=from_floating and has_wheel_or_lab)
+        cfg = getattr(owner, "cfg", None) or {}
+        wheel_enabled = getattr(owner, "_is_wheel_enabled", None)
+        lab_enabled = getattr(owner, "_is_lab_enabled", None)
+
+        def _panel_scope_enabled(panel_id: str) -> bool:
+            if registry.is_wheel_panel(panel_id):
+                if callable(wheel_enabled):
+                    return bool(wheel_enabled())
+                return bool(cfg.get("showColorWheel", True))
+            if panel_id == registry.LAB_FLOAT_ID:
+                if callable(lab_enabled):
+                    return bool(lab_enabled())
+                return bool(cfg.get("showLabVisualizer", True))
+            return True
+
+        explicitly_disabled = any(not _panel_scope_enabled(p) for p in panel_ids)
+        bounds = self._picker_bounds_in_owner(
+            allow_collapsed=(from_floating and has_wheel_or_lab
+                             and not explicitly_disabled)
+        )
         if bounds is None or not bounds.contains(local_pos):
             return None
 
-        # Check collapsed-picker return (all wheels were floated out).
+        # Check collapsed-picker return (all wheels were floated out). A
+        # scope the user explicitly disabled must never be flipped back on by
+        # dropping a floating page on the empty return zone.
         if owner.stack.isHidden():
-            if from_floating and has_wheel_or_lab:
+            if from_floating and has_wheel_or_lab and not explicitly_disabled:
                 return (rearrange.CENTER, bounds)
             return None
 
@@ -1130,30 +1151,41 @@ class PickerDropController(QObject):
             if tab_widget is not None and tab_widget.tabBar() is not None:
                 tab_widget.tabBar().setVisible(False)
 
+        picker_hidden_fn = getattr(self.owner, "_is_picker_explicitly_hidden", None)
+        picker_hidden = bool(picker_hidden_fn()) if callable(picker_hidden_fn) else False
+        self._center_has_picker_tab = not picker_hidden
+
         prev_idx = self.center_tab_bar.currentIndex()
         self.center_tab_bar.blockSignals(True)
         while self.center_tab_bar.count() > 0:
             self.center_tab_bar.removeTab(0)
-        self.center_tab_bar.addTab("色图")
-        target_idx = prev_idx if 0 <= prev_idx <= len(pages) else 0
-        for i, (title, page_pids) in enumerate(pages, start=1):
+        if self._center_has_picker_tab:
+            self.center_tab_bar.addTab("色图")
+            target_idx = prev_idx if 0 <= prev_idx <= len(pages) else 0
+            start_i = 1
+        else:
+            target_idx = prev_idx if 0 <= prev_idx < len(pages) else 0
+            start_i = 0
+        for i, (title, page_pids) in enumerate(pages, start=start_i):
             self.center_tab_bar.addTab(title)
             if select_panel and select_panel in page_pids:
                 target_idx = i
         target_idx = max(0, min(target_idx, self.center_tab_bar.count() - 1))
         self.center_tab_bar.setCurrentIndex(target_idx)
         self.center_tab_bar.blockSignals(False)
-        self.center_tab_bar.show()
+        self.center_tab_bar.setVisible(self.center_tab_bar.count() > 1 or self._center_has_picker_tab)
         self._apply_center_tab_index(target_idx)
 
     def _apply_center_tab_index(self, idx: int) -> None:
-        if idx <= 0:
+        has_picker_tab = getattr(self, "_center_has_picker_tab", True)
+        if has_picker_tab and idx <= 0:
             self.picker_inner_stack.setCurrentIndex(0)
         else:
+            page_idx = (idx - 1) if has_picker_tab else max(0, idx)
             self.picker_inner_stack.setCurrentIndex(1)
             for tab_widget, _ in getattr(self.center_host, "_tabs", ()):
-                if tab_widget is not None and 0 <= idx - 1 < tab_widget.count():
-                    tab_widget.setCurrentIndex(idx - 1)
+                if tab_widget is not None and 0 <= page_idx < tab_widget.count():
+                    tab_widget.setCurrentIndex(page_idx)
                     break
         self._sync_picker_preview_visibility()
 
@@ -1169,7 +1201,18 @@ class PickerDropController(QObject):
         stack = getattr(owner, "stack", None)
         if preview is None or stack is None:
             return
-        should_show = self.center_shows_picker() and not stack.isHidden() and owner.isVisible()
+        swatches_fn = getattr(owner, "_is_picker_swatches_enabled", None)
+        if callable(swatches_fn):
+            swatches_enabled = bool(swatches_fn())
+        else:
+            cfg = getattr(owner, "cfg", None) or {}
+            swatches_enabled = bool(cfg.get("showPickerSwatches", True))
+        should_show = (
+            swatches_enabled
+            and self.center_shows_picker()
+            and not stack.isHidden()
+            and owner.isVisible()
+        )
         if owner.isVisible():
             preview.setVisible(should_show)
             if should_show:

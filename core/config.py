@@ -11,7 +11,7 @@ HOTKEY_CFG_NAME = "hotkey-config.json"
 # when the shape of the config changes and register a migration below; old
 # configs are migrated forward on load instead of relying on ad-hoc key pops.
 CONFIG_SCHEMA_KEY = "schemaVersion"
-CONFIG_SCHEMA_VERSION = 8
+CONFIG_SCHEMA_VERSION = 9
 
 # Built-in drawing apps that may carry their own appearance override. This is
 # deliberately a closed list: per-app appearance is not arbitrary exe matching.
@@ -30,11 +30,13 @@ SETTINGS_EXPORT_FORMAT = "colorink-settings"
 # reasons about slider order (main window layout, settings sidebar moves,
 # config normalization) must go through this list and the helpers below so
 # the default values and tie-breaks can never drift apart.
-SLIDER_GROUPS = ["RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh", "History", "Mixer"]
+SLIDER_GROUPS = ["SwatchBar", "RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh", "History", "Mixer"]
 
 
 def slider_order_key(group: str) -> str:
     """Config key holding a slider group's display order."""
+    if group == "SwatchBar":
+        return "orderSlidersSwatchBar"
     if group == "History":
         return "orderSlidersHistory"
     if group == "Mixer":
@@ -43,15 +45,20 @@ def slider_order_key(group: str) -> str:
 
 
 def get_slider_order(cfg, group: str) -> int:
-    """Read a group's order value, falling back to its canonical position."""
+    """Read a group's order value, falling back to its canonical position.
+
+    The standalone swatch bar defaults to order 0 (above every colour-space
+    block) even when an older config predates its order key.
+    """
+    default = 0 if group == "SwatchBar" else SLIDER_GROUPS.index(group) + 1
     try:
-        return int(cfg.get(slider_order_key(group), SLIDER_GROUPS.index(group) + 1))
+        return int(cfg.get(slider_order_key(group), default))
     except (TypeError, ValueError):
-        return SLIDER_GROUPS.index(group) + 1
+        return default
 
 
 def sorted_slider_groups(cfg):
-    """Return the eight slider groups ordered by their config order values.
+    """Return the slider groups ordered by their config order values.
 
     Ties are broken by the canonical group order, so the result is always a
     strict, stable total order.
@@ -117,6 +124,15 @@ def default_hotkey_config():
         "svLockEnabled": False,           # 明度/饱和度锁定开关状态
         "svLockSpace": "oklch",           # 明度/饱和度锁定色彩空间 (hsv / vhsv / hls / oklch / lch)
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
+        # 正交的取色器显隐开关：主窗口色轮 / LAB 视图 / 浮窗范围 / 色块。
+        "showColorWheel": True,
+        "showLabVisualizer": True,
+        "hideWheelAffectsFloating": False,
+        "showPickerSwatches": True,
+        # Reserved for Batch 2 (swatch bar); kept in the v9 schema so the
+        # version does not have to move again for those keys.
+        "showSlidersSwatchBar": False,
+        "orderSlidersSwatchBar": 0,
         "showTitleBar": True,             # 显示/隐藏标题栏（隐藏后顶部边框与四周一致）
         "showWindowBorder": True,         # 显示/隐藏窗口外边框（主窗口与浮出面板外框）
         "grayscaleFilterScreen": "all",
@@ -372,18 +388,20 @@ def has_active_app_appearance_overrides(cfg: dict | None) -> bool:
 
 
 def normalize_slider_orders(cfg):
-    """Make the slider-order keys unique 1..N values.
+    """Make the slider-order keys unique 0..N values.
 
     Legacy configs could carry duplicate order values (for example the old
     History default collided with RGB). The move up/down controls in the
     settings UI need a strict total order, so duplicates are resolved by
-    their existing relative position.
+    their existing relative position. Numbering starts at 0 because the
+    standalone swatch bar's default order is 0 (above every colour group);
+    the legacy colour groups keep their relative positions either way.
     """
     values = {key: get_slider_order(cfg, key) for key in SLIDER_GROUPS}
     if len(set(values.values())) == len(SLIDER_GROUPS):
         return cfg
     ordered = sorted(SLIDER_GROUPS, key=lambda k: (values[k], SLIDER_GROUPS.index(k)))
-    for i, key in enumerate(ordered, start=1):
+    for i, key in enumerate(ordered):
         cfg[slider_order_key(key)] = i
     return cfg
 
@@ -489,6 +507,17 @@ def _migrate_7_to_8(cfg: dict) -> dict:
     return cfg
 
 
+def _migrate_8_to_9(cfg: dict) -> dict:
+    """Forward migration for the orthogonal picker visibility schema.
+
+    v9 adds only optional boolean keys (main wheel / LAB visibility, floating
+    scope and picker swatches) plus the reserved swatch-bar order key. The
+    normal default back-fill supplies them, so no structural rewrite is
+    needed; this stays explicit so the schema history remains complete.
+    """
+    return cfg
+
+
 # Registered migrations, keyed by the target schema version they produce.
 _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: _migrate_0_to_1,
@@ -499,6 +528,7 @@ _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     6: _migrate_5_to_6,
     7: _migrate_6_to_7,
     8: _migrate_7_to_8,
+    9: _migrate_8_to_9,
 }
 
 
@@ -547,6 +577,8 @@ _BOOL_KEYS = frozenset({
     "showLabCheckerboard", "floatingWheelShowSwatches", "floatingWheelShowButtons",
     "showColorValueReadout", "pickerShowShortcutsHint",
     "perAppAppearanceEnabled",
+    "showColorWheel", "showLabVisualizer", "hideWheelAffectsFloating",
+    "showPickerSwatches", "showSlidersSwatchBar",
 })
 _INT_KEYS = frozenset({
     "uiScale", "fontSize", "pickerZoom", "pickerSampleSize", "historyColumns", "historyRows",

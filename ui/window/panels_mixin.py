@@ -30,6 +30,13 @@ class PanelProviderMixin:
             return getattr(self, "lab_slider_column", None)
         if panel_id == registry.SWATCHES:
             return getattr(self, "preview_box", None)
+        if panel_id == registry.SWATCH_BAR:
+            # The layout unit is the group container, not the bar itself:
+            # the classic column adds slider_containers["SwatchBar"].
+            containers = getattr(self, "slider_containers", None)
+            if containers and "SwatchBar" in containers:
+                return containers["SwatchBar"]
+            return getattr(self, "swatch_bar", None)
         if panel_id == registry.HISTORY:
             # The layout unit is the group container, not the grid inside it:
             # the classic column adds slider_containers["History"].
@@ -99,8 +106,9 @@ class PanelProviderMixin:
         allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
         result: dict[str, bool] = {}
         for group in _config.SLIDER_GROUPS:
-            if group in ("History", "Mixer"):
-                result[group] = bool(cfg.get(f"showSliders{group}", True))
+            if group in ("SwatchBar", "History", "Mixer"):
+                result[group] = bool(cfg.get(
+                    f"showSliders{group}", group != "SwatchBar"))
             elif group not in allowed:
                 result[group] = False
             else:
@@ -108,12 +116,25 @@ class PanelProviderMixin:
         return result
 
     def _disabled_slider_panel_ids(self) -> set[str]:
-        """Panel ids currently turned off or outside the active colour-space module."""
-        return {
+        """Panel ids currently turned off or outside the active colour-space module.
+
+        When the main wheel is switched off *and* ``hideWheelAffectsFloating``
+        is on, wheel pages that were dragged into the shared host or an edge
+        dock are soft-hidden with the same set, so they stay in place and come
+        back when the wheel is re-enabled.
+        """
+        disabled = {
             registry.panel_id_for_group(group)
             for group, visible in self._slider_group_visibility().items()
             if not visible
         }
+        cfg = getattr(self, "cfg", None) or {}
+        if (not bool(cfg.get("showColorWheel", True))
+                and bool(cfg.get("hideWheelAffectsFloating", False))):
+            disabled.update(
+                registry.wheel_panel_id(key) for key in registry.WHEEL_MODULES
+            )
+        return disabled
 
     def _is_valid_saved_panel_layout(self, saved, *,
                                      require_non_empty: bool = False) -> bool:

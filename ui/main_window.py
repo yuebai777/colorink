@@ -613,8 +613,12 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         # visibility are known
         self._sync_ringless_mode()
         self._update_lab_avoid()
-        self.color_wheel.schedule_slice_prewarm(350)
-        self._schedule_lab_prerender(100)
+        has_floating_wheel = bool(getattr(self, "_floating_wheel_pages", None))
+        has_floating_lab = getattr(self, "_floating_lab_page", None) is not None
+        if self._is_wheel_enabled() or has_floating_wheel:
+            self.color_wheel.schedule_slice_prewarm(350)
+        if self._is_lab_enabled() or has_floating_lab:
+            self._schedule_lab_prerender(100)
 
     def _attach_readout(
         self,

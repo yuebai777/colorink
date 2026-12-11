@@ -374,15 +374,23 @@ class ThemeMixin:
         # 底部边距在两种模式下均与顶部间距同步生效，保持模块上下空隙一致。
         top_gap = int(self.cfg.get("panelTopGap", 6) * scale)
         tabs_on = bool(self.cfg.get("slidersTabs", False))
+        # Only drop the top margin when a QTabWidget strip is actually mounted:
+        # if slidersTabs is enabled but every visible panel collapsed into a
+        # single page, keeping top_gap avoids slamming the first panel against
+        # the title bar or picker above it.
+        has_visible_tabs = (
+            bool(getattr(host, "_tabs", None)) if host is not None else tabs_on
+        )
         self.sliders_layout.setContentsMargins(
             int(4 * scale), # closer to edge
-            0 if tabs_on else top_gap,
+            0 if (tabs_on and has_visible_tabs) else top_gap,
             int(4 * scale), # closer to edge
             top_gap
         )
         
         # Update spacing within each color space block (including VHSV)
-        for group in [g for g in config.SLIDER_GROUPS if g not in ("History", "Mixer")]:
+        for group in [g for g in config.SLIDER_GROUPS
+                      if g not in ("SwatchBar", "History", "Mixer")]:
             if hasattr(self, "slider_containers") and group in self.slider_containers:
                 container = self.slider_containers[group]
                 lay = container.layout()
@@ -426,6 +434,11 @@ class ThemeMixin:
             ensure_dpi = getattr(self, "_ensure_dpi_min_height", None)
             if callable(ensure_dpi):
                 ensure_dpi()
+
+        # The empty-window guard owns the title bar while there is no content:
+        # a theme/layout pass must not re-hide the only visible chrome.
+        if getattr(self, "_empty_window_forced_title_bar", False):
+            self.title_bar.show()
 
     def apply_style(self, scale=None):
         """Chrome only: palette, borders, stylesheets, fonts.
@@ -737,7 +750,7 @@ class ThemeMixin:
         if frame_mode == "line":
             shown = []
             for group in config.sorted_slider_groups(self.cfg):
-                if group in ("History", "Mixer"):
+                if group in ("SwatchBar", "History", "Mixer"):
                     continue
                 candidate = getattr(self, "slider_containers", {}).get(group)
                 if candidate is None:
@@ -750,7 +763,8 @@ class ThemeMixin:
                 if visible:
                     shown.append(group)
             last_line_group = shown[-1] if shown else None
-        for group in [g for g in config.SLIDER_GROUPS if g not in ("History", "Mixer")]:
+        for group in [g for g in config.SLIDER_GROUPS
+                      if g not in ("SwatchBar", "History", "Mixer")]:
             container = getattr(self, "slider_containers", {}).get(group)
             if container is None:
                 continue
@@ -860,6 +874,22 @@ class ThemeMixin:
                     chip_radius=0.5 if is_sharp_ps else 1.5,
                 )
 
+        # The standalone swatch bar wears the same chrome as the picker
+        # readouts/buttons, plus the preview swatch shape and border colours.
+        swatch_bar = getattr(self, "swatch_bar", None)
+        if swatch_bar is not None and hasattr(swatch_bar, "apply_scale_and_theme"):
+            swatch_bar.apply_scale_and_theme(
+                scale=scale,
+                bg=bg,
+                bar_bg=mode_btn_bg,
+                text=text,
+                border=borderColor,
+                active_border=RINGLESS_ACTIVE_BORDER,
+                inactive_border=palette["swatch_inactive_border"],
+                swatch_shape=str(border["swatch_shape"]),
+                corner_radius=0.0 if is_sharp_ps else 3.5,
+            )
+
         # Keep the LAB harmony menu on the same chrome as the mode buttons.
         harmony_menu = getattr(self, "_lab_harmony_menu", None)
         if harmony_menu is not None:
@@ -931,6 +961,31 @@ class ThemeMixin:
         # Event-driven re-clamp once the container gets its real geometry
         # (idempotent; the fit pass may run while it is still zero-sized).
         self.sliders_container.installEventFilter(self)
+
+        stack = getattr(self, "stack", None)
+        stack_hidden = stack is not None and stack.isHidden() is True
+        swatches_fn = getattr(self, "_is_picker_swatches_enabled", None)
+        if callable(swatches_fn):
+            swatches_enabled = bool(swatches_fn())
+        else:
+            swatches_enabled = bool(self.cfg.get("showPickerSwatches", True))
+        if stack_hidden or not swatches_enabled:
+            # No picker / no swatches: leaving the cluster positioned where it
+            # last was would paint it over the sliders (or an empty window).
+            if self.cfg.get("hideHueRing", False):
+                prev_skip = getattr(self, "_skip_ringless_stack_min", False)
+                self._skip_ringless_stack_min = True
+                try:
+                    self._sync_ringless_mode()
+                finally:
+                    self._skip_ringless_stack_min = prev_skip
+            self.preview_box.hide()
+            sync_ro = getattr(self, "_sync_readout_clearance", None)
+            if callable(sync_ro):
+                sync_ro()
+            if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+                self.settings_sidebar.raise_()
+            return
 
         if self.cfg.get("hideHueRing", False):
             # Chrome placement runs in response to sliders_container events and

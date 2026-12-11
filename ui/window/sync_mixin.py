@@ -934,6 +934,36 @@ class SyncMixin:
         except Exception:
             return (None, None)
 
+    def _resolve_active_hsv_for_sync(self, r, g, b):
+        """Return the HSV that actually describes the active colour.
+
+        ``update_ui_colors`` deliberately skips the hidden colour wheel, so
+        the wheel's cached h/s/v go stale as soon as the pane is hidden (or
+        disabled).  The unified :class:`ColorState` is the source of truth, so
+        use its HSV when it still matches the RGB being pushed; otherwise
+        derive HSV from the RGB and re-attach the remembered hue for
+        achromatic colours (grayscale must keep its hue instead of snapping
+        to 0).
+        """
+        state = getattr(self, "color_state", None)
+        color = getattr(state, "current", None)
+        target = (int(round(r)), int(round(g)), int(round(b)))
+        if color is not None:
+            try:
+                if tuple(color.rgb) == target:
+                    h, s, v = color.to("hsv")
+                    hue_memory = getattr(state, "_hue_hsv", None)
+                    if s < 0.5 and hue_memory is not None:
+                        h = hue_memory
+                    return (float(h), float(s), float(v))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        h, s, v = rgb_to_hsv(r, g, b)
+        hue_memory = getattr(state, "_hue_hsv", None)
+        if s < 0.5 and hue_memory is not None:
+            h = hue_memory
+        return (float(h), float(s), float(v))
+
     def _push_color_to_sync(self, r, g, b, source, hsv):
         """Push a color to the drawing software after a non-sync change.
 
@@ -995,18 +1025,25 @@ class SyncMixin:
                           round(hsv[1]/100*_U32),
                           round(hsv[2]/100*_U32))
             else:
-                # Fallback: wheel HSV was already updated in the color-sync
-                # step above. This preserves hue when RGB→HSV would lose it
-                # (grayscale).
-                if hasattr(self, "color_wheel") and getattr(self.color_wheel, "wheel_mode", None) == "vhsv-square":
-                    h_act, s_act, v_act = rgb_to_hsv(r, g, b)
-                    hsv_ov = (round(h_act/360*_U32),
-                              round(s_act/100*_U32),
-                              round(v_act/100*_U32))
+                # The wheel's h/s/v are only trustworthy while the wheel is
+                # actually driving and visible. A hidden wheel keeps the last
+                # colour it rendered, which is exactly the stale value this
+                # path used to push (sync truth bugs after hiding the pane).
+                wheel = getattr(self, "color_wheel", None)
+                is_visible = getattr(wheel, "isVisible", None)
+                wheel_truth = (
+                    source == "wheel"
+                    and wheel is not None
+                    and (bool(is_visible()) if callable(is_visible) else True)
+                    and getattr(wheel, "wheel_mode", None) != "vhsv-square"
+                )
+                if wheel_truth:
+                    h_act, s_act, v_act = self.color_wheel.h, self.color_wheel.s, self.color_wheel.v
                 else:
-                    hsv_ov = (round(self.color_wheel.h/360*_U32),
-                              round(self.color_wheel.s/100*_U32),
-                              round(self.color_wheel.v/100*_U32))
+                    h_act, s_act, v_act = self._resolve_active_hsv_for_sync(r, g, b)
+                hsv_ov = (round(h_act/360*_U32),
+                          round(s_act/100*_U32),
+                          round(v_act/100*_U32))
         src_sp, src_v = self._resolve_sync_source()
         color_index = 0 if self.active_slot == "fg" else 1
         # A transparent active slot must keep the transparent semantics when
@@ -1037,17 +1074,35 @@ class SyncMixin:
         _U32 = 4294967295
         try:
             active_idx = 0 if getattr(self, "active_slot", "fg") == "fg" else 1
-            if slot_index == active_idx and hasattr(self, "color_wheel"):
-                if getattr(self.color_wheel, "wheel_mode", None) != "vhsv-square":
-                    return (round(self.color_wheel.h / 360.0 * _U32),
-                            round(self.color_wheel.s / 100.0 * _U32),
-                            round(self.color_wheel.v / 100.0 * _U32))
+            state = getattr(self, "color_state", None)
+            if slot_index == active_idx:
+                # The unified colour model is authoritative while the wheel
+                # is hidden: its cached h/s/v are stale then.
+                color = getattr(state, "current", None)
+                if color is not None:
+                    h, s, v = color.to("hsv")
+                    return (round(h / 360.0 * _U32),
+                            round(s / 100.0 * _U32),
+                            round(v / 100.0 * _U32))
+                wheel = getattr(self, "color_wheel", None)
+                is_visible = getattr(wheel, "isVisible", None)
+                if (wheel is not None
+                        and (bool(is_visible()) if callable(is_visible) else True)
+                        and getattr(wheel, "wheel_mode", None) != "vhsv-square"):
+                    return (round(wheel.h / 360.0 * _U32),
+                            round(wheel.s / 100.0 * _U32),
+                            round(wheel.v / 100.0 * _U32))
             pbox = getattr(self, "preview_box", None)
             col = getattr(pbox, "fg_color" if slot_index == 0 else "bg_color", None)
             if col is not None and col.isValid():
                 h, s, v, _ = col.getHsv()
                 if h < 0:
                     h = 0
+                # QColor drops hue at zero saturation; restore the remembered
+                # hue so grayscale does not reset to red.
+                hue_memory = getattr(state, "_hue_hsv", None)
+                if s == 0 and hue_memory is not None:
+                    h = round(float(hue_memory))
                 return (round(h / 360.0 * _U32),
                         round((s / 255.0) * _U32),
                         round((v / 255.0) * _U32))

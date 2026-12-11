@@ -262,7 +262,7 @@ class SettingsWindow(QDialog):
         self.activateWindow()
 
     def position_near_main_window(self):
-        """Reposition without showing (called from main window resizeEvent)."""
+        """Explicitly re-dock beside the main window without changing visibility."""
         if not self.isVisible() or not self._main_window.isVisible():
             return
         target_x, target_y = self._compute_pos_near_main_window()

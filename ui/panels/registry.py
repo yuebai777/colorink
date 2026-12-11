@@ -13,6 +13,7 @@ from ui.panels.spec import PanelSpec
 PICKER = "picker"
 LIGHTNESS = "lightness"
 SWATCHES = "swatches"
+SWATCH_BAR = "swatch_bar"
 HISTORY = "history"
 MIXER = "mixer"
 SLIDER_PREFIX = "sliders."
@@ -104,6 +105,11 @@ PANELS: dict[str, PanelSpec] = {
         title="前景/背景色",
         min_size=(48, 60),
     ),
+    SWATCH_BAR: PanelSpec(
+        id=SWATCH_BAR,
+        title="前景/背景色条",
+        min_size=(180, 32),
+    ),
     HISTORY: PanelSpec(
         id=HISTORY,
         title="历史颜色",
@@ -139,6 +145,7 @@ def satellites_of(panel_id: str) -> tuple[str, ...]:
 
 
 _GROUP_TO_PANEL = {
+    "SwatchBar": SWATCH_BAR,
     "History": HISTORY,
     "Mixer": MIXER,
 }
@@ -155,6 +162,8 @@ def group_of(panel_id: str) -> str | None:
     The config keys predate the panel model, so this is the one place that
     knows how the two name the same thing.
     """
+    if panel_id == SWATCH_BAR:
+        return "SwatchBar"
     if panel_id == HISTORY:
         return "History"
     if panel_id == MIXER:
