@@ -10,6 +10,7 @@ import os
 import re
 
 import pytest
+from PyQt6.QtCore import QEvent
 
 from core import config
 from ui.theme_contrast import DARK_INK, LIGHT_INK, muted_ink, readable_ink
@@ -98,7 +99,9 @@ def sidebar(qapp, monkeypatch):
     panel = SettingsSidebar(parent)
     panel.setVisible(False)
     parent.settings_sidebar = panel
-    return panel
+    yield panel
+    parent.deleteLater()
+    qapp.sendPostedEvents(parent, QEvent.Type.DeferredDelete)
 
 
 def _eyedropper(sidebar, bar: str, body: str):
@@ -205,3 +208,18 @@ def test_settings_window_chrome_uses_the_panel_ink(sidebar, qapp):
     finally:
         window.hide()
         window.deleteLater()
+
+
+def test_linked_shortcut_hint_uses_panel_ink_on_gray(sidebar):
+    for cfg in (sidebar._parent.cfg, sidebar.cfg):
+        cfg['ui-theme'] = 'gray'
+    sidebar.btn_hide.val = 'J'
+    sidebar.btn_follow.val = ''
+    sidebar.cb_follow_mouse.setChecked(True)
+    sidebar._refresh_hotkey_conflict_ui()
+    sidebar.apply_theme()
+    hint = sidebar._visibility_hint
+    assert hint.objectName() == 'StatusLinked'
+    assert hint.isVisibleTo(hint.parentWidget())
+    rule = _rule(sidebar.styleSheet(), f'QLabel#{hint.objectName()}')
+    assert f'color: {LIGHT_INK}' in rule

@@ -4,10 +4,12 @@ Extracted from ``ui.main_window``: applies the resolved UI theme, slider
 visual theme and per-widget geometry/stylesheet updates.
 """
 
+from functools import lru_cache
+from math import ceil
 from typing import cast
 
 from PyQt6.QtCore import QPoint, Qt
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QColor, QFontMetricsF
 
 from core import config
 
@@ -15,13 +17,15 @@ from ui.border_themes import (
     get_border_theme,
     resolve_border_theme,
 )
-from ui.window.color_updates import apply_slider_bleed
+from ui.window.color_updates import apply_slider_bleed, slider_value_formatter
+from ui.window.lab_pages import standalone_lab_pages
 from ui.chrome_opacity import (
     CHROME_OPACITY_MAX,
     resolve_chrome_opacity,
     with_opacity,
 )
 from ui import window_layout
+from ui.panels.drag import PanelTitleBar
 from ui.picker_panes import visible_picker_chrome_height
 from ui.ringless_mode import RINGLESS_ACTIVE_BORDER
 from ui.slider_themes import get_slider_theme, resolve_slider_theme
@@ -36,6 +40,7 @@ from ui.theme_resolver import (
 from ui.window_layout import snap_border_width
 from ui.widgets import (
     GradientSlider,
+    SliderValueLabel,
     _title_bar_content_offset,
     _visible_title_bar_height,
 )
@@ -54,6 +59,66 @@ def _set_css(widget, css: str) -> None:
         return
     widget._cached_css = css
     widget.setStyleSheet(css)
+
+
+def _apply_floating_panel_chrome(owner, chrome) -> None:
+    """Style shared windows once, including LAB pages between mounts."""
+    floating = getattr(owner, "floating_windows", None)
+    windows = floating().values() if callable(floating) else ()
+    panels = {id(page): page for page in standalone_lab_pages(owner)}
+    for window in {id(win): win for win in windows}.values():
+        try:
+            window.apply_chrome(chrome)
+            pids = window.panel_ids
+        except (RuntimeError, AttributeError):
+            continue
+        for pid in pids:
+            try:
+                panel = window.panel(pid)
+            except (RuntimeError, AttributeError):
+                continue
+            if panel is not None:
+                panels[id(panel)] = panel
+    for panel in panels.values():
+        try:
+            apply = getattr(panel, "apply_chrome", None)
+            if callable(apply):
+                apply(chrome)
+        except RuntimeError:
+            continue
+
+
+@lru_cache(maxsize=128)
+def _readout_text_width(font, minimum, maximum, formatter):
+    # At most 361 values per range. Measure once per font, including signs,
+    # fractional digits and proportional numerals, never during a slider drag.
+    metrics = QFontMetricsF(font)
+    return max(metrics.horizontalAdvance(formatter(n)) for n in range(minimum, maximum + 1))
+
+
+def _fit_slider_columns(owner, scale, theme):
+    """Measure after QSS polish, including hidden/torn-off slider groups."""
+    letters = getattr(owner, "slider_labels", {}).values()
+    letter_width = ceil(12 * scale * theme["channel_label_width_factor"])
+    for label in letters:
+        label.ensurePolished()
+        letter_width = max(letter_width, label.sizeHint().width())
+    for label in letters:
+        label.setFixedWidth(letter_width)
+
+    # Each group has its own container. Keep its three tracks aligned even
+    # when only one channel needs a minus sign or a decimal point.
+    widths = {}
+    for channel, (slider, label) in owner.slider_widgets.items():
+        label.ensurePolished()
+        text_width = _readout_text_width(
+            label.font(), slider.minimum(), slider.maximum(), slider_value_formatter(channel))
+        margins = label.contentsMargins()
+        width = ceil(text_width * theme["value_label_width_factor"]) + margins.left() + margins.right()
+        group = label.parentWidget()
+        widths[group] = max(widths.get(group, 0), width)
+    for _, label in owner.slider_widgets.values():
+        label.setFixedWidth(widths[label.parentWidget()])
 
 
 def _title_bar_visible_in_window(owner, title_bar) -> bool:
@@ -268,6 +333,37 @@ class ThemeMixin:
         self._appearance_preview_app = config.normalize_app_appearance_id(app_id)
         self.refresh_effective_appearance()
 
+    def _sync_sliders_margins(self, scale=None) -> None:
+        """Sync slider column margins with tabs / docked top-picker chrome."""
+        if scale is None:
+            scale = self.cfg.get("uiScale", 100) / 100.0
+        top_gap = int(self.cfg.get("panelTopGap", 6) * scale)
+        side = int(4 * scale)
+        tabs_on = bool(self.cfg.get("slidersTabs", False))
+        host = getattr(self, "panel_host", None)
+        has_visible_tabs = (
+            bool(getattr(host, "_tabs", None)) if host is not None else tabs_on
+        )
+        docked_top_picker = getattr(self, "_picker_tab_source", None) == "docked"
+        primary_top_margin = 0 if (tabs_on and has_visible_tabs) else top_gap
+        top_margin = 0 if docked_top_picker else primary_top_margin
+        if host is not None and callable(
+            getattr(host, "set_picker_below_gap", None)
+        ):
+            band_fn = getattr(self, "_band_spacing", None)
+            band = int(band_fn(scale)) if callable(band_fn) else int(4 * scale)
+            host.set_picker_below_gap(band + primary_top_margin)
+        if host is not None and callable(
+            getattr(host, "set_non_picker_side_margin", None)
+        ):
+            host.set_non_picker_side_margin(side)
+            self.sliders_layout.setContentsMargins(0, top_margin, 0, top_gap)
+        else:
+            # Lightweight harnesses without PanelHost keep side margins here.
+            self.sliders_layout.setContentsMargins(
+                side, top_margin, side, top_gap,
+            )
+
     def _device_ratio(self):
         ratio = self.devicePixelRatio() if hasattr(self, "devicePixelRatio") else 1.0
         return 1.0 if ratio < 0.1 else ratio
@@ -341,7 +437,8 @@ class ThemeMixin:
         self.title_bar.btn_close.setFixedSize(title_btn_size, title_btn_size)
         panels_btn = getattr(self.title_bar, "btn_panels", None)
         if panels_btn is not None:
-            panels_btn.setFixedSize(title_btn_size, title_btn_size)
+            side = min(tb_height - 4, PanelTitleBar.workspace_button_size(scale, ratio, tb_button_px))
+            panels_btn.setFixedSize(side, side)
         
         
         # Side/bottom margins match the window border width when showWindowBorder
@@ -368,25 +465,9 @@ class ThemeMixin:
         host = getattr(self, "panel_host", None)
         if host is not None:
             host.set_stack_spacing(int(diff_space * scale))
-        # 顶部以及底部距离：在页签模式下，页签头紧贴上方色轮/控制栏（顶部边距为0），
-        # 顶部间距应用于页签头与模块之间（QTabWidget::pane margin-top）；
-        # 在非页签模式下，顶部间距应用于色轮与第一块面板之间。
-        # 底部边距在两种模式下均与顶部间距同步生效，保持模块上下空隙一致。
-        top_gap = int(self.cfg.get("panelTopGap", 6) * scale)
-        tabs_on = bool(self.cfg.get("slidersTabs", False))
-        # Only drop the top margin when a QTabWidget strip is actually mounted:
-        # if slidersTabs is enabled but every visible panel collapsed into a
-        # single page, keeping top_gap avoids slamming the first panel against
-        # the title bar or picker above it.
-        has_visible_tabs = (
-            bool(getattr(host, "_tabs", None)) if host is not None else tabs_on
-        )
-        self.sliders_layout.setContentsMargins(
-            int(4 * scale), # closer to edge
-            0 if (tabs_on and has_visible_tabs) else top_gap,
-            int(4 * scale), # closer to edge
-            top_gap
-        )
+        # Top/bottom gaps and side gutters (moved into the panel host for
+        # non-picker panels so docked pickers span the full picker width).
+        self._sync_sliders_margins(scale)
         
         # Update spacing within each color space block (including VHSV)
         for group in [g for g in config.SLIDER_GROUPS
@@ -414,11 +495,6 @@ class ThemeMixin:
         row_spacing_px = max(0, int(row_spacing * scale))
         for row in getattr(self, "slider_row_layouts", []):
             row.setSpacing(row_spacing_px)
-
-        # Adjust label fixed widths (theme-aware)
-        ch_w_factor = float(cast(float, slider_theme["channel_label_width_factor"]))
-        for chan, label in getattr(self, "slider_labels", {}).items():
-            label.setFixedWidth(max(8, int(12 * scale * ch_w_factor)))
 
         sync_spacers = getattr(self, "_sync_band_spacers", None)
         if callable(sync_spacers):
@@ -530,17 +606,11 @@ class ThemeMixin:
         _set_css(self.title_bar.btn_settings, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_settings}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
         grips_btn = getattr(self.title_bar, "btn_panels", None)
         if grips_btn is not None:
-            bar_accent = palette["bar_accent"]
-            bar_accent_bg = palette["bar_accent_bg"]
-            _set_css(
-                grips_btn,
-                f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; }} "
-                f"QPushButton:checked {{ background-color: {bar_accent_bg}; color: {bar_accent}; border-radius: 2px; }} "
-                f"QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }} "
-                f"QPushButton:checked:hover {{ background-color: {bar_accent_bg}; border-radius: 2px; }}",
-            )
-            if hasattr(grips_btn, "set_icon_colors"):
-                grips_btn.set_icon_colors(title_text_color, bar_accent)
+            grips_btn.set_workspace_style(title_text_color, palette["bar_accent"],
+                                          palette["bar_accent_bg"], hover_bg)
+        if hasattr(self.title_bar, "face_buttons"):
+            self.title_bar.face_buttons.ink = QColor(title_text_color)
+            self.title_bar.position_face_buttons()
         _set_css(self.title_bar.title_label, f"font-weight: bold; color: {title_text_color}; font-size: {fs_title}px;")
         _set_css(self.title_bar.btn_min, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_min}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
         _set_css(self.title_bar.btn_close, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_close}px; }} QPushButton:hover {{ background-color: #ff5050; color: white; border-radius: 2px; }}")
@@ -608,22 +678,7 @@ class ThemeMixin:
         if picker_gap is not None:
             picker_gap.setFixedHeight(
                 max(0, int(self._floating_chrome.top_gap)))
-        floating = getattr(self, "floating_windows", None)
-        if callable(floating):
-            for window in floating().values():
-                window.apply_chrome(self._floating_chrome)
-                try:
-                    pids = window.panel_ids
-                except RuntimeError:
-                    continue
-                for pid in pids:
-                    try:
-                        panel = (window.panel(pid)
-                                 if hasattr(window, "panel") else None)
-                    except RuntimeError:
-                        continue
-                    if panel is not None and hasattr(panel, "apply_chrome"):
-                        panel.apply_chrome(self._floating_chrome)
+        _apply_floating_panel_chrome(self, self._floating_chrome)
 
         _set_css(self, f"""
             QWidget#CentralWidget {{
@@ -663,14 +718,6 @@ class ThemeMixin:
                 font-weight: {slider_theme["channel_label_weight"]};
                 font-size: {lbl_font_size}px;
             }}
-            QLabel#ValueLabel {{
-                background-color: {value_bg_css};
-                border: {value_border_css};
-                border-radius: {int(2 * scale)}px;
-                padding: 1px 3px;
-                color: {value_text_css};
-                font-size: {val_font_size}px;
-            }}
             QSlider::groove:horizontal {{
                 height: {int(6 * scale)}px;
                 background: transparent;
@@ -691,16 +738,20 @@ class ThemeMixin:
         """)
         
         # Style value labels directly for robust rendering (theme-aware)
-        val_w_factor = float(cast(float, slider_theme["value_label_width_factor"]))
         val_radius = max(0, int(3 * scale * float(cast(float, slider_theme["value_label_radius_factor"]))))
-        val_padding = slider_theme["value_label_padding"]
+        pad_y, pad_x = cast(tuple[int, int], slider_theme["value_label_padding"])
+        pad_y = round(pad_y * scale)
+        pad_x = max(1, round(pad_x * scale))
         val_align = {
             "right": Qt.AlignmentFlag.AlignRight,
             "center": Qt.AlignmentFlag.AlignHCenter,
         }.get(str(slider_theme.get("value_label_align", "left")), Qt.AlignmentFlag.AlignLeft)
         val_align |= Qt.AlignmentFlag.AlignVCenter
-        for chan, (slider, val_label) in self.slider_widgets.items():
-            val_label.setFixedWidth(max(24, int(27 * val_w_factor)))
+        # Reserve the hover strip on the side opposite the text. Qt includes
+        # this padding and the active theme's border in contentsMargins().
+        left = pad_x if val_align & Qt.AlignmentFlag.AlignLeft else SliderValueLabel.ARROW_WIDTH
+        right = pad_x if val_align & Qt.AlignmentFlag.AlignRight else SliderValueLabel.ARROW_WIDTH
+        for _, val_label in self.slider_widgets.values():
             val_label.setAlignment(val_align)
             if hasattr(val_label, "set_arrow_color"):
                 val_label.set_arrow_color(value_text_css)
@@ -711,9 +762,11 @@ class ThemeMixin:
                 color: {value_text_css};
                 font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
                 font-size: {val_font_size}px;
-                padding: {val_padding};
+                padding: {pad_y}px {right}px {pad_y}px {left}px;
             """)
             
+        _fit_slider_columns(self, scale, slider_theme)
+
         # Scale GradientSliders (slider + border theme aware)
         for chan, (slider, val_label) in self.slider_widgets.items():
             if isinstance(slider, GradientSlider):

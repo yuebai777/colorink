@@ -20,6 +20,8 @@ from core.history_commit import (
     HistoryCommitController,
     probe_win32_capture_stroke,
 )
+from ui.window.lab_pages import standalone_lab_pages
+from ui.window.picker_elements import docked_wheels
 
 
 class ColorSlotsMixin:
@@ -38,16 +40,22 @@ class ColorSlotsMixin:
             self.select_fg_slot()
 
     def _iter_floating_previews(self):
+        """All mirrors of the primary swatches, including independent docks."""
         seen = set()
         for box in list(getattr(self, "_floating_preview_boxes", None) or ()):
             if box is not None and id(box) not in seen:
                 seen.add(id(box))
                 yield box
-        lab_page = getattr(self, "_floating_lab_page", None)
-        lab_box = getattr(lab_page, "preview", None) if lab_page is not None else None
-        if lab_box is not None and id(lab_box) not in seen:
-            seen.add(id(lab_box))
-            yield lab_box
+        for page in standalone_lab_pages(self):
+            try:
+                box = getattr(page, "preview", None)
+            except RuntimeError:
+                continue
+            if box is not None and id(box) not in seen:
+                seen.add(id(box))
+                yield box
+        for page in docked_wheels(self):
+            yield page.preview
         # The standalone swatch bar speaks the same broadcast API, so it rides
         # the same loop and can never drift from the picker swatches.
         swatch_bar = getattr(self, "swatch_bar", None)
@@ -138,7 +146,7 @@ class ColorSlotsMixin:
                 sync_slot(1)
 
     def _sync_preview_compare(self, *, animate: bool = True) -> None:
-        """Push the active slot's comparison state to main and floating previews."""
+        """Push the active slot's comparison state to all previews."""
         compare = getattr(self, "color_compare", None)
         if compare is None:
             return

@@ -1,0 +1,335 @@
+"""Workspace property pages live in the editor, never the preferences stack."""
+
+# ruff: noqa: F811  -- parameters request shared pytest fixtures by name.
+import pytest
+from PyQt6 import sip
+from PyQt6.QtWidgets import QCheckBox, QFrame, QPushButton, QScrollArea, QWidget
+
+from core import config, i18n
+from ui.panels import registry, store, tree
+
+from .test_settings_window import qapp, sidebar, stub_main_window  # noqa: F401
+
+
+@pytest.fixture
+def host(qapp):
+    return QWidget()
+
+
+def test_global_saves_preserve_live_workspace_even_before_refresh(sidebar):
+    live = config.load_hotkey_config()
+    live.update(showSlidersMixer=False, showSlidersHSV=False, panelDrag=True,
+                slidersTabs=True, showColorWheel=False, showLabCheckerboard=False,
+                showColorCompare=False, showPickerSwatches=False, hideHueRing=True,
+                wheelModuleTabs=['rgb'], colorSpaceModule='rgb', labViewShape='disc',
+                sliderSameSpace=12, mixerRows=9, historyColumns=14,
+                floatingWheelPageOptions={'rgb': {'buttons': False}},
+                historyColors=[[1, 2, 3]], workspaceExtra={'order': ['rgb']})
+    store.save_into(live, tree.Leaf(registry.HISTORY), 'stack')
+    config.save_hotkey_config(live)
+    sidebar.cb_hide_on_menu.click()
+    sidebar.cb_popup_block_click.click()
+    saved = config.load_hotkey_config()
+    assert saved == dict(live, hideOnPopupMenu=True, popupBlockOutsideClick=True)
+
+
+def test_workspace_is_not_built_in_preferences(sidebar):
+    assert set(sidebar._page_layouts) == {'快捷键', '界面', '窗口', '屏幕取色', '灰度滤镜', '同步', '系统'}
+    assert not hasattr(sidebar, 'slider_rows')
+    assert not sidebar._workspace_pages
+
+
+@pytest.mark.parametrize('pid,control', [
+    (registry.PICKER, 'combo_module'), (registry.LAB_FLOAT_ID, 'combo_viz_mode'),
+    (registry.MIXER, 'spin_mixer_steps'), (registry.HISTORY, 'combo_history_cols'),
+    (registry.SWATCH_BAR, 'combo_sv_lock_space'), ('layout', 'btn_reset_panel_layout'),
+    *[(registry.slider_panel_id(group), 'btn_scroll_inc') for group in registry.SLIDER_GROUPS],
+])
+def test_embedded_pages_fit_and_have_no_visibility_switches(sidebar, host, qapp, pid, control):
+    page = sidebar.workspace_properties(pid, host)
+    assert page.parentWidget() is host and not sidebar.isAncestorOf(page)
+    assert isinstance(page, QScrollArea) and page.widgetResizable()
+    assert page.isAncestorOf(getattr(page, control))
+    assert page.styleSheet() and page.findChildren(QFrame, 'SettingsCard')
+    page.resize(350, 100)
+    host.show()
+    qapp.processEvents()
+    assert page.widget().width() <= page.viewport().width()
+    assert page.horizontalScrollBar().maximum() == 0
+    if pid == registry.PICKER:
+        assert page.verticalScrollBar().maximum() > 0
+    allowed = {getattr(page, name, None) for name in (
+        'cb_history_record_on_stroke', 'cb_mixer_stepped', 'cb_sliders_tabs',
+        'cb_flip_wheel', 'cb_hide_wheel_affects_floating')}
+    if pid == registry.PICKER:
+        assert all(isinstance(b, QPushButton) and b.isCheckable() for b in page.wheel_tab_checks.values())
+        allowed.add(page.ringless_settings.enabled_checkbox)
+    assert set(page.findChildren(QCheckBox)) <= allowed
+
+
+def test_wheel_tabs_ringless_and_shared_properties(sidebar, host):
+    wheel = sidebar.workspace_properties(registry.PICKER, host)
+    lab = sidebar.workspace_properties(registry.LAB_FLOAT_ID, host)
+    bar = sidebar.workspace_properties(registry.SWATCH_BAR, host)
+    wheel.combo_module.setCurrentText('RGB')
+    assert config.load_hotkey_config()['colorSpaceModule'] == 'rgb'
+    for key, cb in wheel.wheel_tab_checks.items():
+        if key != 'vhsv':
+            cb.setChecked(False)
+    wheel.wheel_tab_checks['vhsv'].click()
+    assert wheel.wheel_tab_checks['vhsv'].isChecked()
+    assert wheel.combo_module.currentText() == 'VHSV'
+    wheel.ringless_settings.enabled_checkbox.click()
+    wheel.ringless_settings.side_combo.setCurrentIndex(0)
+    wheel.ringless_settings.control_bar_position_combo.setCurrentIndex(1)
+    wheel.cb_hide_wheel_affects_floating.click()
+    bar.combo_sv_lock_space.setCurrentIndex(bar.combo_sv_lock_space.findData('hsv'))
+    lab.combo_viz_mode.setCurrentIndex(1)
+    lab.combo_lab_shape.setCurrentIndex(1)
+    assert wheel.combo_sv_lock_space.currentData() == 'hsv'
+    cfg = config.load_hotkey_config()
+    assert cfg['wheelModuleTabs'] == ['vhsv'] and cfg['colorSpaceModule'] == 'vhsv'
+    assert cfg['hideHueRing'] and cfg['ringlessControlsSide'] == 'left'
+    assert cfg['ringlessControlBarPosition'] == 'bottom' and cfg['hideWheelAffectsFloating']
+    assert cfg['visualizerMode'] == 'oklab' and cfg['labViewShape'] == 'disc'
+
+
+def test_local_save_is_a_patch_and_refresh_is_silent(sidebar, host, monkeypatch):
+    mixer = sidebar.workspace_properties(registry.MIXER, host)
+    history = sidebar.workspace_properties(registry.HISTORY, host)
+    live = config.load_hotkey_config()
+    live.update(mixerRows=17, showColorValueReadout=False, historyRows=8,
+                popupBlockOutsideClick=True, showSlidersMixer=False)
+    config.save_hotkey_config(live)
+    seen = []
+    sidebar.settingChanged.connect(lambda: seen.append(1))
+    mixer.slider_mixer_height.setValue(23)
+    assert mixer.spin_mixer_height.value() == 23 and seen == [1]
+    assert config.load_hotkey_config() == dict(live, mixerRowHeight=23)
+    mixer.cb_mixer_stepped.click()
+    assert mixer.slider_mixer_steps.isEnabled()
+    mixer.spin_mixer_steps.setValue(19)
+    history.cb_history_record_on_stroke.click()
+    history.combo_history_cols.setCurrentText('16')
+    live = config.load_hotkey_config()
+    assert live['mixerSteps'] == 19 and live['historyColumns'] == 16 and live['historyRecordOnStroke']
+    live.update(historyRows=4, mixerRows=11)
+    config.save_hotkey_config(live)
+    monkeypatch.setattr(config, 'save_hotkey_config', lambda cfg: pytest.fail('refresh wrote config'))
+    sidebar.refresh_ui()
+    assert history.combo_history_rows.currentText() == '4'
+    assert mixer.slider_mixer_rows.value() == 11 and len(seen) == 5
+
+
+def test_layout_actions_and_shared_slider_step(sidebar, host):
+    layout = sidebar.workspace_properties('layout', host)
+    hsv = sidebar.workspace_properties('sliders.hsv', host)
+    rgb = sidebar.workspace_properties('sliders.rgb', host)
+    hsv.btn_scroll_inc.click()
+    assert rgb.lbl_scroll_step.text() == '2'
+    layout.btn_top_gap_inc.click()
+    layout.cb_sliders_tabs.click()
+    live = config.load_hotkey_config()
+    assert live['panelTopGap'] == 7 and live['slidersTabs']
+    store.save_into(live, tree.Leaf(registry.MIXER), 'tabs')
+    store.save_floating_into(live, {registry.HISTORY: store.FloatingState((0, 0, 200, 80))})
+    config.save_hotkey_config(live)
+    sidebar.refresh_ui()
+    assert layout.btn_dock_all_panels.isEnabled()
+    layout.btn_reset_panel_layout.click()
+    store.clear(live)
+    assert config.load_hotkey_config() == live
+    sidebar._parent.cfg = live
+    docked = []
+    sidebar._parent.dock_panel = docked.append
+    layout.btn_dock_all_panels.click()
+    assert docked == [registry.HISTORY]
+
+
+def test_retranslate_rethemes_and_handles_editor_recreation(sidebar, host):
+    page = sidebar.workspace_properties(registry.PICKER, host)
+    tip, css = page.combo_module.toolTip(), page.styleSheet()
+    try:
+        i18n.set_language(i18n.LANG_EN)
+        sidebar._parent.cfg['ui-theme'] = 'white'
+        sidebar.retranslate()
+        assert page.combo_module.toolTip() != tip and page.styleSheet() != css
+        assert page is sidebar.workspace_properties(registry.PICKER, host)
+        sip.delete(host)
+        sidebar.refresh_ui()
+        new_host = QWidget()
+        assert sidebar.workspace_properties(registry.PICKER, new_host).parentWidget() is new_host
+    finally:
+        i18n.set_language(i18n.LANG_ZH)
+
+
+def test_live_edit_uses_current_workspace_without_reloading_global_settings(sidebar, host):
+    window = sidebar._parent
+    window._workspace_active = True
+    window.cfg['historyColors'] = [[42, 17, 80]]  # not yet flushed to disk
+    window._is_wheel_enabled = lambda: True
+    window._is_lab_enabled = lambda: True
+    saved = []
+    applied = []
+    window._apply_workspace_settings = lambda *args: applied.append(window.cfg['mixerRows'])
+
+    def changed():
+        config.save_hotkey_config(window.cfg)
+        sidebar.notify_module_changed()
+        saved.append(window.cfg['mixerRows'])
+
+    window._workspace_changed = changed
+    global_edits = []
+    sidebar.settingChanged.connect(lambda: global_edits.append(1))
+    page = sidebar.workspace_properties(registry.MIXER, host)
+    page.spin_mixer_rows.setValue(12)
+    assert saved == applied == [12]
+    assert global_edits == []
+    assert page.slider_mixer_rows.value() == 12
+    assert config.load_hotkey_config()['historyColors'] == [[42, 17, 80]]
+
+
+@pytest.mark.parametrize('pid', [registry.LAB_FLOAT_ID, registry.PICKER])
+def test_english_properties_fit_at_large_font(sidebar, host, qapp, pid):
+    config.save_hotkey_config(dict(sidebar.cfg, hideHueRing=True, fontSize=150))
+    try:
+        i18n.set_language(i18n.LANG_EN)
+        sidebar.retranslate()
+        page = sidebar.workspace_properties(pid, host)
+        page.resize(340, 280)
+        host.show()
+        qapp.processEvents()
+        assert page.horizontalScrollBar().maximum() == 0
+    finally:
+        i18n.set_language(i18n.LANG_ZH)
+
+
+def test_layout_list_tracks_native_floats_before_preferences_reload(sidebar, host):
+    page = sidebar.workspace_properties('layout', host)
+    window = sidebar._parent
+    window._workspace_active = True
+    store.save_floating_into(window.cfg, {registry.MIXER: store.FloatingState((0, 0, 200, 80))})
+    sidebar.refresh_floating_panel_list()
+    assert page.btn_dock_all_panels.isEnabled()
+    assert registry.panel(registry.MIXER).title in page.lbl_floating_panels.text()
+
+
+def test_history_displays_intermediate_preset_sizes(sidebar, host):
+    page = sidebar.workspace_properties(registry.HISTORY, host)
+    config.save_hotkey_config(dict(sidebar.cfg, historyColumns=11, historyRows=7))
+    sidebar.notify_module_changed()
+    assert page.combo_history_cols.currentData() == 11
+    assert page.combo_history_rows.currentData() == 7
+
+
+def test_existing_property_pages_never_restore_an_external_reset(sidebar, host):
+    live = config.load_hotkey_config()
+    store.save_into(live, tree.Leaf(registry.MIXER), 'stack')
+    config.save_hotkey_config(live)
+    sidebar.refresh_ui()
+    for pid in (registry.PICKER, registry.LAB_FLOAT_ID, 'layout', registry.MIXER):
+        sidebar.workspace_properties(pid, host)
+    store.clear(live)
+    live.update(panelDrag=True, sliderDiffSpace=15, labHarmonyMode='triadic', mixerRows=9,
+                wheelModuleTabs=['lch'], colorSpaceModule='lch', showModuleSwitchButton=False)
+    config.save_hotkey_config(live)
+    sidebar.cb_hide_on_menu.click()
+    assert config.load_hotkey_config() == dict(live, hideOnPopupMenu=True)
+
+
+def test_workspace_properties_are_isolated_per_parent_and_survive_sibling_destruction(
+    sidebar, qapp
+):
+    main_parent = QWidget()
+    float_parent = QWidget()
+    first = sidebar.workspace_properties(registry.HISTORY, main_parent)
+    second = sidebar.workspace_properties(registry.HISTORY, float_parent)
+
+    assert first is not second
+    assert first.parentWidget() is main_parent
+    assert second.parentWidget() is float_parent
+    assert sidebar.workspace_properties(registry.HISTORY, main_parent) is first
+    assert sidebar.workspace_properties(registry.HISTORY, float_parent) is second
+
+    sip.delete(main_parent)
+    assert not sip.isdeleted(second)
+    assert sidebar.workspace_properties(registry.HISTORY, float_parent) is second
+    sidebar._refresh_workspace_pages()
+    assert not sip.isdeleted(second)
+    float_parent.deleteLater()
+    qapp.processEvents()
+
+
+def test_refresh_floating_panel_list_updates_every_live_layout_page(sidebar, qapp):
+    first_parent = QWidget()
+    second_parent = QWidget()
+    first = sidebar.workspace_properties("layout", first_parent)
+    second = sidebar.workspace_properties("layout", second_parent)
+    assert first is not second
+
+    rgb = registry.slider_panel_id("RGB")
+    store.save_floating_into(
+        sidebar.cfg, {rgb: store.FloatingState((0, 0, 200, 80))}
+    )
+    sidebar.refresh_floating_panel_list()
+
+    for page in (first, second):
+        assert page.btn_dock_all_panels.isEnabled()
+        assert registry.panel(rgb).title in page.lbl_floating_panels.text()
+    first_parent.deleteLater()
+    second_parent.deleteLater()
+    qapp.processEvents()
+
+
+def test_editing_save_persists_then_applies_then_marks_changed(sidebar, host):
+    window = sidebar._parent
+    window._workspace_active = True
+    window._is_wheel_enabled = lambda: True
+    window._is_lab_enabled = lambda: True
+    events = []
+
+    def apply_settings(*_args):
+        events.append(("apply", config.load_hotkey_config().get("mixerRows")))
+
+    def changed():
+        events.append(("changed", config.load_hotkey_config().get("mixerRows")))
+
+    window._apply_workspace_settings = apply_settings
+    window._workspace_changed = changed
+    page = sidebar.workspace_properties(registry.MIXER, host)
+    page.spin_mixer_rows.setValue(14)
+
+    assert events == [("apply", 14), ("changed", 14)]
+
+
+def test_lab_tab_checks_and_viz_mode_auto_enable(sidebar, host):
+    page = sidebar.workspace_properties(registry.LAB_FLOAT_ID, host)
+    assert list(page.lab_tab_checks) == ["lab", "oklab"]
+    for cb in page.lab_tab_checks.values():
+        assert isinstance(cb, QPushButton) and cb.isCheckable()
+        assert cb.objectName() == "WheelTabChoice"
+    assert not page.lab_tab_checks["lab"].isChecked()
+    assert page.lab_tab_checks["oklab"].isChecked()
+    assert page.combo_viz_mode.currentData() == "oklab"
+
+    # Refuse to uncheck the last enabled LAB tab.
+    page.lab_tab_checks["oklab"].click()
+    assert page.lab_tab_checks["oklab"].isChecked()
+    assert config.load_hotkey_config()["labVisualizerTabs"] == ["oklab"]
+
+    # Switching the LAB mode combo re-enables a disabled mode's tab.
+    page.combo_viz_mode.setCurrentIndex(page.combo_viz_mode.findData("lab"))
+    saved = config.load_hotkey_config()
+    assert saved["visualizerMode"] == "lab"
+    assert saved["labVisualizerTabs"] == ["lab", "oklab"]
+    assert page.lab_tab_checks["lab"].isChecked()
+    assert page.lab_tab_checks["oklab"].isChecked()
+
+    # Unchecking a non-last tab saves the remaining tab; the last tab stays.
+    page.lab_tab_checks["oklab"].click()
+    assert config.load_hotkey_config()["labVisualizerTabs"] == ["lab"]
+    assert page.lab_tab_checks["lab"].isChecked()
+    assert not page.lab_tab_checks["oklab"].isChecked()
+    page.lab_tab_checks["lab"].click()
+    assert page.lab_tab_checks["lab"].isChecked()
+    assert config.load_hotkey_config()["labVisualizerTabs"] == ["lab"]

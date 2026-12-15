@@ -197,32 +197,20 @@ class UpdatePanelMixin:
             self.btn_check_update.setText(f"{label} {downloaded // 1024}KB")
 
     def _flush_state_before_update(self):
-        """Persist settings + window geometry before the self-replace exit.
-
-        ``os._exit`` bypasses normal shutdown, so without this the user's last
-        window position and any unsaved settings changes are lost on update.
-        """
+        """Commit active edits and save state before the updater can close us."""
         parent = getattr(self, "_parent", None)
-        # Flush the main window's pending module write first so a stale copy
-        # can't clobber the sidebar's fuller settings snapshot below.
-        if parent is not None:
-            try:
-                flush = getattr(parent, "_flush_module_config_save", None)
-                if callable(flush):
-                    flush()
-            except Exception:
-                pass
-        try:
-            self._persist_config()
-        except Exception:
-            pass
-        if parent is not None:
-            try:
-                save_geom = getattr(parent, "save_window_geometry", None)
-                if callable(save_geom):
-                    save_geom()
-            except Exception:
-                pass
+        if getattr(parent, "_workspace_active", False):
+            parent.finish_all_workspaces()
+
+        flush = getattr(parent, "_flush_module_config_save", None)
+        if callable(flush):
+            flush()
+        # The sidebar may predate the finished layout. Patch only its pending
+        # edits onto the latest config, after the main window's full writes.
+        self._persist_config()
+        save_geom = getattr(parent, "save_window_geometry", None)
+        if callable(save_geom):
+            save_geom()
 
     def _on_download_done(self, result: dict):
         self.btn_check_update.setText(i18n.tr("检查更新"))
@@ -275,8 +263,14 @@ class UpdatePanelMixin:
         box.exec()
         clicked = box.clickedButton()
         if install_btn is not None and clicked is install_btn:
-            # Hand the update over to the installer or detached helper, then
-            # exit cleanly so file replacement succeeds without lock conflicts.
+            # The installer can request shutdown as soon as it starts.
+            try:
+                self._flush_state_before_update()
+            except Exception as exc:  # noqa: BLE001 - any save error must stop the handoff
+                QMessageBox.warning(
+                    self, i18n.tr("更新并重启"), i18n.tr("保存失败：{detail}", detail=exc)
+                )
+                return
             if downloaded_flavor == "installer":
                 launched = updater.launch_installer_update(path, sys.executable)
             elif downloaded_flavor == "onedir":
@@ -284,7 +278,6 @@ class UpdatePanelMixin:
             else:
                 launched = updater.launch_self_replace(path, sys.executable)
             if launched:
-                self._flush_state_before_update()
                 os._exit(0)
             os.startfile(path)
         elif clicked is folder_btn:
@@ -393,6 +386,9 @@ class UpdatePanelMixin:
         if old_autostart != new_autostart:
             if not autostart.apply_autostart(new_autostart):
                 imported["openAtLogin"] = old_autostart
+        # Older backups stored the grip switch. Import the layout, not an
+        # active edit session without its editor.
+        imported["panelDrag"] = False
         self.cfg = imported
         config.save_hotkey_config(self.cfg)
         self.refresh_ui()

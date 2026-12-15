@@ -41,10 +41,11 @@ A focusless **Shortcut Hint HUD** appears in the bottom-left corner while pickin
 
 The history grid records colors sampled from the screen as well as colors synced back from your painting software:
 
-![SAI2-Style Stroke-Committed History & Title-Bar Grips Toggle](/shots/stroke-history-grips.webp)
+![SAI2-Style Stroke-Committed History](/shots/stroke-history-grips.webp)
 
-- **SAI2-Style Record on Stroke (Recommended)**: Enable **Record on Stroke** under **Settings → Sliders → Color History**. Exploring shades on the wheel or clicking older history swatches will no longer clutter the grid — a color is only committed to history when you actually lay down a brush stroke on your canvas (with Wintab fallback and anti-accidental-click filtering).
+- **SAI2-Style Record on Stroke (Recommended)**: Open **Edit workspace → Modules**, click the adjustment icon in the lower-right corner of the **History** card, and enable **Record after brush stroke**. Exploring shades on the wheel or clicking older history swatches will no longer clutter the grid — a color is only committed to history when you actually lay down a brush stroke on your canvas (with Wintab fallback and anti-accidental-click filtering).
 - **Click or Click-Drag Scrubbing**: Click any swatch to select it, or **press and drag across the grid** to preview and pick continuously.
 - **Right-Click Quick Copy**: Copy `HEX` (`#RRGGBB`) or `RGB` (`rgb(r, g, b)`) straight from any swatch.
 - **Auto-Deduplication**: Re-picking an existing swatch promotes it cleanly to the first slot.
-- **Floating & Customizable Grid**: Double-click the panel grip to tear history into a floating palette, and customize column/row counts in **Settings → Sliders → Color History**.
+- **Grid size**: Click the adjustment icon on the **History** card or the gear on the panel grip to set the number of columns and rows.
+- **Separate history palette**: If **History** is visible in the main window, turn it off in **Modules** first. Choose **Edit workspace → Modules → ＋ New floating window**. In the new editor, click **History** or drag its card into the empty window. If the card is gray and locked, remove the module from the window using it first. Dropping the card outside the window cancels the drag.

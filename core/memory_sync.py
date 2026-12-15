@@ -145,9 +145,13 @@ class MemorySyncThread(QThread):
         self._pending_active_slot = None
         self._last_read_transparent = {}
         self._last_active_slot = None
-        # 切走 / 切回同步目标时清掉 CSP 5.1 的不可用标记，避免切回 csp 后
-        # 一直停在"5.1 内存同步已移除"而不再重新检测（比如换成了 5.0）。
+        # 切走 / 切回同步目标时清掉 CSP 5.1 的不可用标记和 UDM 错误状态，避免切回后
+        # 停留在过期报错而不再重新检测。
         self.csp_sync.unsupported_reason = ""
+        if hasattr(self.udm_sync, "last_error"):
+            self.udm_sync.last_error = ""
+        if hasattr(self.udm_sync, "permission_issue"):
+            self.udm_sync.permission_issue = False
         self._last_error_text = ("", False)
         self._last_companion_connect_try = 0.0
         self._last_photocraft_connect_try = 0.0
@@ -1060,6 +1064,9 @@ class MemorySyncThread(QThread):
                 elif not connected and self.software_mode == 'photocraft':
                     err_text = getattr(self.photocraft_sync, "last_error", "") or ""
                     perm_issue = False
+                elif not connected and self.software_mode == 'udm':
+                    err_text = getattr(self.udm_sync, "last_error", "") or ""
+                    perm_issue = bool(getattr(self.udm_sync, "permission_issue", False))
                 if (err_text, perm_issue) != self._last_error_text:
                     self._last_error_text = (err_text, perm_issue)
                     self.signals.error_changed.emit(self.software_mode, err_text, perm_issue)

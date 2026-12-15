@@ -1,14 +1,46 @@
-"""Panel provider: which live widget each registered panel id refers to.
-
-The seam between the panel model (ui/panels) and the window that currently
-owns the widgets. It deliberately does NOT arrange anything — the classic
-layout still assembles the window — but it lets the host, the layout store
-and the settings UI talk about panels by id against the real widgets.
-"""
+"""Main-window adapter for registered widgets and the shared column plan."""
 
 from __future__ import annotations
 
-from ui.panels import registry
+from core import config
+from ui.panels import flip, rearrange, registry, slider_layout, store, tree
+
+
+def column_plan(owner, groups, visible):
+    """Return (saved, resolved) for both read-only queries and live assembly.
+
+    A derived layout isn't a user edit. Preserve a custom tree's disabled slots,
+    but don't turn a default column into a saved layout by merely showing it.
+    """
+    cfg = owner.cfg
+    derived = slider_layout.column(cfg, groups, visible, lambda pid: owner.panel_widget(pid) is not None)
+    docked = store.dock_claims(cfg)
+    required = derived.panels()
+    # Compare against the stored column *before* removing docked ids. Otherwise
+    # the view looks fixed while the next export still contains duplicates.
+    saved = store.parse_optional(cfg.get(store.CONFIG_KEY), owner.arrangement_seed())
+    if saved is not None:
+        placed = saved.panels()
+        valid = all(registry.is_wheel_panel(pid) or registry.is_lab_panel(pid) or (
+            registry.group_of(pid) is not None and owner.panel_widget(pid) is not None) for pid in placed)
+        if valid and (placed or not set(required).difference(docked)):
+            return saved, rearrange.reconcile_panel_tree(
+                saved, required, dock_panels=docked, as_new_tab=cfg.get('slidersTabs', False))
+    if docked:
+        derived = rearrange.remove_panels(derived, docked) or tree.Split(tree.VERTICAL, ())
+    return saved, derived
+
+
+def set_slider_tabs(cfg, enabled):
+    """Change presentation without dropping wheels that share the slider host."""
+    if cfg.get('slidersTabs', False) == enabled:
+        return
+    old = store.parse_optional(cfg.get(store.CONFIG_KEY), 'stack' if enabled else 'tabs')
+    cfg['slidersTabs'] = enabled
+    if old is not None:
+        layout = slider_layout.with_slider_mode(cfg, old, store.dock_claims(cfg))
+        if layout is not None:
+            store.save_into(cfg, layout, 'tabs' if enabled else 'stack')
 
 
 class PanelProviderMixin:
@@ -26,6 +58,11 @@ class PanelProviderMixin:
             key = registry.wheel_panel_key(panel_id)
             panels = getattr(self, "wheel_panels", None) or {}
             return panels.get(key)
+        if registry.is_lab_panel(panel_id):
+            # The primary slot has one reusable canvas. A dock always owns a
+            # separate fixed-mode page, never the primary or a floating widget.
+            from ui.window.lab_pages import docked_lab_page
+            return docked_lab_page(self, panel_id)
         if panel_id == registry.LIGHTNESS:
             return getattr(self, "lab_slider_column", None)
         if panel_id == registry.SWATCHES:
@@ -63,6 +100,18 @@ class PanelProviderMixin:
         """Callable a PanelHost can mount panels through."""
         return self.panel_widget
 
+    def _iter_docked_wheel_elements(self):
+        """Independent wheel pages only; picker tabs and floats own their chrome."""
+        docks = getattr(self, "picker_drop", None)
+        if docks is not None:
+            for host in docks.all_docked_hosts():
+                yield from host.dock_views()
+
+    def _sync_docked_wheel_elements(self) -> None:
+        """Apply per-wheel flags and shared picker state without rebuilding docks."""
+        for page in self._iter_docked_wheel_elements():
+            page.apply_visibility_defaults()
+
     def slider_column_tree(self, spacing: float = 0.0,
                            margins=(0.0, 0.0, 0.0, 0.0)):
         """The slider area as a dock tree, in config order.
@@ -98,24 +147,10 @@ class PanelProviderMixin:
 
     def _slider_group_visibility(self) -> dict[str, bool]:
         """Desired visibility of every slider/history/mixer group for the current module."""
-        from core import config as _config
-        from ui.window.module_defs import _MODULE_DEFS
-
         cfg = getattr(self, "cfg", None) or {}
-        module_key = getattr(self, "_current_module", "hsv")
-        allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
-        result: dict[str, bool] = {}
-        for group in _config.SLIDER_GROUPS:
-            if group in ("SwatchBar", "History", "Mixer"):
-                result[group] = bool(cfg.get(
-                    f"showSliders{group}", group != "SwatchBar"))
-            elif group not in allowed:
-                result[group] = False
-            else:
-                result[group] = bool(cfg.get(f"showSliders{group}", True))
-        return result
+        return slider_layout.visibility(cfg, getattr(self, "_current_module", "hsv"))
 
-    def _disabled_slider_panel_ids(self) -> set[str]:
+    def _disabled_slider_panel_ids(self, visible=None) -> set[str]:
         """Panel ids currently turned off or outside the active colour-space module.
 
         When the main wheel is switched off *and* ``hideWheelAffectsFloating``
@@ -123,91 +158,20 @@ class PanelProviderMixin:
         dock are soft-hidden with the same set, so they stay in place and come
         back when the wheel is re-enabled.
         """
-        disabled = {
-            registry.panel_id_for_group(group)
-            for group, visible in self._slider_group_visibility().items()
-            if not visible
-        }
+        if visible is None:
+            visible = self._slider_group_visibility()
+        disabled = {registry.panel_id_for_group(g) for g, shown in visible.items() if not shown}
         cfg = getattr(self, "cfg", None) or {}
-        if (not bool(cfg.get("showColorWheel", True))
-                and bool(cfg.get("hideWheelAffectsFloating", False))):
-            disabled.update(
-                registry.wheel_panel_id(key) for key in registry.WHEEL_MODULES
-            )
+        disabled.update(flip.suppressed(cfg, registry.WHEEL_PANELS))
+        # The visibility of the primary LAB slot is not a dock visibility flag.
+        source, mask = flip.groups(cfg), flip.hidden(cfg)
+        if mask:
+            disabled.update(pid for pid in registry.LAB_PANELS if flip.member_for(source, pid) in mask)
         return disabled
 
-    def _is_valid_saved_panel_layout(self, saved, *,
-                                     require_non_empty: bool = False) -> bool:
-        """Whether *saved* only places panels this window can actually supply.
-
-        Wheel pages are the extra panels the shared host is allowed to own;
-        every other id has to be a slider/history/mixer group whose widget
-        exists. Disabled groups stay acceptable — their slot is what lets a
-        re-enabled panel come back where the user left it. Foreign panels
-        (the picker, satellites, another build's ids) are rejected so the
-        derivation stays authoritative.
-        """
-        if saved is None:
-            return False
-        saved_panels = set(saved.panels())
-        if not saved_panels:
-            return not require_non_empty
-        for pid in saved_panels:
-            if registry.is_wheel_panel(pid):
-                continue
-            if (registry.group_of(pid) is not None
-                    and self.panel_widget(pid) is not None):
-                continue
-            return False
-        return True
-
-    def _saved_panel_layout_allowed(self, saved, derived) -> bool:
-        """A saved tree may add wheel pages or omit panels placed in pickerDocks.
-
-        Kept for compatibility: the real decision now lives in
-        :meth:`_is_valid_saved_panel_layout`, which only asks that every panel
-        named by the record still exists in this window.
-        """
-        from ui.window.picker_drop import picker_dock_panel_ids
-
-        dock_panels = picker_dock_panel_ids(getattr(self, "cfg", None))
-        expected_in_main = set(derived.panels()) - dock_panels
-        return self._is_valid_saved_panel_layout(
-            saved, require_non_empty=bool(expected_in_main))
-
     def panel_layout_tree(self):
-        """The arrangement to assemble, tree first, config second.
-
-        A saved arrangement wins when every panel it names still exists in
-        this window: it keeps disabled groups' slots, drops the panels that
-        live in ``pickerDocks`` and gains any newly enabled group. Without a
-        usable record the derived column is authoritative, minus whatever the
-        edge/center docks already own.
-        """
-        from ui.panels import rearrange, store
-        from ui.window.picker_drop import _subtree_without, picker_dock_panel_ids
-
-        cfg = getattr(self, "cfg", None) or {}
-        derived = self.slider_column_tree()
-        dock_panels = picker_dock_panel_ids(cfg)
-        tabs = bool(cfg.get("slidersTabs", False))
-        if tabs:
-            vis = self._slider_group_visibility()
-            required_ids = [pid for pid in derived.panels()
-                            if vis.get(registry.group_of(pid), True)]
-        else:
-            required_ids = list(derived.panels())
-        expected_in_main = set(required_ids) - dock_panels
-        saved = store.load_optional_from(cfg, self.arrangement_seed())
-        if self._is_valid_saved_panel_layout(
-                saved, require_non_empty=bool(expected_in_main)):
-            return rearrange.reconcile_panel_tree(
-                saved, required_ids, dock_panels=dock_panels, as_new_tab=tabs)
-        if dock_panels:
-            from ui.panels import tree as dock
-            trimmed = _subtree_without(derived, dock_panels)
-            return trimmed if trimmed is not None else dock.Split(dock.VERTICAL, ())
-        return derived
+        """Same tree as the mounted column, including implicit tab pages."""
+        return column_plan(self, config.sorted_slider_groups(self.cfg), self._slider_group_visibility())[1]
 
     def save_panel_layout(self, tree=None) -> None:
         """Record the current arrangement in the config (caller persists).
@@ -215,8 +179,6 @@ class PanelProviderMixin:
         Pass the tree that was actually mounted — the derived column is only
         the fallback for callers that never assembled one.
         """
-        from ui.panels import store
-
         store.save_into(getattr(self, "cfg", None),
                         tree if tree is not None else self.slider_column_tree(),
                         self.arrangement_seed())
@@ -224,12 +186,8 @@ class PanelProviderMixin:
     def reset_panel_layout(self) -> None:
         """Throw away a dragged arrangement (caller persists + re-assembles).
 
-        Drag-to-rearrange has no undo, so there has to be a way back. Only
-        the arrangement goes — the layout switches are the user's settings,
-        not the mess they just dragged.
+        Only the arrangement goes. Layout switches remain user preferences.
         """
-        from ui.panels import store
-
         store.clear(getattr(self, "cfg", None))
 
     def missing_panel_widgets(self) -> tuple[str, ...]:

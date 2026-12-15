@@ -2,9 +2,8 @@
 
 The wheel pages are real tab pages, but their tab strip lives outside the
 picker square (so adding a grip must not shrink the circle). This is the one
-strip that represents the page currently on screen: dragging it tears that
-page off, double-clicking floats it, right-clicking offers the same actions as
-a slider panel grip.
+strip that represents the page currently on screen. Dragging reorders it;
+the context menu offers explicit actions.
 
 It emits the standard ``PANEL_MIME`` payload so wheel pages can also drop
 into ``PanelHost`` and edge/center dock slots, while the picker tab strip
@@ -18,9 +17,11 @@ from PyQt6.QtCore import QMimeData
 from ui.panels.drag import PANEL_MIME, PanelTitleBar
 
 
-def visible_wheel_grip_height(bar) -> int:
+def visible_wheel_grip_height(bar, container=None) -> int:
     """Height of the wheel grip strip when visible; 0 when absent/hidden."""
-    if bar is None or not bar.isVisible():
+    from ui.picker_panes import _is_chrome_effectively_visible
+
+    if not _is_chrome_effectively_visible(bar, container):
         return 0
     try:
         hint = bar.sizeHint()
@@ -41,6 +42,7 @@ class WheelGripBar(PanelTitleBar):
         super().__init__(panel_id, title, parent,
                          closable=False, moves_window=False,
                          pinnable=False, height=16)
+        self.set_edit_controls(True)
 
     def apply_chrome(self, chrome) -> None:
         super().apply_chrome(chrome)
@@ -50,12 +52,6 @@ class WheelGripBar(PanelTitleBar):
         parent = self.parentWidget()
         if parent is not None and parent.layout() is not None:
             parent.layout().setSpacing(0)
-
-    def set_title(self, title: str) -> None:
-        self.title = title
-        self.setToolTip(
-            f"{title} — 拖动可拖出为独立窗口，双击也可浮出，右键有更多操作")
-        self.update()
 
     def mime_data(self) -> QMimeData:
         data = QMimeData()

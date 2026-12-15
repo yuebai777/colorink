@@ -23,7 +23,13 @@ from PyQt6.QtWidgets import (
 )
 
 from ui.panels import rearrange, registry
-from ui.panels.drag import PANEL_MIME, DropIndicator, PanelFrame
+from ui.panels.drag import (
+    PANEL_MIME,
+    DropIndicator,
+    PanelFrame,
+    PanelTitleBar,
+    active_library_drag,
+)
 from ui.panels.tree import HORIZONTAL, VERTICAL, Leaf, Split, Tabs, default_tree
 
 _ORIENTATION = {
@@ -74,7 +80,7 @@ class PanelHost(QWidget):
     mount_finished = pyqtSignal()
     rearranged = pyqtSignal(object)
     tab_changed = pyqtSignal(int)
-    #: A grip was dragged somewhere no host would take it: tear it off.
+    #: Explicit float requests only, never a fallback for a cancelled drag.
     float_requested = pyqtSignal(str)
     #: A grip was right-clicked: (panel id, global position).
     menu_requested = pyqtSignal(str, object)
@@ -86,7 +92,11 @@ class PanelHost(QWidget):
         self._splitters: list[tuple[QSplitter, Split]] = []
         self._tabs: list[tuple[QTabWidget, Tabs]] = []
         self._stacks: list[tuple[QWidget, Split]] = []
+        self._wrappers: list[QWidget] = []
         self._mounted: dict[str, QWidget] = {}
+        # Optional presentation around a provider's widget. Keep it across
+        # rebuilds (including grip changes), never across ownership changes.
+        self._dock_views: dict[str, QWidget] = {}
         self._frames: dict[str, PanelFrame] = {}
         #: Retired grip frames kept alive (hidden, parentless) instead of
         #: deleteLater'd: a drag can still be in flight when a frame is taken
@@ -126,12 +136,19 @@ class PanelHost(QWidget):
         #: keep rejecting panels it does not own.
         self._allow_external_drops = False
         self._external_drop_filter = None
+        #: Horizontal inset applied inside this host to non-picker panels.
+        #: MainWindow moves its slider side margin here so a docked picker can
+        #: span the full picker width while sliders keep their 4px gutters.
+        self._non_picker_side_margin: int = 0
+        #: Vertical gap below a top-anchored docked picker leaf so flipping
+        #: between primary stack and docked picker has 0px height jump.
+        self._picker_below_gap: int | None = None
         #: Last spacing the theme pass asked for. Tab pages are built from the
         #: Tabs node, which has no spacing field, so they read it back from
         #: here — a rebuild after a drag must keep the same gap as the plain
         #: column, not silently drop to 0.
         self._stack_spacing = 0
-        #: (tab bar -> (from, to)) for movable-tab drags, committed on release.
+        #: Accumulate every crossing, without rebuilding any pages mid-drag.
         self._tab_pending: dict = {}
         # Never claim more height than the panels need. An expanding host
         # swallows the window's spare room — with every panel torn off it
@@ -172,11 +189,18 @@ class PanelHost(QWidget):
         self._prev_active_page = prev_active_page
         old_containers = ({c for c, _ in self._stacks}
                           | {sp for sp, _ in self._splitters}
-                          | {t for t, _ in self._tabs})
+                          | {t for t, _ in self._tabs}
+                          | set(self._wrappers))
+        # Removing a grip can make Qt switch pages. Do it only after the
+        # selection is captured, while transient tab signals are suppressed.
+        if not self._drag_enabled and self._frames:
+            self._release_frames()
         self._detach_mounted()
         self._splitters.clear()
         self._tabs.clear()
+        self._tab_pending.clear()
         self._stacks.clear()
+        self._wrappers.clear()
         self._mounted.clear()
         if self._root is not None:
             self._root.hide()
@@ -210,6 +234,8 @@ class PanelHost(QWidget):
         # but still sit in _frames: drop them for good so nothing can ever
         # re-show an empty grip as a blank slot.
         self._drop_stale_frames()
+        for pid in self._dock_views.keys() - self._mounted.keys():
+            self._release_dock_view(pid)
         for panel_id in list(self._hidden_intent):
             if panel_id not in self._mounted:
                 self._hidden_intent.pop(panel_id, None)
@@ -298,18 +324,123 @@ class PanelHost(QWidget):
             if frame.parent() is not self:
                 frame.setParent(self)
 
-    def _build(self, node) -> QWidget | None:
+    def set_non_picker_side_margin(self, margin: int) -> None:
+        """Set the horizontal inset for non-picker subtrees and re-mount."""
+        margin = max(0, int(margin))
+        if margin == self._non_picker_side_margin:
+            return
+        self._non_picker_side_margin = margin
+        if self._mounted:
+            self.set_tree(self._tree)
+
+    def set_picker_below_gap(self, gap: int | None) -> None:
+        """Match the vertical gap below a top-anchored docked picker to the primary stack."""
+        value = None if gap is None else max(0, int(gap))
+        if value == self._picker_below_gap:
+            return
+        self._picker_below_gap = value
+        for splitter, node in self._splitters:
+            self._style_splitter(splitter, node)
+            splitter.updateGeometry()
+        self._layout.invalidate()
+        self.updateGeometry()
+
+    def _is_top_picker_divider(self, node: Split | None) -> bool:
+        if (
+            self._picker_below_gap is None
+            or not isinstance(node, Split)
+            or node.orientation != VERTICAL
+            or len(node.children) != 2
+        ):
+            return False
+        first, second = node.children
+        return (
+            isinstance(first, Leaf)
+            and self._is_picker_panel_id(first.panel)
+            and not self._contains_picker_leaf(second)
+        )
+
+    def _splitter_gap(self, node: Split | None = None) -> int:
+        if self._is_top_picker_divider(node):
+            return self._picker_below_gap
+        return max(2, int(getattr(self._chrome, "diff_space", 8) or 8))
+
+    @staticmethod
+    def _is_picker_panel_id(pid: str) -> bool:
+        return registry.is_wheel_panel(pid) or registry.is_lab_panel(pid)
+
+    @staticmethod
+    def _contains_picker_leaf(node) -> bool:
+        if isinstance(node, Leaf):
+            return PanelHost._is_picker_panel_id(node.panel)
+        if isinstance(node, Split):
+            return any(PanelHost._contains_picker_leaf(c) for c in node.children)
+        # A PanelTabWidget tab strip always aligns at the side margin,
+        # matching PickerTabBar.
+        return False
+
+    def _build(self, node, *, apply_side_margin: bool = True) -> QWidget | None:
+        pad = self._non_picker_side_margin if apply_side_margin else 0
+        if pad > 0 and not self._contains_picker_leaf(node):
+            if isinstance(node, Split) and not node.resizable:
+                children = [
+                    self._build(child, apply_side_margin=False)
+                    for child in node.children
+                ]
+                children = [child for child in children if child is not None]
+                if not children:
+                    return None
+                return self._build_stack(node, children, side_pad=pad)
+            built = self._build(node, apply_side_margin=False)
+            if built is None:
+                return None
+            wrapper = QWidget(self)
+            box = QVBoxLayout(wrapper)
+            box.setContentsMargins(pad, 0, pad, 0)
+            box.setSpacing(0)
+            box.addWidget(built)
+            wrapper.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                  built.sizePolicy().verticalPolicy())
+            self._wrappers.append(wrapper)
+            return wrapper
         if isinstance(node, Leaf):
             return self._mount(node.panel)
         if isinstance(node, Tabs):
-            return self._build_tabs(node)
+            return self._build_tabs(node, apply_side_margin=apply_side_margin)
         if isinstance(node, Split):
-            return self._build_split(node)
+            return self._build_split(node, apply_side_margin=apply_side_margin)
         return None
 
     def _is_excluded(self, panel_id: str) -> bool:
         """True when *panel_id* stays in the tree but must not be mounted here."""
         return panel_id in self._floating or panel_id in self._hidden
+
+    def _release_dock_view(self, panel_id: str) -> None:
+        view = self._dock_views.pop(panel_id, None)
+        if view is not None:
+            # A single unframed leaf can itself be the root. A deferred
+            # remount may run after Qt has disposed of this view.
+            if self._root is view:
+                self._layout.removeWidget(view)
+                self._root = None
+            view.hide()
+            view.take_panel()  # Only detaches the content if it still owns it.
+            view.deleteLater()
+
+    def _dock_widget(self, panel_id: str, widget: QWidget) -> QWidget:
+        # Provider lookups also run during drag previews. Only a committed
+        # mount may move the real widget into a decorated page.
+        view = self._dock_views.get(panel_id)
+        if view is not None:
+            if widget.parentWidget() is view:
+                return view
+            self._release_dock_view(panel_id)
+        factory = getattr(widget, "create_dock_view", None)
+        view = factory(self) if callable(factory) else None
+        if view is None:
+            return widget
+        self._dock_views[panel_id] = view
+        return view
 
     def _mount(self, panel_id: str) -> QWidget | None:
         if self._is_excluded(panel_id):
@@ -320,6 +451,7 @@ class PanelHost(QWidget):
         widget = self._provider(panel_id)
         if widget is None:
             return None
+        widget = self._dock_widget(panel_id, widget)
         self._mounted[panel_id] = widget
         if not self._drag_enabled:
             # The caller's layout adopts it right after this returns, and
@@ -332,10 +464,7 @@ class PanelHost(QWidget):
         if frame is None:
             spec = registry.panel(panel_id)
             frame = PanelFrame(panel_id, spec.title if spec else panel_id, self)
-            frame.title_bar.float_requested.connect(self.float_requested.emit)
-            # Double click says the same thing as dragging it clear of every
-            # window, and is the half of it anyone will find.
-            frame.title_bar.toggled.connect(self.float_requested.emit)
+            frame.title_bar.set_edit_controls(True)
             frame.title_bar.menu_requested.connect(self.menu_requested.emit)
             frame.title_bar.apply_chrome(self._chrome)
             self._frames[panel_id] = frame
@@ -349,7 +478,8 @@ class PanelHost(QWidget):
         frame.set_panel(widget)
         return frame
 
-    def _build_tabs(self, node: Tabs) -> QWidget | None:
+    def _build_tabs(self, node: Tabs, *,
+                    apply_side_margin: bool = True) -> QWidget | None:
         # Every page is a content-sized stack of panels (a tab hosting one
         # column; pages were flattened to single-item pages by __post_init__).
         titles = []
@@ -371,7 +501,7 @@ class PanelHost(QWidget):
                 col = Split(VERTICAL,
                             tuple(Leaf(pid) for pid in page_active), (), False,
                             self._stack_spacing)
-                widget = self._build(col)
+                widget = self._build(col, apply_side_margin=apply_side_margin)
                 names = [(registry.panel(pid).title if registry.panel(pid) else pid)
                          for pid in page_active]
             if widget is None:
@@ -473,15 +603,17 @@ class PanelHost(QWidget):
         return max(0, min(visual_idx, len(node.pages) - 1))
 
     def _on_tab_current_changed(self, tabs: QTabWidget, idx: int) -> None:
-        if getattr(self, "_syncing_tabs", False):
+        # Qt selects another page as we detach the current one. That isn't a
+        # user selection: persisting it overwrites the saved page on startup.
+        if self._mounting or getattr(self, "_syncing_tabs", False) or idx < 0:
             return
         for i, (t, n) in enumerate(self._tabs):
             if t is tabs:
                 real_idx = self._canonical_tab_index(tabs, n, idx)
                 updated = Tabs(items=n.items, current=real_idx, pages=n.pages)
                 self._tabs[i] = (t, updated)
-                break
-        self.tab_changed.emit(idx)
+                self.tab_changed.emit(idx)
+                return
 
     def _sync_tab_visibility(self) -> None:
         """Make each tab strip's non-current pages explicitly hidden.
@@ -611,8 +743,10 @@ class PanelHost(QWidget):
             return
         box.addStretch(1)
 
-    def _build_split(self, node: Split) -> QWidget | None:
-        children = [self._build(child) for child in node.children]
+    def _build_split(self, node: Split, *,
+                     apply_side_margin: bool = True) -> QWidget | None:
+        children = [self._build(child, apply_side_margin=apply_side_margin)
+                    for child in node.children]
         children = [child for child in children if child is not None]
         if not children:
             return None
@@ -623,14 +757,28 @@ class PanelHost(QWidget):
         splitter = QSplitter(
             _ORIENTATION.get(node.orientation, Qt.Orientation.Vertical), self)
         splitter.setChildrenCollapsible(False)
-        for child in children:
+        for i, child in enumerate(children):
             splitter.addWidget(child)
+            splitter.setStretchFactor(
+                i, 1 if self._widget_fills_holder(child) else 0,
+            )
         if node.sizes and len(node.sizes) == len(children):
             total = sum(node.sizes) or 1.0
             splitter.setSizes([max(1, int(1000 * size / total)) for size in node.sizes])
+        else:
+            horizontal = node.orientation == HORIZONTAL
+            hints = []
+            for child in children:
+                if horizontal:
+                    hint = max(1, int(child.sizeHint().width()),
+                               int(child.minimumSizeHint().width()))
+                else:
+                    hint = max(1, int(child.sizeHint().height()),
+                               int(child.minimumSizeHint().height()))
+                hints.append(hint)
+            splitter.setSizes(hints)
         self._splitters.append((splitter, node))
-        if self._chrome is not None:
-            self._style_splitter(splitter)
+        self._style_splitter(splitter, node)
         return splitter
 
     @staticmethod
@@ -649,7 +797,8 @@ class PanelHost(QWidget):
             self._widget_fills_holder(w) for w in self._mounted.values()
         )
 
-    def _build_stack(self, node: Split, children: list[QWidget]) -> QWidget:
+    def _build_stack(self, node: Split, children: list[QWidget], *,
+                     side_pad: int = 0) -> QWidget:
         """A plain column/row: children keep their own preferred size.
 
         This is what today's slider area is — blocks as tall as their
@@ -661,7 +810,7 @@ class PanelHost(QWidget):
         else:
             box = QVBoxLayout(container)
         left, top, right, bottom = (int(m) for m in node.margins)
-        box.setContentsMargins(left, top, right, bottom)
+        box.setContentsMargins(left + side_pad, top, right + side_pad, bottom)
         gap = int(node.spacing) if node.spacing > 0 else (self._stack_spacing or 0)
         box.setSpacing(gap)
         any_fills = any(self._widget_fills_holder(c) for c in children)
@@ -719,7 +868,8 @@ class PanelHost(QWidget):
             return QSize(super().sizeHint().width(), 0)
         if not self.has_fill_holder():
             return QSize(super().sizeHint().width(), col_h)
-        return super().sizeHint()
+        base = super().sizeHint()
+        return QSize(base.width(), max(base.height(), col_h))
 
     def minimumSizeHint(self) -> QSize:
         col_h = self.column_hint()
@@ -784,7 +934,11 @@ class PanelHost(QWidget):
         if node.orientation == HORIZONTAL:
             total = max(heights)
         else:
-            total = sum(heights) + self._stack_gap(node) * (len(heights) - 1)
+            if node.resizable and len(heights) > 1:
+                gap = self._splitter_gap(node)
+            else:
+                gap = self._stack_gap(node)
+            total = sum(heights) + gap * (len(heights) - 1)
         return total + int(node.margins[1]) + int(node.margins[3])
 
     def _stack_gap(self, node: Split) -> int:
@@ -847,13 +1001,15 @@ class PanelHost(QWidget):
         diff_space = getattr(chrome, "diff_space", None)
         if diff_space is not None:
             self.set_stack_spacing(diff_space)
+        for view in self.dock_views():
+            view.apply_chrome(chrome)
         for frame in self._frames.values():
             frame.title_bar.apply_chrome(chrome)
             frame.updateGeometry()
         for tabs, _node in self._tabs:
             self._style_tabs(tabs)
-        for splitter, _node in self._splitters:
-            self._style_splitter(splitter)
+        for splitter, node in self._splitters:
+            self._style_splitter(splitter, node)
         for container, _node in self._stacks:
             box = container.layout()
             if box is not None:
@@ -862,13 +1018,12 @@ class PanelHost(QWidget):
         self._layout.invalidate()
         self.updateGeometry()
 
-    def _style_splitter(self, splitter: QSplitter) -> None:
+    def _style_splitter(self, splitter: QSplitter, node: Split | None = None) -> None:
         """Style QSplitter handles with transparent background and theme spacing."""
+        splitter.setHandleWidth(self._splitter_gap(node))
         chrome = self._chrome
         if chrome is None:
             return
-        diff_space = max(2, int(getattr(chrome, "diff_space", 8) or 8))
-        splitter.setHandleWidth(diff_space)
         splitter.setStyleSheet("""
             QSplitter {
                 background: transparent;
@@ -945,15 +1100,13 @@ class PanelHost(QWidget):
             return
         self._drag_enabled = enabled
         self.setAcceptDrops(enabled)
-        if not enabled:
-            self._release_frames()
         if self._root is None and not self._mounted:
             # Nothing mounted yet: the caller is about to set a tree, and
             # mounting the *default* one here would ask the provider for
             # panels this host was never meant to own — the picker among
             # them, which would be pulled out of the main window.
             return
-        self.set_tree(self._tree)
+        self.set_tree(self.tree())
 
     def drag_enabled(self) -> bool:
         return self._drag_enabled
@@ -968,7 +1121,7 @@ class PanelHost(QWidget):
         self._allow_tab_drops = bool(enabled)
 
     def set_allow_external_drops(self, enabled: bool) -> None:
-        """Let the main host adopt wheel pages dragged out of the picker."""
+        """Let main-window hosts adopt pages from the picker and other docks."""
         self._allow_external_drops = bool(enabled)
 
     def set_external_drop_filter(self, predicate) -> None:
@@ -1019,6 +1172,7 @@ class PanelHost(QWidget):
             widget = self._mounted.pop(pid, None)
             if widget is not None and widget.parent() is None:
                 widget.hide()
+            self._release_dock_view(pid)
         if remount:
             self.set_tree(self._tree)
 
@@ -1059,6 +1213,7 @@ class PanelHost(QWidget):
                 except RuntimeError:
                     # Already-deleted C++ widget: nothing left to detach.
                     pass
+            self._release_dock_view(pid)
             # A panel that is hidden through this API was not hidden by the
             # user. Clearing the intent lets _restore_hidden_intent reveal it
             # when it is re-enabled instead of remembering an old flag.
@@ -1133,13 +1288,11 @@ class PanelHost(QWidget):
         ``QTabBar.tabMoved`` fires on every crossing while the mouse is
         still down, so rebuilding the host there would cancel the gesture.
         """
-        self._tab_pending[bar] = (from_index, to_index)
+        self._tab_pending.setdefault(bar, []).append((from_index, to_index))
 
     def eventFilter(self, obj, event):
-        pending = self._tab_pending.get(obj)
-        if pending is not None and event.type() == QEvent.Type.MouseButtonRelease:
-            self._tab_pending.pop(obj, None)
-            self._commit_tab_reorder(obj, *pending)
+        if obj in self._tab_pending and event.type() == QEvent.Type.MouseButtonRelease:
+            self._commit_tab_reorder(obj)
         # Qt can re-show every page of a freshly mounted tab stack while it is
         # first laid out; the Paint filter runs before the widget paints, so
         # re-applying the current page here keeps every frame single-page.
@@ -1150,19 +1303,25 @@ class PanelHost(QWidget):
                 self._sync_tab_visibility()
         return super().eventFilter(obj, event)
 
-    def _commit_tab_reorder(self, bar, from_index: int, to_index: int) -> None:
-        """Apply an ended tab drag: reorder the pages, re-mount, announce."""
-        entry = next(((tabs, source) for tabs, source in self._tabs
-                      if tabs is not None and tabs.tabBar() is bar), None)
+    def _commit_tab_reorder(self, bar, from_index=None, to_index=None) -> None:
+        """Reorder just the visible pages in one strip, not the entire dock."""
+        moves = self._tab_pending.pop(bar, [])
+        entry = next(((tabs, node) for tabs, node in self._tabs
+                      if tabs.tabBar() is bar), None)
         if entry is None:
             return
         tabs, node = entry
-        real_from = self._canonical_tab_index(tabs, node, from_index)
-        real_to = self._canonical_tab_index(tabs, node, to_index)
-        moved = rearrange.reorder_tab_page(node, real_from, real_to)
-        if moved is node:
+        selected = tabs.currentIndex()
+        if from_index is not None and to_index is not None:
+            moves = [(from_index, to_index)]
+            selected = None  # A programmatic move has not changed Qt's index.
+        strip = rearrange.reorder_visible_pages(node, tabs._panel_pages, moves, selected=selected)
+        if strip is node:
             return
+        # Read live splitter proportions and the OTHER strips' active pages.
+        moved = rearrange.replace_panels(self.tree(), node.panels(), strip)
         self.set_tree(moved)
+        self.select_drop_page(strip.pages[strip.current][0])
         self.rearranged.emit(moved)
 
     def check_tab_hover(self, pos: QPoint) -> None:
@@ -1305,7 +1464,18 @@ class PanelHost(QWidget):
             if found is None or area < found[0]:
                 found = (area, panel_id, zone)
         if found is not None:
-            return (found[1], found[2])
+            _, target, zone = found
+            # A picker card adds a peer, rather than hiding the existing canvas.
+            # Resolve this in the hit test so the hint and commit agree;
+            # explicit tab headers and ordinary grip drags are unchanged.
+            pending = active_library_drag()
+            if (zone == rearrange.CENTER and pending and self in pending.hosts
+                    and all(registry.is_wheel_panel(pid)
+                            or (self._allow_external_drops and registry.is_lab_panel(pid))
+                            for pid in (pending.panel_id, target))
+                    and not pending.prefer_tabs and not self._panel_lives_in_tabs(target)):
+                zone = rearrange.RIGHT
+            return (target, zone)
 
         # Check if cursor is in the empty space of an active tab page (e.g. stretch below panels)
         for tabs, node in self._tabs:
@@ -1357,7 +1527,11 @@ class PanelHost(QWidget):
 
     def show_drop_hint(self, pos: QPoint):
         """Highlight where a drop at *pos* would land; returns the target."""
-        self.check_tab_hover(pos)
+        # Tab changes persist immediately. A library preview must be reversible
+        # without rebuilding the layout or writing settings on cancellation.
+        pending = active_library_drag()
+        if pending is None:
+            self.check_tab_hover(pos)
         target = self.drop_target_at(pos)
         if target is None:
             self.clear_drop_hint()
@@ -1380,10 +1554,17 @@ class PanelHost(QWidget):
                                                   zone)
         if self._indicator is None:
             self._indicator = DropIndicator(self)
-        self._indicator.show_drop(
-            QRect(box.mapTo(self, QPoint(x, y)), QSize(width, height)),
-            zone=raw_zone,
-        )
+        rect = QRect(box.mapTo(self, QPoint(x, y)), QSize(width, height))
+        if pending is not None and raw_zone == rearrange.MERGE_PAGE:
+            # The destination page may still be hidden. Its last frame has
+            # stale geometry, so highlight the tab the cursor is actually on.
+            tabs = self.tab_widget_at(self.mapToGlobal(pos))
+            if tabs is not None:
+                bar = tabs.tabBar()
+                index = bar.tabAt(bar.mapFrom(self, pos))
+                if index >= 0:
+                    rect = bar.tabRect(index).translated(bar.mapTo(self, QPoint()))
+        self._indicator.show_drop(rect, zone=raw_zone)
         return target
 
     def clear_drop_hint(self) -> None:
@@ -1411,20 +1592,29 @@ class PanelHost(QWidget):
         Cross-window drops belong to the window layer, which routes them
         through ``panel_dropped_here``.
         """
-        if panel_id in self._mounted:
-            return True
         # A panel being dragged within this host is mounted; the tree alone is
         # not enough (it keeps the slots of floated panels).
-        return False
+        return panel_id in self._mounted
 
     def _can_accept_panel(self, panel_id: str) -> bool:
-        if self._owns_panel(panel_id):
-            return True
-        if (not self._allow_external_drops
-                or self._provider(panel_id) is None):
+        return self._owns_panel(panel_id) or self._can_adopt_panel(panel_id)
+
+    def _can_adopt_panel(self, panel_id: str, *, from_widget=None) -> bool:
+        # Check ownership before asking a lazy provider to create a canvas.
+        if not self._allow_external_drops or panel_id in self._floating:
             return False
         accept = self._external_drop_filter
-        return not callable(accept) or bool(accept(panel_id))
+        if callable(accept) and not accept(panel_id):
+            return False
+        widget = self._provider(panel_id)
+        return widget is not None and (from_widget is None or widget is from_widget)
+
+    @staticmethod
+    def _parent_host(widget: QWidget) -> PanelHost | None:
+        parent = widget.parentWidget()
+        while parent is not None and not isinstance(parent, PanelHost):
+            parent = parent.parentWidget()
+        return parent
 
     def _landing_target_widget(self, panel_id: str) -> QWidget | None:
         """Resolve a visible widget representing *panel_id* after settlement."""
@@ -1442,6 +1632,14 @@ class PanelHost(QWidget):
             if any(panel_id in page for page in pages):
                 return tabs
         return self if self.isVisible() else None
+
+    def select_drop_page(self, panel_id: str) -> None:
+        """Select the destination only after committing a drop."""
+        for tabs, _ in self._tabs:
+            for index, page in enumerate(tabs._panel_pages):
+                if panel_id in page:
+                    tabs.setCurrentIndex(index)
+                    return
 
     def trigger_landing_animation(self, panel_id: str, snapshot=None) -> None:
         """Defer a landing highlight/glide until after synchronous rearrange finishes."""
@@ -1462,13 +1660,12 @@ class PanelHost(QWidget):
     def apply_drop(self, panel_id: str, pos: QPoint) -> bool:
         """Move *panel_id* to whatever is under *pos*. True when it moved.
 
-        The panel does not have to be mounted in this host yet: a wheel page
+        The panel does not have to be mounted in this host yet: a picker page
         dragged out of the picker is offered by the window's provider, and
         the drop inserts it into this tree.
         """
         from ui.panels.transitions import capture_widget_snapshot
 
-        owned = self._owns_panel(panel_id)
         if not self._can_accept_panel(panel_id):
             return False
         target = self.drop_target_at(pos)
@@ -1477,35 +1674,40 @@ class PanelHost(QWidget):
             return False
         source_widget = self._panel_box(panel_id) or self._provider(panel_id)
         snapshot = capture_widget_snapshot(source_widget)
-        if target[1] == rearrange.MERGE_PAGE:
-            target_panel = target[0]
-            if target_panel == panel_id:
-                for tabs, node in self._tabs:
-                    if not self._box_is_mine(tabs):
-                        continue
-                    bar = tabs.tabBar()
-                    if (bar is not None and not bar.isHidden()
-                            and self._box_is_mine(bar)):
-                        pos_in_bar = bar.mapFrom(self, pos)
-                        if bar.rect().contains(pos_in_bar):
-                            idx = bar.tabAt(pos_in_bar)
-                            pages = getattr(tabs, "_panel_pages", None) or (node.pages if isinstance(node, Tabs) else ())
-                            if 0 <= idx < len(pages):
-                                others = [p for p in pages[idx] if p != panel_id]
-                                if others:
-                                    target_panel = others[-1]
-            if owned:
-                moved = rearrange.merge_panel_into_page(
-                    self._tree, panel_id, target_panel)
-            else:
-                moved = rearrange.insert_panel(
-                    self._tree, panel_id, target_panel, rearrange.CENTER)
-        else:
-            moved = rearrange.move_panel(
-                self._tree, panel_id, target[0], target[1])
-        if moved == self._tree:
+        target_panel, zone = target
+        if zone == rearrange.MERGE_PAGE and target_panel == panel_id:
+            for tabs, node in self._tabs:
+                if not self._box_is_mine(tabs):
+                    continue
+                bar = tabs.tabBar()
+                if (bar is not None and not bar.isHidden()
+                        and self._box_is_mine(bar)):
+                    pos_in_bar = bar.mapFrom(self, pos)
+                    if bar.rect().contains(pos_in_bar):
+                        idx = bar.tabAt(pos_in_bar)
+                        pages = getattr(tabs, "_panel_pages", None) or (node.pages if isinstance(node, Tabs) else ())
+                        if 0 <= idx < len(pages):
+                            others = [p for p in pages[idx] if p != panel_id]
+                            if others:
+                                target_panel = others[-1]
+        current = self.tree()
+        moved = rearrange.drop_panels(current, (panel_id,), target_panel, zone)
+        if moved == current:
             return False
+        if registry.is_lab_panel(panel_id) and not self._owns_panel(panel_id):
+            # The column's rearranged handler immediately reconciles against
+            # saved edge slots. Release the old slot only after a valid hit,
+            # but before that refresh can claim the plane back for the edge.
+            origin = self._parent_host(source_widget)
+            if origin is not None:
+                if (not origin._allow_external_drops or origin.window() is not self.window()
+                        or origin.widget_for(panel_id) is not source_widget):
+                    return False
+                remaining = rearrange.remove_panels(origin.tree(), (panel_id,))
+                origin.set_tree(remaining or Split(VERTICAL, ()))
         self.set_tree(moved)
+        if zone == rearrange.MERGE_PAGE:
+            self.select_drop_page(panel_id)
         self.rearranged.emit(moved)
         self.trigger_landing_animation(panel_id, snapshot=snapshot)
         return True
@@ -1519,13 +1721,53 @@ class PanelHost(QWidget):
             return None
         return bytes(data.data(PANEL_MIME)).decode("utf-8", "ignore") or None
 
+    def _host_drag_panel(self, event) -> str | None:
+        if not self._drag_enabled:
+            return None
+        pid = self._dragged_panel(event)
+        pending = active_library_drag()
+        if pending is not None and (self not in pending.hosts or pid != pending.panel_id):
+            return None
+        if pending is not None and pending.member_source is not None and event.source() is not pending.member_source:
+            return None
+        if not registry.is_lab_panel(pid):
+            return pid
+
+        source = event.source()
+        if pending is not None:
+            # Only a card from this editor can introduce an unmounted plane.
+            origin = pending.member_source or getattr(self.window(), "workspace_editor", None)
+            if source is not None and source is not origin:
+                return None
+            return pid if self._can_adopt_panel(pid) else None
+        return pid if self._accepts_lab_grip(pid, source) else None
+
+    def _accepts_lab_grip(self, pid: str, source) -> bool:
+        # A float and the main window can own different canvases with the
+        # same ID. Neither a MIME payload nor an arbitrary same-window grip
+        # identifies the canvas. Only a mounted grip can reorder a float.
+        owner = self.window()
+        if (not isinstance(source, PanelTitleBar) or self._is_deleted(source)
+                or source.panel_id != pid or source.window() is not owner):
+            return False
+        if source is getattr(owner, "wheel_grip_bar", None):
+            return not self._owns_panel(pid) and self._can_adopt_panel(pid)
+
+        origin = self._parent_host(source)
+        frame = origin.frame_for(pid) if origin is not None else None
+        if frame is None or frame.title_bar is not source or frame.panel() is None:
+            return False
+        if origin is self:
+            return True
+        return (origin._allow_external_drops and not self._owns_panel(pid)
+                and self._can_adopt_panel(pid, from_widget=frame.panel()))
+
     def dragEnterEvent(self, event):
         if self._is_deleted(self):
             event.ignore()
             return
-        panel_id = self._dragged_panel(event)
-        if (self._drag_enabled and panel_id
-                and panel_id != registry.LAB_FLOAT_ID):
+        panel_id = self._host_drag_panel(event)
+        if panel_id:
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -1534,9 +1776,9 @@ class PanelHost(QWidget):
         if self._is_deleted(self):
             event.ignore()
             return
-        panel_id = self._dragged_panel(event)
-        if (not self._drag_enabled or panel_id is None
-                or panel_id == registry.LAB_FLOAT_ID):
+        panel_id = self._host_drag_panel(event)
+        if panel_id is None:
+            self.clear_drop_hint()
             event.ignore()
             return
         if self.show_drop_hint(event.position().toPoint()) is None:
@@ -1551,15 +1793,32 @@ class PanelHost(QWidget):
         if self._is_deleted(self):
             event.ignore()
             return
-        panel_id = self._dragged_panel(event)
-        if panel_id is None or not self.apply_drop(
-                panel_id, event.position().toPoint()):
+        panel_id = self._host_drag_panel(event)
+        pending = active_library_drag()
+        if panel_id is None:
+            self.clear_drop_hint()
+            event.ignore()
+            return
+        if pending is not None:
+            self.clear_drop_hint()
+            target = self.drop_target_at(event.position().toPoint())
+            if target is None or self._provider(panel_id) is None or target[0] == panel_id:
+                event.ignore()
+                return
+            pending.host_drop = (self, *target)
+            event.acceptProposedAction()
+            return
+        if not self.apply_drop(panel_id, event.position().toPoint()):
             self.clear_drop_hint()
             event.ignore()
             return
         event.acceptProposedAction()
 
     # ── reading back ─────────────────────────────────────────────────────
+
+    def layout_ids(self) -> tuple[str, ...]:
+        """All slots, including hidden ones, without reading live splitter sizes."""
+        return self._tree.panels()
 
     def tree(self):
         """The mounted tree, with each splitters current proportions."""
@@ -1588,8 +1847,19 @@ class PanelHost(QWidget):
                 return Tabs((), real_idx, node.pages)
         return node
 
+    def dock_views(self) -> tuple[QWidget, ...]:
+        """Live decorated pages, including hidden tabs but not stale drop sources."""
+        # The next host can adopt a panel one event-loop turn before this
+        # host loses its tree entry. Don't broadcast to both wrappers.
+        return tuple(view for pid, view in self._dock_views.items()
+                     if self._mounted.get(pid) is view and view.panel.parentWidget() is view)
+
     def widget_for(self, panel_id: str) -> QWidget | None:
-        return self._mounted.get(panel_id)
+        """Return the provider's live widget, not its optional presentation."""
+        widget = self._mounted.get(panel_id)
+        if widget is not None and widget is self._dock_views.get(panel_id):
+            return widget.panel
+        return widget
 
     def mounted_panels(self) -> tuple[str, ...]:
         return tuple(self._mounted)

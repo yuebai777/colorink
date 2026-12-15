@@ -1,14 +1,12 @@
-"""Floating wheel pages: local LAB view, empty-picker collapse, title menu."""
+"""Wheel-only floating pages, independent LAB, empty-picker collapse and title menu."""
 
 import os
 import subprocess
 import sys
-
+from pathlib import Path
 
 _SCRIPT = r"""
 import os, sys
-os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-sys.path.insert(0, r'ROOT')
 from unittest.mock import patch
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import QPoint, Qt
@@ -21,7 +19,9 @@ cfg = config.load_hotkey_config()
 cfg.update({
     'onlyShowInCsp': False, 'panelDrag': True, 'slidersTabs': True,
     'colorSpaceModule': 'hsv', 'floatingPanels': {}, 'panelLayout': None,
-    'floatingWheelPageOptions': {},
+    'floatingWheelPageOptions': {'wheel.hsv': {
+        'view': 'lab', 'lab_enabled': True, 'follow_global_lab': True,
+    }},
 })
 with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
      patch('core.config.save_hotkey_config'), \
@@ -42,12 +42,12 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
     hls_win = win.floating_windows()['wheel.hls']
     hsv = hsv_win.panel('wheel.hsv')
     hls = hls_win.panel('wheel.hls')
-    hsv.set_view_mode('lab'); app.processEvents()
-    assert hsv.view_mode == 'lab' and hsv.lab_square is not None
-    assert hls.view_mode == 'wheel', 'LAB switch is local to one floating page'
-    hsv.lab_square.set_color(255, 0, 0, block_signals=False); app.processEvents()
-    assert win.color_state.current.rgb == (255, 0, 0)
-    assert hls.lab_square is None
+    # Even a legacy saved LAB face must open the original wheel. Only the
+    # containing window can provide a group flip, never a second picker here.
+    for page in (hsv, hls):
+        assert page.panel.wheel.isVisible()
+        assert not hasattr(page, 'mode_btn') and not hasattr(page, 'lab_square')
+        assert not hasattr(page, 'set_view_mode') and not hasattr(page, 'toggle_view')
 
     called = []
     win._show_floating_options = lambda w, p: called.append(w)
@@ -57,16 +57,6 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
     app.processEvents()
     assert called == [hsv_win], 'title-bar left icon is the options menu'
 
-    # Per-window follow / hide options.
-    hsv.set_view_mode('wheel'); hsv.set_follow_global_lab(True, remember=True)
-    win.toggle_lab_global(); app.processEvents()
-    assert hsv.view_mode == 'lab' and hls.view_mode == 'wheel'
-    hsv.set_lab_enabled(False, remember=True); app.processEvents()
-    assert hsv.view_mode == 'wheel' and not hsv.mode_btn.isVisible()
-    win.toggle_lab_global(); app.processEvents()
-    assert hsv.view_mode == 'wheel', 'hidden LAB page ignores the global switch'
-    hsv.set_lab_enabled(True, remember=True)
-
     win.dock_panel('wheel.hsv'); app.processEvents()
     win._sync_picker_tab_bar(); win._adjust_content_height(); app.processEvents()
     assert not win.stack.isHidden(), 'docking one page restores the picker'
@@ -74,21 +64,30 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
 
     # The docked LAB page has the same grip and tears off independently.
     win.toggle_picker_mode(); win._sync_picker_tab_bar(); app.processEvents()
+    assert hls.panel.wheel.isVisible()
     assert win.wheel_grip_bar.isVisible()
-    assert win.wheel_grip_bar.panel_id == 'lab.visualizer'
+    pid = 'oklab.visualizer'
+    assert win.wheel_grip_bar.panel_id == pid
     assert win._float_active_wheel_page(); app.processEvents()
-    assert 'lab.visualizer' in win.floating_windows()
-    lab_page = win.floating_windows()['lab.visualizer'].panel('lab.visualizer')
+    assert pid in win.floating_windows()
+    lab_page = win.floating_windows()[pid].panel(pid)
     assert type(lab_page).__name__ == 'FloatingLabPage'
-    assert lab_page.lab_square is not None
+    assert lab_page.lab_square.render_mode == 'oklab'
     assert lab_page.preview in win._floating_preview_boxes
     win.set_active_transparent(); app.processEvents()
     assert lab_page.preview.fg_transparent is True
     win.set_active_transparent(); app.processEvents()
     assert lab_page.preview.fg_transparent is False
-    win.dock_panel('lab.visualizer'); app.processEvents()
-    assert 'lab.visualizer' not in win.floating_windows()
+    win.dock_panel(pid); app.processEvents()
+    assert pid not in win.floating_windows()
     assert lab_page.preview not in win._floating_preview_boxes
+
+    win.cfg['labVisualizerTabs'] = ['lab', 'oklab']
+    win.set_lab_visualizer_mode('lab'); app.processEvents()
+    assert win.wheel_grip_bar.panel_id == 'lab.visualizer'
+    assert win._float_active_wheel_page(); app.processEvents()
+    assert 'lab.visualizer' in win.floating_windows()
+    win.dock_panel('lab.visualizer'); app.processEvents()
 
     # Grip bar remains available when panelDrag=True even if module tab bar is hidden.
     win.toggle_picker_mode(); app.processEvents()
@@ -116,11 +115,12 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
 """
 
 
-def test_floating_lab_page_is_local_and_empty_picker_collapses():
-    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..")).replace("\\", "/")
+def test_wheels_ignore_legacy_lab_view_and_standalone_lab_floats_separately(tmp_path):
     result = subprocess.run(
-        [sys.executable, "-c", _SCRIPT.replace("ROOT", root)],
-        capture_output=True, text=True, timeout=120,
+        [sys.executable, "-c", _SCRIPT], cwd=Path(__file__).resolve().parents[1],
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen", APPDATA=str(tmp_path),
+                 PYTHONIOENCODING="utf-8"),
+        capture_output=True, check=False, text=True, encoding="utf-8", errors="replace", timeout=120,
     )
     assert result.returncode == 0, f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     assert "FLOAT LAB OK" in result.stdout

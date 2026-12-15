@@ -7,6 +7,7 @@ from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
 from core import config, global_hotkeys, i18n
+from ui.window.placements import undocked_width
 
 
 class TrayMixin:
@@ -93,6 +94,10 @@ class TrayMixin:
         tray_menu.addAction(companion_action)
         self.tray_companion_action = companion_action
 
+        workspace_action = QAction(i18n.tr("编辑工作区"), self)
+        workspace_action.triggered.connect(lambda: self.open_workspace())
+        tray_menu.addAction(workspace_action)
+
         settings_action = QAction(i18n.tr("打开设置"), self)
         settings_action.triggered.connect(self.toggle_settings_sidebar)
         tray_menu.addAction(settings_action)
@@ -110,6 +115,8 @@ class TrayMixin:
         """Re-apply the active language to tray + settings window chrome."""
         if hasattr(self, "tray_icon") and self.tray_icon is not None:
             self._build_tray_menu()
+        if hasattr(self, "title_bar"):
+            self.title_bar.retranslate_workspace()
         sw = getattr(self, "settings_window", None)
         if sw is not None and hasattr(sw, "_title_bar"):
             sw._title_bar._label.setText(i18n.tr("设置"))
@@ -219,7 +226,8 @@ class TrayMixin:
 
     def toggle_visibility(self):
         """Toggle window visibility — same logic as hotkey hide/show."""
-        if self.isVisible():
+        minimized = callable(getattr(self, "isMinimized", None)) and self.isMinimized()
+        if self.isVisible() and not minimized:
             self.hide()
             self._user_hidden = True
         else:
@@ -227,6 +235,8 @@ class TrayMixin:
             if self.follow_mouse_active:
                 self.show_window_at_cursor()
             else:
+                if minimized:
+                    self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
                 self.show()
                 self.raise_()
 
@@ -304,7 +314,7 @@ class TrayMixin:
         cfg = {
             "x": pos_x,
             "y": pos_y,
-            "width": saved_w,
+            "width": undocked_width(self, saved_w),
             "height": saved_h,
             "dpr": dpr,  # Store DPR so we can restore correctly
             "zoom": 0  # Default placeholder
@@ -312,6 +322,8 @@ class TrayMixin:
         config.save_window_config(cfg)
 
     def close_application(self):
+        if getattr(self, "_workspace_active", False):
+            self.finish_all_workspaces()
         # Flush coalesced module state before writing the final window config.
         dismiss = getattr(self, "dismiss_active_popup", None)
         if callable(dismiss):

@@ -76,7 +76,7 @@ def _acquire_instance_lock() -> QSharedMemory | None:
     """
     Acquire single-instance lock via QSharedMemory.
     Returns the QSharedMemory instance if this is the first instance (MUST keep alive),
-    or None if another instance already has the lock (caller should exit).
+    or None if the lock could not be acquired (caller should exit).
     On duplicate, focuses the existing window before returning None.
     """
     shared_mem = QSharedMemory(SINGLE_INSTANCE_KEY)
@@ -91,7 +91,7 @@ def _acquire_instance_lock() -> QSharedMemory | None:
 
     # Shared memory already exists — another instance may be running
     if not shared_mem.attach():
-        return shared_mem  # Can't attach: allow to continue anyway
+        return None
 
     shared_mem.lock()
     pid_bytes = ctypes.string_at(int(shared_mem.data()), 4)
@@ -115,7 +115,7 @@ def _acquire_instance_lock() -> QSharedMemory | None:
         # 避免直接落回"无锁运行"放行第二个实例。
         import time as _time
         _time.sleep(0.5)
-    return shared_mem
+    return None
 
 def _log_exception(exc_type, exc_value, exc_tb):
     """Global exception hook — write to stderr.log so crashes leave a trace,
@@ -181,12 +181,31 @@ def _prompt_previous_crash(crash):
         except Exception:
             pass
 
+
+def _prompt_startup_config_error(error):
+    from PyQt6.QtWidgets import QMessageBox
+
+    from core import i18n
+
+    en = i18n.resolve_language(error.language) == i18n.LANG_EN
+    if error.reason == "newer":
+        hint = ("These settings require a newer version of Colorink. Update Colorink and try again."
+                if en else "此配置需要新版 Colorink。请更新 Colorink 后重试。")
+    elif error.reason == "backup":
+        hint = ("Could not back up your settings. Check free space and folder permissions. "
+                "If an incomplete backup exists, move it elsewhere and retry."
+                if en else "无法备份配置。请检查磁盘空间和目录权限。若下方已有不完整的备份，请将其移到别处后重试。")
+    else:
+        hint = ("Could not read your settings. Check file permissions or restore a valid backup. "
+                "To start with defaults, move the file elsewhere first."
+                if en else "无法读取配置。请检查文件权限或从备份恢复。如需用默认设置启动，请先将原文件移到别处。")
+    stopped = "Colorink could not start. Your settings are unchanged." if en else "已停止启动，未更改原配置。"
+    QMessageBox.critical(None, "Colorink", f"{stopped}\n{hint}\n\n{error.path}")
+
+
 def main():
     # Install global exception hook early
     sys.excepthook = _log_exception
-    # Hard crashes (native access violation, Qt teardown) bypass the
-    # excepthook: also enable faulthandler so they leave a thread-stack log.
-    _install_faulthandler_log()
 
     # Set explicit AppUserModelID on Windows for proper taskbar grouping
     if sys.platform == 'win32':
@@ -205,6 +224,23 @@ def main():
     if lock is None:
         sys.exit(0)
 
+    from core import config as _config
+    try:
+        startup_cfg = _config.load_startup_config()
+    except _config.StartupConfigError as exc:
+        _prompt_startup_config_error(exc)
+        sys.exit(1)
+
+    # Hard crashes (native access violation, Qt teardown) bypass the
+    # excepthook: also enable faulthandler so they leave a thread-stack log.
+    _install_faulthandler_log()
+
+    # Grips are transient editor chrome now, not a persistent preference.
+    # Recover from a legacy always-on switch or an interrupted edit session.
+    if startup_cfg.get("panelDrag"):
+        startup_cfg["panelDrag"] = False
+        _config.save_hotkey_config(startup_cfg)
+
     # Re-assert the HKCU Run entry so it always matches the persisted
     # "openAtLogin" setting. The portable EXE may have been re-downloaded/moved
     # since the entry was written, which leaves Windows pointing at a stale
@@ -212,9 +248,8 @@ def main():
     # must not survive when the user has the setting off. apply_autostart() is
     # idempotent and no-ops outside a frozen Windows build.
     from core import autostart as _autostart
-    from core import config as _config
     _autostart.apply_autostart(
-        bool(_config.load_hotkey_config().get("openAtLogin", False)),
+        bool(startup_cfg.get("openAtLogin", False)),
         clear_disabled_approval=False,
     )
 

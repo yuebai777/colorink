@@ -90,27 +90,54 @@ def test_catalog_tooltips_are_applied(sidebar):
         assert widget.toolTip() == tip, f"tooltip mismatch on {name}"
 
 
-def test_slider_show_tooltips_are_applied(sidebar):
-    from ui.settings.tooltips import SLIDER_SHOW_TIPS
+@pytest.mark.parametrize("lang, main_only, main, tabs", [
+    (i18n.LANG_ZH, "只切换主窗口", "主窗口", "标签"),
+    (i18n.LANG_EN, "main window only", "main window", "tab"),
+])
+def test_picker_shortcuts_distinguish_main_view_from_floating_tabs(sidebar, lang, main_only, main, tabs):
+    from PyQt6.QtWidgets import QLabel
 
-    for key, tip in SLIDER_SHOW_TIPS.items():
-        cb = sidebar.slider_rows[key][0]
-        assert cb.toolTip() == tip
+    previous = i18n.get_language()
+    try:
+        i18n.set_language(lang)
+        sidebar.retranslate()
+        assert main_only in sidebar.btn_lab_global.toolTip()
+        assert main in sidebar.btn_lab_local.toolTip()
+        hint = sidebar.card_floating_hotkeys.findChild(QLabel, "StatusHint")
+        assert tabs in hint.text()
+    finally:
+        i18n.set_language(previous)
+
+
+def test_workspace_tooltips_are_applied(sidebar):
+    from PyQt6.QtWidgets import QWidget
+    from ui.settings.tooltips import _WORKSPACE_TOOLTIPS
+    from ui.panels import registry
+
+    host = QWidget()
+    pages = [sidebar.workspace_properties(pid, host) for pid in (
+        registry.PICKER, registry.LAB_FLOAT_ID, registry.SWATCH_BAR,
+        registry.HISTORY, registry.MIXER, "sliders.hsv", "layout")]
+    for name, tip in _WORKSPACE_TOOLTIPS.items():
+        widgets = [getattr(page, name) for page in pages if hasattr(page, name)]
+        assert widgets and all(widget.toolTip() == tip for widget in widgets), name
 
 
 def test_ringless_tooltips_are_applied(sidebar):
-    rs = sidebar.ringless_settings
+    from PyQt6.QtWidgets import QWidget
+    host = QWidget()
+    rs = sidebar.workspace_properties("picker", host).ringless_settings
     assert rs.enabled_checkbox.toolTip()
     assert rs.control_bar_position_combo.toolTip()
     assert rs.side_combo.toolTip()
 
 
 def test_all_new_tips_have_english_translations(qapp):
-    from ui.settings.tooltips import _SETTINGS_TOOLTIPS, SLIDER_SHOW_TIPS
+    from ui.settings.tooltips import _SETTINGS_TOOLTIPS, _WORKSPACE_TOOLTIPS
 
     tips = (
         list(_SETTINGS_TOOLTIPS.values())
-        + list(SLIDER_SHOW_TIPS.values())
+        + list(_WORKSPACE_TOOLTIPS.values())
         + [
             "隐藏色环并放大取色切片，界面更紧凑；可继续选择控制栏位置和前景/背景色位置",
             "隐藏色环后控制栏显示在上方还是下方",

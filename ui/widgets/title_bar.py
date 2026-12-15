@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import config, i18n
+from ui.widgets.face_buttons import FaceButtons
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
@@ -52,17 +53,30 @@ def _title_bar_content_offset(title_bar, main_layout) -> int:
 
 
 class PanelGripsButton(QPushButton):
-    """Vector pop-out window icon button for toggling panel drag grips.
+    """Workspace entry shared by the main and floating title bars."""
 
-    Drawn with ``QPainter`` instead of a Unicode glyph so it never collides
-    with the adjacent ``☰`` menu icon, stays sharp across Windows DPI scales,
-    and shows a clear active tint when grip mode is enabled.
-    """
+    BASE_SIZE = 18
 
     def __init__(self, parent=None):
         super().__init__("", parent)
         self._fg_color: QColor | None = None
         self._active_color: QColor | None = None
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.set_workspace_style()
+
+    def set_workspace_style(self, fg=None, accent="#3b82f6",
+                            accent_bg="rgba(59,130,246,0.20)",
+                            hover_bg="rgba(127,127,127,0.25)") -> None:
+        css = (
+            "QPushButton { background: transparent; border: none; border-radius: 2px; } "
+            f"QPushButton:hover {{ background-color: {hover_bg}; }} "
+            f"QPushButton:checked, QPushButton:checked:hover {{ background-color: {accent_bg}; }}"
+        )
+        if self.styleSheet() != css:
+            self.setStyleSheet(css)
+        self.set_icon_colors(fg or QColor(), accent)
 
     def set_icon_colors(
         self, fg: str | QColor, active_fg: str | QColor | None = None
@@ -102,7 +116,15 @@ class PanelGripsButton(QPushButton):
                 )
 
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            self._draw_popout_icon(painter, QRectF(self.rect()), fg, self.isChecked())
+            rect = QRectF(self.rect())
+            # The floating hit box clears the top resize strip. Align the ink
+            # to the title instead, without clipping the 74% glyph or its pen.
+            bar = self.parentWidget()
+            if bar is not None:
+                shift = round((bar.height() - self.height()) / 2) - self.y()
+                padding = max(1, int(min(self.width(), self.height()) * 0.12))
+                rect.translate(0, max(-padding, min(padding, shift)))
+            self._draw_popout_icon(painter, rect, fg, self.isChecked())
         finally:
             painter.end()
 
@@ -111,10 +133,11 @@ class PanelGripsButton(QPushButton):
         p: QPainter, rect: QRectF, fg: QColor, checked: bool
     ) -> None:
         side = min(rect.width(), rect.height())
-        if side <= 2.0:
+        if side <= 2.5:
             return
 
-        icon_size = side * 0.74
+        # Even the minimum 8px target needs one pixel of optical adjustment.
+        icon_size = min(side * 0.74, side - 2.5)
         u = icon_size / 12.0
         ox = rect.center().x() - icon_size / 2.0
         oy = rect.center().y() - icon_size / 2.0
@@ -224,6 +247,12 @@ class TitleBar(QWidget):
             act_no_focus.triggered.connect(lambda checked: self._toggle_no_focus(checked))
 
         menu.addSeparator()
+        add_faces = getattr(p, 'workspace_face_menu', None)
+        if callable(add_faces):
+            add_faces(menu)
+        create_float = getattr(p, 'create_floating_workspace', None)
+        if callable(create_float):
+            menu.addAction(i18n.tr('新建浮窗')).triggered.connect(create_float)
         act_settings = menu.addAction(i18n.tr("打开设置"))
         if act_settings is not None:
             act_settings.triggered.connect(p.toggle_settings_sidebar)
@@ -242,6 +271,9 @@ class TitleBar(QWidget):
             sidebar.cb_follow_mouse.blockSignals(True)
             sidebar.cb_follow_mouse.setChecked(checked)
             sidebar.cb_follow_mouse.blockSignals(False)
+            refresh = getattr(sidebar, "_refresh_hotkey_conflict_ui", None)
+            if callable(refresh):
+                refresh()
             sidebar._persist_config()
 
     def _toggle_no_focus(self, checked):
@@ -288,28 +320,9 @@ class TitleBar(QWidget):
         # Next to the hamburger on purpose: arranging panels is something you
         # reach for while looking at the window, not while reading settings.
         self.btn_panels = PanelGripsButton()
-        self.btn_panels.setFixedSize(9, 9)
-        self.btn_panels.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_panels.setCheckable(True)
-        self.btn_panels.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_panels.setToolTip(
-            "面板抓手：开启后每块面板多一条把手，可拖动重排、拖出成独立窗口，"
-            "右键还有更多操作")
-        self.btn_panels.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                border: none;
-            }
-            QPushButton:checked {
-                background-color: rgba(59,130,246,0.20);
-                border-radius: 2px;
-            }
-            QPushButton:hover {
-                background-color: rgba(255,255,255,0.12);
-                border-radius: 2px;
-            }
-        """)
-        self.btn_panels.clicked.connect(self._toggle_panel_grips)
+        self.btn_panels.setFixedSize(PanelGripsButton.BASE_SIZE, PanelGripsButton.BASE_SIZE)
+        self.retranslate_workspace()
+        self.btn_panels.clicked.connect(lambda: self._parent.toggle_workspace())
 
         # Title
         self.title_label = QLabel("Colorink")
@@ -353,31 +366,31 @@ class TitleBar(QWidget):
 
         layout.addWidget(self.btn_settings)
         layout.addWidget(self.btn_panels)
+        self.face_buttons = FaceButtons(self)
+        self.face_buttons.requested.connect(
+            lambda target: self._parent.workspace_flip_target(None, target, from_button=True))
+        layout.addWidget(self.face_buttons)
         layout.addStretch()
         layout.addWidget(self.title_label)
         layout.addStretch()
         layout.addWidget(self.btn_min)
         layout.addWidget(self.btn_close)
 
-    def _toggle_panel_grips(self):
-        """Flip the panel grips on the window this title bar belongs to."""
-        window = self._parent
-        cfg = getattr(window, "cfg", None)
-        if cfg is None:
-            return
-        cfg["panelDrag"] = bool(self.btn_panels.isChecked())
-        config.save_hotkey_config(cfg)
-        refresh = getattr(window, "refresh_slider_visibility_and_order", None)
-        if callable(refresh):
-            refresh()
-        sidebar = getattr(window, "settings_sidebar", None)
-        if sidebar is not None and isinstance(getattr(sidebar, "cfg", None), dict):
-            sidebar.cfg["panelDrag"] = cfg["panelDrag"]
-        checkbox = getattr(sidebar, "cb_panel_drag", None) if sidebar else None
-        if checkbox is not None:
-            checkbox.blockSignals(True)
-            checkbox.setChecked(cfg["panelDrag"])
-            checkbox.blockSignals(False)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.position_face_buttons()
+
+    def position_face_buttons(self):
+        strip = self.face_buttons
+        strip.setMaximumWidth(max(0, self.width() // 2))
+        strip.setFixedHeight(self.btn_panels.height())
+        strip.updateGeometry()
+        strip.arrange()
+
+    def retranslate_workspace(self):
+        label = i18n.tr("编辑工作区")
+        self.btn_panels.setAccessibleName(label)
+        self.btn_panels.setToolTip(i18n.tr("编辑工作区：添加模块、拖动布局或切换预设"))
 
     def sync_panel_grips(self, enabled: bool) -> None:
         """Reflect the current setting (the settings page can change it too)."""

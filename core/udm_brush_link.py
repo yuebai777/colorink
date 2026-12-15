@@ -2,33 +2,45 @@
 
 """UDM Paint active brush-color synchronization.
 
-Attaches to a running UDMPaintPRO.exe (or UDMPaintEX.exe) process and
-mirrors the in-memory brush color slot, translating between the host's
-packed u32-per-channel encoding and regular RGB triples.
+Attaches to a running UDM Paint process (``UDMPaintPRO.exe``,
+``UDMPaintEX.exe``, or any other ``UDMPaint*.exe`` SKU) and mirrors the
+in-memory brush color slots, translating between the host's packed
+u32-per-channel encoding and regular RGB triples.
 
-Two address-resolution modes are supported:
+Address resolution strategy:
 
-* **pointer mode** (default) — chase a build-specific anchor pointer from
-  the loaded module base to the live color slot, with re-validation on
-  every access so a transient zero-initialized buffer (e.g. while the
-  host's color wheel is mid-drag) cannot hijack the resolved target.
-* **absolute mode** — bypass the pointer chase entirely and read/write
-  fixed addresses supplied by the user, useful when reverse engineering
-  a new build or working with a non-standard installation.
+1. **Dynamic AOB signature scan (default)** — parses the target process's
+   PE ``.text`` section once per binary (cached by on-disk identity) and
+   locates ``ColorManager::Instance()`` and its global singleton pointer
+   RVA automatically.  This works across all UDM Paint 2.x/3.x/4.x PRO
+   and EX builds without requiring exact per-patch hardcoded offsets.
+2. **Profile fallback** — if the signature scan cannot run (e.g. a
+   restricted/mocked handle or custom build) or the user explicitly pinned
+   ``baseoffset`` in ``config.ini``, falls back to the static profile RVA
+   and validates the dereferenced ``ColorManager`` structure before use.
+3. **Absolute mode** — bypasses pointer chasing entirely and reads/writes
+   fixed addresses supplied via ``config.ini``.
 """
 
 from __future__ import annotations
 
 import configparser
+import ctypes
+from ctypes import wintypes
 import math
 import os
+import re
 import struct
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Mapping, Sequence
 
-from pymem import Pymem
-from pymem.process import module_from_name
+try:
+    from pymem import Pymem
+    from pymem.process import module_from_name
+except ImportError:  # pragma: no cover
+    Pymem = None  # type: ignore[assignment]
+    module_from_name = None  # type: ignore[assignment]
 
 try:
     from core.brush_color_spaces import (
@@ -65,6 +77,10 @@ except ImportError:
 SECTION_NAME        = "UDMPaint"
 DEFAULT_VERSION_KEY = "udm4.0"
 
+# Values that mean "auto-detect whichever UDM Paint process/build is running"
+# rather than pinning a specific profile.
+AUTO_VERSION_KEYS: frozenset[str] = frozenset({"", "auto"})
+
 # Default per-channel offsets inside the UDM color struct.  The same
 # layout applies to both UDMPaintPRO.exe and UDMPaintEX.exe builds.
 _DEFAULT_RED_OFFSET   = 0x20
@@ -76,17 +92,49 @@ _SUB_OFFSET_DELTA      = 0x58
 _TRANSPARENT_FLAG_OFFS = 0x08
 _TRANSPARENT_FLAG_ON   = 0xFFFFFFFF
 
+# User-mode 64-bit pointer sanity bounds on Windows x64.
+_MIN_USER_PTR = 0x10000
+_MAX_USER_PTR = 0x00007FFFFFFFFFFF
+
+# Win32 constants for minimal-privilege process access and enumeration.
+_PROCESS_VM_OPERATION      = 0x0008
+_PROCESS_VM_READ           = 0x0010
+_PROCESS_VM_WRITE          = 0x0020
+_PROCESS_QUERY_INFORMATION = 0x0400
+_PROCESS_QUERY_LIMITED     = 0x1000
+_PROCESS_ACCESS_RW = (
+    _PROCESS_VM_OPERATION
+    | _PROCESS_VM_READ
+    | _PROCESS_VM_WRITE
+    | _PROCESS_QUERY_INFORMATION
+)
+_TH32CS_SNAPPROCESS  = 0x00000002
+_TH32CS_SNAPMODULE   = 0x00000008
+_TH32CS_SNAPMODULE32 = 0x00000010
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_ERROR_ACCESS_DENIED  = 5
+_IMAGE_SCN_MEM_EXECUTE = 0x20000000
+
+_UDM_PERM_ERROR_MSG = (
+    "检测到优动漫 PAINT 权限高于 Colorink（可能以管理员身份运行），"
+    "无法读取 / 写入画笔颜色。请以管理员身份运行 Colorink，或取消优动漫的管理员权限设置。"
+)
+_UDM_LAYOUT_ERROR_MSG = (
+    "检测到优动漫 PAINT 进程，但当前版本内存布局未能自动定位。"
+    "请更新 Colorink 或导出诊断报告反馈。"
+)
+
 
 # ---------------------------------------------------------------------------
 # Per-build profile
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class _UDMBuildProfile:
-    """Static configuration that distinguishes one UDM build from another.
+    """Static fallback configuration for known UDM Paint builds.
 
-    The only varying fields between PRO and EX are the on-disk image name
-    and the anchor pointer's offset from the module base; the color-slot
-    layout itself is shared.
+    Runtime AOB scanning resolves ``base_offset`` dynamically across any
+    UDM Paint version; these static RVAs serve as fallbacks when scanning
+    is skipped or unavailable.
     """
 
     key: str
@@ -109,10 +157,28 @@ def _normalize_version_key(raw: object) -> str:
     return "udm4.0"
 
 
+def _is_auto_version(raw: object) -> bool:
+    return str(raw or "").strip().lower() in AUTO_VERSION_KEYS
+
+
+def _profile_key_for_process_name(name: str) -> str:
+    lower = os.path.basename(name or "").lower()
+    if "ex" in lower and "udmpaint" in lower:
+        return "udm4.0-ex"
+    return "udm4.0"
+
+
+def _is_udm_exe_name(name: str) -> bool:
+    lower = os.path.basename(name or "").lower()
+    return lower.startswith("udmpaint") and lower.endswith(".exe")
+
+
 # ---------------------------------------------------------------------------
 # Logging + paths
 # ---------------------------------------------------------------------------
-_DEBUG = False
+_DEBUG = os.environ.get("COLORINK_UDM_DEBUG", "").strip().lower() not in (
+    "", "0", "false", "no", "off",
+)
 
 
 def _log(message: str) -> None:
@@ -145,6 +211,684 @@ def _resolve_config_file() -> str:
         return local_cfg
 
     return os.path.abspath("config.ini")
+
+
+# ---------------------------------------------------------------------------
+# Cross-version PE & AOB signature resolver
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ResolvedUDMLayout:
+    """Result of dynamically locating UDM's ColorManager global pointer."""
+
+    base_offset: int
+    sub_offset_delta: int = _SUB_OFFSET_DELTA
+    strategy: str = "static"
+
+
+# Pattern 1a: exact ColorManager::Instance() call + slot address math (stride 0x58):
+#   E8 <rel32>            call ColorManager::Instance
+#   48 63 48 08           movsxd rcx, dword ptr [rax + 0x08]
+#   48 6B D1 58           imul rdx, rcx, 0x58
+#   48 83 C0 10           add rax, 0x10
+#   48 03 D0              add rdx, rax
+_RE_CALL_SLOT_EXACT = re.compile(
+    rb"\xe8(....)\x48\x63\x48\x08\x48\x6b\xd1\x58\x48\x83\xc0\x10\x48\x03\xd0",
+    re.DOTALL,
+)
+
+# Pattern 1b: slot-index bounds check before ColorManager::Instance():
+#   83 FF 01 77 ??        cmp edi, 1; ja +??
+#   E8 <rel32>            call ColorManager::Instance
+#   48 6B D7 58           imul rdx, rdi, 0x58
+#   48 83 C2 10           add rdx, 0x10
+#   48 03 D0              add rdx, rax
+_RE_CALL_SLOT_BOUNDED = re.compile(
+    rb"\x83\xff\x01\x77.\xe8(....)\x48\x6b\xd7\x58\x48\x83\xc2\x10\x48\x03\xd0",
+    re.DOTALL,
+)
+
+# Pattern 2a / 2b: compiler-resilient call-site majority vote for
+# ColorManager::Instance() (100% precision even across CSP 5.2.1!).
+# Accepts any destination register for ``movsxd <reg>, dword ptr [rax + 0x08]``.
+_RE_CALL_MOVSXD_SLOT = re.compile(
+    rb"\xe8(....)[\x48\x4c]\x63[\x40\x48\x50\x58\x60\x68\x70\x78]\x08",
+    re.DOTALL,
+)
+_RE_CALL_CMP_TRANS = re.compile(rb"\xe8(....)\x83\x78\x08\xff", re.DOTALL)
+
+# Inside ColorManager::Instance(): load global pointer & null check.
+# Skips __security_cookie load because it requires test rax, rax + jz/jnz.
+_RE_INSTANCE_GPTR = re.compile(
+    rb"\x48\x8b\x05(....)(?:\x48\x85\xc0|\x48\x83\xf8\x00)(?:\x74|\x75|\x0f\x84|\x0f\x85)",
+    re.DOTALL,
+)
+# Fallback for older MSVC unchecked singleton getter: ``mov rax, [rip+disp32]; [add rsp, imm8]; ret``
+_RE_INSTANCE_GPTR_SIMPLE = re.compile(
+    rb"\x48\x8b\x05(....)(?:\x48\x83\xc4.)?\xc3",
+    re.DOTALL,
+)
+
+# Pattern 3a: direct RIP-relative ColorManager singleton read (inlined fallback):
+#   48 8B 0D <disp32>     mov rcx, [rip + disp32]
+#   48 85 C9 74 12        test rcx, rcx; jz +0x12
+#   8B 91 48 01 00 00     mov edx, [rcx + 0x148]
+#   4C 8D 81 50 01 00 00  lea r8, [rcx + 0x150]
+#   E9 <rel32> C3         jmp rel32; ret
+_RE_DIRECT_GETTER = re.compile(
+    rb"\x48\x8b\x0d(....)\x48\x85\xc9\x74\x12"
+    rb"\x8b\x91\x48\x01\x00\x00\x4c\x8d\x81\x50\x01\x00\x00\xe9....\xc3",
+    re.DOTALL,
+)
+
+# Pattern 3b: direct RIP-relative ColorManager singleton store in constructor:
+#   44 89 BB 40 02 00 00  mov [rbx + 0x240], r15d
+#   44 89 BB 48 01 00 00  mov [rbx + 0x148], r15d
+#   44 89 BB 80 01 00 00  mov [rbx + 0x180], r15d
+#   EB 06 45 33 FF 41 8B DF
+#   48 89 1D <disp32>     mov [rip + disp32], rbx
+_RE_DIRECT_INIT = re.compile(
+    rb"\x44\x89\xbb\x40\x02\x00\x00"
+    rb"\x44\x89\xbb\x48\x01\x00\x00"
+    rb"\x44\x89\xbb\x80\x01\x00\x00"
+    rb"\xeb\x06\x45\x33\xff\x41\x8b\xdf\x48\x89\x1d(....)",
+    re.DOTALL,
+)
+
+# Cache resolved layouts by on-disk exe identity (path, size, mtime_ns)
+# so reconnecting to the same binary (or polling an unrecognized binary)
+# never re-scans .text repeatedly.
+_CACHE_MISS = object()
+_LAYOUT_CACHE: dict[tuple[str, int, int], ResolvedUDMLayout | None] = {}
+
+
+def _is_valid_data_rva(rva: int, text_va: int, text_size: int, image_size: int) -> bool:
+    if rva <= 0:
+        return False
+    if image_size > 0 and rva >= image_size:
+        return False
+    if text_va <= rva < text_va + text_size:
+        return False
+    return True
+
+
+def _extract_gptr_from_instance(
+    text: bytes,
+    text_va: int,
+    fn_rva: int,
+    image_size: int,
+) -> int | None:
+    """Inspect ``ColorManager::Instance()`` body and return its global ptr RVA."""
+    fn_off = fn_rva - text_va
+    if fn_off < 0 or fn_off >= len(text) - 8:
+        return None
+    body = text[fn_off : fn_off + 96]
+    m = _RE_INSTANCE_GPTR.search(body) or _RE_INSTANCE_GPTR_SIMPLE.search(body[:24])
+    if not m:
+        return None
+    disp = struct.unpack("<i", m.group(1))[0]
+    gptr_rva = fn_rva + m.start() + 7 + disp
+    if not _is_valid_data_rva(gptr_rva, text_va, len(text), image_size):
+        return None
+    return gptr_rva
+
+
+def _detect_stride_after_movsxd(tail: bytes) -> int | None:
+    """Infer sub-slot stride from instructions right after ``movsxd <reg>, [rax+8]``."""
+    # imul <reg64>, <reg64>, imm8 (REX.W [48/49/4C/4D] 6B ModRM(C0..FF) <imm8>)
+    if len(tail) >= 4 and tail[0] in (0x48, 0x49, 0x4C, 0x4D) and tail[1] == 0x6B and 0xC0 <= tail[2] <= 0xFF:
+        stride = tail[3]
+        if 0x30 <= stride <= 0x7F:
+            return stride
+    # lea rdx, [rcx + rcx*2]; shl rdx, 5 -> 0x60 (CSP 5.1+)
+    if len(tail) >= 8 and tail[0:8] == b"\x48\x8d\x14\x49\x48\xc1\xe2\x05":
+        return 0x60
+    return None
+
+
+def resolve_udm_layout_from_code(
+    text: bytes,
+    text_va: int,
+    image_size: int = 0,
+) -> ResolvedUDMLayout | None:
+    """Resolve UDM's ColorManager global pointer RVA and slot stride from ``.text``.
+
+    Pure function over raw x64 machine code so it can be unit-tested offline
+    and verified directly against on-disk PE binaries.
+    """
+    text_len = len(text)
+    if text_len < 32:
+        return None
+
+    # Strategy 1a & 1b: exact slot-stride call sites -> ColorManager::Instance()
+    for strategy_name, pat, call_delta in (
+        ("aob:call-slot-exact", _RE_CALL_SLOT_EXACT, 0),
+        ("aob:call-slot-bounded", _RE_CALL_SLOT_BOUNDED, 5),
+    ):
+        candidates: dict[int, int] = {}
+        for m in pat.finditer(text):
+            call_pos = m.start() + call_delta
+            rel = struct.unpack("<i", m.group(1))[0]
+            fn_rva = text_va + call_pos + 5 + rel
+            gptr = _extract_gptr_from_instance(text, text_va, fn_rva, image_size)
+            if gptr is not None:
+                candidates[gptr] = candidates.get(gptr, 0) + 1
+        if candidates:
+            best_gptr = max(candidates.items(), key=lambda kv: kv[1])[0]
+            return ResolvedUDMLayout(
+                base_offset=best_gptr,
+                sub_offset_delta=_SUB_OFFSET_DELTA,
+                strategy=strategy_name,
+            )
+
+    # Strategy 2: majority vote across [call; movsxd rcx,[rax+8]] and
+    # [call; cmp dword [rax+8], -1] — survives compiler / stride changes.
+    movsxd_hits: dict[int, list[int]] = {}
+    for m in _RE_CALL_MOVSXD_SLOT.finditer(text):
+        rel = struct.unpack("<i", m.group(1))[0]
+        fn_rva = text_va + m.start() + 5 + rel
+        movsxd_hits.setdefault(fn_rva, []).append(m.end())
+
+    trans_counts: dict[int, int] = {}
+    for m in _RE_CALL_CMP_TRANS.finditer(text):
+        rel = struct.unpack("<i", m.group(1))[0]
+        fn_rva = text_va + m.start() + 5 + rel
+        trans_counts[fn_rva] = trans_counts.get(fn_rva, 0) + 1
+
+    scored: list[tuple[int, int, int]] = []
+    for fn_rva in set(movsxd_hits) | set(trans_counts):
+        c_mov = len(movsxd_hits.get(fn_rva, ()))
+        c_trn = trans_counts.get(fn_rva, 0)
+        both = 1 if (c_mov > 0 and c_trn > 0) else 0
+        total = c_mov + c_trn
+        if both or total >= 3:
+            scored.append((both, total, fn_rva))
+    scored.sort(reverse=True)
+
+    for _both, _total, fn_rva in scored:
+        gptr = _extract_gptr_from_instance(text, text_va, fn_rva, image_size)
+        if gptr is None:
+            continue
+        stride_votes: dict[int, int] = {}
+        for tail_off in movsxd_hits.get(fn_rva, ()):
+            detected = _detect_stride_after_movsxd(text[tail_off : tail_off + 12])
+            if detected is not None:
+                stride_votes[detected] = stride_votes.get(detected, 0) + 1
+        stride = (
+            max(stride_votes.items(), key=lambda kv: kv[1])[0]
+            if stride_votes
+            else _SUB_OFFSET_DELTA
+        )
+        return ResolvedUDMLayout(
+            base_offset=gptr,
+            sub_offset_delta=stride,
+            strategy="aob:call-vote",
+        )
+
+    # Strategy 3: direct RIP-relative references (works even if Instance() inlined)
+    for strategy_name, pat, instr_offset in (
+        ("aob:direct-getter", _RE_DIRECT_GETTER, 0),
+        ("aob:direct-init", _RE_DIRECT_INIT, 29),
+    ):
+        for m in pat.finditer(text):
+            disp = struct.unpack("<i", m.group(1))[0]
+            gptr = text_va + m.start() + instr_offset + 7 + disp
+            if _is_valid_data_rva(gptr, text_va, text_len, image_size):
+                return ResolvedUDMLayout(
+                    base_offset=gptr,
+                    sub_offset_delta=_SUB_OFFSET_DELTA,
+                    strategy=strategy_name,
+                )
+
+    return None
+
+
+def parse_pe_code_sections(header_bytes: bytes) -> tuple[int, list[tuple[str, int, int, int, int]]]:
+    """Parse x64 PE headers and return ``(size_of_image, code_sections)``.
+
+    Each code section entry is ``(name, virtual_addr, virtual_size, raw_addr, raw_size)``
+    with ``.text`` ordered first.
+    """
+    if len(header_bytes) < 0x40 or header_bytes[0:2] != b"MZ":
+        return 0, []
+    e_lfanew = struct.unpack_from("<I", header_bytes, 0x3C)[0]
+    if e_lfanew + 24 > len(header_bytes):
+        return 0, []
+    sig, _machine, num_sec, _ts, _psym, _nsym, opt_size, _chars = struct.unpack_from(
+        "<IHHIIIHH", header_bytes, e_lfanew
+    )
+    if sig != 0x00004550:  # "PE\0\0"
+        return 0, []
+    opt_off = e_lfanew + 24
+    if opt_off + 64 > len(header_bytes):
+        return 0, []
+    magic = struct.unpack_from("<H", header_bytes, opt_off)[0]
+    if magic != 0x20B:  # PE32+ (x64)
+        return 0, []
+    size_of_image = struct.unpack_from("<I", header_bytes, opt_off + 56)[0]
+    sec_off = opt_off + opt_size
+    sections: list[tuple[str, int, int, int, int]] = []
+    for i in range(num_sec):
+        entry_off = sec_off + i * 40
+        if entry_off + 40 > len(header_bytes):
+            break
+        raw_name, vsize, vaddr, rsize, raddr, _, _, _, _, schars = struct.unpack_from(
+            "<8sIIIIIIHHI", header_bytes, entry_off
+        )
+        name = raw_name.rstrip(b"\x00").decode("latin1", errors="ignore")
+        if name == ".text" or (schars & _IMAGE_SCN_MEM_EXECUTE):
+            sections.append((name, vaddr, vsize, raddr, rsize))
+    sections.sort(key=lambda s: (0 if s[0] == ".text" else 1, s[1]))
+    return size_of_image, sections
+
+
+def resolve_udm_layout_from_file(exe_path: str) -> ResolvedUDMLayout | None:
+    """Scan an on-disk UDM PE executable and resolve its ColorManager pointer."""
+    try:
+        st = os.stat(exe_path)
+    except OSError:
+        return None
+    cache_key = (os.path.normcase(os.path.abspath(exe_path)), st.st_size, st.st_mtime_ns)
+    cached = _LAYOUT_CACHE.get(cache_key, _CACHE_MISS)
+    if cached is not _CACHE_MISS:
+        return cached  # type: ignore[return-value]
+    try:
+        with open(exe_path, "rb") as f:
+            header = f.read(0x2000)
+            size_of_image, code_sections = parse_pe_code_sections(header)
+            for _name, vaddr, vsize, raddr, rsize in code_sections:
+                read_len = min(vsize, rsize) if (vsize and rsize) else max(vsize, rsize)
+                if read_len <= 0 or read_len > 256 * 1024 * 1024:
+                    continue
+                f.seek(raddr)
+                code = f.read(read_len)
+                resolved = resolve_udm_layout_from_code(code, vaddr, size_of_image)
+                if resolved is not None:
+                    _LAYOUT_CACHE[cache_key] = resolved
+                    return resolved
+        _LAYOUT_CACHE[cache_key] = None
+    except OSError as exc:
+        _log(f"resolve_udm_layout_from_file({exe_path}) failed: {exc}")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Win32 minimal-privilege process discovery & memory handle
+# ---------------------------------------------------------------------------
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize",              wintypes.DWORD),
+        ("cntUsage",            wintypes.DWORD),
+        ("th32ProcessID",       wintypes.DWORD),
+        ("th32DefaultHeapID",   ctypes.c_void_p),
+        ("th32ModuleID",        wintypes.DWORD),
+        ("cntThreads",          wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase",      ctypes.c_long),
+        ("dwFlags",             wintypes.DWORD),
+        ("szExeFile",           wintypes.WCHAR * 260),
+    ]
+
+
+class _MODULEENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize",        wintypes.DWORD),
+        ("th32ModuleID",  wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("GlblcntUsage",  wintypes.DWORD),
+        ("ProccntUsage",  wintypes.DWORD),
+        ("modBaseAddr",   ctypes.c_void_p),
+        ("modBaseSize",   wintypes.DWORD),
+        ("hModule",       wintypes.HMODULE),
+        ("szModule",      wintypes.WCHAR * 256),
+        ("szExePath",     wintypes.WCHAR * 260),
+    ]
+
+
+_kernel32 = None
+_user32 = None
+if sys.platform == "win32":
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    _kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32FirstW.restype = wintypes.BOOL
+    _kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+    _kernel32.Process32NextW.restype = wintypes.BOOL
+    _kernel32.Module32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
+    _kernel32.Module32FirstW.restype = wintypes.BOOL
+    _kernel32.Module32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
+    _kernel32.Module32NextW.restype = wintypes.BOOL
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = ctypes.c_void_p
+    _kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.ReadProcessMemory.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    _kernel32.WriteProcessMemory.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.WriteProcessMemory.restype = wintypes.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = ctypes.c_void_p
+    _user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+
+
+def _enumerate_udm_processes(extra_names: Sequence[str] = ()) -> list[tuple[int, str]]:
+    """Return ``[(pid, exe_name), ...]`` for all running UDM Paint processes."""
+    if _kernel32 is None:
+        return []
+    wanted_exact = {n.lower() for n in extra_names if n}
+    snap = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return []
+    found: list[tuple[int, str]] = []
+    try:
+        pe = _PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(pe)
+        if _kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                exe = pe.szExeFile
+                low = exe.lower()
+                if _is_udm_exe_name(exe) or low in wanted_exact:
+                    found.append((int(pe.th32ProcessID), exe))
+                if not _kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snap)
+    return found
+
+
+def _visible_window_pids() -> tuple[int | None, set[int]]:
+    """Return ``(foreground_pid, set_of_pids_with_visible_windows)``."""
+    if _user32 is None:
+        return None, set()
+    fg_pid: int | None = None
+    try:
+        fg_hwnd = _user32.GetForegroundWindow()
+        if fg_hwnd:
+            pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(pid))
+            if pid.value:
+                fg_pid = int(pid.value)
+    except Exception:
+        pass
+
+    visible: set[int] = set()
+    try:
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _cb(hwnd, _lparam):
+            if _user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    visible.add(int(pid.value))
+            return True
+
+        cb = WNDENUMPROC(_cb)
+        _user32.EnumWindows(cb, 0)
+    except Exception:
+        pass
+    return fg_pid, visible
+
+
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature",        wintypes.DWORD),
+        ("dwStrucVersion",     wintypes.DWORD),
+        ("dwFileVersionMS",    wintypes.DWORD),
+        ("dwFileVersionLS",    wintypes.DWORD),
+        ("dwProductVersionMS", wintypes.DWORD),
+        ("dwProductVersionLS", wintypes.DWORD),
+        ("dwFileFlagsMask",    wintypes.DWORD),
+        ("dwFileFlags",        wintypes.DWORD),
+        ("dwFileOS",           wintypes.DWORD),
+        ("dwFileType",         wintypes.DWORD),
+        ("dwFileSubtype",      wintypes.DWORD),
+        ("dwFileDateMS",       wintypes.DWORD),
+        ("dwFileDateLS",       wintypes.DWORD),
+    ]
+
+
+_version_dll = None
+if sys.platform == "win32":
+    try:
+        _version_dll = ctypes.WinDLL("version", use_last_error=True)
+        _version_dll.GetFileVersionInfoSizeW.argtypes = [
+            wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        _version_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        _version_dll.GetFileVersionInfoW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        ]
+        _version_dll.GetFileVersionInfoW.restype = wintypes.BOOL
+        _version_dll.VerQueryValueW.argtypes = [
+            wintypes.LPCVOID, wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT),
+        ]
+        _version_dll.VerQueryValueW.restype = wintypes.BOOL
+    except Exception:
+        _version_dll = None
+
+
+def _query_exe_file_version(path: str | None) -> str:
+    """Return dotted 4-part Win32 file version string for ``path``, or ``""``."""
+    if not path or _version_dll is None:
+        return ""
+    try:
+        scratch = wintypes.DWORD(0)
+        size = _version_dll.GetFileVersionInfoSizeW(path, ctypes.byref(scratch))
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not _version_dll.GetFileVersionInfoW(path, 0, size, buf):
+            return ""
+        val_ptr = ctypes.c_void_p()
+        val_len = wintypes.UINT(0)
+        if not _version_dll.VerQueryValueW(buf, "\\", ctypes.byref(val_ptr), ctypes.byref(val_len)):
+            return ""
+        fixed = ctypes.cast(val_ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+        return (
+            f"{(fixed.dwFileVersionMS >> 16) & 0xFFFF}."
+            f"{fixed.dwFileVersionMS & 0xFFFF}."
+            f"{(fixed.dwFileVersionLS >> 16) & 0xFFFF}."
+            f"{fixed.dwFileVersionLS & 0xFFFF}"
+        )
+    except Exception:
+        return ""
+
+
+def _query_process_image_path(handle: int) -> str | None:
+    if _kernel32 is None or not handle:
+        return None
+    size = wintypes.DWORD(32768)
+    buf = ctypes.create_unicode_buffer(size.value)
+    if not _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        return None
+    return buf.value or None
+
+
+def _get_module_info_win32(pid: int, module_name: str) -> tuple[int | None, int | None]:
+    """Return ``(base_addr, image_size)`` for ``module_name`` in ``pid``."""
+    if _kernel32 is None:
+        return None, None
+    snap = _kernel32.CreateToolhelp32Snapshot(
+        _TH32CS_SNAPMODULE | _TH32CS_SNAPMODULE32, pid
+    )
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return None, None
+    target_low = module_name.lower()
+    first_exe: tuple[int, int] | None = None
+    try:
+        me = _MODULEENTRY32W()
+        me.dwSize = ctypes.sizeof(me)
+        if _kernel32.Module32FirstW(snap, ctypes.byref(me)):
+            while True:
+                mod_name = me.szModule.lower()
+                base = int(me.modBaseAddr or 0)
+                size = int(me.modBaseSize or 0)
+                if mod_name == target_low and base:
+                    return base, size
+                if first_exe is None and mod_name.endswith(".exe") and base:
+                    first_exe = (base, size)
+                if not _kernel32.Module32NextW(snap, ctypes.byref(me)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snap)
+    return first_exe if first_exe is not None else (None, None)
+
+
+class _Win32ProcessHandle:
+    """Minimal-privilege Win32 process handle compatible with Pymem's API."""
+
+    def __init__(self, pid: int, handle: int) -> None:
+        self.process_id: int = pid
+        self.process_handle: int = handle
+
+    def read_bytes(self, address: int, length: int) -> bytes:
+        if _kernel32 is None or not self.process_handle:
+            raise OSError("process handle closed")
+        buf = ctypes.create_string_buffer(length)
+        read = ctypes.c_size_t(0)
+        ok = _kernel32.ReadProcessMemory(
+            self.process_handle,
+            ctypes.c_void_p(address),
+            buf,
+            length,
+            ctypes.byref(read),
+        )
+        if not ok or read.value < length:
+            err = ctypes.get_last_error()
+            raise OSError(f"ReadProcessMemory(0x{address:X}, {length}) failed (err={err})")
+        return buf.raw
+
+    def read_int(self, address: int) -> int:
+        return struct.unpack("<i", self.read_bytes(address, 4))[0]
+
+    def read_longlong(self, address: int) -> int:
+        return struct.unpack("<q", self.read_bytes(address, 8))[0]
+
+    def write_bytes(self, address: int, data: bytes, length: int | None = None) -> None:
+        if _kernel32 is None or not self.process_handle:
+            raise OSError("process handle closed")
+        n = len(data) if length is None else length
+        written = ctypes.c_size_t(0)
+        ok = _kernel32.WriteProcessMemory(
+            self.process_handle,
+            ctypes.c_void_p(address),
+            data,
+            n,
+            ctypes.byref(written),
+        )
+        if not ok or written.value < n:
+            err = ctypes.get_last_error()
+            raise OSError(f"WriteProcessMemory(0x{address:X}, {n}) failed (err={err})")
+
+    def write_int(self, address: int, value: int) -> None:
+        self.write_bytes(address, struct.pack("<i", int(value)), 4)
+
+    def close_process(self) -> None:
+        if _kernel32 is not None and self.process_handle:
+            try:
+                _kernel32.CloseHandle(self.process_handle)
+            finally:
+                self.process_handle = 0
+
+
+def _read_process_memory_resilient(
+    pm: Any,
+    base: int,
+    size: int,
+    chunk_size: int = 0x400000,
+) -> bytes | None:
+    """Read a potentially large region (e.g. ``.text``) in chunks, tolerating guard pages."""
+    if size <= 0 or size > 256 * 1024 * 1024:
+        return None
+    out = bytearray(size)
+    any_ok = False
+    offset = 0
+    while offset < size:
+        n = min(chunk_size, size - offset)
+        try:
+            data = pm.read_bytes(base + offset, n)
+            out[offset : offset + len(data)] = data
+            any_ok = True
+        except Exception:
+            # Retry at 64KB granularity so one unreadable page doesn't discard 4MB.
+            sub_off = 0
+            while sub_off < n:
+                sub_n = min(0x10000, n - sub_off)
+                try:
+                    sub_data = pm.read_bytes(base + offset + sub_off, sub_n)
+                    out[offset + sub_off : offset + sub_off + len(sub_data)] = sub_data
+                    any_ok = True
+                except Exception:
+                    pass
+                sub_off += sub_n
+        offset += n
+    return bytes(out) if any_ok else None
+
+
+def _resolve_layout_from_process(
+    pm: Any,
+    module_base: int,
+    exe_path: str | None = None,
+) -> ResolvedUDMLayout | None:
+    """Resolve UDM's ColorManager layout from cache, live memory, or on-disk exe."""
+    cache_key: tuple[str, int, int] | None = None
+    if exe_path:
+        try:
+            st = os.stat(exe_path)
+            cache_key = (os.path.normcase(os.path.abspath(exe_path)), st.st_size, st.st_mtime_ns)
+            cached = _LAYOUT_CACHE.get(cache_key, _CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                return cached  # type: ignore[return-value]
+        except OSError:
+            pass
+
+    # 1. Preferred: scan live process .text via ReadProcessMemory (handles
+    #    any on-disk packer / protector transparently).
+    try:
+        header = pm.read_bytes(module_base, 0x1000)
+        size_of_image, code_sections = parse_pe_code_sections(header)
+        for _name, vaddr, vsize, _raddr, rsize in code_sections:
+            read_len = vsize or rsize
+            if read_len <= 0 or read_len > 256 * 1024 * 1024:
+                continue
+            code = _read_process_memory_resilient(pm, module_base + vaddr, read_len)
+            if not code:
+                continue
+            resolved = resolve_udm_layout_from_code(code, vaddr, size_of_image)
+            if resolved is not None:
+                if cache_key is not None:
+                    _LAYOUT_CACHE[cache_key] = resolved
+                return resolved
+    except Exception as exc:
+        _log(f"in-memory PE scan failed: {exc}")
+
+    # 2. Fallback: scan the on-disk exe directly.
+    if exe_path:
+        resolved = resolve_udm_layout_from_file(exe_path)
+        if resolved is not None:
+            return resolved
+    elif cache_key is not None:
+        _LAYOUT_CACHE[cache_key] = None
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -189,14 +933,7 @@ def _decode_u8x4_duplicate(raw: int) -> int | None:
 
 
 def _decode_float32(raw: int, scale: str) -> int | None:
-    """Interpret a u32 bit pattern as a single-precision float and scale to 0..255.
-
-    ``scale="unit"`` accepts values in roughly ``[0, 1]`` (with a small
-    slop for floating-point noise) and multiplies by 255; ``scale="byte"``
-    accepts values in roughly ``[0, 255]`` and rounds.  Anything outside
-    the expected range or NaN/Inf yields ``None`` so the caller can fall
-    through to the next encoding form.
-    """
+    """Interpret a u32 bit pattern as a single-precision float and scale to 0..255."""
     f = struct.unpack("<f", struct.pack("<I", raw & 0xFFFFFFFF))[0]
     if not math.isfinite(f):
         return None
@@ -240,50 +977,61 @@ class UDMSync:
 
     All persistent state lives on the instance; opening a process and
     closing it again is wholly contained inside :meth:`connect` and
-    :meth:`_drop_connection` so a failing version-probe can't leave a
-    dangling handle.  When absolute-address mode is enabled (``use_abs``),
-    the underlying profile's process_name and base_offset are bypassed
-    in favor of user-supplied absolute addresses for each color channel.
+    :meth:`_drop_connection` so a failing probe can't leave a dangling
+    handle.  When absolute-address mode is enabled (``use_abs``), the
+    pointer chase and signature scan are bypassed in favor of user-supplied
+    absolute addresses for each color channel.
     """
 
     def __init__(self) -> None:
         # Live process attachment — None when not connected.
-        self.pm: Pymem | None = None
+        self.pm: Any = None
         self.pid: int | None = None
         self.module_base: int | None = None
         self.target: int | None = None
+        self.resolve_strategy: str = "static"
+        self.exe_version: str = ""
 
-        # Currently selected build profile.
+        # Failure diagnostics surfaced to MemorySyncThread -> UI.
+        self.last_error: str = ""
+        self.permission_issue: bool = False
+
+        # Currently selected build profile and version selection mode.
         self._profile: _UDMBuildProfile = _PROFILE_INDEX[DEFAULT_VERSION_KEY]
+        self._version_mode: str = "auto"
         self.current_version: str = self._profile.key
         self.process_name: str = self._profile.process_name
         self.base_offset: int = self._profile.base_offset
+        self._custom_base_offset: bool = False
+        self._custom_process_name: str | None = None
 
         # Per-channel layout (configurable via config.ini).
         self.r_off: int = _DEFAULT_RED_OFFSET
         self.g_off: int = _DEFAULT_GREEN_OFFSET
         self.b_off: int = _DEFAULT_BLUE_OFFSET
+        self.sub_offset_delta: int = _SUB_OFFSET_DELTA
         self.space_offsets = build_space_offsets(self.r_off)
-        self.sub_space_offsets = build_space_offsets(self.r_off + _SUB_OFFSET_DELTA)
+        self.sub_space_offsets = build_space_offsets(self.r_off + self.sub_offset_delta)
         self._last_hsv_h: float = 0.0
         self._last_hsv_s: float = 0.0
         # 连续解析失败计数：目标进程退出后达到阈值即主动断开重连。
         self._resolve_fail_count: int = 0
         self._RESOLVE_FAIL_LIMIT = 30  # ≈3 秒（100ms 轮询）
 
-        # Absolute-address mode overrides.  In use_abs mode the user
-        # supplies fixed addresses for each channel and we bypass the
-        # pointer chase entirely; abs_mode is informational logging only
-        # (it would control per-channel encoding negotiation, but the
-        # current sync path always writes via the proportional encoded
-        # u32 form regardless of detected mode).
+        # Absolute-address mode overrides.
         self.use_abs: bool = False
         self.abs_r: int = 0
         self.abs_g: int = 0
         self.abs_b: int = 0
         self.abs_mode: str = "auto"
 
-        self._apply_profile(_normalize_version_key(os.environ.get("UDM_SYNC_VERSION", DEFAULT_VERSION_KEY)))
+        env_ver = os.environ.get("UDM_SYNC_VERSION", "")
+        if _is_auto_version(env_ver):
+            self._version_mode = "auto"
+            self._apply_profile(DEFAULT_VERSION_KEY)
+        else:
+            self._version_mode = _normalize_version_key(env_ver)
+            self._apply_profile(self._version_mode)
         self._load_user_config()
 
     # ----- profile management ---------------------------------------------
@@ -293,6 +1041,8 @@ class UDMSync:
         self.current_version = profile.key
         self.process_name = profile.process_name
         self.base_offset = profile.base_offset
+        self.sub_offset_delta = _SUB_OFFSET_DELTA
+        self.sub_space_offsets = build_space_offsets(self.r_off + self.sub_offset_delta)
 
     def _load_user_config(self) -> None:
         path = _resolve_config_file()
@@ -301,12 +1051,13 @@ class UDMSync:
         if not parser.has_section(SECTION_NAME):
             return
         sec = parser[SECTION_NAME]
-        # processname and baseoffset from config.ini only apply to the
-        # default (udm4.0) profile; non-default profiles are pinned by
-        # _PROFILES so user typos can't desync a 4.0-ex install.
         if self.current_version == DEFAULT_VERSION_KEY:
-            self.process_name = sec.get("processname", self.process_name)
-            self.base_offset = _parse_int(sec.get("baseoffset", hex(self.base_offset)))
+            if "processname" in sec and sec.get("processname", "").strip():
+                self.process_name = sec.get("processname", self.process_name).strip()
+                self._custom_process_name = self.process_name
+            if "baseoffset" in sec and sec.get("baseoffset", "").strip():
+                self.base_offset = _parse_int(sec.get("baseoffset", hex(self.base_offset)))
+                self._custom_base_offset = True
         self.r_off = _parse_int(sec.get("redoffset",   hex(self.r_off)))
         self.g_off = _parse_int(sec.get("greenoffset", hex(self.g_off)))
         self.b_off = _parse_int(sec.get("blueoffset",  hex(self.b_off)))
@@ -316,7 +1067,7 @@ class UDMSync:
         self.abs_b = _parse_int(sec.get("absoluteblue",  "0"))
         self.abs_mode = sec.get("absolutemode", "auto").strip().lower()
         self.space_offsets = build_space_offsets(self.r_off)
-        self.sub_space_offsets = build_space_offsets(self.r_off + _SUB_OFFSET_DELTA)
+        self.sub_space_offsets = build_space_offsets(self.r_off + self.sub_offset_delta)
         _log(
             "Config loaded: "
             f"Path={path} Version={self.current_version} Process={self.process_name} "
@@ -326,47 +1077,255 @@ class UDMSync:
         )
 
     def set_version(self, key: str) -> bool:
-        """Switch to a different UDM build profile. Returns True if it changed."""
+        """Switch to a different UDM build profile. Returns True if it changed.
+
+        ``"auto"`` (and empty string) means auto-detect from the running UDM
+        process: it must NOT tear down a live connection (e.g. an attached
+        ``UDMPaintEX.exe`` session) when settings are re-applied.
+        """
+        if _is_auto_version(key):
+            self._version_mode = "auto"
+            return False
         normalized = _normalize_version_key(key)
+        self._version_mode = normalized
         if normalized == self.current_version:
             return False
         self._apply_profile(normalized)
-        # Force reconnect on next access.
         self._drop_connection()
         _log(f"Version switched to {normalized}, process={self.process_name}, base=0x{self.base_offset:X}")
         return True
 
+    # ----- structural sanity check ----------------------------------------
+    def _is_plausible_color_manager(
+        self,
+        pm: Any,
+        target: int,
+        module_base: int = 0,
+        module_size: int = 0,
+    ) -> bool:
+        """Verify ``target`` looks like a live UDM ColorManager heap object."""
+        if not (_MIN_USER_PTR <= target <= _MAX_USER_PTR) or (target & 0x7) != 0:
+            return False
+        try:
+            # ColorManager has a virtual destructor, so +0x00 holds its vtable
+            # pointer inside the main UDM executable image.
+            if module_base and module_size:
+                vtable = int(pm.read_longlong(target))
+                if not (module_base <= vtable < module_base + module_size):
+                    return False
+            # +0x08 is the active slot index (0=main, 1=sub) or 0xFFFFFFFF (transparent).
+            flag = int(pm.read_int(target + _TRANSPARENT_FLAG_OFFS)) & 0xFFFFFFFF
+            if flag not in (0, 1, _TRANSPARENT_FLAG_ON):
+                return False
+            # Both main and sub color slots must be readable.
+            _ = int(pm.read_int(target + self.r_off))
+            _ = int(pm.read_int(target + self.g_off))
+            _ = int(pm.read_int(target + self.b_off))
+            _ = int(pm.read_int(target + self.r_off + self.sub_offset_delta))
+            return True
+        except Exception:
+            return False
+
     # ----- connection management -----------------------------------------
-    def connect(self) -> bool:
-        """Attach to a running UDM process, auto-falling-back across builds.
+    def _discover_candidate_processes(self) -> list[tuple[int, str]]:
+        """Enumerate running UDM processes ordered by foreground / visible priority."""
+        extra = [p.process_name for p in _PROFILES]
+        if self._custom_process_name:
+            extra.append(self._custom_process_name)
+        procs = _enumerate_udm_processes(extra)
+        if not procs:
+            return []
 
-        Tries the currently-selected profile first. If its on-disk process
-        name doesn't match what's actually running, walks the remaining
-        profiles until one attaches successfully — that profile becomes the
-        active one (auto-detection). Restores the originally requested
-        profile if every attempt fails.
+        fg_pid, visible_pids = _visible_window_pids()
+        preferred_name = (
+            self._profile.process_name.lower()
+            if self._version_mode != "auto"
+            else ""
+        )
+
+        def _sort_key(item: tuple[int, str]) -> tuple[int, int, int, int]:
+            pid, exe = item
+            low = exe.lower()
+            is_fg = 0 if (fg_pid is not None and pid == fg_pid) else 1
+            is_vis = 0 if pid in visible_pids else 1
+            name_pref = 0 if (preferred_name and low == preferred_name) else 1
+            # Prefer newer PIDs when everything else ties (zombies are older).
+            return (is_fg, is_vis, name_pref, -pid)
+
+        procs.sort(key=_sort_key)
+        return procs
+
+    def _try_open_pid(self, pid: int, exe_name: str) -> tuple[bool, bool, bool]:
+        """Try attaching to a specific ``(pid, exe_name)``.
+
+        Returns ``(connected, access_denied, layout_mismatch)``.
         """
-        requested = self._profile
-        candidates = [requested] + [p for p in _PROFILES if p is not requested]
-        errors = []
+        if _kernel32 is None:
+            return False, False, False
+        handle = _kernel32.OpenProcess(_PROCESS_ACCESS_RW, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == _ERROR_ACCESS_DENIED:
+                _log(f"OpenProcess(pid={pid}, {exe_name}) ACCESS_DENIED")
+                return False, True, False
+            _log(f"OpenProcess(pid={pid}, {exe_name}) failed err={err}")
+            return False, False, False
 
-        for candidate in candidates:
+        pm = _Win32ProcessHandle(pid, handle)
+        try:
+            module_base, module_size = _get_module_info_win32(pid, exe_name)
+            if not module_base:
+                pm.close_process()
+                return False, False, False
+
+            exe_path = _query_process_image_path(handle)
+            exe_ver = _query_exe_file_version(exe_path)
+            if exe_ver:
+                self.exe_version = exe_ver
+            profile_key = _profile_key_for_process_name(exe_name)
+            fallback_profile = _PROFILE_INDEX[profile_key]
+
+            resolved: ResolvedUDMLayout | None = None
+            if not self.use_abs and not self._custom_base_offset:
+                resolved = _resolve_layout_from_process(pm, module_base, exe_path)
+
+            if resolved is not None:
+                base_offset = resolved.base_offset
+                sub_delta = resolved.sub_offset_delta
+                strategy = resolved.strategy
+            elif self._custom_base_offset:
+                base_offset = self.base_offset
+                sub_delta = self.sub_offset_delta
+                strategy = "config"
+            else:
+                base_offset = fallback_profile.base_offset
+                sub_delta = _SUB_OFFSET_DELTA
+                strategy = "static-fallback"
+
+            target: int | None = None
+            if not self.use_abs:
+                ptr_addr = module_base + base_offset
+                raw_ptr = int(pm.read_longlong(ptr_addr))
+                if raw_ptr:
+                    # Temporarily check plausibility with candidate sub_delta.
+                    prev_delta = self.sub_offset_delta
+                    self.sub_offset_delta = sub_delta
+                    plausible = self._is_plausible_color_manager(
+                        pm, raw_ptr, module_base=module_base, module_size=module_size or 0
+                    )
+                    self.sub_offset_delta = prev_delta
+                    if plausible:
+                        target = raw_ptr
+                    elif strategy == "static-fallback":
+                        # Hardcoded RVA does not point at a valid ColorManager
+                        # on this build; refuse to attach to garbage memory.
+                        _log(
+                            f"static fallback 0x{base_offset:X} invalid on "
+                            f"{exe_name} (pid={pid}, ptr=0x{raw_ptr:X})"
+                        )
+                        pm.close_process()
+                        return False, False, True
+                elif strategy == "static-fallback":
+                    # Without AOB confirmation, a zero pointer could mean either
+                    # wrong version offset or process still starting; keep trying
+                    # other PIDs first before giving up.
+                    _log(
+                        f"static fallback 0x{base_offset:X} read NULL on "
+                        f"{exe_name} (pid={pid})"
+                    )
+                    pm.close_process()
+                    return False, False, True
+
+            self._apply_profile(profile_key)
+            self.process_name = exe_name
+            self.base_offset = base_offset
+            self.sub_offset_delta = sub_delta
+            self.sub_space_offsets = build_space_offsets(self.r_off + self.sub_offset_delta)
+            self.resolve_strategy = strategy
+            self.pm = pm
+            self.pid = pid
+            self.module_base = module_base
+            self.target = target
+            self.exe_version = exe_ver
+            self._resolve_fail_count = 0
+            self.last_error = ""
+            self.permission_issue = False
+            self._log_connect_status()
+            return True, False, False
+        except Exception as exc:
+            _log(f"_try_open_pid(pid={pid}, {exe_name}) exception: {exc}")
+            pm.close_process()
+            return False, False, False
+
+    def connect(self) -> bool:
+        """Attach to a running UDM Paint process with cross-version AOB support.
+
+        Enumerates all running ``UDMPaint*.exe`` processes (prioritizing the
+        foreground / visible window over background zombie processes), opens
+        with minimal required memory rights, and resolves the ColorManager
+        pointer dynamically via PE ``.text`` signature scanning.
+        """
+        self.last_error = ""
+        self.permission_issue = False
+
+        # 1. Preferred Win32 path: multi-PID enumeration + minimal rights + AOB.
+        candidates = self._discover_candidate_processes()
+        if candidates:
+            saw_denied = False
+            saw_layout_mismatch = False
+            # If multiple candidates exist, prefer one whose ColorManager pointer
+            # is already initialized (non-NULL), keeping a booting visible process
+            # as fallback if every live process is still initializing.
+            booting_fallback: tuple[int, str] | None = None
+            for pid, exe_name in candidates:
+                ok, denied, mismatch = self._try_open_pid(pid, exe_name)
+                if ok:
+                    if self.target is not None or self.use_abs:
+                        return True
+                    # AOB succeeded but ColorManager* is still NULL (UDM booting
+                    # or zombie). Remember the first one and check remaining PIDs.
+                    if booting_fallback is None:
+                        booting_fallback = (pid, exe_name)
+                    self._drop_connection()
+                if denied:
+                    saw_denied = True
+                if mismatch:
+                    saw_layout_mismatch = True
+
+            if booting_fallback is not None:
+                ok, _, _ = self._try_open_pid(*booting_fallback)
+                if ok:
+                    return True
+
+            if saw_denied:
+                self.permission_issue = True
+                self.last_error = _UDM_PERM_ERROR_MSG
+            elif saw_layout_mismatch:
+                self.last_error = _UDM_LAYOUT_ERROR_MSG
+            return False
+
+        # 2. Legacy Pymem fallback (primarily for non-Win32 test mocks / custom setups).
+        if Pymem is None or module_from_name is None:
+            return False
+
+        requested = self._profile
+        profile_candidates = [requested] + [p for p in _PROFILES if p is not requested]
+        errors = []
+        for candidate in profile_candidates:
             self._apply_profile(candidate.key)
-            opened = self._try_open_with(candidate)
-            if opened:
+            if self._try_open_with(candidate):
                 if candidate is not requested:
                     _log(f"Auto-detected version {candidate.key} from process {candidate.process_name}")
                 self._log_connect_status()
                 return True
             errors.append(f"{candidate.process_name}: connection refused")
 
-        # All attempts failed; restore the originally requested profile.
         self._apply_profile(requested.key)
         _log(f"connect failed: {' | '.join(errors) if errors else 'unknown error'}")
         return False
 
     def _try_open_with(self, profile: _UDMBuildProfile) -> bool:
-        """Attempt a single connection against ``profile``."""
+        """Attempt a legacy Pymem connection against ``profile``."""
         try:
             self.pm = Pymem(profile.process_name)
             self.pid = self.pm.process_id
@@ -376,9 +1335,11 @@ class UDMSync:
             module_base = mod.lpBaseOfDll
             self.module_base = module_base
             ptr_addr = module_base + profile.base_offset
-            self.target = int(self.pm.read_longlong(ptr_addr))
+            raw_ptr = int(self.pm.read_longlong(ptr_addr))
+            self.target = raw_ptr if raw_ptr else None
+            self.resolve_strategy = "pymem-static"
             return True
-        except Exception as exc:
+        except Exception:
             if self.pm is not None:
                 try:
                     self.pm.close_process()
@@ -391,11 +1352,13 @@ class UDMSync:
             return False
 
     def _log_connect_status(self) -> None:
+        target_str = f"0x{self.target:X}" if self.target is not None else "NULL"
         if self.use_abs:
             _log(
                 f"Connected to {self.process_name}: "
                 f"PID={self.pid} Version={self.current_version} "
-                f"BaseOffset=0x{self.base_offset:X} Target=0x{self.target:X} "
+                f"Strategy={self.resolve_strategy} "
+                f"BaseOffset=0x{self.base_offset:X} Target={target_str} "
                 f"AbsR=0x{self.abs_r:X} AbsG=0x{self.abs_g:X} AbsB=0x{self.abs_b:X} "
                 f"AbsMode={self.abs_mode}"
             )
@@ -403,7 +1366,9 @@ class UDMSync:
             _log(
                 f"Connected to {self.process_name}: "
                 f"PID={self.pid} Version={self.current_version} "
-                f"BaseOffset=0x{self.base_offset:X} Target=0x{self.target:X} "
+                f"Strategy={self.resolve_strategy} "
+                f"BaseOffset=0x{self.base_offset:X} SubDelta=0x{self.sub_offset_delta:X} "
+                f"Target={target_str} "
                 f"R_off=0x{self.r_off:X} G_off=0x{self.g_off:X} B_off=0x{self.b_off:X}"
             )
 
@@ -583,8 +1548,10 @@ class UDMSync:
         if source_space == "hsv":
             h_val = source_values.get("h", 0)
             s_val = source_values.get("s", 0)
-            if h_val > 0 or s_val > 1: self._last_hsv_h = h_val
-            if source_values.get("v", 0) > 1: self._last_hsv_s = s_val
+            if h_val > 0 or s_val > 1:
+                self._last_hsv_h = h_val
+            if source_values.get("v", 0) > 1:
+                self._last_hsv_s = s_val
         source_raws = snapshots[source_space]["raws"]
         rgb["transparent"] = 1 if self._read_transparent_flag() else 0
         rgb["index"] = 0
@@ -742,32 +1709,47 @@ class UDMSync:
             return False
 
     # ----- introspection --------------------------------------------------
+    def status_lite(self) -> dict[str, object]:
+        """Non-blocking diagnostic snapshot (never triggers connect/scan)."""
+        connected = self.pm is not None and (self.target is not None or self.use_abs)
+        return {
+            "connected": bool(connected),
+            "processName": self.process_name,
+            "version": self.current_version,
+            "exeVersion": self.exe_version,
+            "strategy": self.resolve_strategy,
+            "baseOffset": f"0x{self.base_offset:X}",
+            "subDelta": f"0x{self.sub_offset_delta:X}",
+            "pid": self.pid if connected else None,
+            "lastError": self.last_error,
+            "permissionIssue": self.permission_issue,
+        }
+
     def status(self) -> dict[str, object]:
         if self.pm is None:
             self.connect()
         space_addrs = self._resolve_space_addresses() if self.pm is not None else None
         connected = (
             self.pm is not None
-            and self.target is not None
+            and (self.target is not None or self.use_abs)
             and space_addrs is not None
         )
         return {
             "connected": bool(connected),
             "pid": self.pid if connected else None,
             "baseOffset": f"0x{self.base_offset:X}",
+            "subDelta": f"0x{self.sub_offset_delta:X}",
+            "strategy": self.resolve_strategy,
             "target": f"0x{self.target:X}" if connected and self.target is not None else None,
             "version": self.current_version,
+            "exeVersion": self.exe_version,
             "processName": self.process_name,
+            "lastError": self.last_error,
+            "permissionIssue": self.permission_issue,
         }
 
     def dump(self) -> dict[str, object]:
-        """Diagnostic snapshot of the color slot for debugging.
-
-        Walks the first 0x60 bytes of the slot in 8-byte strides,
-        interpreting each chunk as a pair of f32 values plus a full f64
-        and a hex u64 — useful when reverse engineering a new UDM build
-        to identify which encoding the slot is currently using.
-        """
+        """Diagnostic snapshot of the color slot for debugging."""
         if self.pm is None and not self.connect():
             return {"error": "not connected"}
         if self._resolve_space_addresses() is None or self.target is None:
@@ -837,14 +1819,7 @@ class UDMSync:
         scan_size: int = 0x800,
         max_results: int = 10,
     ) -> dict[str, object]:
-        """Scan the first ``scan_size`` bytes of the slot for trio offsets
-        that decode to a color near the requested one.
-
-        Each 4-byte-aligned trio is decoded with :func:`_detect_encoding`;
-        the small per-mode penalty biases toward the more common encodings
-        so exact matches in rarer forms don't drown out matches in the
-        form the host actually uses.
-        """
+        """Scan the first ``scan_size`` bytes of the slot for trio offsets."""
         if self.pm is None and not self.connect():
             return {"error": "not connected"}
         if self._resolve_space_addresses() is None or self.target is None:

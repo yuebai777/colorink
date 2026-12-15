@@ -1,0 +1,106 @@
+{
+  "window": {"x": 35, "y": 45, "width": 360, "height": 720, "dpr": 1.0, "zoom": 0},
+  "default": {
+    "toggleSliderTabGlobalKey": "",
+    "floatingWindowHotkeys": {},
+    "showColorWheel": true,
+    "showLabVisualizer": true,
+    "hideWheelAffectsFloating": false,
+    "showPickerSwatches": true,
+    "showSlidersSwatchBar": false,
+    "orderSlidersSwatchBar": 0,
+    "showSlidersRGB": false,
+    "showSlidersHSV": true,
+    "showSlidersVHSV": false,
+    "showSlidersHSL": false,
+    "showSlidersLAB": false,
+    "orderSlidersRGB": 1,
+    "orderSlidersHSV": 2,
+    "orderSlidersVHSV": 3,
+    "orderSlidersHSL": 4,
+    "orderSlidersLAB": 5,
+    "showSlidersOKLab": true,
+    "showSlidersOKLCh": true,
+    "orderSlidersOKLab": 6,
+    "orderSlidersOKLCh": 7,
+    "visualizerMode": "lab",
+    "colorSpaceModule": "hsv",
+    "showModuleSwitchButton": true,
+    "wheelModuleTabs": ["hsv", "vhsv", "hls", "rgb", "lch"],
+    "wheelModuleOrder": ["hsv", "vhsv", "hls", "rgb", "lch"],
+    "labVisualizerOrder": ["lab", "oklab"],
+    "floatingWheelShowSwatches": true,
+    "floatingWheelShowButtons": true,
+    "floatingWheelPageOptions": {},
+    "sliderDiffSpace": 8,
+    "showSlidersHistory": true,
+    "orderSlidersHistory": 8,
+    "showSlidersMixer": true,
+    "orderSlidersMixer": 9,
+    "slidersTabs": false,
+    "panelDrag": false,
+    "floatingPanels": {},
+    "schemaVersion": 9
+  },
+  "tabs": {
+    "toggleSliderTabGlobalKey": "Ctrl+Alt+7",
+    "visualizerMode": "oklab",
+    "colorSpaceModule": "rgb",
+    "wheelModuleTabs": ["lch", "rgb"],
+    "wheelModuleOrder": ["lch", "rgb", "hsv", "vhsv", "hls"],
+    "labVisualizerOrder": ["oklab", "lab"],
+    "slidersTabs": true,
+    "panelDrag": true,
+    "panelLayout": {
+      "version": 1,
+      "root": {
+        "kind": "tabs",
+        "pages": [["history", "sliders.oklab"], ["sliders.hsv", "mixer", "sliders.oklch"]],
+        "current": 1
+      },
+      "seed": "tabs"
+    }
+  },
+  "detached": {
+    "floatingWindowHotkeys": {"history": {"follow_global_slider_tab": true}, "wheel.lch": {"lab_key": "Ctrl+Alt+8"}},
+    "showPickerSwatches": false,
+    "showSlidersSwatchBar": true,
+    "floatingWheelPageOptions": {"wheel.lch": {"view": "lab", "swatches": false, "buttons": false}},
+    "floatingPanels": {
+      "history": {
+        "rect": [20, 40, 340, 380],
+        "onTop": false,
+        "userResized": true,
+        "tree": {"kind": "tabs", "items": ["history", "mixer"], "current": 1}
+      },
+      "mixer": {"rect": [20, 40, 340, 380], "onTop": false, "userResized": true, "group": "history"},
+      "wheel.lch": {"rect": [400, 50, 350, 410], "onTop": true, "userResized": true}
+    },
+    "panelLayout": {
+      "version": 1,
+      "root": {
+        "kind": "split",
+        "orientation": "vertical",
+        "children": [
+          {"kind": "leaf", "panel": "swatch_bar"},
+          {"kind": "leaf", "panel": "sliders.rgb"},
+          {"kind": "leaf", "panel": "sliders.vhsv"},
+          {"kind": "leaf", "panel": "sliders.hsl"},
+          {"kind": "leaf", "panel": "sliders.lab"},
+          {"kind": "leaf", "panel": "sliders.oklab"},
+          {"kind": "leaf", "panel": "sliders.oklch"},
+          {"kind": "leaf", "panel": "history"},
+          {"kind": "leaf", "panel": "mixer"}
+        ],
+        "sizes": [],
+        "resizable": false,
+        "spacing": 8
+      },
+      "seed": "stack"
+    },
+    "pickerDocks": {
+      "top": {"version": 1, "root": {"kind": "leaf", "panel": "sliders.hsv"}},
+      "right": {"version": 1, "root": {"kind": "leaf", "panel": "wheel.rgb"}}
+    }
+  }
+}

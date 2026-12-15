@@ -331,7 +331,7 @@ def test_open_settings_sidebar_keeps_runtime_config_on_toggle(
     live = _live_runtime_config()
     config.save_hotkey_config(live)
 
-    sidebar.cb_mixer.setChecked(False)
+    sidebar._save_workspace(showSlidersMixer=False)
 
     reloaded = config.load_hotkey_config()
     assert reloaded["showSlidersMixer"] is False
@@ -355,8 +355,17 @@ def test_reset_panel_arrangement_keeps_runtime_config(
 
     reloaded = config.load_hotkey_config()
     assert store.CONFIG_KEY not in reloaded
-    assert reloaded["pickerDocks"] == live["pickerDocks"]
+    assert "pickerDocks" not in reloaded
     assert reloaded["floatingPanels"] == live["floatingPanels"]
     assert reloaded["historyColors"] == live["historyColors"]
     assert sidebar._last_persisted == json.dumps(
         sidebar.cfg, sort_keys=True, ensure_ascii=False, indent=2)
+
+
+def test_layout_query_agrees_with_the_view_even_for_unsaved_tabs(host):
+    host.cfg.update(slidersTabs=True, showSlidersRGB=False, showSlidersHistory=True)
+    groups = host._slider_groups_in_layout_order()
+    mounted = host._slider_column_tree_for(groups)
+    assert isinstance(mounted, dock.Tabs)
+    assert host.panel_layout_tree() == mounted
+    assert 'sliders.rgb' not in mounted.panels()

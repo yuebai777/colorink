@@ -691,7 +691,7 @@ def test_config_default_sanitization_and_export_roundtrip(tmp_path):
         assert restored["historyRecordOnStroke"] is True
 
 
-def test_settings_sidebar_checkbox_persists_and_translates(qapp, tmp_path, monkeypatch):
+def test_history_properties_checkbox_persists_and_translates(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
 
     class _StubParent(QWidget):
@@ -723,27 +723,41 @@ def test_settings_sidebar_checkbox_persists_and_translates(qapp, tmp_path, monke
         def update_no_focus_policies(self):
             pass
 
+    from PyQt6.QtWidgets import QLabel
+
+    from ui.panels import registry
     from ui.settings_sidebar import SettingsSidebar
 
     parent = _StubParent()
     sidebar = SettingsSidebar(parent)
     sidebar.settingChanged.connect(parent.on_settings_saved)
     sidebar.setVisible(False)
-    assert sidebar.cb_history_record_on_stroke.isChecked() is False
+    page = sidebar.workspace_properties(registry.HISTORY, parent)
+    checkbox = page.cb_history_record_on_stroke
+    assert not checkbox.isChecked() and checkbox.toolTip()
+    # Other changes landed after the page opened; editing history must preserve them.
+    before = dict(config.load_hotkey_config(), mixerRows=11, historyColors=[[12, 34, 56]],
+                  showSlidersHistory=False, popupBlockOutsideClick=True)
+    config.save_hotkey_config(before)
 
-    sidebar.cb_history_record_on_stroke.setChecked(True)
-    assert config.load_hotkey_config()["historyRecordOnStroke"] is True
-    assert parent.saved_count >= 1
+    checkbox.click()
+    assert config.load_hotkey_config() == dict(before, historyRecordOnStroke=True)
+    assert parent.saved_count == 1
 
-    sidebar.cb_history_record_on_stroke.setChecked(False)
-    assert config.load_hotkey_config()["historyRecordOnStroke"] is False
+    checkbox.click()
+    assert config.load_hotkey_config() == before
+    assert parent.saved_count == 2
 
-    # Verify EN translation exists for label + description.
-    i18n.set_language(i18n.LANG_EN)
+    # Verify both translated strings on the actual, rebuilt property page.
+    previous = i18n.get_language()
     try:
-        assert i18n.tr("画下一笔后记录") != "画下一笔后记录"
-        assert i18n.tr("像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录") != (
-            "像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录"
-        )
+        i18n.set_language(i18n.LANG_EN)
+        sidebar.retranslate()
+        labels = {label.text() for label in page.findChildren(QLabel)}
+        for source in ("画下一笔后记录", "像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录"):
+            assert i18n.tr(source) != source
+            assert i18n.tr(source) in labels
+        assert config.load_hotkey_config() == before
     finally:
-        i18n.set_language(i18n.LANG_ZH)
+        i18n.set_language(previous)
+        parent.deleteLater()

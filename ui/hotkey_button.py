@@ -12,6 +12,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QPushButton
 
+from core import i18n
 
 # ── Canonical mouse-button hotkey names ────────────────────────────────
 
@@ -126,7 +127,6 @@ class HotkeyButton(QPushButton):
         self.hotkey_type = hotkey_type
         self.allow_mouse = allow_mouse
         self.val = initial_val
-        from core import i18n
         self.setText(i18n.tr(display_hotkey(initial_val)) if initial_val else i18n.tr("未绑定"))
         self.waiting_for_key = False
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -145,7 +145,6 @@ class HotkeyButton(QPushButton):
         if event.button() == Qt.MouseButton.LeftButton:
             self.waiting_for_key = True
             _set_capture_active(True)
-            from core import i18n
             self.setText(i18n.tr("请按键盘或鼠标键...") if self.allow_mouse
                          else i18n.tr("请按键盘..."))
             self.grabKeyboard()
@@ -162,9 +161,7 @@ class HotkeyButton(QPushButton):
         if key == Qt.Key.Key_Escape:
             self._cancel_capture()
             return
-        # Delete / Backspace = "无": the explicit keyboard path to unbinding,
-        # spelled out in the capture hint. Escape still only cancels — it must
-        # never destroy a binding the user was trying to inspect.
+        # Delete / Backspace clear a binding. Escape only cancels recording.
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.unbind()
             return
@@ -180,7 +177,7 @@ class HotkeyButton(QPushButton):
 
     def _finish_capture(self, hotkey: str):
         self.val = hotkey
-        self.setText(display_hotkey(hotkey))
+        self.setText(i18n.tr(display_hotkey(hotkey)))
         self.waiting_for_key = False
         _set_capture_active(False)
         self.releaseKeyboard()
@@ -188,14 +185,14 @@ class HotkeyButton(QPushButton):
         self.hotkeyChanged.emit(hotkey)
 
     def unbind(self):
-        """Clear the binding ("无") so the action has no global hotkey.
+        """Clear the binding so the action has no global hotkey.
 
         Empty is a first-class stored value: ``config`` keeps it verbatim,
         ``global_hotkeys.bind_hotkey`` returns early on it, and every local
         shortcut comparison fails to match — so the hotkey stays unbound
         across restarts until the user binds something again. Emits
         ``hotkeyChanged("")``, which is how the settings row persists it and
-        hides its ✕ control. Escape / an unsupported key still only cancels a
+        hides its Clear button. Escape / an unsupported key still only cancels a
         capture and never lands here.
         """
         if self.waiting_for_key:
@@ -203,14 +200,12 @@ class HotkeyButton(QPushButton):
         if not self.val:
             return
         self.val = ""
-        from core import i18n
         self.setText(i18n.tr("未绑定"))
         self.hotkeyChanged.emit("")
 
     def _cancel_capture(self):
         self.waiting_for_key = False
         _set_capture_active(False)
-        from core import i18n
         self.setText(i18n.tr(display_hotkey(self.val)) if self.val else i18n.tr("未绑定"))
         self.releaseKeyboard()
         self.releaseMouse()

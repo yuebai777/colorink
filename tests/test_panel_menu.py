@@ -64,11 +64,12 @@ def test_a_floating_panel_can_be_taken_back():
     assert menu.FLOAT not in actions
 
 
-def test_every_panel_can_be_hidden_and_the_layout_reset():
+def test_every_panel_can_be_hidden_without_layout_reset():
+    assert not hasattr(menu, "RESET")
     for floating in (False, True):
         actions = dict(menu.panel_menu_actions(RGB, floating=floating))
         assert menu.HIDE in actions
-        assert menu.RESET in actions
+        assert "reset" not in actions
 
 
 def test_a_panel_with_no_visibility_switch_cannot_be_hidden():
@@ -108,11 +109,11 @@ def test_hiding_a_floating_panel_puts_it_away_first(window):
     assert window.cfg["showSlidersRGB"] is False
 
 
-def test_reset_from_the_menu_forgets_the_arrangement(window):
+def test_reset_action_is_no_longer_supported_from_the_menu(window):
     store.save_into(window.cfg, dock.Leaf(RGB), "stack")
-    window.run_panel_action(RGB, menu.RESET)
-    assert store.CONFIG_KEY not in window.cfg
-    assert window.refreshed == 1
+    assert window.run_panel_action(RGB, "reset") is False
+    assert store.CONFIG_KEY in window.cfg
+    assert window.refreshed == 0
 
 
 def test_an_unknown_action_does_nothing(window):

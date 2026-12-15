@@ -4,10 +4,8 @@ Extracted from ``ui.settings_sidebar``: interface/picker appearance controls,
 theme resolution and the dual-point eyedropper workflow.
 """
 
-import json
-
 from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtGui import QColor, QCursor
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,17 +36,15 @@ from ui.chrome_opacity import (
     CHROME_OPACITY_STEP,
     clamp_chrome_opacity,
 )
-from ui.lab_harmony import HARMONY_MODE_NAMES
-from ui.ringless_settings import RinglessSettingsWidget
 from ui.settings.settings_helpers import (
     _ARROW_DOWN_DARK,
     _ARROW_DOWN_LIGHT,
     _CHECKBOX_CHECK_ICON,
     NonScrollComboBox,
     NonScrollSlider,
-    NonScrollSpinBox,
+    _step_value_label,
 )
-from ui.settings.tooltips import SLIDER_SHOW_TIPS
+from ui.settings.workspace_properties import WorkspaceProperties  # noqa: F401
 from ui.slider_themes import list_slider_theme_names
 from ui.theme_contrast import DARK_INK, muted_ink, readable_ink
 from ui.theme_point_picker import (
@@ -56,7 +52,26 @@ from ui.theme_point_picker import (
     ThemePointPickerSession,
     grab_single_screen_pixel,
 )
-from ui.window.module_defs import ALL_SLIDERS
+
+
+class _PercentageLabel(QLabel):
+    """Keep both tracks aligned when the displayed percentage loses a digit."""
+
+    def __init__(self):
+        super().__init__("100%")
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        metrics = self.fontMetrics()
+        width = max(metrics.horizontalAdvance(text) for text in ("100%", "200%", "888%"))
+        hint.setWidth(max(hint.width(), width + 4))
+        return hint
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
 
 # Display names for the five built-in drawing apps. These are product names,
 # not translated UI copy, so they stay identical in every language.
@@ -508,11 +523,16 @@ class AppearancePanelMixin:
                 "success": success, "warning": warning, "danger": danger}
 
     def apply_theme(self):
+        self.setStyleSheet(self._settings_stylesheet(self.theme_colors()))
+        self._refresh_nav_icons()
+        for page in self._workspace_pages.values():
+            page.apply_theme()
+
+    def _settings_stylesheet(self, c):
         font_factor = self.cfg.get("fontSize", 100) / 100.0
         font_size = int(11 * font_factor)
         header_font_size = int(12 * font_factor)
 
-        c = self.theme_colors()
         bg = c["bg"]
         text = c["text"]              # ink on the input surface (bg)
         barBg = c["bar_bg"]
@@ -561,7 +581,7 @@ class AppearancePanelMixin:
         arrow_normal = _ARROW_DOWN_DARK if is_dark_text else _ARROW_DOWN_LIGHT
         
         # ── Main stylesheet (single source of truth for the settings UI) ──
-        self.setStyleSheet(f"""
+        return f"""
             QScrollArea {{
                 background-color: transparent;
                 border: none;
@@ -576,7 +596,7 @@ class AppearancePanelMixin:
             /* Left rail: quiet flat panel with solid selection */
             QListWidget#NavRail {{
                 background-color: {barBg};
-                border: 1px solid {borderColor};
+                border: 1px solid {card_border};
                 border-radius: 3px;
                 outline: none;
                 padding: 3px;
@@ -584,7 +604,7 @@ class AppearancePanelMixin:
             QListWidget#NavRail::item {{
                 color: {bar_muted};
                 border-radius: 3px;
-                padding: 0 8px;
+                padding: 0 {max(1, min(8, 30 - 2 * font_size))}px;
                 margin: 1px 0;
             }}
             QListWidget#NavRail::item:hover {{
@@ -658,6 +678,16 @@ class AppearancePanelMixin:
             QLabel#StatusMuted {{
                 color: {bar_muted};
                 background: transparent;
+            }}
+            QLabel#StatusLinked {{
+                border-left: 3px solid {accent};
+                padding-left: 6px;
+                color: {bar_text};
+                font-weight: bold;
+            }}
+            QLabel#HotkeyScope {{
+                color: {muted_ink(bar_text, .78)};
+                font-size: {max(9, font_size - 1)}px;
             }}
             QLabel#StatusAccent {{
                 color: {accent};
@@ -752,10 +782,6 @@ class AppearancePanelMixin:
             QPushButton:disabled {{
                 color: {disabled_color};
             }}
-            QPushButton[hotkeyConflict="true"] {{
-                border: 1px solid {danger};
-                color: {danger};
-            }}
             QPushButton#GrayscaleToggleBtn[activeFilter="true"] {{
                 background-color: {accent};
                 border-color: {accent};
@@ -806,34 +832,34 @@ class AppearancePanelMixin:
             QPushButton#StepButton:disabled {{
                 color: {disabled_color};
             }}
-            /* Hotkey unbind ("无") button — sits beside the capture button so
-               clearing a hotkey is an explicit, always-labelled choice. Hidden
-               (see _sync_hotkey_none_buttons) while the binding is already
-               empty, so its :disabled style is only a fallback. */
-            QPushButton#HotkeyNoneButton {{
-                min-width: 22px;
-                max-width: 22px;
-                min-height: 24px;
-                max-height: 24px;
-                padding: 0;
-                border: 1px solid {borderColor};
-                border-radius: 3px;
-                font-size: {font_size}px;
-                background-color: {bg};
-                color: {text};
+            QPushButton#HotkeyCapture {{
+                color: {bar_text};
+                background-color: {tip_bg};
+                border: 1px solid {scroll_handle};
+                padding: 1px 4px;
+                min-height: 21px;
             }}
-            QPushButton#HotkeyNoneButton:hover {{
+            QPushButton#HotkeyCapture:hover, QPushButton#HotkeyCapture:focus {{
                 border-color: {accent};
                 background-color: {hover_bg};
             }}
-            QPushButton#HotkeyNoneButton:pressed {{
-                background-color: {pressed_bg};
+            QPushButton#HotkeyCapture[hotkeyConflict="true"] {{
+                border-color: {danger};
+                color: {danger};
             }}
-            QPushButton#HotkeyNoneButton:focus {{
-                border-color: {accent};
+            QPushButton#HotkeyNoneButton {{
+                min-width: {max(36, font_size * 3)}px;
+                max-width: {max(36, font_size * 3)}px;
+                min-height: 21px;
+                padding: 1px 0;
+                background: transparent;
+                border: 1px solid transparent;
+                color: {muted_ink(bar_text, .76)};
             }}
-            QPushButton#HotkeyNoneButton:disabled {{
-                color: {disabled_color};
+            QPushButton#HotkeyNoneButton:hover, QPushButton#HotkeyNoneButton:focus {{
+                background-color: {hover_bg};
+                color: {bar_text};
+                border-color: {scroll_handle};
             }}
             QLabel#StepValueLabel {{
                 border: 1px solid {borderColor};
@@ -842,9 +868,8 @@ class AppearancePanelMixin:
                 border-radius: 3px;
                 font-size: {font_size}px;
                 min-height: 26px;
-                max-height: 26px;
                 min-width: 48px;
-                max-width: 48px;
+                padding: 0 2px;
                 qproperty-alignment: AlignCenter;
             }}
             QSlider::groove:horizontal {{
@@ -929,8 +954,7 @@ class AppearancePanelMixin:
             QScrollBar::sub-page:horizontal {{
                 background: transparent;
             }}
-        """)
-        self._refresh_nav_icons()
+        """
 
     def font_decrease(self):
         val = int(self.lbl_font_size.text().replace("%", ""))
@@ -1679,384 +1703,6 @@ class AppearancePanelMixin:
 
         self._apply_eyedropper_sync_now(target, target_app, pt)
 
-    def refresh_floating_panel_list(self):
-        """Show which panels are currently out in their own windows.
-
-        The one place that answers "where did that panel go" — a window
-        dragged onto a second monitor or off-screen cannot be right-clicked,
-        so there has to be a way back that does not involve finding it.
-        """
-        from ui.panels import registry, store
-
-        floating = store.load_floating_from(self.cfg)
-        names = [(registry.panel(panel_id).title if registry.panel(panel_id)
-                  else panel_id) for panel_id in floating]
-        label = getattr(self, "lbl_floating_panels", None)
-        if label is not None:
-            label.setText(i18n.tr("浮出的面板：无") if not names
-                          else i18n.tr("浮出的面板：") + "、".join(names))
-        button = getattr(self, "btn_dock_all_panels", None)
-        if button is not None:
-            button.setEnabled(bool(names))
-
-    def dock_all_floating_panels(self):
-        """Bring every torn-off panel home."""
-        from core import config as _config
-        from ui.panels import store
-
-        window = getattr(self, "_parent", None)
-        dock = getattr(window, "dock_panel", None)
-        if callable(dock):
-            for panel_id in list(store.load_floating_from(window.cfg)):
-                dock(panel_id)
-        self.cfg = _config.load_hotkey_config()
-        self.refresh_floating_panel_list()
-
-    def reset_panel_arrangement(self):
-        """Forget a dragged panel arrangement.
-
-        Only the arrangement: the layout switches above are settings the
-        user chose, not the mess they just dragged. The window re-assembles
-        from those switches when settingChanged lands.
-        """
-        from core import config as _config
-        from ui.panels import store
-
-        merge = getattr(self, "_merge_runtime_owned_keys", None)
-        if callable(merge):
-            merge(exclude={store.CONFIG_KEY})
-        store.clear(self.cfg)
-        _config.save_hotkey_config(self.cfg)
-        try:
-            self._last_persisted = json.dumps(
-                self.cfg, sort_keys=True, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
-        self.settingChanged.emit()
-        self.refresh_floating_panel_list()
-
-    def _build_space_row(self, kind: str):
-        """A -/value/+ row for one spacing setting."""
-        row = QHBoxLayout()
-        row.setSpacing(4)
-        dec = self._make_step_button("-")
-        default = {"same": "6", "diff": "8", "top": "6"}.get(kind, "6")
-        label = QLabel(default)
-        label.setObjectName("StepValueLabel")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label.setFixedSize(48, 26)
-        inc = self._make_step_button("+")
-        if kind == "same":
-            dec.clicked.connect(self.same_space_decrease)
-            inc.clicked.connect(self.same_space_increase)
-            self.btn_same_dec, self.lbl_same_space, self.btn_same_inc = dec, label, inc
-        elif kind == "top":
-            dec.clicked.connect(self.panel_top_gap_decrease)
-            inc.clicked.connect(self.panel_top_gap_increase)
-            self.btn_top_gap_dec, self.lbl_top_gap, self.btn_top_gap_inc = dec, label, inc
-        else:
-            dec.clicked.connect(self.diff_space_decrease)
-            inc.clicked.connect(self.diff_space_increase)
-            self.btn_diff_dec, self.lbl_diff_space, self.btn_diff_inc = dec, label, inc
-        row.addWidget(dec)
-        row.addWidget(label)
-        row.addWidget(inc)
-        unit = QLabel("px")
-        unit.setObjectName("RowSubtitle")
-        row.addWidget(unit)
-        row.addStretch()
-        return row
-
-    def _build_sliders_page(self, page_sliders):
-        # ═══════════════════ Page: 滑块 ═══════════════════
-        # ── Card 1: 色彩滑块 ──
-        card_sl_order, cl_sl_order = self._begin_card(page_sliders, i18n.tr("色彩滑块"))
-
-        self._MODULE_SLIDER_MAP = {
-            "hsv":  ALL_SLIDERS,
-            "vhsv": ALL_SLIDERS,
-            "hls":  ALL_SLIDERS,
-            "rgb":  ALL_SLIDERS,
-            "lch":  ALL_SLIDERS,
-        }
-        self.slider_rows = {}
-        for key, name in [("RGB", "RGB 滑块"), ("HSV", "HSV 滑块"), ("VHSV", "VHSV 滑块"), ("HSL", "HLS 滑块"),
-                          ("LAB", "LAB 滑块"), ("OKLab", "OKLab 滑块"), ("OKLCh", "OKLCh 滑块")]:
-            row_layout = QHBoxLayout()
-            row_layout.setSpacing(6)
-            cb = QCheckBox(i18n.tr(name))
-            tip = SLIDER_SHOW_TIPS.get(key)
-            if tip:
-                cb.setToolTip(i18n.tr(tip))
-            cb.stateChanged.connect(self.save_settings)
-            row_layout.addWidget(cb)
-            row_layout.addStretch()
-            cl_sl_order.addLayout(row_layout)
-            self.slider_rows[key] = (cb, row_layout)
-
-        self._sl_order_layout = cl_sl_order
-        page_sliders.addWidget(card_sl_order)
-        self._refresh_module_sliders()
-
-        # ── Card 2: 高级（步长调节）──
-        card_sp, cl_sp = self._begin_card(page_sliders, i18n.tr("高级"))
-        grid_sp = QGridLayout()
-        grid_sp.setSpacing(8)
-        grid_sp.setColumnMinimumWidth(0, 110)
-        grid_sp.setColumnStretch(1, 1)
-
-        grid_sp.addWidget(QLabel(i18n.tr("滑块滚轮步长")), 0, 0)
-        row_scroll = QHBoxLayout()
-        row_scroll.setSpacing(4)
-        self.btn_scroll_dec = self._make_step_button("-")
-        self.btn_scroll_dec.clicked.connect(self.scroll_step_decrease)
-        self.lbl_scroll_step = QLabel("1")
-        self.lbl_scroll_step.setObjectName("StepValueLabel")
-        self.lbl_scroll_step.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_scroll_step.setFixedSize(48, 26)
-        self.btn_scroll_inc = self._make_step_button("+")
-        self.btn_scroll_inc.clicked.connect(self.scroll_step_increase)
-        row_scroll.addWidget(self.btn_scroll_dec)
-        row_scroll.addWidget(self.lbl_scroll_step)
-        row_scroll.addWidget(self.btn_scroll_inc)
-        row_scroll.addStretch()
-        grid_sp.addLayout(row_scroll, 0, 1)
-
-        cl_sp.addLayout(grid_sp)
-        page_sliders.addWidget(card_sp)
-
-        # ── Card 3: 颜色历史 ──
-        card_hist, cl_hist = self._begin_card(page_sliders, i18n.tr("颜色历史"))
-
-        self.cb_history = QCheckBox(i18n.tr("显示颜色历史"))
-        self.cb_history.stateChanged.connect(self.save_settings)
-        cl_hist.addWidget(self._make_setting_row(
-            i18n.tr("显示颜色历史"),
-            i18n.tr("在主界面显示最近取色的历史色块网格"),
-            self.cb_history,
-        ))
-
-        self.cb_history_record_on_stroke = QCheckBox(i18n.tr("画下一笔后记录"))
-        self.cb_history_record_on_stroke.stateChanged.connect(self.save_settings)
-        cl_hist.addWidget(self._make_setting_row(
-            i18n.tr("画下一笔后记录"),
-            i18n.tr("像 SAI2 一样，选色后直到在画布落笔绘制才加入历史记录"),
-            self.cb_history_record_on_stroke,
-        ))
-
-        grid_hist = QGridLayout()
-        grid_hist.setSpacing(8)
-        grid_hist.setColumnMinimumWidth(0, 110)
-        grid_hist.setColumnStretch(1, 1)
-
-        grid_hist.addWidget(QLabel(i18n.tr("历史列数")), 0, 0)
-        self.combo_history_cols = NonScrollComboBox()
-        self.combo_history_cols.addItems(["3", "4", "5", "6", "7", "8", "9", "10", "12", "14", "16"])
-        self.combo_history_cols.currentTextChanged.connect(self.save_settings)
-        self.combo_history_cols.setFixedWidth(60)
-        grid_hist.addWidget(self.combo_history_cols, 0, 1)
-
-        grid_hist.addWidget(QLabel(i18n.tr("历史行数")), 1, 0)
-        self.combo_history_rows = NonScrollComboBox()
-        self.combo_history_rows.addItems(["1", "2", "3", "4", "5", "6", "8"])
-        self.combo_history_rows.currentTextChanged.connect(self.save_settings)
-        self.combo_history_rows.setFixedWidth(60)
-        grid_hist.addWidget(self.combo_history_rows, 1, 1)
-
-        cl_hist.addLayout(grid_hist)
-        page_sliders.addWidget(card_hist)
-
-        # ── Card 4: 中间色 ──
-        card_mix, cl_mix = self._begin_card(page_sliders, i18n.tr("中间色"))
-
-        self.cb_mixer = QCheckBox(i18n.tr("显示中间色"))
-        self.cb_mixer.stateChanged.connect(self.save_settings)
-        cl_mix.addWidget(self._make_setting_row(
-            i18n.tr("显示中间色"),
-            i18n.tr("在主界面显示类似 SAI 的双色中间色混色条"),
-            self.cb_mixer,
-        ))
-
-        grid_mix = QGridLayout()
-        grid_mix.setSpacing(8)
-        grid_mix.setColumnMinimumWidth(0, 110)
-        grid_mix.setColumnStretch(1, 1)
-
-        grid_mix.addWidget(QLabel(i18n.tr("中间色行数")), 0, 0)
-        row_mix_rows = QHBoxLayout()
-        row_mix_rows.setSpacing(8)
-        self.slider_mixer_rows = NonScrollSlider(Qt.Orientation.Horizontal)
-        self.slider_mixer_rows.setRange(1, 20)
-        self.spin_mixer_rows = NonScrollSpinBox()
-        self.spin_mixer_rows.setRange(1, 20)
-        self.spin_mixer_rows.setFixedWidth(56)
-        self.slider_mixer_rows.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.spin_mixer_rows, v)
-        )
-        self.spin_mixer_rows.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.slider_mixer_rows, v)
-        )
-        row_mix_rows.addWidget(self.slider_mixer_rows, 1)
-        row_mix_rows.addWidget(self.spin_mixer_rows)
-        grid_mix.addLayout(row_mix_rows, 0, 1)
-
-        grid_mix.addWidget(QLabel(i18n.tr("混色条粗细")), 1, 0)
-        row_mix_height = QHBoxLayout()
-        row_mix_height.setSpacing(8)
-        self.slider_mixer_height = NonScrollSlider(Qt.Orientation.Horizontal)
-        self.slider_mixer_height.setRange(12, 28)
-        self.spin_mixer_height = NonScrollSpinBox()
-        self.spin_mixer_height.setRange(12, 28)
-        self.spin_mixer_height.setFixedWidth(56)
-        self.slider_mixer_height.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.spin_mixer_height, v)
-        )
-        self.spin_mixer_height.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.slider_mixer_height, v)
-        )
-        row_mix_height.addWidget(self.slider_mixer_height, 1)
-        row_mix_height.addWidget(self.spin_mixer_height)
-        grid_mix.addLayout(row_mix_height, 1, 1)
-
-        grid_mix.addWidget(QLabel(i18n.tr("混色条间距")), 2, 0)
-        row_mix_spacing = QHBoxLayout()
-        row_mix_spacing.setSpacing(8)
-        self.slider_mixer_spacing = NonScrollSlider(Qt.Orientation.Horizontal)
-        self.slider_mixer_spacing.setRange(0, 16)
-        self.spin_mixer_spacing = NonScrollSpinBox()
-        self.spin_mixer_spacing.setRange(0, 16)
-        self.spin_mixer_spacing.setFixedWidth(56)
-        self.slider_mixer_spacing.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.spin_mixer_spacing, v)
-        )
-        self.spin_mixer_spacing.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.slider_mixer_spacing, v)
-        )
-        row_mix_spacing.addWidget(self.slider_mixer_spacing, 1)
-        row_mix_spacing.addWidget(self.spin_mixer_spacing)
-        grid_mix.addLayout(row_mix_spacing, 2, 1)
-
-        grid_mix.addWidget(QLabel(i18n.tr("混色色彩空间")), 3, 0)
-        self.combo_mixer_space = NonScrollComboBox()
-        for label, key in [("sRGB", "srgb"), ("OKLab", "oklab"), ("LAB", "lab"), ("OKLCh", "oklch")]:
-            self.combo_mixer_space.addItem(label, key)
-        self.combo_mixer_space.currentIndexChanged.connect(self.save_settings)
-        self.combo_mixer_space.setFixedWidth(96)
-        grid_mix.addWidget(self.combo_mixer_space, 3, 1)
-
-        cl_mix.addLayout(grid_mix)
-
-        self.cb_mixer_stepped = QCheckBox(i18n.tr("阶梯分段"))
-        self.cb_mixer_stepped.stateChanged.connect(self._on_mixer_stepped_toggled)
-        cl_mix.addWidget(self._make_setting_row(
-            i18n.tr("阶梯分段"),
-            i18n.tr("关闭时为连续平滑渐变；开启后按下方阶梯数等距分段"),
-            self.cb_mixer_stepped,
-        ))
-
-        grid_mix_steps = QGridLayout()
-        grid_mix_steps.setSpacing(8)
-        grid_mix_steps.setColumnMinimumWidth(0, 110)
-        grid_mix_steps.setColumnStretch(1, 1)
-
-        grid_mix_steps.addWidget(QLabel(i18n.tr("渐变阶梯数")), 0, 0)
-        row_mix_steps = QHBoxLayout()
-        row_mix_steps.setSpacing(8)
-        self.slider_mixer_steps = NonScrollSlider(Qt.Orientation.Horizontal)
-        self.slider_mixer_steps.setRange(2, 32)
-        self.spin_mixer_steps = NonScrollSpinBox()
-        self.spin_mixer_steps.setRange(2, 32)
-        self.spin_mixer_steps.setFixedWidth(56)
-        self.slider_mixer_steps.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.spin_mixer_steps, v)
-        )
-        self.spin_mixer_steps.valueChanged.connect(
-            lambda v: self._sync_slider_spin(self.slider_mixer_steps, v)
-        )
-        row_mix_steps.addWidget(self.slider_mixer_steps, 1)
-        row_mix_steps.addWidget(self.spin_mixer_steps)
-        grid_mix_steps.addLayout(row_mix_steps, 0, 1)
-
-        cl_mix.addLayout(grid_mix_steps)
-        page_sliders.addWidget(card_mix)
-
-        # ── Card 5: 前景/背景色条 ──
-        card_bar, cl_bar = self._begin_card(
-            page_sliders, i18n.tr("前景/背景色条"))
-
-        self.cb_swatch_bar = QCheckBox(
-            i18n.tr("显示独立前景/背景色条"))
-        self.cb_swatch_bar.stateChanged.connect(self.save_settings)
-        cl_bar.addWidget(self._make_setting_row(
-            i18n.tr("显示独立前景/背景色条"),
-            i18n.tr("作为独立面板显示前景/背景色、透明色、对比月牙、SV 锁定与数值读数，支持自由拖拽停靠与浮出独立窗口"),
-            self.cb_swatch_bar,
-        ))
-        page_sliders.addWidget(card_bar)
-
-    def _build_panels_page(self, page_panels):
-        # ═══════════════════ Page: 面板 ═══════════════════
-        # ── Card 1: 排布模式 ──
-        card_panels, cl_panels = self._begin_card(page_panels, i18n.tr("排布模式"))
-
-        self.cb_panel_drag = QCheckBox(i18n.tr("面板抓手"))
-        self.cb_panel_drag.setToolTip(
-            i18n.tr("每块面板上方出现一条抓手：拖动它换位置，拖到窗口外或双击"
-                    "就变成独立窗口，右键有更多操作"))
-        self.cb_panel_drag.stateChanged.connect(self.save_settings)
-        cl_panels.addWidget(self._make_setting_row(
-            i18n.tr("面板抓手"),
-            i18n.tr("每块面板上方显示抓手，可拖拽重排或拖出为独立窗口"),
-            self.cb_panel_drag,
-        ))
-
-        self.cb_sliders_tabs = QCheckBox(i18n.tr("滑块组分页签叠放"))
-        self.cb_sliders_tabs.setToolTip(i18n.tr("将多个色彩空间的滑块组转为 Tab 标签页叠放显示，节省垂直空间"))
-        self.cb_sliders_tabs.stateChanged.connect(self.save_settings)
-        cl_panels.addWidget(self._make_setting_row(
-            i18n.tr("滑块组分页签叠放"),
-            i18n.tr("将多个色彩空间滑块转为 Tab 标签页，节省垂直空间"),
-            self.cb_sliders_tabs,
-        ))
-        page_panels.addWidget(card_panels)
-
-        # ── Card 2: 独立窗口 ──
-        card_float, cl_float = self._begin_card(page_panels, i18n.tr("独立窗口"))
-        self.lbl_floating_panels = QLabel(i18n.tr("浮出的面板：无"))
-        self.lbl_floating_panels.setWordWrap(True)
-        cl_float.addWidget(self.lbl_floating_panels)
-        row_panel_actions = QHBoxLayout()
-        row_panel_actions.setSpacing(8)
-        self.btn_dock_all_panels = QPushButton(i18n.tr("全部收回"))
-        self.btn_dock_all_panels.setToolTip(
-            i18n.tr("把所有浮出的面板收回主窗口 —— 拖到屏幕外找不着时用这个"))
-        self.btn_dock_all_panels.clicked.connect(self.dock_all_floating_panels)
-        row_panel_actions.addWidget(self.btn_dock_all_panels)
-        self.btn_reset_panel_layout = QPushButton(i18n.tr("复位面板布局"))
-        self.btn_reset_panel_layout.setToolTip(
-            i18n.tr("忘掉拖出来的排布，回到上面这些开关决定的布局；"
-                    "不影响显示/隐藏和浮出状态"))
-        self.btn_reset_panel_layout.clicked.connect(self.reset_panel_arrangement)
-        row_panel_actions.addWidget(self.btn_reset_panel_layout)
-        row_panel_actions.addStretch()
-        cl_float.addLayout(row_panel_actions)
-        page_panels.addWidget(card_float)
-
-        # ── Card 3: 间距微调 ──
-        card_gap, cl_gap = self._begin_card(page_panels, i18n.tr("间距"))
-        grid_gap = QGridLayout()
-        grid_gap.setSpacing(8)
-        grid_gap.setColumnMinimumWidth(0, 130)
-        grid_gap.setColumnStretch(1, 1)
-        grid_gap.addWidget(QLabel(i18n.tr("同组滑块间距")), 0, 0)
-        grid_gap.addLayout(self._build_space_row("same"), 0, 1)
-        grid_gap.addWidget(QLabel(i18n.tr("面板之间间距")), 1, 0)
-        grid_gap.addLayout(self._build_space_row("diff"), 1, 1)
-        grid_gap.addWidget(QLabel(i18n.tr("顶部以及底部距离")), 2, 0)
-        grid_gap.addLayout(self._build_space_row("top"), 2, 1)
-        cl_gap.addLayout(grid_gap)
-        page_panels.addWidget(card_gap)
-
     def _build_interface_page(self, page_interface):
         # ═══════════════════ Page: 界面 ═══════════════════
         card_appear, cl_appear = self._begin_card(page_interface, i18n.tr("外观与主题"))
@@ -2137,10 +1783,7 @@ class AppearancePanelMixin:
         row_font_size.setSpacing(4)
         self.btn_font_dec = self._make_step_button("-")
         self.btn_font_dec.clicked.connect(self.font_decrease)
-        self.lbl_font_size = QLabel("100%")
-        self.lbl_font_size.setObjectName("StepValueLabel")
-        self.lbl_font_size.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_font_size.setFixedSize(48, 26)
+        self.lbl_font_size = _step_value_label("100%")
         self.btn_font_inc = self._make_step_button("+")
         self.btn_font_inc.clicked.connect(self.font_increase)
         row_font_size.addWidget(self.btn_font_dec)
@@ -2185,9 +1828,7 @@ class AppearancePanelMixin:
         self.zoom_slider.setPageStep(10)
         self.zoom_slider.valueChanged.connect(self.on_zoom_slider_changed)
         self.zoom_slider.sliderReleased.connect(self.on_zoom_slider_released)
-        self.lbl_zoom = QLabel("100%")
-        self.lbl_zoom.setFixedWidth(36)
-        self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_zoom = _PercentageLabel()
         row_zoom.addWidget(self.zoom_slider)
         row_zoom.addWidget(self.lbl_zoom)
         grid_scale.addLayout(row_zoom, 0, 1)
@@ -2201,9 +1842,7 @@ class AppearancePanelMixin:
         self.opacity_slider.setPageStep(CHROME_OPACITY_STEP * 2)
         self.opacity_slider.valueChanged.connect(self.on_opacity_slider_changed)
         self.opacity_slider.sliderReleased.connect(self.on_opacity_slider_released)
-        self.lbl_opacity = QLabel("100%")
-        self.lbl_opacity.setFixedWidth(36)
-        self.lbl_opacity.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_opacity = _PercentageLabel()
         row_opacity.addWidget(self.opacity_slider)
         row_opacity.addWidget(self.lbl_opacity)
         grid_scale.addLayout(row_opacity, 1, 1)
@@ -2546,293 +2185,6 @@ class AppearancePanelMixin:
         self._build_grayscale_card(page_filter)
         self._build_grayscale_regions_card(page_filter)
 
-    def _on_wheel_tab_check_changed(self, _state=None):
-        """Keep at least one wheel-module tab checked, then save."""
-        checks = getattr(self, "wheel_tab_checks", {})
-        if checks and not any(cb.isChecked() for cb in checks.values()):
-            sender = self.sender() if hasattr(self, "sender") else None
-            target = sender if sender in checks.values() else next(iter(checks.values()))
-            target.blockSignals(True)
-            target.setChecked(True)
-            target.blockSignals(False)
-            return
-        self.save_settings()
-
-    def _refresh_wheel_tab_checks(self):
-        checks = getattr(self, "wheel_tab_checks", None)
-        if not checks:
-            return
-        from ui.window.module_defs import normalize_wheel_module_tabs
-        enabled = set(normalize_wheel_module_tabs(
-            self.cfg.get("wheelModuleTabs"), self.cfg.get("wheelModuleOrder"),
-            self.cfg.get("colorSpaceModule", "hsv")))
-        for key, cb in checks.items():
-            cb.blockSignals(True)
-            cb.setChecked(key in enabled)
-            cb.blockSignals(False)
-
-    def _wheel_tabs_from_checks(self):
-        checks = getattr(self, "wheel_tab_checks", None)
-        if not checks:
-            return None
-        from ui.window.module_defs import normalize_wheel_module_tabs
-        enabled = [k for k, cb in checks.items() if cb.isChecked()]
-        return normalize_wheel_module_tabs(
-            enabled, self.cfg.get("wheelModuleOrder"),
-            self.cfg.get("colorSpaceModule", "hsv"))
-
-    def _sync_picker_visibility_dependent_controls(self) -> None:
-        """Dim/disable controls the picker visibility switches make moot.
-
-        Wheel-only controls follow ``showColorWheel``; the overlay swatch
-        controls only lose meaning when both the wheel and the LAB view are
-        off. Disabling (rather than unchecking) keeps every stored choice, so
-        turning the wheel back on restores the user's module tabs untouched.
-        """
-        wheel_cb = getattr(self, "cb_show_color_wheel", None)
-        lab_cb = getattr(self, "cb_show_lab_visualizer", None)
-        if wheel_cb is None or lab_cb is None:
-            return
-
-        wheel_on = bool(wheel_cb.isChecked())
-        lab_on = bool(lab_cb.isChecked())
-
-        wheel_only = [
-            getattr(self, "combo_module", None),
-            getattr(self, "cb_flip_wheel", None),
-            getattr(self, "ringless_settings", None),
-        ]
-        wheel_only.extend((getattr(self, "wheel_tab_checks", {}) or {}).values())
-        for widget in wheel_only:
-            if widget is not None:
-                widget.setEnabled(wheel_on)
-
-        both_off = not wheel_on and not lab_on
-        for attr in ("cb_show_picker_swatches", "combo_pos",
-                     "cb_show_module_btn"):
-            widget = getattr(self, attr, None)
-            if widget is not None:
-                widget.setEnabled(not both_off)
-
-        hint = getattr(self, "lbl_picker_visibility_hint", None)
-        if hint is not None:
-            hint.setVisible(both_off)
-
-    def _build_picker_page(self, page_picker):
-        # ═══════════════════ Page: 色环 ═══════════════════
-        # ── Card 0: 取色区显示 ──
-        card_visibility, cl_visibility = self._begin_card(
-            page_picker, i18n.tr("取色区显示"))
-
-        self.cb_show_color_wheel = QCheckBox(i18n.tr("显示色轮"))
-        self.cb_show_color_wheel.stateChanged.connect(self.save_settings)
-        cl_visibility.addWidget(self._make_setting_row(
-            i18n.tr("显示色轮"),
-            i18n.tr("在主窗口取色区显示色轮视图（关闭时保留已勾选的色轮模块记忆）"),
-            self.cb_show_color_wheel,
-        ))
-
-        self.cb_show_lab_visualizer = QCheckBox(i18n.tr("显示 LAB / OKLab 视图"))
-        self.cb_show_lab_visualizer.stateChanged.connect(self.save_settings)
-        cl_visibility.addWidget(self._make_setting_row(
-            i18n.tr("显示 LAB / OKLab 视图"),
-            i18n.tr("启用 LAB / OKLab 平面与明度条视图；仅关闭色轮时主窗口将直接停留在 LAB 视图"),
-            self.cb_show_lab_visualizer,
-        ))
-
-        self.cb_hide_wheel_affects_floating = QCheckBox(
-            i18n.tr("隐藏时同步作用于浮出/停靠面板"))
-        self.cb_hide_wheel_affects_floating.stateChanged.connect(
-            self.save_settings)
-        cl_visibility.addWidget(self._make_setting_row(
-            i18n.tr("隐藏时同步作用于浮出/停靠面板"),
-            i18n.tr("关闭色轮或 LAB 时一并隐藏已浮出或停靠的对应面板（保留窗口位置与快捷键，重开后原位恢复）"),
-            self.cb_hide_wheel_affects_floating,
-        ))
-
-        self.cb_show_picker_swatches = QCheckBox(
-            i18n.tr("在取色区叠加前景/背景色块"))
-        self.cb_show_picker_swatches.stateChanged.connect(self.save_settings)
-        cl_visibility.addWidget(self._make_setting_row(
-            i18n.tr("在取色区叠加前景/背景色块"),
-            i18n.tr("在色轮/LAB 画面角落或无色环顶栏显示前景/背景色块；可关闭后改用独立「前景/背景色条」面板自由摆放"),
-            self.cb_show_picker_swatches,
-        ))
-
-        self.lbl_picker_visibility_hint = QLabel(i18n.tr(
-            "独立「前景/背景色条」面板可在「滑块 / 面板」页开启，自由停靠或浮出。"))
-        self.lbl_picker_visibility_hint.setObjectName("RowSubtitle")
-        self.lbl_picker_visibility_hint.setWordWrap(True)
-        self.lbl_picker_visibility_hint.setVisible(False)
-        cl_visibility.addWidget(self.lbl_picker_visibility_hint)
-
-        page_picker.addWidget(card_visibility)
-
-        # ── Card 1: 基础与布局 ──
-        card_wheel, cl_wheel = self._begin_card(page_picker, i18n.tr("基础与布局"))
-        grid_wheel = QGridLayout()
-        grid_wheel.setSpacing(8)
-        grid_wheel.setColumnMinimumWidth(0, 110)
-        grid_wheel.setColumnStretch(1, 1)
-
-        grid_wheel.addWidget(QLabel(i18n.tr("色环模块")), 0, 0)
-        self.combo_module = NonScrollComboBox()
-        self.combo_module.addItems(["HSV", "VHSV", "HLS", "RGB", "LCH"])
-        self.combo_module.currentTextChanged.connect(self.save_settings)
-        grid_wheel.addWidget(self.combo_module, 0, 1)
-
-        grid_wheel.addWidget(QLabel(i18n.tr("前景/背景色位置")), 1, 0)
-        self.combo_pos = NonScrollComboBox()
-        self.combo_pos.addItem(i18n.tr("左上角"), "top-left")
-        self.combo_pos.addItem(i18n.tr("左下角"), "bottom-left")
-        self.combo_pos.currentTextChanged.connect(self.save_settings)
-        grid_wheel.addWidget(self.combo_pos, 1, 1)
-
-        cl_wheel.addLayout(grid_wheel)
-
-        self.cb_flip_wheel = QCheckBox(i18n.tr("水平翻转色环"))
-        self.cb_flip_wheel.setToolTip(i18n.tr("水平镜像色环（颜色排列左右翻转）"))
-        self.cb_flip_wheel.stateChanged.connect(self.save_settings)
-        cl_wheel.addWidget(self._make_setting_row(
-            i18n.tr("水平翻转色环"),
-            i18n.tr("水平镜像色环（颜色排列左右翻转）"),
-            self.cb_flip_wheel
-        ))
-
-        # Ringless mode settings
-        self.ringless_settings = RinglessSettingsWidget()
-        self.ringless_settings.changed.connect(self.save_settings)
-        cl_wheel.addWidget(self.ringless_settings)
-
-        page_picker.addWidget(card_wheel)
-
-        # ── Card 2: 取色辅助 ──
-        card_assist, cl_assist = self._begin_card(page_picker, i18n.tr("取色辅助"))
-
-        self.cb_show_color_readout = QCheckBox(i18n.tr("显示颜色数值"))
-        _readout_tip = i18n.tr(
-            "在色轮与 LAB 视图显示当前颜色数值（点击可切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX）"
-        )
-        self.cb_show_color_readout.setToolTip(_readout_tip)
-        self.cb_show_color_readout.stateChanged.connect(self.save_settings)
-        cl_assist.addWidget(self._make_setting_row(
-            i18n.tr("显示颜色数值"),
-            _readout_tip,
-            self.cb_show_color_readout,
-        ))
-
-        self.cb_show_color_compare = QCheckBox(i18n.tr("显示颜色对比"))
-        _color_compare_tip = i18n.tr(
-            "调色时在当前色块右下露出上一色月牙用于对比；悬停显示 ↺，点击可切回上一色"
-        )
-        self.cb_show_color_compare.setToolTip(_color_compare_tip)
-        self.cb_show_color_compare.stateChanged.connect(self.save_settings)
-        cl_assist.addWidget(self._make_setting_row(
-            i18n.tr("显示颜色对比"),
-            _color_compare_tip,
-            self.cb_show_color_compare,
-        ))
-
-        self.cb_show_sv_lock_btn = QCheckBox(i18n.tr("显示明度/饱和度锁定按钮"))
-        _sv_lock_btn_tip = i18n.tr("在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮")
-        self.cb_show_sv_lock_btn.setToolTip(_sv_lock_btn_tip)
-        self.cb_show_sv_lock_btn.stateChanged.connect(self.save_settings)
-        cl_assist.addWidget(self._make_setting_row(
-            i18n.tr("显示明度/饱和度锁定按钮"),
-            _sv_lock_btn_tip,
-            self.cb_show_sv_lock_btn,
-        ))
-
-        grid_sv_lock = QGridLayout()
-        grid_sv_lock.setContentsMargins(12, 0, 0, 0)
-        grid_sv_lock.setSpacing(8)
-        grid_sv_lock.setColumnMinimumWidth(0, 98)
-        grid_sv_lock.setColumnStretch(1, 1)
-        grid_sv_lock.addWidget(QLabel(i18n.tr("锁定色彩空间")), 0, 0)
-        self.combo_sv_lock_space = NonScrollComboBox()
-        for _sv_key, _sv_label in (
-            ("oklch", "OKLCh"),
-            ("lch", "CIE LCh"),
-            ("hsv", "HSV"),
-            ("vhsv", "VHSV"),
-            ("hls", "HSL"),
-        ):
-            self.combo_sv_lock_space.addItem(_sv_label, _sv_key)
-        self.combo_sv_lock_space.currentIndexChanged.connect(self.save_settings)
-        grid_sv_lock.addWidget(self.combo_sv_lock_space, 0, 1)
-        cl_assist.addLayout(grid_sv_lock)
-
-        page_picker.addWidget(card_assist)
-
-        # ── Card 3: 模块标签栏 ──
-        card_tabs, cl_tabs = self._begin_card(page_picker, i18n.tr("模块标签栏"))
-
-        self.cb_show_module_btn = QCheckBox(i18n.tr("显示色环模块标签栏"))
-        self.cb_show_module_btn.setToolTip(i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"))
-        self.cb_show_module_btn.stateChanged.connect(self.save_settings)
-        cl_tabs.addWidget(self._make_setting_row(
-            i18n.tr("显示模块标签栏"),
-            i18n.tr("在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序"),
-            self.cb_show_module_btn
-        ))
-
-        # Which wheel modules appear as tabs (at least one stays checked)
-        tabs_block = QVBoxLayout()
-        tabs_block.setContentsMargins(2, 2, 2, 2)
-        tabs_block.setSpacing(6)
-        lbl_tabs_title = QLabel(i18n.tr("标签栏显示的模块"))
-        lbl_tabs_title.setObjectName("RowTitle")
-        tabs_block.addWidget(lbl_tabs_title)
-        lbl_tabs_sub = QLabel(i18n.tr("至少保留一个模块；勾选后显示在取色区顶部标签栏"))
-        lbl_tabs_sub.setObjectName("RowSubtitle")
-        lbl_tabs_sub.setWordWrap(True)
-        tabs_block.addWidget(lbl_tabs_sub)
-
-        row_tabs = QHBoxLayout()
-        row_tabs.setContentsMargins(2, 2, 0, 0)
-        row_tabs.setSpacing(14)
-        self.wheel_tab_checks = {}
-        for key, label in (("hsv", "HSV"), ("vhsv", "VHSV"), ("hls", "HLS"),
-                           ("rgb", "RGB"), ("lch", "LCH")):
-            cb = QCheckBox(label)
-            cb.stateChanged.connect(self._on_wheel_tab_check_changed)
-            row_tabs.addWidget(cb)
-            self.wheel_tab_checks[key] = cb
-        row_tabs.addStretch()
-        tabs_block.addLayout(row_tabs)
-        cl_tabs.addLayout(tabs_block)
-
-        page_picker.addWidget(card_tabs)
-
-        # ── Card 4: 浮出色图窗口 ──
-        # What travels with a wheel page when it is torn off. The wheel is
-        # always there; these two decorations can be switched off.
-        card_float, cl_float = self._begin_card(page_picker, i18n.tr("浮出色图窗口"))
-
-        self.cb_floating_wheel_swatches = QCheckBox(
-            i18n.tr("浮出色图显示前景/背景色"))
-        self.cb_floating_wheel_swatches.setToolTip(
-            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
-        self.cb_floating_wheel_swatches.stateChanged.connect(self.save_settings)
-        cl_float.addWidget(self._make_setting_row(
-            i18n.tr("显示前景/背景色"),
-            i18n.tr("拖出后的色图浮窗保留前景/背景色块与透明色块"),
-            self.cb_floating_wheel_swatches,
-        ))
-
-        self.cb_floating_wheel_buttons = QCheckBox(
-            i18n.tr("浮出色图显示模式按钮"))
-        self.cb_floating_wheel_buttons.setToolTip(
-            i18n.tr("控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮"))
-        self.cb_floating_wheel_buttons.stateChanged.connect(self.save_settings)
-        cl_float.addWidget(self._make_setting_row(
-            i18n.tr("显示模式按钮"),
-            i18n.tr("拖出后的色图浮窗保留 LAB 切换、形状与调和等模式按钮"),
-            self.cb_floating_wheel_buttons,
-        ))
-
-        page_picker.addWidget(card_float)
-
     def _build_eyedropper_page(self, page_eyedropper):
         # ═══════════════════ Page: 屏幕取色 ═══════════════════
         # ── Card 1: 全局屏幕取色 ──
@@ -2847,10 +2199,7 @@ class AppearancePanelMixin:
         row_picker_zoom.setSpacing(4)
         self.btn_zoom_dec = self._make_step_button("-")
         self.btn_zoom_dec.clicked.connect(self.zoom_decrease)
-        self.lbl_picker_zoom = QLabel("6×")
-        self.lbl_picker_zoom.setObjectName("StepValueLabel")
-        self.lbl_picker_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_picker_zoom.setFixedSize(48, 26)
+        self.lbl_picker_zoom = _step_value_label("6×")
         self.btn_zoom_inc = self._make_step_button("+")
         self.btn_zoom_inc.clicked.connect(self.zoom_increase)
         row_picker_zoom.addWidget(self.btn_zoom_dec)
@@ -2911,85 +2260,3 @@ class AppearancePanelMixin:
             grid_tips.addWidget(lbl_d, idx, 1)
         cl_tips.addLayout(grid_tips)
         page_eyedropper.addWidget(card_tips)
-
-    def _build_lab_page(self, page_lab):
-        # ═══════════════════ Page: LAB ═══════════════════
-        # ── Card 1: LAB 视图与调和 ──
-        card_lab, cl_lab = self._begin_card(page_lab, i18n.tr("LAB 视图与调和"))
-        grid_lab = QGridLayout()
-        grid_lab.setSpacing(8)
-        grid_lab.setColumnMinimumWidth(0, 110)
-        grid_lab.setColumnStretch(1, 1)
-
-        grid_lab.addWidget(QLabel(i18n.tr("LAB 视图模式")), 0, 0)
-        self.combo_viz_mode = NonScrollComboBox()
-        self.combo_viz_mode.addItem(i18n.tr("LAB 色彩空间"), "lab")
-        self.combo_viz_mode.addItem(i18n.tr("OKLab 色彩空间"), "oklab")
-        self.combo_viz_mode.currentTextChanged.connect(self.save_settings)
-        grid_lab.addWidget(self.combo_viz_mode, 0, 1)
-
-        grid_lab.addWidget(QLabel(i18n.tr("LAB 视图形状")), 1, 0)
-        self.combo_lab_shape = NonScrollComboBox()
-        self.combo_lab_shape.addItem(i18n.tr("方形"), "square")
-        self.combo_lab_shape.addItem(i18n.tr("圆形"), "disc")
-        self.combo_lab_shape.currentTextChanged.connect(self.save_settings)
-        grid_lab.addWidget(self.combo_lab_shape, 1, 1)
-
-        grid_lab.addWidget(QLabel(i18n.tr("LAB 调和模式")), 2, 0)
-        self.combo_lab_harmony = NonScrollComboBox()
-        for mode, label in HARMONY_MODE_NAMES.items():
-            self.combo_lab_harmony.addItem(i18n.tr(label), mode)
-        self.combo_lab_harmony.currentTextChanged.connect(self.save_settings)
-        grid_lab.addWidget(self.combo_lab_harmony, 2, 1)
-        cl_lab.addLayout(grid_lab)
-
-        self.cb_show_lab_toggle = QCheckBox(i18n.tr("显示 LAB 切换按钮"))
-        self.cb_show_lab_toggle.setToolTip(i18n.tr("在色轮/LAB区域显示色轮与LAB之间的切换按钮"))
-        self.cb_show_lab_toggle.stateChanged.connect(self.save_settings)
-        cl_lab.addWidget(self._make_setting_row(
-            i18n.tr("显示 LAB 切换按钮"),
-            i18n.tr("在色轮区域显示色轮与 LAB 之间的切换按钮"),
-            self.cb_show_lab_toggle
-        ))
-
-        self.cb_show_lab_shape_btn = QCheckBox(i18n.tr("显示 LAB 视图形状按钮"))
-        self.cb_show_lab_shape_btn.setToolTip(i18n.tr("在 LAB 区域显示方形/圆形切换按钮"))
-        self.cb_show_lab_shape_btn.stateChanged.connect(self.save_settings)
-        cl_lab.addWidget(self._make_setting_row(
-            i18n.tr("显示形状切换按钮"),
-            i18n.tr("在 LAB 区域显示方形/圆形切换按钮"),
-            self.cb_show_lab_shape_btn
-        ))
-
-        self.cb_show_lab_harmony_btn = QCheckBox(i18n.tr("显示 LAB 调和按钮"))
-        self.cb_show_lab_harmony_btn.setToolTip(i18n.tr("在 LAB 区域显示互补/近似/三等分等调和模式按钮"))
-        self.cb_show_lab_harmony_btn.stateChanged.connect(self.save_settings)
-        cl_lab.addWidget(self._make_setting_row(
-            i18n.tr("显示调和切换按钮"),
-            i18n.tr("在 LAB 区域显示互补/近似/三等分等调和模式按钮"),
-            self.cb_show_lab_harmony_btn
-        ))
-
-        self.cb_show_lab_lightness = QCheckBox(i18n.tr("显示 LAB 亮度滑块"))
-        self.cb_show_lab_lightness.setToolTip(i18n.tr("显示/隐藏 LAB 区域的亮度滑块"))
-        self.cb_show_lab_lightness.stateChanged.connect(self.save_settings)
-        cl_lab.addWidget(self._make_setting_row(
-            i18n.tr("显示 LAB 亮度滑块"),
-            i18n.tr("在 LAB 区域显示独立的 L 亮度调节滑块"),
-            self.cb_show_lab_lightness
-        ))
-
-        self.cb_show_lab_checkerboard = QCheckBox(i18n.tr("显示 LAB 背景灰白网格"))
-        self.cb_show_lab_checkerboard.setToolTip(i18n.tr("在 LAB 区域背景显示灰白透明度网格"))
-        self.cb_show_lab_checkerboard.stateChanged.connect(self.save_settings)
-        cl_lab.addWidget(self._make_setting_row(
-            i18n.tr("显示灰白网格底纹"),
-            i18n.tr("在 LAB 区域背景显示半透明棋盘网格"),
-            self.cb_show_lab_checkerboard
-        ))
-
-        page_lab.addWidget(card_lab)
-
-
-
-

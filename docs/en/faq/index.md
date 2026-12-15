@@ -21,6 +21,18 @@ Binding Right Click as a global hotkey (e.g., *Hide Window*) can cause Colorink'
 
 Colorink uses a custom resilient Win32 low-level hook transport that automatically reinstalls hooks and clears stuck modifier keys after sleep, lock screen, or UAC prompts. If security software still interferes, click **Copy Diagnostics** in **Settings → Sync** and report it on the feedback board.
 
+### Why can’t I see a flip button at the top left?
+
+Open **Edit workspace → Faces** in that window. Check that the group has at least one module on each face and that **Show button** is checked (the default). In a narrow editor, this option is labeled **Button**. Each group gets one button next to the workspace icon at the top left. Narrow windows show group numbers instead of names. Look under **••• (More groups)** for buttons that don’t fit.
+
+### Why does OKLab still flip with LAB after I dock it below History?
+
+Dragging a grip in the main window on the left changes where the view docks, not which group it belongs to. To make OKLab flip with another group, drag it to the front or back of that group in the **Faces** panel on the right. This moves it out of the original group without making a copy. Row numbers show the order on each face, not docking positions. See [LAB and OKLab in one window](/en/guide/floating-and-layout).
+
+### How do I switch between a wheel and LAB in a floating window after upgrading?
+
+Floating wheels no longer include a LAB mode. The old per-window picker shortcut and the option to follow the main picker no longer apply. In the floating window, add **LAB view** or **OKLab view** under **Modules → Pickers**. Put the view and the wheel on opposite faces of one group. Click its button or assign a key under **Settings → Hotkeys → Flip a specific group**. The main window still has its own picker switch and `Ctrl + Alt + L` shortcut.
+
 ---
 
 ## 2. Painting App Sync Troubleshooting
@@ -72,7 +84,11 @@ Colorink defaults to the Rust **DComp (DirectComposition)** backend (<1ms, OKLCh
 
 - **Daily driver**: Choose **`Colorink-Setup.exe` (Windows Installer)** for no-admin per-user install, fastest startup, clean uninstall, and silent in-app updates;
 - **Portable / USB**: Choose **`Colorink.exe` (Onefile)** or **`Colorink-Onedir.zip` (Onedir)**;
-- All three flavors share the exact same config directory (`%APPDATA%\Colorink`), so switching or upgrading preserves all hotkeys, panel layouts, history, and mixer presets. Portable builds can also switch directly to the Installer from the update prompt.
+- All three builds share the settings in `%APPDATA%\Colorink` under the same Windows account. Routine upgrades and switches between builds usually keep your hotkeys, panel layouts, color history, and mixer presets. Portable builds can also switch directly to the Installer from the update prompt.
+
+The first time the workspace editor version opens legacy settings, Colorink copies the original `hotkey-config.json` and, if present, `window-config.json` to `%APPDATA%\Colorink\before-workspace\`. This is a one-time snapshot, not a rolling backup. If the main settings file is unreadable, requires a newer format, or cannot be backed up, Colorink stops at startup and explains the problem instead of overwriting the file with defaults.
+
+Before manually upgrading or switching builds, exit Colorink from the system tray, then copy `window-config.json` and `hotkey-config.json` from `%APPDATA%\Colorink` to a separate backup folder. If you uninstall Colorink, leave the option to clear user data unchecked.
 
 ### Is the Windows SmartScreen warning safe?
 

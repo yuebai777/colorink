@@ -15,7 +15,19 @@ something that only exists as live QSplitters.
 
 from __future__ import annotations
 
-from ui.panels.tree import HORIZONTAL, VERTICAL, Leaf, Node, Split, Tabs
+from collections.abc import Callable, Iterable
+
+from ui.panels.tree import (
+    HORIZONTAL,
+    VERTICAL,
+    Leaf,
+    Node,
+    Split,
+    Tabs,
+    compact_split,
+    compact_tabs,
+    split_sizes,
+)
 
 LEFT = "left"
 RIGHT = "right"
@@ -93,66 +105,105 @@ def drop_rect(width, height, zone):
 
 # ── taking a panel out ───────────────────────────────────────────────────
 
-def remove_panel(node, panel_id):
-    """*node* without *panel_id*, or None when nothing would be left.
+def _map_blocks(node: Node | None, edit: Callable[[Leaf | Tabs], Node | None]) -> Node | None:
+    """Apply an edit at each leaf/tab strip, retaining the original split slots."""
+    if node is None:
+        return None
+    if not isinstance(node, Split):
+        return edit(node)
+    children = tuple(_map_blocks(child, edit) for child in node.children)
+    if children and children == node.children:
+        return node
+    return compact_split(node.orientation, children, node.sizes, node.resizable,
+                         node.spacing, node.margins)
 
-    Collapses as it goes: a split with one child left *is* that child, and a
-    tab strip with one page left is a plain column. Anything else would let
-    every drag leave a layer of empty scaffolding behind.
+
+def remove_panels(node: Node | None, panel_ids: Iterable[str]) -> Node | None:
+    """Prune in one pass, keeping the first placement of each remaining id.
+
+    Empty trees become None. Unchanged branches keep their layout (including
+    intentionally single-child columns); shortened branches collapse.
     """
-    if isinstance(node, Leaf):
-        return None if node.panel == panel_id else node
-    if isinstance(node, Tabs):
-        return _remove_from_tabs(node, panel_id)
-    if isinstance(node, Split):
-        return _remove_from_split(node, panel_id)
-    return node
+    seen = set(panel_ids)
+
+    def keep(pid):
+        if pid in seen:
+            return False
+        seen.add(pid)
+        return True
+
+    def prune(block):
+        if isinstance(block, Leaf):
+            return block if keep(block.panel) else None
+        pages = tuple(tuple(pid for pid in page if keep(pid)) for page in block.pages)
+        if pages and all(pages) and pages == block.pages and 0 <= block.current < len(pages):
+            return block
+        return compact_tabs(pages, block.current)
+
+    return _map_blocks(node, prune)
 
 
-def _remove_from_split(node: Split, panel_id: str):
-    sized = len(node.sizes) == len(node.children)
-    kept: list = []
-    shares: list[float] = []
-    for index, child in enumerate(node.children):
-        pruned = remove_panel(child, panel_id)
-        if pruned is None:
-            continue
-        kept.append(pruned)
-        if sized:
-            shares.append(node.sizes[index])
-    if not kept:
-        return None
-    if len(kept) == 1:
-        return kept[0]
-    total = sum(shares)
-    sizes = tuple(share / total for share in shares) if sized and total > 0 else ()
-    return Split(node.orientation, tuple(kept), sizes, node.resizable,
-                 node.spacing, node.margins)
-
-
-def _remove_from_tabs(node: Tabs, panel_id: str):
-    survivors = []
-    for index, page in enumerate(node.pages):
-        kept = tuple(pid for pid in page if pid != panel_id)
-        if kept:
-            survivors.append((index, kept))
-    if not survivors:
-        return None
-    if len(survivors) == 1:
-        return _page_node(survivors[0][1])
-    current = next((new for new, (old, _) in enumerate(survivors)
-                    if old >= node.current), len(survivors) - 1)
-    return Tabs((), current, tuple(page for _, page in survivors))
-
-
-def _page_node(panel_ids: tuple[str, ...]):
-    """One tab page as a standalone node — a column, like the host builds."""
-    if len(panel_ids) == 1:
-        return Leaf(panel_ids[0])
-    return Split(VERTICAL, tuple(Leaf(pid) for pid in panel_ids), (), False)
+def remove_panel(node, panel_id):
+    """*node* without *panel_id*, or None when nothing would be left."""
+    return remove_panels(node, (panel_id,))
 
 
 # ── putting a panel back ─────────────────────────────────────────────────
+
+def node_for_panels(panel_ids: Iterable[str], *, vertical: bool = True,
+                    as_page: bool = False) -> Node | None:
+    """One leaf or an ordered group, optionally kept together on one tab page."""
+    ids = tuple(dict.fromkeys(panel_ids))
+    if not ids:
+        return None
+    if len(ids) == 1:
+        return Leaf(ids[0])
+    if as_page:
+        return Tabs(pages=(ids,))
+    return Split(VERTICAL if vertical else HORIZONTAL, tuple(Leaf(pid) for pid in ids))
+
+
+def insert_subtree(existing: Node | None, subtree: Node | None, *,
+                   prepend: bool = True, as_tabs: bool = False) -> Node | None:
+    """Join two layouts without displacing panels already in *existing*.
+
+    A picker tab drop keeps old pages (a split counts as one composite page)
+    and appends a page per new panel. An edge drop keeps both subtrees intact.
+    """
+    existing = remove_panels(existing, ())
+    subtree = remove_panels(subtree, existing.panels() if existing else ())
+    if not existing or not subtree:
+        return existing or subtree
+    if as_tabs:
+        pages = existing.pages if isinstance(existing, Tabs) else (existing.panels(),)
+        pages += tuple((pid,) for pid in subtree.panels())
+        return Tabs((), len(pages) - 1, pages)
+    return Split(VERTICAL, (subtree, existing) if prepend else (existing, subtree))
+
+
+def replace_panels(node: Node | None, panel_ids: Iterable[str],
+                   subtree: Node | None) -> Node | None:
+    """Replace a set of slots at the first one's position, or append if absent.
+
+    Pages can only contain ids. Keep the other members of a mixed tab strip
+    above the replacement rather than flattening it into their pages.
+    """
+    slots = set(panel_ids)
+    node = remove_panels(node, ())
+    placed = node.panels() if node else ()
+    anchor = next((pid for pid in placed if pid in slots), None)
+    if anchor is None:
+        return insert_subtree(node, subtree, prepend=False)
+    subtree = remove_panels(subtree, set(placed) - slots)
+
+    def replace(block):
+        remaining = remove_panels(block, slots)
+        if anchor in block.panels():
+            return insert_subtree(remaining, subtree, prepend=False)
+        return remaining
+
+    return _map_blocks(node, replace)
+
 
 def insert_panel(node, panel_id: str, target: str, zone: str):
     """Place *panel_id* next to (or behind) *target*.
@@ -162,9 +213,9 @@ def insert_panel(node, panel_id: str, target: str, zone: str):
     draggable splitter. A drop across the axis wraps the target in a new
     split, which the user did ask for by dragging sideways.
     """
-    if panel_id == target or target not in node.panels():
+    if node is None or panel_id in node.panels():
         return node
-    return _insert(node, panel_id, target, zone)
+    return move_panel(node, panel_id, target, zone)
 
 
 def _insert(node, panel_id: str, target: str, zone: str):
@@ -174,12 +225,9 @@ def _insert(node, panel_id: str, target: str, zone: str):
         return _insert_into_tabs(node, panel_id, target, zone)
     if not isinstance(node, Split):
         return node
-    if zone == CENTER and not node.resizable and node.orientation == VERTICAL:
-        col_panels = []
-        for child in node.children:
-            col_panels.extend(child.panels())
-        if target in col_panels:
-            return Tabs((), 1, (tuple(col_panels), (panel_id,)))
+    if (zone == CENTER and not node.resizable and node.orientation == VERTICAL
+            and all(isinstance(child, Leaf) for child in node.children)):
+        return Tabs((), 1, (node.panels(), (panel_id,)))
     if _ORIENTATION_OF.get(zone) == node.orientation:
         for index, child in enumerate(node.children):
             if isinstance(child, Leaf) and child.panel == target:
@@ -206,16 +254,12 @@ def _insert_sibling(node: Split, index: int, panel_id: str, zone: str):
     at = index if zone in _BEFORE else index + 1
     children = list(node.children)
     children.insert(at, Leaf(panel_id))
-    sizes: tuple[float, ...] = ()
-    if len(node.sizes) == len(node.children):
-        # The newcomer takes half of what it was dropped onto; everything
-        # else keeps its share.
-        shares = list(node.sizes)
-        shares[index] = shares[index] / 2.0
+    shares = list(split_sizes(node.children, node.sizes, normalize=True))
+    if shares:
+        # Only the target gives up half its share to the newcomer.
+        shares[index] /= 2.0
         shares.insert(at, shares[index])
-        total = sum(shares) or 1.0
-        sizes = tuple(share / total for share in shares)
-    return Split(node.orientation, tuple(children), sizes, node.resizable,
+    return Split(node.orientation, tuple(children), tuple(shares), node.resizable,
                  node.spacing, node.margins)
 
 
@@ -269,69 +313,85 @@ def reorder_tab_page(node: Tabs, from_index: int, to_index: int):
     return Tabs((), current, tuple(pages))
 
 
-def merge_panel_into_page(node: Tabs, panel_id: str, target: str):
-    """Move *panel_id* into the page holding *target* (after *target*).
+def reorder_visible_pages(strip: Tabs, visible, moves, *, selected: int | None = None) -> Tabs:
+    """Replay a drag in visual coordinates; skipped pages keep their slots.
 
-    This is the "drop onto a tab header" gesture: the panel joins an
-    existing page instead of making a new one, and an emptied page is
-    dropped rather than kept as a ghost tab.
+    Qt knows the final selected index after a live drag. Without that hint,
+    follow the original active page through each crossing instead.
     """
-    if not isinstance(node, Tabs):
-        if target in node.panels():
-            return insert_panel(node, panel_id, target, CENTER)
-        return node
-    if panel_id == target or panel_id not in node.panels() \
-            or target not in node.panels():
-        return node
-    pages = [list(page) for page in node.pages]
-    try:
+    visible = tuple(visible)
+    slots = [i for i, page in enumerate(strip.pages) if page in visible]
+    if not slots or tuple(strip.pages[i] for i in slots) != visible:
+        return strip
+    current = slots.index(strip.current) if strip.current in slots else 0
+    ordered = Tabs(pages=visible, current=current)
+    for start, end in moves:
+        ordered = reorder_tab_page(ordered, start, end)
+    if ordered.pages == visible:
+        return strip
+    if selected is None or not 0 <= selected < len(slots):
+        selected = ordered.current
+    pages = list(strip.pages)
+    for slot, page in zip(slots, ordered.pages):
+        pages[slot] = page
+    return Tabs((), slots[selected], tuple(pages))
+
+
+def _merge_into_page(node: Node, ids: tuple[str, ...], target: str, *,
+                     select_target: bool) -> Node:
+    """Move a group atomically, before a source page can collapse the target."""
+    moved = set(ids)
+
+    def merge(block):
+        if target not in block.panels():
+            return remove_panels(block, moved)
+        if isinstance(block, Leaf):
+            # A stale tab header may now point at a standalone panel.
+            return insert_subtree(block, node_for_panels(ids), as_tabs=True)
+        pages = [tuple(pid for pid in page if pid not in moved) for page in block.pages]
         dst = next(i for i, page in enumerate(pages) if target in page)
-    except StopIteration:
+        at = pages[dst].index(target) + 1
+        pages[dst] = pages[dst][:at] + ids + pages[dst][at:]
+        current = block.current
+        if select_target or moved.intersection(block.pages[current]):
+            current = dst
+        return compact_tabs(pages, current)
+
+    return _map_blocks(node, merge)
+
+
+def merge_panel_into_page(node: Node, panel_id: str, target: str):
+    """Reorder a placed panel into the target page, following the active panel.
+
+    The legacy Tabs API rejects unknown sources; other roots historically
+    accepted them as center drops. Use drop_panels for external page merges.
+    """
+    if node is None or panel_id == target:
         return node
-
-    src = next(i for i, page in enumerate(pages) if panel_id in page)
-    if src == dst:
-        pages[dst].remove(panel_id)
-        target_idx = pages[dst].index(target)
-        pages[dst].insert(target_idx + 1, panel_id)
-        return Tabs((), node.current, tuple(tuple(p) for p in pages))
-    pages[src].remove(panel_id)
-    target_idx = pages[dst].index(target)
-    pages[dst].insert(target_idx + 1, panel_id)
-    current = node.current
-    if not pages[src]:
-        del pages[src]
-        if current == src:
-            current = dst if dst < src else dst - 1
-        elif src < current:
-            current -= 1
-    elif current == src:
-        current = dst
-
-    if len(pages) == 1:
-        return _page_node(tuple(pages[0]))
-    current = max(0, min(current, len(pages) - 1))
-    return Tabs((), current, tuple(tuple(page) for page in pages))
+    placed = node.panels()
+    if target not in placed:
+        return node
+    if panel_id not in placed:
+        return node if isinstance(node, Tabs) else insert_panel(node, panel_id, target, CENTER)
+    return _merge_into_page(remove_panels(node, ()), (panel_id,), target, select_target=False)
 
 
 def normalize_tabs_in_split(node: Node) -> Node:
-    """If a vertical stack mixes a Tabs and Leafs, merge the Leafs into the Tabs pages."""
+    """Fold loose leaves into a single tab strip only when nothing else is lost."""
     if not isinstance(node, Split) or node.orientation != VERTICAL or node.resizable:
         return node
-    tab_idx = next((i for i, c in enumerate(node.children) if isinstance(c, Tabs)), None)
-    if tab_idx is None:
+    strips = [child for child in node.children if isinstance(child, Tabs)]
+    leaves = [child.panel for child in node.children if isinstance(child, Leaf)]
+    if len(strips) != 1 or not leaves or len(leaves) + 1 != len(node.children):
         return node
-    tab_child = node.children[tab_idx]
-    leafs = [c.panel for c in node.children if isinstance(c, Leaf)]
-    if not leafs:
+    tabs = strips[0]
+    if not tabs.pages:
         return node
-    pages = [list(p) for p in tab_child.pages]
-    curr = max(0, min(tab_child.current, len(pages) - 1))
-    for pid in leafs:
-        if pid not in pages[curr]:
-            pages[curr].append(pid)
-    return Tabs((), curr, tuple(tuple(p) for p in pages))
-
+    pages = list(tabs.pages)
+    current = max(0, min(tabs.current, len(pages) - 1))
+    known = set(tabs.panels())
+    pages[current] += tuple(pid for pid in dict.fromkeys(leaves) if pid not in known)
+    return Tabs((), current, tuple(pages))
 
 
 # ── the whole move ───────────────────────────────────────────────────────
@@ -339,22 +399,38 @@ def normalize_tabs_in_split(node: Node) -> Node:
 def move_panel(node, source: str, target: str, zone: str):
     """*node* with *source* moved next to *target*, or *node* unchanged.
 
-    Refusing beats guessing: a drop onto itself, an unknown zone, a panel
-    this tree does not hold, or a move that would empty the tree all leave
-    the arrangement exactly as it was.
+    The source may be external. A self drop, unknown zone or missing target
+    leaves the arrangement exactly as it was.
     """
-    if source == target or zone not in ZONES:
+    if node is None or source == target or zone not in ZONES or target not in node.panels():
         return node
-    placed = node.panels()
-    if target not in placed:
-        return node
-    if source in placed:
-        pruned = remove_panel(node, source)
-    else:
-        pruned = node
-    if pruned is None or target not in pruned.panels():
-        return node
-    return insert_panel(pruned, source, target, zone)
+    return _insert(remove_panel(node, source), source, target, zone)
+
+
+def drop_panels(existing: Node | None, panel_ids: Iterable[str],
+                target: str | None = None, zone: str | None = None, *,
+                prepend: bool = True, as_tabs: bool = False) -> Node | None:
+    """Apply a drag payload without consulting any host or ownership state.
+
+    Single panels land next to the hit. Page headers accept whole groups in
+    order, even from outside the tree. Other group drops use the picker rule:
+    above/before or below/after the old layout, or appended as new tabs.
+    """
+    ids = tuple(dict.fromkeys(panel_ids))
+    if not ids:
+        return existing
+    if target is None or not existing or not existing.panels():
+        return insert_subtree(existing, node_for_panels(ids), prepend=prepend, as_tabs=as_tabs)
+    if target not in existing.panels() or target in ids:
+        return existing
+    if zone == MERGE_PAGE:
+        return _merge_into_page(remove_panels(existing, ()), ids, target, select_target=True)
+    if zone not in ZONES:
+        return existing
+    if len(ids) == 1:
+        return move_panel(existing, ids[0], target, zone)
+    return insert_subtree(remove_panels(existing, ids), node_for_panels(ids),
+                          prepend=zone in _BEFORE, as_tabs=as_tabs or zone == CENTER)
 
 
 # ── reconciling a saved tree with what must be shown ─────────────────────
@@ -400,11 +476,7 @@ def reconcile_panel_tree(saved: Node, required_panels, *, dock_panels=(),
     left exactly where it was.
     """
     dock_set = set(dock_panels)
-    node: Node | None = saved
-    for panel_id in dict.fromkeys(dock_panels):
-        if node is None:
-            break
-        node = remove_panel(node, panel_id)
+    node = remove_panels(saved, dock_set)
     present = set(node.panels()) if node is not None else set()
     for panel_id in required_panels:
         if panel_id in dock_set or panel_id in present:

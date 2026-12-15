@@ -1,6 +1,6 @@
 # Color Wheels, Spaces, Mixer & LAB Harmony
 
-Colorink's floating-point color engine brings together **5 color wheel modules**, **dual Wheel / Circulant LAB views**, **5 harmony skeletons**, the **SAI-style Color Mixer**, **Crescent & Ringless Angled Color Compare**, **Cross-Space SV Lock**, and an **inline color readout**.
+Colorink's floating-point color engine brings together **5 color wheel modules**, **LAB and OKLab discs**, **5 harmony skeletons**, the **SAI-style Color Mixer**, **Crescent & Ringless Angled Color Compare**, **Cross-Space SV Lock**, and an **inline color readout**.
 
 ![Colorink 5 Color Modules & Circulant LAB Harmony Disc](/shots/color-engine.webp)
 
@@ -18,18 +18,20 @@ Switch modules from the top **PickerTabBar** via click, drag-to-reorder, or scro
 | **RGB** | Red · Green · Blue Slice | Orthogonal RGB cube cross-section for direct channel control. |
 | **LCH (OKLCh)** | Perceptual Lightness · Chroma · Hue | Modern perceptually uniform space — ideal for disciplined concept-art palettes. |
 
-> [!TIP] Custom Tab Bar & Independent Floating Wheels
-> Choose which modules appear in **Settings → Wheel**, drag to reorder, or tear off any wheel or LAB view into its own pinned floating window.
+> [!TIP] Customize tabs and create a floating picker
+> In the main window, open **Edit workspace → Modules** and click the adjustment icon at the bottom right of a wheel card. Choose **Global options → Modules shown as tabs**. Drag tabs to reorder them or scroll to switch tabs.
+>
+> To put a picker beside the canvas, choose **Edit workspace → Modules → ＋ New floating window** in the main window. In the new editor, click an available wheel, LAB view, or OKLab view, or drag it into the empty window. A gray lock means the module is in use. Dropping it outside cancels the drag.
 
 ---
 
-## 2. Wheel & Circulant LAB Dual Views
+## 2. Color wheels and LAB / OKLab discs
 
-Jump freely between standard color wheels and the smooth Circulant LAB / OKLab disc:
-
-- **Hover Toggle (Fastest)**: Press **`Space`** while hovering over the wheel or tab bar;
-- **Global Shortcut**: Press **`Ctrl + Alt + L`** from anywhere;
-- **Floating View Button**: Click the crisp vector icon at the bottom right of the picker;
+- **Main window:** When the wheel and LAB view are both enabled and ungrouped, use the switch in the main picker. If it’s hidden, open a wheel card’s properties in the main window and check **Global options → Show wheel / LAB switch**. The global shortcut `Ctrl + Alt + L` affects only the main picker.
+- **Switch between LAB and OKLab or compare them:** New installations start with OKLab. Add **LAB view** under **Edit workspace → Modules → Pickers** to switch between the two views using tabs. To see both, drag a view’s grip or card to the bottom edge of **History** or an edge of the picker. Drag the docked view back to the top tab strip to merge it into the picker. See [Docking and face groups](/en/guide/floating-and-layout).
+- **Floating windows:** A floating wheel no longer has a built-in LAB mode. Open **Modules → Pickers** in that window and add **LAB view** or **OKLab view** separately. Flipping the main picker leaves floating windows unchanged.
+- **Grouped pickers:** In either window, place the wheel and view on opposite faces of one group. Click **⇄** next to the workspace icon at the top left to flip the whole group. Once grouped, the main picker uses the group button instead of its own switch.
+- **Local shortcut:** Assign a key under **Settings → Hotkeys → Flip group**. Over a group member, it flips only that group. Over the ungrouped main picker, it switches between the wheel and LAB. The default `Space` shortcut cycles tabs.
 - **Layout Options**: Switch between **Circulant Disc** and **Square** shapes, horizontal mirror, independent vertical lightness gamut bar, subtle checkerboard backdrop, or **Ringless Mode** (hides the outer ring to maximize the color slice).
 
 ---
@@ -69,13 +71,15 @@ Enable harmony on the LAB disc to display live color-theory skeletons:
 - **Exact One-Click Revert**: Hover the previous-color zone to reveal the high-contrast `↺` revert icon and click to restore the exact prior source-space anchor color. Automatically dismisses on eyedropper pick, external app sync, or transparent toggle.
 
 ### Cross-Space SV Lock (Value / Saturation Lock)
-- Enable **SV Lock** (top-left lock icon or Settings) to anchor perceptual lightness and chroma/saturation in **`OKLCh`**, **`CIE LCh`**, **`HSV`**, **`VHSV`**, or **`HSL`**;
+- Click the lock icon at the top left of the wheel to enable **SV Lock**. In the main window’s wheel properties, use **Global options → Lock color space** to anchor perceptual lightness and chroma/saturation in **`OKLCh`**, **`CIE LCh`**, **`HSV`**, **`VHSV`**, or **`HSL`**;
 - Sweep hues across the outer ring or hue slider **without breaking your painting's value structure**; wide-gamut target values are preserved so passing through narrow-gamut hues never permanently desaturates your color;
 - Adjusting saturation/chroma in another color space projects cleanly onto the locked lightness anchor.
 
 ---
 
 ## 5. Inline Color Readout & Dual Swatches
+
+In **Edit workspace → Modules**, click the adjustment icon on a wheel card. Use the preview to show or hide that wheel’s swatches, previous-color comparison, SV lock button, and color readout. Keep the swatches visible to see the previous color. Each wheel saves these choices independently and keeps them when moved to another window.
 
 - **ColorValueReadout**: Embedded directly beneath the wheel, LAB view, and floating panes — **left-click** to cycle `RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX`, **right-click** to select a format or **copy without stealing focus**;
 - **Foreground / Background Dual Slots**: Click to select the active slot; right-click for multi-format copy;

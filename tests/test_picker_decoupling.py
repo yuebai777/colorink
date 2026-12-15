@@ -26,7 +26,6 @@ from ui.color_conversions import rgb_to_hsv
 from ui.color_model import ColorState
 from ui.panels import registry
 from ui.panels import tree as dock
-from ui.panels import registry
 from ui.window.floating_mixin import FloatingPanelsMixin
 from ui.window.layout import LayoutMixin
 from ui.window.picker_actions import PickerActionsMixin
@@ -264,6 +263,9 @@ class _TabBar(_Widget):
         self.items = []
         self.active = ""
 
+    def set_return_hint(self, enabled):
+        self.return_hint = enabled
+
     def set_tabs(self, items, active):
         self.items = list(items)
         self.active = active
@@ -308,6 +310,9 @@ class _FakeDrop:
 
     def owns_panel(self, _panel_id):
         return self.owns
+
+    def host_owning(self, panel_id):
+        return self if self.owns_panel(panel_id) else None
 
     def center_shows_picker(self):
         return True
@@ -382,7 +387,7 @@ def test_semantic_b_lab_only_forces_lab_and_disables_toggle():
     assert harness.stack.currentIndex() == 1
     assert harness.stack.isHidden() is False
     assert harness.preview_box.isVisible() is True
-    assert harness.picker_tab_bar.tab_keys() == ["lab", "oklab"]
+    assert harness.picker_tab_bar.tab_keys() == ["oklab"]
 
     harness.update_mode_buttons_visibility()
     assert harness.btn_mode_wheel.isHidden() is True
@@ -755,7 +760,7 @@ def test_semantic_c_lab_scope_soft_hides_lab_window():
     assert window.hide_calls == 1
 
 
-def test_semantic_c_disables_and_restores_floating_lab_view_toggle():
+def test_lab_visibility_never_reactivates_embedded_lab_on_a_wheel():
     cfg = _base_cfg(
         showColorWheel=True,
         showLabVisualizer=False,
@@ -766,12 +771,13 @@ def test_semantic_c_disables_and_restores_floating_lab_view_toggle():
     harness = _FloatingHarness(cfg, [window])
 
     harness.sync_floating_picker_visibility()
-    assert page.view_mode == "wheel"
-    assert page.lab_enabled is False
+    assert not page.view_calls and not page.lab_calls
+    assert not window._visibility_suppressed
 
     cfg["showLabVisualizer"] = True
     harness.sync_floating_picker_visibility()
-    assert page.lab_enabled is True
+    assert not page.view_calls and not page.lab_calls
+    assert not window._visibility_suppressed
 
 
 # ── 8. standalone swatch bar panel ────────────────────────────────────────
@@ -918,69 +924,116 @@ def test_swatch_bar_right_click_opens_the_color_menu(qapp):
         panel.deleteLater()
 
 
-# ── 9. settings sidebar: visibility toggles & dependent controls ──────────
+# ── Workspace: module membership, inline elements and property pages ──────
 
 
-def test_settings_sidebar_picker_visibility_round_trip(qapp, monkeypatch):
+@pytest.fixture
+def workspace_host(qapp, tmp_path, monkeypatch):  # noqa: F811
+    """Exercise the real workspace save/refresh path without OS hooks or a tray."""
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtWidgets import QWidget
+
     from ui.settings_sidebar import SettingsSidebar
+    from ui.window.workspace import WorkspaceMixin
+    from ui.workspace_elements import ElementsEditor
+    from ui.workspace_library import ModuleLibrary
 
-    cfg = config.default_hotkey_config()
-    saved = []
-    monkeypatch.setattr(config, "load_hotkey_config", lambda: dict(cfg))
-    monkeypatch.setattr(
-        config, "save_hotkey_config", lambda c: saved.append(dict(c)))
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    cfg = config.load_hotkey_config()
+    cfg.update(historyColors=[[12, 34, 56]], popupBlockOutsideClick=True, wheelModuleTabs=["hsv"],
+               visualizerMode="lab", labVisualizerTabs=["lab"])
+    config.save_hotkey_config(cfg)
 
-    sidebar = SettingsSidebar()
-    try:
-        sidebar.refresh_ui()
-        assert sidebar.cb_show_color_wheel.isChecked() is True
-        assert sidebar.cb_show_lab_visualizer.isChecked() is True
-        assert sidebar.cb_hide_wheel_affects_floating.isChecked() is False
-        assert sidebar.cb_show_picker_swatches.isChecked() is True
-        assert sidebar.cb_swatch_bar.isChecked() is False
+    class Host(WorkspaceMixin, _PickerHarness, QWidget):
+        _main_workspace_open = True
 
-        sidebar.cb_show_color_wheel.setChecked(False)
-        assert sidebar.combo_module.isEnabled() is False
-        assert sidebar.cb_flip_wheel.isEnabled() is False
-        assert sidebar.ringless_settings.isEnabled() is False
-        assert all(cb.isEnabled() is False
-                   for cb in sidebar.wheel_tab_checks.values())
-        # LAB is still on, so overlay swatch controls stay usable.
-        assert sidebar.cb_show_picker_swatches.isEnabled() is True
-        assert sidebar.combo_pos.isEnabled() is True
+        def __init__(self):
+            QWidget.__init__(self)
+            _PickerHarness.__init__(self, config.load_hotkey_config())
 
-        sidebar.cb_show_lab_visualizer.setChecked(False)
-        assert sidebar.cb_show_picker_swatches.isEnabled() is False
-        assert sidebar.combo_pos.isEnabled() is False
-        assert sidebar.cb_show_module_btn.isEnabled() is False
-        assert sidebar.lbl_picker_visibility_hint.isHidden() is False
+        def _apply_workspace_settings(self, *previous):
+            self._sync_picker_tab_bar()
+            self.update_mode_buttons_visibility()
 
-        sidebar.cb_hide_wheel_affects_floating.setChecked(True)
-        sidebar.cb_show_picker_swatches.setChecked(False)
-        sidebar.cb_swatch_bar.setChecked(True)
-        sidebar.save_settings()
+        def refresh_slider_visibility_and_order(self):
+            # No dock host in this fixture. The library reads membership from cfg.
+            pass
 
-        last = saved[-1]
-        assert last["showColorWheel"] is False
-        assert last["showLabVisualizer"] is False
-        assert last["hideWheelAffectsFloating"] is True
-        assert last["showPickerSwatches"] is False
-        assert last["showSlidersSwatchBar"] is True
+        def toggle_picker_mode(self):
+            self.stack.setCurrentIndex(1 - self.stack.currentIndex())
+            self._sync_picker_tab_bar()
 
-        # Re-enabling restores the wheel-only controls and the tab invariant.
-        sidebar.cb_show_color_wheel.setChecked(True)
-        sidebar.cb_show_lab_visualizer.setChecked(True)
-        assert sidebar.combo_module.isEnabled() is True
-        assert sidebar.cb_flip_wheel.isEnabled() is True
-        assert sidebar.ringless_settings.isEnabled() is True
-        assert sidebar.cb_show_picker_swatches.isEnabled() is True
-        assert sidebar.combo_pos.isEnabled() is True
-        assert sidebar.cb_show_module_btn.isEnabled() is True
-        assert sidebar.lbl_picker_visibility_hint.isHidden() is True
-        assert any(cb.isChecked() for cb in sidebar.wheel_tab_checks.values())
-    finally:
-        sidebar.close()
-        sidebar.deleteLater()
+    main = Host()
+    main.settings_sidebar = SettingsSidebar(main)
+    main.library = ModuleLibrary(main, main)
+    main.library.toggled.connect(main.workspace_toggle)
+    main.elements = ElementsEditor(main, main)
+
+    def refresh():
+        main.library.refresh()
+        main.elements.refresh()
+
+    main.workspace_editor = SimpleNamespace(changed=refresh)
+    yield main
+    main.deleteLater()
+    qapp.sendPostedEvents(main, QEvent.Type.DeferredDelete)
+
+
+def test_workspace_picker_visibility_round_trip(workspace_host):
+    from PyQt6.QtWidgets import QAbstractButton
+
+    main = workspace_host
+    sidebar = main.settings_sidebar
+    wheel = sidebar.workspace_properties(registry.PICKER, main)
+    lab = sidebar.workspace_properties(registry.LAB_FLOAT_ID, main)
+    wheel_card = main.library.findChild(QAbstractButton, "module_wheel.hsv")
+    lab_card = main.library.findChild(QAbstractButton, "module_" + registry.LAB_FLOAT_ID)
+    bar_card = main.library.findChild(QAbstractButton, "module_" + registry.SWATCH_BAR)
+    swatches = main.elements.findChild(QAbstractButton, "showPickerSwatches")
+    switch = main.elements.findChild(QAbstractButton, "showLabToggleButton")
+    tabs = main.elements.findChild(QAbstractButton, "showModuleSwitchButton")
+    assert wheel_card.isChecked() and lab_card.isChecked() and not bar_card.isChecked()
+    assert not wheel.cb_hide_wheel_affects_floating.isChecked()
+    assert swatches.isChecked() and switch.isEnabled()
+    before = config.load_hotkey_config()
+
+    wheel_card.click()
+    assert not wheel_card.isChecked() and main.stack.currentIndex() == 1
+    assert not switch.isEnabled() and not main.stack.isHidden()
+    main.elements.set_panel(registry.LAB_FLOAT_ID)
+    assert swatches.isEnabled() and wheel.combo_pos.isEnabled()
+    assert main.preview_box.isVisible()
+    swatches.click()
+    assert not swatches.isChecked() and main.preview_box.isHidden()
+    assert not main.stack.isHidden()
+
+    lab_card.click()
+    assert not lab_card.isChecked() and main.stack.isHidden()
+    assert main.picker_tab_bar.isHidden() and not switch.isEnabled()
+    # Hidden modules remain configurable in the editor, unlike the old sidebar.
+    wheel.cb_hide_wheel_affects_floating.click()
+    assert lab.cb_hide_wheel_affects_floating.isChecked()
+    bar_card.click()
+    assert bar_card.isChecked()
+    assert config.load_hotkey_config() == dict(
+        before, showColorWheel=False, showLabVisualizer=False,
+        hideWheelAffectsFloating=True, showPickerSwatches=False, showSlidersSwatchBar=True,
+    )
+
+    wheel_card.click()
+    assert main.stack.currentIndex() == 0 and not main.stack.isHidden()
+    assert not switch.isEnabled()
+    lab_card.click()
+    main.elements.set_panel(registry.PICKER)
+    assert wheel_card.isChecked() and lab_card.isChecked() and switch.isEnabled()
+    assert wheel.combo_module.isEnabled() and wheel.cb_flip_wheel.isEnabled()
+    assert wheel.ringless_settings.isEnabled() and wheel.combo_pos.isEnabled()
+    assert swatches.isEnabled() and not swatches.isChecked() and tabs.isEnabled()
+    assert all(cb.isEnabled() for cb in wheel.wheel_tab_checks.values())
+    assert any(cb.isChecked() for cb in wheel.wheel_tab_checks.values())
+    assert config.load_hotkey_config() == dict(
+        before, hideWheelAffectsFloating=True, showPickerSwatches=False, showSlidersSwatchBar=True,
+    )
 
 
 # ── real-window integration ───────────────────────────────────────────────
@@ -990,6 +1043,7 @@ import os, sys
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, r'ROOT')
 from unittest.mock import patch
+from PyQt6.QtCore import QEvent, QThreadPool, QTimer
 from PyQt6.QtWidgets import QApplication
 from core import config
 from ui.panels import registry
@@ -998,6 +1052,8 @@ import ui.main_window as main_window
 app = QApplication(sys.argv)
 
 PATCHES = [
+    # Visibility checks do not need background wheel renders.
+    patch('ui.color_wheel.ColorWheel.schedule_slice_prewarm'),
     patch('core.config.load_hotkey_config', side_effect=lambda: dict(CFG)),
     patch('core.config.save_hotkey_config', side_effect=lambda c: CFG.update(c)),
     patch('core.memory_sync.MemorySyncThread.start'),
@@ -1021,7 +1077,17 @@ def run(overrides, body):
         try:
             body(win, CFG)
         finally:
-            win.close(); app.processEvents()
+            # close() only hides to the tray. Retire this scenario's event
+            # filters, timers and render workers before constructing the next
+            # window with a different config in the same QApplication.
+            app.removeEventFilter(win)
+            win.hide()
+            for timer in win.findChildren(QTimer):
+                timer.stop()
+            for pool in win.findChildren(QThreadPool):
+                assert pool.waitForDone(10000), 'picker renderer did not finish'
+            win.deleteLater()
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 def lab_only(win, cfg):
     assert win.stack.currentIndex() == 1, win.stack.currentIndex()

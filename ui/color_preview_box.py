@@ -1,12 +1,10 @@
-"""ColorPreviewBox 鈥?overlapping fg/bg color circles drawn with QPainter.
+"""ColorPreviewBox — overlapping fg/bg color circles drawn with QPainter.
 
 Extracted from ui.main_window so the preview widget can evolve independently
 (e.g. ringless mode) without touching the main window module.
 """
 
 from __future__ import annotations
-
-from typing import Any, cast
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
@@ -45,6 +43,7 @@ class ColorPreviewBox(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self._compare = _cmp.CompareAnimator(self)
+        self._compare_enabled = True
         self._trans_tile = TransparentTile(self)
         self._trans_tile.clicked.connect(lambda: request_transparent(self))
 
@@ -63,9 +62,16 @@ class ColorPreviewBox(QWidget):
         self.bg_color = bg
         self.update()
 
+    def set_compare_enabled(self, enabled: bool) -> None:
+        # Presentation is per wheel. Hiding this crescent must not discard
+        # the shared prior colour, or make a hidden hit target clickable.
+        self._compare_enabled = enabled
+        if not enabled:
+            self._compare.set_state(None, False, animate=False)
+
     def set_compare_state(self, color: QColor | None, active: bool, *, animate: bool = True) -> None:
         is_trans = self.fg_transparent if self.active_slot == "fg" else self.bg_transparent
-        self._compare.set_state(color, bool(active and not is_trans), animate=animate)
+        self._compare.set_state(color, bool(self._compare_enabled and active and not is_trans), animate=animate)
 
     def set_transparent(self, slot, transparent):
         setattr(self, f"{slot}_transparent", bool(transparent))
@@ -96,10 +102,8 @@ class ColorPreviewBox(QWidget):
 
         self._ringless_layout = layout
 
-        pad = layout.swatch_padding
-        sw = layout.swatch_width
-        sh = layout.swatch_height
-        gap = layout.swatch_gap
+        pad, gap = layout.swatch_padding, layout.swatch_gap
+        sw, sh = layout.swatch_width, layout.swatch_height
 
         # Row layout: FG stays left of BG; the transparent tile always takes
         # the innermost (window-centre) slot on either side.
@@ -126,9 +130,8 @@ class ColorPreviewBox(QWidget):
         bar_y = 0
         if layout.control_bar_position == "bottom" and visualizer_height is not None:
             bar_y = max(0, visualizer_height - layout.control_bar_height)
-        swatch_only_h = pad * 2 + sh
         y = title_bar_height + bar_y + centered_control_offset(
-            layout.control_bar_height, int(swatch_only_h)
+            layout.control_bar_height, int(widget_h)
         ) + layout.swatch_offset_y
         self.move(x, y)
         apply_preview_mouse_mask(self)

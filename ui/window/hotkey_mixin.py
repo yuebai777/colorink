@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+from itertools import count
 from typing import cast
 
 from PyQt6.QtCore import QTimer, pyqtSlot
@@ -10,6 +11,8 @@ from PyQt6.QtWidgets import QApplication
 
 from core import config, global_hotkeys, win_hotkey_hooks
 from ui.hotkey_button import capture_active, is_mouse_hotkey
+from ui.panels import flip
+from ui.window.lab_pages import offers_picker_tabs
 from ui.window.popup_mixin import MAIN_POPUP_TARGET
 
 # Zone gate for pickKey: the picker hook DLL really swallows clicks, so
@@ -21,8 +24,9 @@ except Exception:
 
 
 FLOAT_TAB_HOTKEY_PREFIX = "__float_tab__:"
-FLOAT_LAB_HOTKEY_PREFIX = "__float_lab__:"
 FLOAT_POPUP_HOTKEY_PREFIX = "__float_popup__:"
+FLIP_HOTKEY_PREFIX = "__workspace_flip__:"
+_flip_slots = count()
 
 
 class HotkeyMixin:
@@ -155,6 +159,9 @@ class HotkeyMixin:
             global_hotkeys.bind_hotkey(hotkey_type, value)
 
     def update_hotkey_bindings(self):
+        # Never recycle a slot: a signal queued before a preset switch or a
+        # shortcut capture must not be dispatched against its replacement.
+        self._flip_hotkey_targets = {}
         global_hotkeys.unbind_all()
         # Push the zone-filter switch into global_hotkeys before rebinding so
         # the mouse-button gate reflects the latest config immediately.
@@ -182,30 +189,36 @@ class HotkeyMixin:
         unique_fn = getattr(self, "_unique_floating_windows", None)
         classify_fn = getattr(self, "_classify_floating_window", None)
         has_content_fn = getattr(self, "_floating_window_has_visible_content", None)
-        if callable(unique_fn):
-            for win_obj in unique_fn():
+        windows = unique_fn() if callable(unique_fn) else []
+        if windows:
+            for win_obj in windows:
                 if callable(has_content_fn) and not has_content_fn(win_obj):
                     continue
                 win_id = getattr(win_obj, "panel_id", "")
                 if not win_id:
                     continue
                 if callable(classify_fn):
-                    pages, _labs, slider_pids = classify_fn(win_obj)
-                    allow_tab = bool(pages or slider_pids)
-                    allow_lab = any(getattr(p, "lab_enabled", False) for p in pages)
+                    pages, planes, slider_pids = classify_fn(win_obj)
+                    allow_tab = bool(slider_pids) or offers_picker_tabs(pages, planes, slider_pids)
                 else:
                     allow_tab = True
-                    allow_lab = True
                 prefs = config.get_floating_window_hotkeys(self.cfg, win_id)
                 if allow_tab and prefs["tab_key"]:
                     HotkeyMixin._bind_global_slot(
                         f"{FLOAT_TAB_HOTKEY_PREFIX}{win_id}", prefs["tab_key"])
-                if allow_lab and prefs["lab_key"]:
-                    HotkeyMixin._bind_global_slot(
-                        f"{FLOAT_LAB_HOTKEY_PREFIX}{win_id}", prefs["lab_key"])
                 if prefs["popup_key"]:
                     HotkeyMixin._bind_global_slot(
                         f"{FLOAT_POPUP_HOTKEY_PREFIX}{win_id}", prefs["popup_key"])
+        # Keep existing global shortcuts' priority in the hook duplicate check.
+        # _window_faces hydrates saved float options even before the first paint.
+        faces = getattr(self, '_window_faces', None)
+        if callable(faces):
+            for window in (None, *windows):
+                for group in faces(window):
+                    if target := flip.hotkey_target(group):
+                        slot = f'{FLIP_HOTKEY_PREFIX}{next(_flip_slots)}'
+                        self._flip_hotkey_targets[slot] = window, target
+                        HotkeyMixin._bind_global_slot(slot, target[0])
         # Hard-wired, unbindable escape hatch: with showTitleBar=false, the
         # right button occupied and the tray unreachable, every visible entry
         # into settings can be unbound — keep one combo that always opens
@@ -215,6 +228,20 @@ class HotkeyMixin:
 
     @pyqtSlot(str)
     def on_hotkey_triggered(self, hotkey_type):
+        if hotkey_type.startswith(FLIP_HOTKEY_PREFIX):
+            target = getattr(self, '_flip_hotkey_targets', {}).get(hotkey_type)
+            if not target or capture_active() or self._workspace_restoring or self._float_mutating:
+                return
+            window, identity = target
+            if window is not None and window not in self._unique_floating_windows():
+                return
+            if self.editor_for(window) is not None:
+                return
+            for index, group in enumerate(self._window_faces(window)):
+                if flip.hotkey_target(group) == identity:
+                    self.workspace_flip_at(window, index)
+                    break
+            return
         if hotkey_type == "__openSettings":
             # Unbindable fallback combo (Ctrl+Alt+Shift+,) — always opens
             # settings, even when the main window is hidden to tray. Uses the
@@ -222,23 +249,25 @@ class HotkeyMixin:
             # panic can never close the settings window again.
             self._show_settings_window()
             return
-        if hotkey_type == "hideWindowKey":
-            # 统一走 toggle_visibility，确保手动隐藏时设置 _user_hidden，
-            # 前台追踪器不会立刻又把窗口拉出来。
+        if hotkey_type in ("hideWindowKey", "followMouseKey"):
+            if capture_active():
+                return
+            is_visible = callable(getattr(self, "isVisible", None)) and self.isVisible()
+            minimized = callable(getattr(self, "isMinimized", None)) and self.isMinimized()
+            showing = not is_visible or minimized
+            summon = hotkey_type == "followMouseKey" or (
+                showing and getattr(self, "follow_mouse_active", False)
+            )
             active = getattr(self, "_active_popup", None)
-            if active is not None and active.window is self and self.isVisible():
+            if active is not None and active.window is self and (summon or is_visible):
                 dismiss = getattr(self, "dismiss_active_popup", None)
                 if callable(dismiss):
-                    dismiss(restore_pos=True)
-            self.toggle_visibility()
-        elif hotkey_type == "toggleTitleBarKey":
-            self.toggle_title_bar()
-        elif hotkey_type == "followMouseKey":
-            active = getattr(self, "_active_popup", None)
-            if active is not None and active.window is self:
-                dismiss = getattr(self, "dismiss_active_popup", None)
-                if callable(dismiss):
-                    dismiss(restore_pos=False)
+                    dismiss(restore_pos=not summon)
+            if hotkey_type == "hideWindowKey":
+                # Preserve _user_hidden so the foreground tracker respects a manual hide.
+                self.toggle_visibility()
+                return
+
             # Summon/move to the cursor in one press even when follow-mouse
             # is already active or the window was hidden — toggling off on
             # every odd press forced users (especially stylus users) to press
@@ -256,8 +285,13 @@ class HotkeyMixin:
                     sidebar.cb_follow_mouse.blockSignals(True)
                     sidebar.cb_follow_mouse.setChecked(True)
                     sidebar.cb_follow_mouse.blockSignals(False)
+                    refresh = getattr(sidebar, "_refresh_hotkey_conflict_ui", None)
+                    if callable(refresh):
+                        refresh()
 
             self.show_window_at_cursor()
+        elif hotkey_type == "toggleTitleBarKey":
+            self.toggle_title_bar()
         elif hotkey_type == "popupMainWindowKey":
             if capture_active():
                 return
@@ -279,7 +313,10 @@ class HotkeyMixin:
                 print("[Hotkeys] Local LAB toggle shortcut (no-focus)")
                 self._run_lab_view_shortcut()
         elif hotkey_type == "toggleLabGlobalKey":
-            print("[Hotkeys] Toggle LAB view (global)")
+            # Only the main picker handles this key. Floating groups have their own slots.
+            if capture_active():
+                return
+            print("[Hotkeys] Toggle main picker (global)")
             toggle = getattr(self, "toggle_lab_global", None)
             if callable(toggle):
                 toggle()
@@ -298,11 +335,6 @@ class HotkeyMixin:
         elif hotkey_type.startswith(FLOAT_TAB_HOTKEY_PREFIX):
             win_id = hotkey_type[len(FLOAT_TAB_HOTKEY_PREFIX):]
             fn = getattr(self, "toggle_floating_window_tabs", None)
-            if callable(fn):
-                fn(win_id)
-        elif hotkey_type.startswith(FLOAT_LAB_HOTKEY_PREFIX):
-            win_id = hotkey_type[len(FLOAT_LAB_HOTKEY_PREFIX):]
-            fn = getattr(self, "toggle_floating_window_lab", None)
             if callable(fn):
                 fn(win_id)
         elif hotkey_type.startswith(FLOAT_POPUP_HOTKEY_PREFIX):
@@ -327,6 +359,10 @@ class HotkeyMixin:
                         and input_zones.ignore_at_cursor()):
                     print("[Hotkeys] pickKey ignored: cursor over taskbar/tray/shell UI")
                     return
+                # Even minimum-alpha input surfaces can tint the picker snapshot.
+                active = getattr(self, "_active_popup", None)
+                if active is not None and active.shield is not None:
+                    active.shield.hide()
                 self.picker_overlay.start()
                 print("[Hotkeys] Global Color Picker activated")
         elif hotkey_type == "grayscaleFilterKey":
@@ -347,6 +383,9 @@ class HotkeyMixin:
     def _on_picker_activated(self):
         """Picker overlay is up — pause the sync thread so its GIL
         traffic and repaint signals cannot drop the picker's frames."""
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.shield is not None:
+            active.shield.hide()
         on_local = getattr(self, "_on_local_color_edit_started", None)
         if callable(on_local):
             on_local()
@@ -358,6 +397,9 @@ class HotkeyMixin:
         """Picker overlay is gone — resume the sync thread. The picked
         colour is written after stop() emits this, so nothing is lost."""
         self._picker_last_deactivated_mono = time.monotonic()
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.shield is not None:
+            active.shield.refresh()
         st = getattr(self, "sync_thread", None)
         if st is not None:
             st.paused = False

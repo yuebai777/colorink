@@ -5,13 +5,17 @@ settings window management, foreground visibility tracking and dynamic
 window-flag updates.
 """
 
-import os
-
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMenu, QPushButton
 
 from core import config
-from core.foreground import (
+from core.color_modules import (
+    enable_lab_tab,
+    normalize_lab_visualizer_tabs,
+    reorder_lab_tabs,
+    reorder_wheel_tabs,
+)
+from core.foreground import (  # noqa: F401 (compat re-exports for ForegroundMixin & test hooks)
     _is_popup_menu_class,
     _resolve_process_exe,
     identify_drawing_app,
@@ -19,42 +23,60 @@ from core.foreground import (
     resolve_auto_sync_mode,
 )
 from ui.lab_harmony import HARMONY_MODE_NAMES
-from ui.panels import registry
+from ui.panels import flip, registry, slider_layout
 from ui.widgets.picker_icon_button import PickerIconButton
+from ui.window.lab_pages import (
+    floating_lab_pages,
+    offers_picker_tabs,
+    standalone_lab_pages,
+    sync_docked_lab_settings,
+    sync_lab_color,
+)
+from ui.window.foreground_mixin import ForegroundMixin
+from ui.window.grayscale_mixin import GrayscaleMixin
 from ui.window.module_defs import (
     _LAB_VIZ_NAMES,
     _MODULE_DEFS,
     _MODULE_NAMES,
     _MODULE_ORDER,
-    normalize_lab_visualizer_order,
-    normalize_wheel_module_order,
-    normalize_wheel_module_tabs,
 )
+from ui.window.panels_mixin import column_plan
+from ui.window.picker_elements import compare_in_use, decorated_wheels, docked_planes, offers_lab_switch, primary_elements
+from ui.window.placements import applied_side_width, workspace_layout
+
+# Kept as module-level names so tests can monkeypatch either these or the
+# sys.modules entries. foreground_mixin reads them through this module first.
+win32gui = None
+win32process = None
 
 
 def _cfg_flag(owner, key: str, default: bool) -> bool:
     """Read a boolean picker flag, tolerating lightweight test harnesses."""
     cfg = getattr(owner, "cfg", None)
     if isinstance(cfg, dict):
+        if key == 'showLabVisualizer' and registry.lab_panel_id(cfg.get('visualizerMode')) in docked_planes(owner):
+            return False
+        if cfg.get(flip.KEY) and flip.picker_masked(cfg, key):
+            return False
         return bool(cfg.get(key, default))
     return bool(default)
 
 
-class PickerActionsMixin:
+class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
 
     # ── orthogonal picker visibility ─────────────────────────────────────
 
     def _is_wheel_enabled(self) -> bool:
         """The main wheel view is enabled by the user."""
-        return bool((getattr(self, "cfg", None) or {}).get("showColorWheel", True))
+        return _cfg_flag(self, "showColorWheel", True)
 
     def _is_lab_enabled(self) -> bool:
         """The main LAB/OKLab view is enabled by the user."""
-        return bool((getattr(self, "cfg", None) or {}).get("showLabVisualizer", True))
+        return _cfg_flag(self, "showLabVisualizer", True)
 
     def _is_picker_swatches_enabled(self) -> bool:
         """The fg/bg swatch cluster over the picker is enabled."""
-        return bool((getattr(self, "cfg", None) or {}).get("showPickerSwatches", True))
+        return primary_elements(self)["showPickerSwatches"]
 
     def _hide_wheel_affects_floating(self) -> bool:
         """Whether hiding the main wheel also soft-hides floating wheel/LAB pages."""
@@ -74,51 +96,28 @@ class PickerActionsMixin:
         tab_bar.wheelGripDropped.connect(self._on_wheel_grip_dropped)
         grip = getattr(self, "wheel_grip_bar", None)
         if grip is not None:
-            grip.float_requested.connect(
-                lambda _pid: self._float_active_wheel_page())
-            grip.toggled.connect(
-                lambda _pid: self._float_active_wheel_page())
             grip.menu_requested.connect(self._show_wheel_grip_menu)
         _sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
         if callable(_sync_tabs):
             _sync_tabs()
 
     def _wheel_visible_keys(self) -> list[str]:
-        """Enabled module keys whose page is not currently floating."""
+        """Use the same ownership rules as both module libraries, then mask the face."""
         if not _cfg_flag(self, "showColorWheel", True):
             return []
-        cfg = getattr(self, "cfg", {})
-        keys = normalize_wheel_module_tabs(
-            cfg.get("wheelModuleTabs"),
-            cfg.get("wheelModuleOrder"),
-            getattr(self, "_current_module", "hsv"),
-        )
-        windows = {}
-        windows_of = getattr(self, "floating_windows", None)
-        if callable(windows_of):
-            try:
-                windows = windows_of()
-            except Exception:
-                windows = {}
-        host = getattr(self, "panel_host", None)
-        pdrop = getattr(self, "picker_drop", None)
-        result = []
-        for key in keys:
-            panel_id = registry.wheel_panel_id(key)
-            if panel_id in windows:
-                continue
-            if host is not None:
-                try:
-                    if host.widget_for(panel_id) is not None:
-                        # Dragged into the shared slider host: it is a panel
-                        # there now, so it must not stay in the picker stack.
-                        continue
-                except RuntimeError:
-                    pass
-            if pdrop is not None and pdrop.owns_panel(panel_id):
-                continue
-            result.append(key)
-        return result
+        mask = flip.hidden(getattr(self, 'cfg', {}))
+        return [k for k in workspace_layout(self).tabs if registry.wheel_panel_id(k) not in mask]
+
+    def _lab_visible_keys(self) -> list[str]:
+        """Enabled LAB/OKLab tabs, masked by faces and detached docks."""
+        cfg = getattr(self, 'cfg', {}) or {}
+        if not cfg.get('showLabVisualizer', True):
+            return []
+        mask = flip.hidden(cfg) | docked_planes(self)
+        modes = normalize_lab_visualizer_tabs(
+            cfg.get('labVisualizerTabs'), cfg.get('labVisualizerOrder'),
+            cfg.get('visualizerMode'))
+        return [k for k in modes if registry.lab_panel_id(k) not in mask]
 
     def _sync_wheel_stack(self) -> list[str]:
         """Keep the wheel page stack in tab order; floating pages are absent."""
@@ -158,18 +157,52 @@ class PickerActionsMixin:
         stack = getattr(self, "stack", None)
         if stack is None:
             return
+        # A plane dragged out of the shared slot must not also occupy that
+        # slot. Keep an explicitly placed sibling on its own active face.
+        cfg = getattr(self, 'cfg', {})
+        docked = docked_planes(self)
+        hidden = flip.hidden(cfg)
+        source = flip.groups(cfg)
+        assigned = flip.members(source)
+        current = registry.lab_panel_id(cfg.get('visualizerMode'))
+        if cfg.get('showLabVisualizer', True) and (current in docked or current in hidden):
+            for mode in workspace_layout(self).lab_tabs:
+                pid = registry.lab_panel_id(mode)
+                if pid in docked or pid in hidden:
+                    continue
+                if pid in assigned or current not in assigned:
+                    set_mode = getattr(self, "set_lab_visualizer_mode", None)
+                    if callable(set_mode):
+                        set_mode(mode)
+                    else:
+                        cfg['visualizerMode'] = mode
+                    break
+        if cfg.get('showColorWheel', True):
+            cur_key = str(
+                getattr(self, '_current_module', cfg.get('colorSpaceModule', 'hsv'))
+            ).lower()
+            cur_pid = registry.wheel_panel_id(cur_key)
+            if cur_pid in hidden and flip.member_for(source, cur_pid) != flip.WHEEL:
+                for key in workspace_layout(self).tabs:
+                    pid = registry.wheel_panel_id(key)
+                    if pid in hidden:
+                        continue
+                    if pid in assigned or cur_pid not in assigned:
+                        apply_module = getattr(self, "_apply_module", None)
+                        if callable(apply_module):
+                            apply_module(key)
+                        else:
+                            self._current_module = key
+                            cfg['colorSpaceModule'] = key
+                        break
         wheel_enabled = _cfg_flag(self, "showColorWheel", True)
         lab_enabled = _cfg_flag(self, "showLabVisualizer", True)
+        if not flip.picker_can_replace_masked(getattr(self, 'cfg', {}), on_lab=stack.currentIndex() == 1):
+            return
         if not wheel_enabled and lab_enabled:
             if stack.currentIndex() != 1:
                 stack.setCurrentIndex(1)
-                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
-                lab_square = getattr(self, "lab_square", None)
-                if lab_square is not None:
-                    lab_square.set_color(r, g, b, block_signals=True)
-                    lab_slider = getattr(self, "lab_slider", None)
-                    if lab_slider is not None:
-                        lab_slider.set_lightness(lab_square.L)
+                sync_lab_color(self)
         elif wheel_enabled and not lab_enabled:
             if stack.currentIndex() != 0:
                 stack.setCurrentIndex(0)
@@ -185,9 +218,61 @@ class PickerActionsMixin:
                     if callable(set_color):
                         set_color(r, g, b, block_signals=True)
 
+    def _docked_top_picker_tab(self) -> tuple[str, str] | None:
+        """Return the lone top-anchored picker's tab, or None.
+
+        A picker docked at the very top of ``panel_host`` while the primary
+        stack is collapsed has no tab strip of its own. Show a read-only header
+        tab for it in both normal and edit modes so switching faces keeps the
+        top tab strip, height, and vertical rhythm identical to a primary wheel.
+        """
+        pdrop = getattr(self, "picker_drop", None)
+        if (pdrop is not None
+                and callable(getattr(pdrop, "has_any_docks", None))
+                and pdrop.has_any_docks()):
+            return None
+        host = getattr(self, "panel_host", None)
+        if host is None:
+            return None
+        visible_panels = getattr(host, "visible_panels", None)
+        if not callable(visible_panels):
+            return None
+        visible = tuple(visible_panels())
+        if not visible:
+            return None
+        pickers = [
+            pid for pid in visible
+            if registry.is_wheel_panel(pid) or registry.is_lab_panel(pid)
+        ]
+        if len(pickers) != 1 or visible[0] != pickers[0]:
+            return None
+        pid = pickers[0]
+        for entry in getattr(host, "_tabs", ()) or ():
+            tabs = entry[0] if isinstance(entry, (tuple, list)) and entry else entry
+            count_fn = getattr(tabs, "count", None)
+            if not callable(count_fn) or count_fn() <= 1:
+                continue
+            pages = getattr(tabs, "_panel_pages", ()) or ()
+            if any(
+                pid == page or (
+                    isinstance(page, (tuple, list, set, frozenset)) and pid in page
+                )
+                for page in pages
+            ):
+                return None
+        if registry.is_lab_panel(pid):
+            mode = registry.lab_panel_mode(pid)
+            if mode in _LAB_VIZ_NAMES:
+                return (mode, _LAB_VIZ_NAMES[mode])
+            return None
+        if registry.is_wheel_panel(pid):
+            key = registry.wheel_panel_key(pid)
+            if key in _MODULE_NAMES:
+                return (key, _MODULE_NAMES[key])
+        return None
+
     def _sync_wheel_grip(self) -> None:
         """Show the grip strip for the docked wheel page or docked LAB page."""
-        from ui.lab_float import LAB_FLOAT_ID
         grip = getattr(self, "wheel_grip_bar", None)
         if grip is None:
             return
@@ -206,7 +291,7 @@ class PickerActionsMixin:
         if show:
             if on_lab:
                 mode = str(cfg.get("visualizerMode", "lab")).lower()
-                grip.panel_id = LAB_FLOAT_ID
+                grip.panel_id = registry.lab_panel_id(mode)
                 grip.set_title("OKLab" if mode == "oklab" else "LAB")
             else:
                 grip.panel_id = registry.wheel_panel_id(active)
@@ -216,7 +301,11 @@ class PickerActionsMixin:
         if gap is not None:
             tab_bar = getattr(self, "picker_tab_bar", None)
             show_tabs = tab_bar is not None and not tab_bar.isHidden()
-            gap.setVisible(show and show_tabs)
+            docked_edit = (
+                bool(cfg.get("panelDrag", False))
+                and getattr(self, "_picker_tab_source", None) == "docked"
+            )
+            gap.setVisible((show or docked_edit) and show_tabs)
 
     def _sync_picker_tab_bar(self) -> bool:
         """Populate and show/hide the top tabs for the current picker page."""
@@ -235,15 +324,27 @@ class PickerActionsMixin:
         items = []
         active_key = ""
         if on_lab:
-            if not _cfg_flag(self, "showLabVisualizer", True):
-                items = []
-            else:
-                # LAB/OKLab switching keeps its existing click/scroll behaviour.
-                order = normalize_lab_visualizer_order(cfg.get("labVisualizerOrder"))
-                items = [(k, _LAB_VIZ_NAMES[k]) for k in order]
+            if _cfg_flag(self, "showLabVisualizer", True):
+                # LAB/OKLab tabs follow the same ownership rules as wheels.
+                visible_modes = self._lab_visible_keys()
                 active_key = str(cfg.get("visualizerMode", "lab")).lower()
-                if active_key not in _LAB_VIZ_NAMES:
-                    active_key = "lab"
+                if active_key not in visible_modes and visible_modes:
+                    if (hasattr(self, "set_lab_visualizer_mode")
+                            and not getattr(self, "_syncing_lab_mode", False)):
+                        self._syncing_lab_mode = True
+                        try:
+                            self.set_lab_visualizer_mode(visible_modes[0])
+                        finally:
+                            self._syncing_lab_mode = False
+                        visible_modes = self._lab_visible_keys()
+                        active_key = str(cfg.get("visualizerMode", "lab")).lower()
+                    if active_key not in visible_modes and visible_modes:
+                        active_key = visible_modes[0]
+                elif active_key not in _LAB_VIZ_NAMES:
+                    active_key = visible_modes[0] if visible_modes else "lab"
+                items = [(k, _LAB_VIZ_NAMES[k]) for k in visible_modes]
+            else:
+                items = []
         else:
             visible = self._sync_wheel_stack()
             active_key = str(
@@ -260,30 +361,58 @@ class PickerActionsMixin:
             if active_key not in visible and visible:
                 active_key = visible[0]
             items = [(k, _MODULE_NAMES[k]) for k in visible]
+        return_strip = (
+            show_tabs
+            and not items
+            and bool(cfg.get("panelDrag"))
+            and (
+                (not on_lab and _cfg_flag(self, "showColorWheel", True)
+                 and self._host_owned_wheel())
+                or (on_lab and bool(cfg.get("showLabVisualizer", True))
+                    and self._host_owned_lab())
+            )
+        )
+        if items:
+            self._picker_tab_source = "lab" if on_lab else "wheel"
+        elif return_strip:
+            self._picker_tab_source = "return"
+        elif show_tabs:
+            docked_tab = self._docked_top_picker_tab()
+            if docked_tab is not None:
+                items = [docked_tab]
+                active_key = docked_tab[0]
+                self._picker_tab_source = "docked"
+            else:
+                self._picker_tab_source = "none"
+        else:
+            self._picker_tab_source = "none"
         tab_bar.set_tabs(items, active_key)
-        host_owned = (_cfg_flag(self, "showColorWheel", True) and self._host_owned_wheel()
-                      if not on_lab else False)
-        show_bar = show_tabs and (bool(items) or host_owned)
+        show_bar = show_tabs and (bool(items) or return_strip)
+        tab_bar.set_return_hint(return_strip)
         was_visible = not tab_bar.isHidden()
         tab_bar.setVisible(show_bar)
         self._sync_wheel_grip()
         self._sync_main_picker_visibility()
-        return was_visible != tab_bar.isVisible()
+        return was_visible != (not tab_bar.isHidden())
 
     def _host_owned_wheel(self) -> bool:
-        host = getattr(self, "panel_host", None)
-        if host is None:
-            return False
-        cfg = getattr(self, "cfg", {}) or {}
-        try:
-            return any(
-                host.widget_for(registry.wheel_panel_id(k)) is not None
-                for k in normalize_wheel_module_tabs(
-                    cfg.get("wheelModuleTabs"),
-                    cfg.get("wheelModuleOrder"),
-                    "hsv"))
-        except RuntimeError:
-            return False
+        # Edge drops can remove a wheel from the tab candidates. Look at
+        # mounted widgets, not saved slots that might belong to floats.
+        docks = getattr(self, "picker_drop", None)
+        hosts = docks.all_docked_hosts() if docks else (getattr(self, "panel_host", None),)
+        return any(registry.is_wheel_panel(pid) for host in hosts if host is not None
+                   for pid in host.mounted_panels())
+
+    def _host_owned_lab(self) -> bool:
+        docks = getattr(self, "picker_drop", None)
+        all_hosts = getattr(docks, "all_docked_hosts", None)
+        if callable(all_hosts):
+            hosts = all_hosts()
+        else:
+            host = getattr(self, "panel_host", None)
+            hosts = (host,) if host is not None else ()
+        return any(registry.is_lab_panel(pid) for host in hosts if host is not None
+                   for pid in host.mounted_panels())
 
     def _sync_main_picker_visibility(self) -> None:
         """When every wheel page is docked elsewhere, collapse the blank top.
@@ -299,8 +428,9 @@ class PickerActionsMixin:
         on_lab = stack.currentIndex() == 1
         wheel_enabled = _cfg_flag(self, "showColorWheel", True)
         lab_enabled = _cfg_flag(self, "showLabVisualizer", True)
+        cfg = getattr(self, "cfg", {}) or {}
         show = (
-            (on_lab and lab_enabled)
+            (on_lab and lab_enabled and bool(self._lab_visible_keys()))
             or (not on_lab and wheel_enabled and bool(self._wheel_visible_keys()))
         )
         container = getattr(self, "picker_tab_container", None)
@@ -313,14 +443,20 @@ class PickerActionsMixin:
             stack.setMinimumHeight(0)
             stack.setMaximumHeight(0)
             if container is not None:
-                # If the pages live in the slider host, keep the (empty) tab
+                # If the pages live in another dock, keep the (empty) tab
                 # strip as the drop target that brings them back. With all
                 # pages floating there is nothing to drop on, so hide it.
-                keep_return_strip = (wheel_enabled
-                                     and self._host_owned_wheel()
-                                     and tab_bar is not None
-                                     and not tab_bar.isHidden())
-                container.setVisible(keep_return_strip)
+                keep_container = (
+                    tab_bar is not None
+                    and not tab_bar.isHidden()
+                    and (
+                        getattr(self, "_picker_tab_source", None) == "docked"
+                        or (not on_lab and wheel_enabled and self._host_owned_wheel())
+                        or (on_lab and bool(cfg.get("showLabVisualizer", True))
+                            and self._host_owned_lab())
+                    )
+                )
+                container.setVisible(keep_container)
             if preview is not None:
                 preview.hide()
         else:
@@ -328,13 +464,16 @@ class PickerActionsMixin:
                 stack.show()
                 stack.setMaximumHeight(16777215)
             if preview is not None:
-                preview.setVisible(_cfg_flag(self, "showPickerSwatches", True))
+                preview.setVisible(primary_elements(self)["showPickerSwatches"])
             if container is not None:
                 has_chrome = ((tab_bar is not None and not tab_bar.isHidden())
                               or (grip is not None and not grip.isHidden())
                               or (getattr(self, "picker_top_gap", None) is not None
                                   and not self.picker_top_gap.isHidden()))
                 container.setVisible(has_chrome)
+        sync_margins = getattr(self, "_sync_sliders_margins", None)
+        if callable(sync_margins):
+            sync_margins()
         sync_spacers = getattr(self, "_sync_band_spacers", None)
         if callable(sync_spacers):
             sync_spacers()
@@ -344,6 +483,8 @@ class PickerActionsMixin:
         self._adjust_content_height()
 
     def _on_picker_tab_changed(self, index: int) -> None:
+        if getattr(self, "_picker_tab_source", None) == "docked":
+            return
         tab_bar = getattr(self, "picker_tab_bar", None)
         if tab_bar is None or index < 0:
             return
@@ -354,13 +495,21 @@ class PickerActionsMixin:
         stack = getattr(self, "stack", None)
         on_lab = stack is not None and stack.currentIndex() == 1
         if on_lab:
-            if key != self.cfg.get("visualizerMode", "lab"):
-                self.set_lab_visualizer_mode(key)
+            if key == self.cfg.get("visualizerMode", "lab"):
+                return
+            self.set_lab_visualizer_mode(key)
         else:
-            if key != getattr(self, "_current_module", None):
-                self._apply_module(key)
+            if key == getattr(self, "_current_module", None):
+                return
+            self._apply_module(key)
+        # A click, wheel step or shortcut is a complete interaction. Update
+        # the cards and the undo point before the next click, not at idle.
+        if getattr(self, "_main_workspace_open", False):
+            self.workspace_editor.changed()
 
     def _on_picker_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
+        if getattr(self, "_picker_tab_source", None) == "docked":
+            return
         tab_bar = getattr(self, "picker_tab_bar", None)
         if tab_bar is None:
             return
@@ -368,33 +517,55 @@ class PickerActionsMixin:
         stack = getattr(self, "stack", None)
         on_lab = stack is not None and stack.currentIndex() == 1
         if on_lab:
-            self.cfg["labVisualizerOrder"] = normalize_lab_visualizer_order(visible_keys)
-            self._schedule_module_config_save()
-            return
-        full_order = normalize_wheel_module_order(self.cfg.get("wheelModuleOrder"))
-        vis_set = set(visible_keys)
-        vis_iter = iter(visible_keys)
-        merged = [next(vis_iter) if k in vis_set else k for k in full_order]
-        self.cfg["wheelModuleOrder"] = normalize_wheel_module_order(merged)
-        self.cfg["wheelModuleTabs"] = normalize_wheel_module_tabs(
-            self.cfg.get("wheelModuleTabs"),
-            self.cfg["wheelModuleOrder"],
-            getattr(self, "_current_module", "hsv"),
-        )
+            reorder_lab_tabs(
+                self.cfg, visible_keys,
+                active=str(self.cfg.get("visualizerMode", "lab")).lower())
+        else:
+            reorder_wheel_tabs(self.cfg, visible_keys, active=getattr(self, "_current_module", "hsv"))
+            self._sync_wheel_stack()
+            self._sync_wheel_grip()
+            if hasattr(self, "settings_sidebar") and self.settings_sidebar.isVisible():
+                self.settings_sidebar.notify_module_changed()
         self._schedule_module_config_save()
-        self._sync_wheel_stack()
-        self._sync_wheel_grip()
-        if hasattr(self, "settings_sidebar") and self.settings_sidebar.isVisible():
-            self.settings_sidebar.notify_module_changed()
+        # Reordering two background tabs doesn't emit currentChanged.
+        if getattr(self, "_main_workspace_open", False):
+            self.workspace_editor.changed()
 
     def _on_wheel_grip_dropped(self, panel_id: str, index: int) -> None:
-        """A wheel grip was dropped on the tab strip: reorder that module."""
+        """Return a docked wheel to the picker or reorder an existing tab."""
         stack = getattr(self, "stack", None)
-        if stack is None or stack.currentIndex() != 0:
+        if stack is None:
+            return
+        if registry.is_lab_panel(panel_id):
+            pdrop = getattr(self, "picker_drop", None)
+            show_lab = getattr(pdrop, "_show_lab", None)
+            if callable(show_lab):
+                show_lab(panel_id)
+            else:
+                enable_lab_tab(self.cfg, registry.lab_panel_mode(panel_id))
+                workspace_show = getattr(self, "workspace_show_lab", None)
+                if callable(workspace_show):
+                    workspace_show(panel_id)
             return
         key = registry.wheel_panel_key(panel_id)
         tab_bar = getattr(self, "picker_tab_bar", None)
-        if key is None or tab_bar is None:
+        if key is None or tab_bar is None or not workspace_layout(self).accepts_main_drop((panel_id,)):
+            return
+        from ui.panels import rearrange
+
+        pdrop = getattr(self, "picker_drop", None)
+        if stack.currentIndex() != 0:
+            # LAB labels are not wheel indices. Use the same return path as
+            # a card drop, after the drag loop releases the source grip.
+            if (pdrop is not None and self.cfg.get('showColorWheel', True)
+                    and any(h.widget_for(panel_id) is not None for h in pdrop.all_docked_hosts())):
+                pdrop.defer_panel_drop(panel_id, rearrange.CENTER)
+            return
+        # Picker edge drops remove the tab; direct host drops only mask it.
+        # Restore a missing tab via CENTER, but don't select an already enabled one.
+        if (pdrop is not None and key not in (self.cfg.get("wheelModuleTabs") or ())
+                and any(h.widget_for(panel_id) is not None for h in pdrop.all_docked_hosts())):
+            pdrop.apply_panel_drop((panel_id,), rearrange.CENTER)
             return
         host = getattr(self, "panel_host", None)
         if host is not None:
@@ -405,7 +576,6 @@ class PickerActionsMixin:
             if owned:
                 # It was dragged into the shared slider host. Dropping its
                 # grip on the strip brings the page back to the picker.
-                from ui.panels import rearrange
                 tree = host.tree()
                 new_tree = rearrange.remove_panel(tree, panel_id)
                 if new_tree != tree:
@@ -417,7 +587,6 @@ class PickerActionsMixin:
                     self.refresh_slider_visibility_and_order()
                     self._sync_picker_tab_bar()
                 return
-        pdrop = getattr(self, "picker_drop", None)
         if pdrop is not None and pdrop.owns_panel(panel_id):
             pdrop.remove_panel(panel_id)
             config.save_hotkey_config(self.cfg)
@@ -430,29 +599,21 @@ class PickerActionsMixin:
         keys.remove(key)
         index = max(0, min(int(index), len(keys)))
         keys.insert(index, key)
-        full_order = normalize_wheel_module_order(self.cfg.get("wheelModuleOrder"))
-        vis_set = set(keys)
-        vis_iter = iter(keys)
-        merged = [next(vis_iter) if k in vis_set else k for k in full_order]
-        self.cfg["wheelModuleOrder"] = normalize_wheel_module_order(merged)
-        self.cfg["wheelModuleTabs"] = normalize_wheel_module_tabs(
-            self.cfg.get("wheelModuleTabs"),
-            self.cfg["wheelModuleOrder"],
-            key,
-        )
+        reorder_wheel_tabs(self.cfg, keys, active=key)
         self._schedule_module_config_save()
         self._apply_module(key)
         if hasattr(self, "settings_sidebar") and self.settings_sidebar.isVisible():
             self.settings_sidebar.notify_module_changed()
 
     def _float_active_wheel_page(self) -> bool:
-        """Tear off the wheel page currently shown (grip drag / double-click)."""
+        """Float the active picker page on explicit request from the menu."""
         stack = getattr(self, "stack", None)
         if stack is None:
             return False
         if stack.currentIndex() == 1:
             float_lab = getattr(self, "float_lab_view", None)
-            return bool(float_lab()) if callable(float_lab) else False
+            pid = registry.lab_panel_id(self.cfg.get("visualizerMode"))
+            return bool(float_lab(pid=pid)) if callable(float_lab) else False
         if stack.currentIndex() != 0:
             return False
         key = str(getattr(self, "_current_module", "")).lower()
@@ -467,13 +628,14 @@ class PickerActionsMixin:
         """Right-click on the wheel grip: the same shortcuts as sliders."""
         from PyQt6.QtWidgets import QMenu
         popup = QMenu(self)
-        float_action = popup.addAction("浮出为独立窗口")
+        from core import i18n
+        float_action = popup.addAction(i18n.tr("新建浮窗"))
         stack = getattr(self, "stack", None)
         on_lab = stack is not None and stack.currentIndex() == 1
-        reset_action = None if on_lab else popup.addAction("复位色图标签顺序")
+        reset_action = None if on_lab else popup.addAction(i18n.tr("复位色图标签顺序"))
         picked = popup.exec(global_pos) if global_pos is not None else popup.exec()
         if picked == float_action:
-            self._float_active_wheel_page()
+            self.create_floating_workspace()
         elif reset_action is not None and picked == reset_action:
             self.cfg["wheelModuleOrder"] = list(_MODULE_ORDER)
             self.cfg["wheelModuleTabs"] = list(_MODULE_ORDER)
@@ -482,30 +644,21 @@ class PickerActionsMixin:
 
     def _sync_floating_wheel_chrome(self) -> None:
         """Push preview visibility/theme changes into open colour-map windows."""
-        pages = getattr(self, "_floating_wheel_pages", None)
-        if not pages:
-            return
-        cfg = getattr(self, "cfg", {}) or {}
         chrome = getattr(self, "_floating_chrome", None)
-        for page in list(pages.values()):
+        for page in decorated_wheels(self):
             try:
                 page.apply_visibility_defaults()
-                page.sync_lab_settings()
-                page.preview.position_mode = cfg.get(
-                    "previewBoxPosition", "top-left")
-                page.sync_from_owner()
                 if chrome is not None:
                     page.apply_chrome(chrome)
             except RuntimeError:
                 continue
-        lab_page = getattr(self, "_floating_lab_page", None)
-        if lab_page is not None:
+        for lab_page in standalone_lab_pages(self):
             try:
                 lab_page.sync_from_owner()
                 if chrome is not None:
                     lab_page.apply_chrome(chrome)
-            except RuntimeError:
-                pass
+            except (RuntimeError, AttributeError):
+                continue
 
     def set_lab_visualizer_mode(self, mode: str) -> None:
         """Switch the LAB visualizer between 'lab' and 'oklab'."""
@@ -514,10 +667,7 @@ class PickerActionsMixin:
         self._schedule_module_config_save()
         if hasattr(self, "lab_square"):
             self.lab_square.set_render_mode(mode)
-            r, g, b = getattr(self, "current_rgb", (255, 255, 255))
-            self.lab_square.set_color(r, g, b, block_signals=True)
-            if hasattr(self, "lab_slider") and self.lab_slider is not None:
-                self.lab_slider.set_lightness(self.lab_square.L)
+            sync_lab_color(self)
             lab_slider_column = getattr(self, "lab_slider_column", None)
             if (lab_slider_column is not None and lab_slider_column.isVisible()
                     and hasattr(self, "_schedule_lab_gamut_range")):
@@ -532,27 +682,30 @@ class PickerActionsMixin:
         self.update()
 
     def _sync_floating_lab_settings(self) -> None:
-        pages = getattr(self, "_floating_wheel_pages", None) or {}
-        for page in list(pages.values()):
-            try:
-                page.sync_lab_settings()
-                page._sync_lab_from_owner()
-            except RuntimeError:
-                continue
-        lab_page = getattr(self, "_floating_lab_page", None)
-        if lab_page is not None:
+        sync_docked_lab_settings(self)
+        # A shared window composes its title from all its panels. Refresh it
+        # once, after every page has resolved its own (possibly locked) mode.
+        windows = {}
+        for lab_page in floating_lab_pages(self):
             try:
                 lab_page.sync_lab_settings()
                 lab_page._sync_lab_from_owner()
                 window = lab_page.window()
-                mode = str(self.cfg.get("visualizerMode", "lab")).lower()
+                mode = getattr(lab_page.lab_square, "render_mode", "lab")
                 title = "OKLab" if mode == "oklab" else "LAB"
-                if getattr(window, "_title_override", None) != title:
-                    window._title_override = title
-                    window._update_window_title()
+                windows[id(window)] = (window, title if id(window) not in windows else None)
             except (RuntimeError, AttributeError):
-                pass
-
+                continue
+        for window, title in windows.values():
+            try:
+                if len(getattr(window, "panel_ids", ()) or ()) > 1:
+                    title = None
+                if title is not None and getattr(window, "_title_override", None) == title:
+                    continue
+                window._title_override = title
+                window._update_window_title()
+            except (RuntimeError, AttributeError):
+                continue
 
     def _init_lab_toggle_buttons(self):
         """Create the LAB pane shape toggle + harmony-mode menu buttons.
@@ -675,7 +828,7 @@ class PickerActionsMixin:
         swatch_bar = getattr(self, "swatch_bar", None)
         if swatch_bar is not None:
             swatch_bar.set_sv_lock_state(bool(sv_lock.enabled), tip)
-        for page in (getattr(self, "_floating_wheel_pages", None) or {}).values():
+        for page in decorated_wheels(self):
             sync_fn = getattr(page, "sync_sv_lock", None)
             if callable(sync_fn):
                 try:
@@ -698,18 +851,24 @@ class PickerActionsMixin:
                 config.save_hotkey_config(self.cfg)
         self._update_sv_lock_button()
 
+    def _sync_wheel_compare(self):
+        compare = getattr(self, 'color_compare', None)
+        if compare is not None:
+            compare.set_enabled(compare_in_use(self.cfg))
+            self.preview_box.set_compare_enabled(primary_elements(self)['showColorCompare'])
+            self._sync_preview_compare(animate=False)
+
     def update_mode_buttons_visibility(self):
         sync_constraints = getattr(self, "_sync_picker_view_constraints", None)
         if callable(sync_constraints):
             sync_constraints()
         idx = self.stack.currentIndex()
         show_module = self.cfg.get("showModuleSwitchButton", True)
-        can_switch_mode = (_cfg_flag(self, "showColorWheel", True)
-                           and _cfg_flag(self, "showLabVisualizer", True))
-        # The wheel/LAB toggle only makes sense while both views exist. With
-        # one switched off the pane is fixed, so both toggle buttons hide.
-        effective_lab_toggle = bool(
-            self.cfg.get("showLabToggleButton", True)) and can_switch_mode
+        effective_lab_toggle = offers_lab_switch(self.cfg, self)
+        elements = primary_elements(self)
+        preview = getattr(self, 'preview_box', None)
+        if hasattr(preview, 'set_compare_enabled'):
+            preview.set_compare_enabled(elements['showColorCompare'])
         show_lab_shape_btn = self.cfg.get("showLabShapeButton", True)
         show_lab_harmony_btn = self.cfg.get("showLabHarmonyButton", True)
         if hasattr(self, "pane_wheel"):
@@ -756,7 +915,7 @@ class PickerActionsMixin:
                 if show_lab_harmony_btn:
                     self.btn_lab_harmony.raise_()
 
-        show_readout = bool(self.cfg.get("showColorValueReadout", True))
+        show_readout = elements["showColorValueReadout"]
         pdrop = getattr(self, "picker_drop", None)
         picker_showing = (
             (pdrop is None or pdrop.center_shows_picker())
@@ -766,7 +925,7 @@ class PickerActionsMixin:
         btn_sv_lock = getattr(self, "btn_sv_lock", None)
         if btn_sv_lock is not None:
             show_sv_lock = (
-                bool(self.cfg.get("showSvLockButton", True))
+                elements["showSvLockButton"]
                 and picker_showing
                 and idx == 0
             )
@@ -813,40 +972,18 @@ class PickerActionsMixin:
             pane = getattr(self, pane_attr, None)
             if pane is not None:
                 pane._reposition_mode_button()
-        for wpage in (getattr(self, "_floating_wheel_pages", None) or {}).values():
+        for wpage in decorated_wheels(self):
             place = getattr(wpage, "_place_overlays", None)
             if callable(place):
                 place()
 
     def toggle_lab_global(self):
-        """The system-wide LAB shortcut: main pane plus opted-in floats."""
+        """Only the main picker owns a wheel/LAB stack."""
         both_enabled = (_cfg_flag(self, "showColorWheel", True)
                         and _cfg_flag(self, "showLabVisualizer", True))
+        both_enabled = both_enabled or flip.picker_pair(getattr(self, 'cfg', {})) is not None
         if both_enabled:
             self.toggle_picker_mode()
-        stack = getattr(self, "stack", None)
-        target = None
-        if both_enabled:
-            target = "lab" if (stack is not None and stack.currentIndex() == 1) else "wheel"
-        pages = getattr(self, "_floating_wheel_pages", None) or {}
-        for page in list(pages.values()):
-            try:
-                if not page.follow_global_lab or not page.lab_enabled:
-                    continue
-                try:
-                    window = page.window()
-                except (RuntimeError, AttributeError):
-                    window = None
-                if getattr(window, "_visibility_suppressed", False) is True:
-                    continue
-                if target is None:
-                    # The main picker cannot toggle (one view disabled), so
-                    # each opted-in floating page toggles on its own.
-                    page.toggle_view()
-                else:
-                    page.set_view_mode(target)
-            except RuntimeError:
-                continue
 
     def toggle_wheel_tab_global(self) -> None:
         """Advance wheel/LAB tabs globally across main picker and opted-in floats."""
@@ -863,8 +1000,8 @@ class PickerActionsMixin:
                 if getattr(win_obj, "_visibility_suppressed", False) is True:
                     continue
                 win_id = getattr(win_obj, "panel_id", "")
-                pages, _labs, _sliders = classify_fn(win_obj)
-                if not pages:
+                pages, planes, sliders = classify_fn(win_obj)
+                if not offers_picker_tabs(pages, planes, sliders):
                     continue
                 if config.get_floating_window_hotkeys(self.cfg, win_id)["follow_global_wheel_tab"]:
                     advance_fn(win_obj)
@@ -875,6 +1012,12 @@ class PickerActionsMixin:
         main_host = getattr(self, "panel_host", None)
         if callable(advance_host_fn) and main_host is not None:
             advance_host_fn(main_host)
+        docks = getattr(self, "picker_drop", None)
+        if docks is not None:
+            if callable(advance_host_fn):
+                for host in docks.side_tab_hosts():
+                    advance_host_fn(host)
+            docks.advance_tab(docks.center_tab_bar)
         unique_fn = getattr(self, "_unique_floating_windows", None)
         classify_fn = getattr(self, "_classify_floating_window", None)
         advance_fn = getattr(self, "_advance_floating_window_tabs", None)
@@ -898,26 +1041,15 @@ class PickerActionsMixin:
                 return advance_fn(win_obj)
         return False
 
-    def toggle_floating_window_lab(self, window_id: str) -> bool:
-        """Toggle wheel <-> LAB on floating wheel page(s) inside *window_id*."""
-        find_fn = getattr(self, "_floating_hotkey_window_for", None)
-        classify_fn = getattr(self, "_classify_floating_window", None)
-        if not (callable(find_fn) and callable(classify_fn)):
-            return False
-        win_obj = find_fn(window_id)
-        if win_obj is None or getattr(
-                win_obj, "_visibility_suppressed", False) is True:
-            return False
-        pages, _labs, _sliders = classify_fn(win_obj)
-        toggled = False
-        for page in pages:
-            if getattr(page, "lab_enabled", True):
-                page.toggle_view()
-                toggled = True
-        return toggled
-
     def toggle_picker_mode(self):
         """Switch picker panes without re-running the full theme/layout pass."""
+        cfg = getattr(self, 'cfg', {})
+        active = (registry.lab_panel_id(cfg.get('visualizerMode')) if self.stack.currentIndex() == 1
+                  else registry.wheel_panel_id(cfg.get('colorSpaceModule', 'hsv')))
+        paired = flip.picker_pair(cfg, active=active)
+        if paired is not None:
+            self.workspace_flip(paired)
+            return
         # A fixed pane is not a toggle: with only one view enabled the
         # wheel/LAB switch (button, local key, global key) is a no-op.
         if not (_cfg_flag(self, "showColorWheel", True)
@@ -934,6 +1066,8 @@ class PickerActionsMixin:
         if callable(lock_fn):
             lock_fn()
         self._update_lab_avoid()
+        if hasattr(self, '_sync_preview_compare'):
+            self._sync_preview_compare(animate=False)
         if not self.cfg.get("hideHueRing", False):
             refit = getattr(self, "_refit_preview_box", None)
             if callable(refit):
@@ -942,8 +1076,7 @@ class PickerActionsMixin:
 
         r, g, b = self.current_rgb
         if new_index == 1:  # LAB pane
-            self.lab_square.set_color(r, g, b, block_signals=True)
-            self.lab_slider.set_lightness(self.lab_square.L)
+            sync_lab_color(self)
             lab_slider_column = getattr(self, "lab_slider_column", None)
             if lab_slider_column is not None and lab_slider_column.isVisible():
                 self._schedule_lab_gamut_range(50)
@@ -972,6 +1105,8 @@ class PickerActionsMixin:
 
     def _show_settings_window(self, page_index: int | None = None):
         """Ensure the settings window exists and is shown (no-op if already up)."""
+        if getattr(self, "_workspace_active", False):
+            self.finish_all_workspaces()
         if not hasattr(self, 'settings_window') or self.settings_window is None:
             from ui.settings_window import SettingsWindow
             self.settings_window = SettingsWindow(self, self.settings_sidebar)
@@ -1026,6 +1161,7 @@ class PickerActionsMixin:
         """Apply a color-space module without blocking the click handler."""
         if module_name not in _MODULE_DEFS:
             module_name = "hsv"
+        previous = getattr(self, "_current_module", None)
         self._current_module = module_name
         self.cfg["colorSpaceModule"] = module_name
         # Persist and reflow on coalesced timers: rapid clicks update the wheel
@@ -1053,6 +1189,14 @@ class PickerActionsMixin:
         _sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
         if callable(_sync_tabs):
             _sync_tabs()
+        if previous != module_name and hasattr(self, 'update_mode_buttons_visibility'):
+            self.update_mode_buttons_visibility()
+            self._sync_ringless_mode()
+            self._refit_preview_box()
+            self._sync_preview_compare(animate=False)
+        # A tab switch changes which wheel is available to other windows.
+        if getattr(self, '_float_editors', None) and not self._workspace_restoring:
+            self._refresh_editor_libraries()
         # Notify sidebar if it's open
         if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
             self.settings_sidebar.notify_module_changed()
@@ -1097,68 +1241,44 @@ class PickerActionsMixin:
         for group in config.SLIDER_GROUPS:
             self.sliders_layout.removeWidget(self.slider_containers[group])
 
-        # Display order comes from the panel arrangement (ui/panels): the
-        # tree is built from the same shared config helper the settings UI
-        # uses, so reordering there still matches this layout — but the
-        # arrangement is now data, which is what a dock host can consume.
-        groups = self._slider_groups_in_layout_order()
-
-        # Module-aware filtering + per-switch visibility. This has to be known
-        # before the host mounts: hidden groups stay in the tree (so their
-        # slot survives), but the host must skip their widgets/tabs.
-        vis_fn = getattr(self, "_slider_group_visibility", None)
-        if callable(vis_fn):
-            vis_map = vis_fn()
-        else:
-            cfg = getattr(self, "cfg", None) or {}
-            module_key = getattr(self, "_current_module", "hsv")
-            allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
-            vis_map = {}
-            for group in config.SLIDER_GROUPS:
-                if group in ("SwatchBar", "History", "Mixer"):
-                    vis_map[group] = bool(cfg.get(
-                        f"showSliders{group}", group != "SwatchBar"))
-                elif group in allowed:
-                    vis_map[group] = bool(cfg.get(f"showSliders{group}", True))
-                else:
-                    vis_map[group] = False
-        desired_visibility = {g: bool(vis_map.get(g, True)) for g in groups}
-        hidden_fn = getattr(self, "_disabled_slider_panel_ids", None)
-        if callable(hidden_fn):
-            hidden_ids = set(hidden_fn())
-        else:
-            hidden_ids = {
-                registry.panel_id_for_group(g)
-                for g, visible in desired_visibility.items()
-                if not visible
-            }
-
+        # Resolve the tree once. The renderer takes its order from the tree;
+        # the list below only enumerates the containers to show or hide.
+        groups = config.sorted_slider_groups(self.cfg)
+        desired_visibility = slider_layout.visibility(self.cfg, getattr(self, "_current_module", "hsv"))
         title_bar = getattr(self, "title_bar", None)
+        if hasattr(title_bar, 'face_buttons'):
+            disabled = (self._main_face_disabled()
+                        if callable(getattr(self, "_main_face_disabled", None)) else ())
+            title_bar.face_buttons.set_groups(flip.groups(self.cfg), disabled=disabled)
         sync_grips = getattr(title_bar, "sync_panel_grips", None)
         if callable(sync_grips):
             sync_grips(bool(self.cfg.get("panelDrag", False)))
         host = getattr(self, "panel_host", None)
+        placement = workspace_layout(self)
         mounted = None
         existing_saved = None
         if host is not None:
+            # A return from a float may target the primary slot now and a
+            # column slot in the next preset. Never inherit the old host mask.
+            host.set_floating_panels(placement.off_main, remount=False)
             # Grips first: switching drag mode re-mounts, so doing it after
             # set_tree would throw the fresh arrangement away and rebuild it.
             host.set_drag_enabled(bool(self.cfg.get("panelDrag", False)))
             host.set_allow_tab_drops(bool(self.cfg.get("slidersTabs", False)))
-            # Ask whether the user already recorded an arrangement for this
-            # seed before reconciliation runs: a refresh that derives a layout
-            # must never promote that derivation into a fake saved one.
-            from ui.panels import store as _panel_store
-            seed_fn = getattr(self, "arrangement_seed", None)
-            existing_saved = (
-                _panel_store.load_optional_from(self.cfg, seed_fn())
-                if callable(seed_fn) else None
-            )
-            if hasattr(host, "set_hidden_panels"):
-                host.set_hidden_panels(hidden_ids, remount=False)
-            mounted = self._slider_column_tree_for(groups)
+            existing_saved, mounted = column_plan(self, groups, desired_visibility)
+            host.set_hidden_panels(self._disabled_slider_panel_ids(desired_visibility), remount=False)
+            faces = flip.groups(self.cfg)
+            if faces:
+                # Picker groups are pinned on the board, not on the canvas.
+                # Never let that priority override an explicit wheel/plane drop.
+                pickers = registry.WHEEL_PANELS.keys() | registry.LAB_PANELS.keys()
+                mounted = flip.arrange(mounted, faces, placement.floating.keys() | pickers)
             host.set_tree(mounted)
+        # A locally edited float owns visibility even when the main color space changes.
+        local_ids = placement.local.union(placement.reserved)
         for g in groups:
+            if registry.panel_id_for_group(g) in local_ids:
+                continue
             visible = desired_visibility.get(g, True)
             cont = self.slider_containers[g]
             # Never show a parentless container when a panel_host manages layout
@@ -1185,6 +1305,8 @@ class PickerActionsMixin:
             pdrop.sync_docks(remount=True)
             if host is not None:
                 for g, visible in desired_visibility.items():
+                    if registry.panel_id_for_group(g) in local_ids:
+                        continue
                     cont = self.slider_containers[g]
                     if cont.parentWidget() is not None or not visible:
                         cont.setVisible(visible)
@@ -1215,74 +1337,8 @@ class PickerActionsMixin:
             sync_hist()
 
     def _slider_column_tree_for(self, groups):
-        """The slider column as a dock tree, in this order.
-
-        With slidersTabs it is pages behind tabs, otherwise one content-sized
-        stack (the classic layout). A saved arrangement — what the user
-        dragged into place — outranks both, but only while it belongs to the
-        same switch and still places panels this window can supply. Disabled
-        panels keep their slot: the host hides them, the tree does not forget
-        them.
-        """
-        from ui.panels import rearrange, registry, store
-        from ui.panels import tree as dock
-
-        scale = self.cfg.get("uiScale", 100) / 100.0
-        spacing = int(self.cfg.get("sliderDiffSpace", 8) * scale)
-        tabs = bool(self.cfg.get("slidersTabs", False))
-        vis_fn = getattr(self, "_slider_group_visibility", None)
-        if callable(vis_fn):
-            vis = vis_fn()
-        else:
-            cfg = getattr(self, "cfg", None) or {}
-            module_key = getattr(self, "_current_module", "hsv")
-            allowed = set(_MODULE_DEFS.get(module_key, _MODULE_DEFS["hsv"])["sliders"])
-            vis = {}
-            for group in config.SLIDER_GROUPS:
-                if group in ("SwatchBar", "History", "Mixer"):
-                    vis[group] = bool(cfg.get(
-                        f"showSliders{group}", group != "SwatchBar"))
-                elif group in allowed:
-                    vis[group] = bool(cfg.get(f"showSliders{group}", True))
-                else:
-                    vis[group] = False
-        ids = []
-        for group in groups:
-            panel_id = registry.panel_id_for_group(group)
-            if self.panel_widget(panel_id) is None:
-                continue
-            # In tabs mode a hidden group must not become a tab page at all —
-            # it would show an empty/ghost tab for a slider set the user never
-            # turned on (or the current module does not provide).
-            if tabs and not vis.get(group, True):
-                continue
-            ids.append(panel_id)
-        if tabs:
-            # Every page holds up to two groups; a single page is a plain column.
-            derived = dock.tabbed_tree(ids, tab_size=2)
-        else:
-            derived = dock.Split(dock.VERTICAL,
-                                 tuple(dock.Leaf(pid) for pid in ids),
-                                 (), False, spacing, (0, 0, 0, 0))
-        seed = getattr(self, "arrangement_seed", None)
-        if not callable(seed):
-            return derived
-        from ui.window.picker_drop import _subtree_without, picker_dock_panel_ids
-        dock_panels = picker_dock_panel_ids(self.cfg)
-        expected_in_main = set(ids) - dock_panels
-        saved = store.load_optional_from(self.cfg, seed())
-        validator = getattr(self, "_is_valid_saved_panel_layout", None)
-        if callable(validator):
-            valid = validator(saved, require_non_empty=bool(expected_in_main))
-        else:
-            valid = saved is not None and set(saved.panels()) == expected_in_main
-        if valid:
-            return rearrange.reconcile_panel_tree(
-                saved, ids, dock_panels=dock_panels, as_new_tab=tabs)
-        if dock_panels:
-            trimmed = _subtree_without(derived, dock_panels)
-            return trimmed if trimmed is not None else dock.Split(dock.VERTICAL, ())
-        return derived
+        """Read the same resolved layout the host will mount."""
+        return column_plan(self, groups, self._slider_group_visibility())[1]
 
     def _slider_groups_in_layout_order(self):
         """Slider group names in the order the panel arrangement places them.
@@ -1308,7 +1364,7 @@ class PickerActionsMixin:
         return ordered
 
     def zoom_ui(self, factor):
-        w = int(320 * factor)
+        w = int(320 * factor) + applied_side_width(self)
         h = int(710 * factor)
         self._user_logical_width = w
         self._user_manual_height = h
@@ -1347,319 +1403,6 @@ class PickerActionsMixin:
         self.show()
         if callable(getattr(self, "raise_", None)):
             self.raise_()
-
-    def _needs_foreground_tracker(self) -> bool:
-        sync_software = self.cfg.get("syncSoftware", "auto")
-        sync_thread = getattr(self, "sync_thread", None)
-        active_mode = getattr(sync_thread, "software_mode", None) if sync_thread is not None else None
-        return bool(
-            self.cfg.get("onlyShowInCsp", False)
-            or self.cfg.get("hideOnPopupMenu", False)
-            or sync_software in ("auto", "companion", "csp")
-            or active_mode == "companion"
-            or config.has_active_app_appearance_overrides(self.cfg)
-        )
-
-    def init_foreground_tracker(self):
-        from PyQt6.QtCore import QTimer
-        self._active_theme_app = config.normalize_app_appearance_id(
-            getattr(getattr(self, "sync_thread", None), "software_mode", None))
-        self._pending_theme_app = None
-        self._theme_switch_timer = QTimer(self)
-        self._theme_switch_timer.setSingleShot(True)
-        self._theme_switch_timer.setInterval(180)
-        self._theme_switch_timer.timeout.connect(self._apply_pending_theme_app)
-        self.foreground_timer = QTimer(self)
-        self.foreground_timer.setInterval(100)
-        self.foreground_timer.timeout.connect(self.check_foreground_window)
-        # Poll while onlyShowInCsp, hideOnPopupMenu, auto sync, CSP companion
-        # watch, or active per-app appearance overrides are in play.
-        if self._needs_foreground_tracker():
-            self.foreground_timer.start()
-            self.check_foreground_window()
-
-    def _schedule_theme_app_switch(self, detected_app: str | None) -> None:
-        """Debounce app-driven theme changes (180 ms), keeping the last app.
-
-        ``None`` is sticky on purpose: moving to the desktop / a browser must
-        not flip the picker's appearance back to the global look.
-        """
-        norm = config.normalize_app_appearance_id(detected_app)
-        if norm is None:
-            return
-        if norm == getattr(self, "_active_theme_app", None):
-            self._pending_theme_app = None
-            timer = getattr(self, "_theme_switch_timer", None)
-            if timer is not None and timer.isActive():
-                timer.stop()
-            return
-        self._pending_theme_app = norm
-        timer = getattr(self, "_theme_switch_timer", None)
-        if timer is not None:
-            timer.start(180)
-        else:
-            self._apply_pending_theme_app()
-
-    def _apply_pending_theme_app(self) -> None:
-        pending = getattr(self, "_pending_theme_app", None)
-        if pending is None:
-            return
-        self._active_theme_app = pending
-        self._pending_theme_app = None
-        refresh = getattr(self, "refresh_effective_appearance", None)
-        if callable(refresh):
-            refresh()
-
-    def check_foreground_window(self):
-        if getattr(self, "_qr_scan_hiding", False) or getattr(self, "_theme_pick_hiding", False):
-            return
-
-        only_show_in_csp = bool(self.cfg.get("onlyShowInCsp", False))
-        hide_on_popup_menu = bool(self.cfg.get("hideOnPopupMenu", False))
-        sync_software = self.cfg.get("syncSoftware", "auto")
-        is_auto_sync = bool(sync_software == "auto")
-        sync_thread = getattr(self, "sync_thread", None)
-        active_mode = getattr(sync_thread, "software_mode", None) if sync_thread is not None else None
-        is_companion_watch = bool(
-            sync_software in ("companion", "csp")
-            or active_mode == "companion"
-            or getattr(self, "_companion_dialog", None) is not None
-            or getattr(self, "_qr_obscuring_hidden", False)
-            or getattr(self, "_qr_hidden_settings", False)
-        )
-        is_per_app_theme = config.has_active_app_appearance_overrides(self.cfg)
-        if (not only_show_in_csp and not hide_on_popup_menu
-                and not is_auto_sync and not is_companion_watch
-                and not is_per_app_theme):
-            return
-
-        try:
-            import win32gui
-            import win32process
-        except ImportError:
-            return
-
-        hwnd = win32gui.GetForegroundWindow()
-        is_drawing_active = False
-        tid = 0
-        pid = 0
-        win_class = ""
-        detected_app = None
-
-        if hwnd:
-            try:
-                title = (win32gui.GetWindowText(hwnd) or "")
-            except Exception:
-                title = ""
-
-            try:
-                win_class = (win32gui.GetClassName(hwnd) or "")
-            except Exception:
-                win_class = ""
-
-            try:
-                tid, pid = win32process.GetWindowThreadProcessId(hwnd)
-            except Exception:
-                pass
-
-            if pid:
-                # Cache the resolved exe per PID so an unchanged foreground
-                # window doesn't re-query the process on every tick.
-                if getattr(self, "_fg_exe_cache_pid", None) == pid:
-                    exe_name = getattr(self, "_fg_exe_cache", "")
-                else:
-                    exe_name = _resolve_process_exe(pid)
-                    if exe_name:
-                        self._fg_exe_cache_pid = pid
-                        self._fg_exe_cache = exe_name
-            else:
-                exe_name = ""
-
-            # Multi-layer identification of foreground drawing software
-            detected_app = identify_drawing_app(
-                exe_name=exe_name,
-                title=title,
-                win_class=win_class,
-            )
-            if detected_app is not None:
-                is_drawing_active = True
-                if pid:
-                    self._last_drawing_pid = pid
-
-        # A foreground window owned by this process (main window, settings
-        # window or picker overlay) means the user is interacting with us.
-        is_our_focused = bool(pid and pid == os.getpid())
-
-        # Drive the per-app appearance from the drawing app that actually holds
-        # the foreground. Our own windows and non-drawing apps are sticky: the
-        # last drawing app's look stays until another drawing app takes over.
-        if detected_app is not None and not is_our_focused:
-            schedule = getattr(self, "_schedule_theme_app_switch", None)
-            if callable(schedule):
-                schedule(detected_app)
-
-        # Auto-switch sync software channel when a drawing app is active
-        if is_auto_sync and detected_app is not None:
-            sync_thread = getattr(self, "sync_thread", None)
-            if sync_thread is not None:
-                c_sync = getattr(sync_thread, "companion_sync", None)
-                has_session = (
-                    getattr(c_sync, "has_session", None) or getattr(c_sync, "_has_session", None)
-                )
-                has_session_val = bool(has_session()) if callable(has_session) else False
-                current_mode = getattr(sync_thread, "software_mode", None)
-                target_mode = resolve_auto_sync_mode(
-                    detected_app,
-                    current_mode=current_mode,
-                    has_companion_session=has_session_val,
-                )
-                if target_mode and current_mode != target_mode:
-                    switch_fn = getattr(self, "switch_sync_software_mode", None)
-                    if callable(switch_fn):
-                        switch_fn(target_mode)
-                    else:
-                        sync_thread.set_software_mode(target_mode)
-
-                if detected_app == "csp" and not has_session_val:
-                    maybe_prompt = getattr(self, "maybe_prompt_companion_connection", None)
-                    if callable(maybe_prompt):
-                        maybe_prompt()
-                elif detected_app == "photocraft":
-                    maybe_pc = getattr(self, "maybe_prompt_photocraft_bridge", None)
-                    if callable(maybe_pc):
-                        maybe_pc()
-
-        if detected_app == "csp":
-            if (
-                getattr(self, "_companion_reconnect_pending", False)
-                and not getattr(self, "_companion_reconnect_prompted", False)
-                and not getattr(self, "_companion_prompt_scheduled", False)
-            ):
-                maybe_reprompt = getattr(self, "maybe_prompt_companion_reconnection", None)
-                if callable(maybe_reprompt):
-                    from PyQt6.QtCore import QTimer
-                    self._companion_prompt_scheduled = True
-                    QTimer.singleShot(800, maybe_reprompt)
-        elif detected_app is not None and detected_app != "csp":
-            dlg = getattr(self, "_companion_dialog", None)
-            if dlg is not None and getattr(dlg, "_auto_prompt", False):
-                try:
-                    dlg.reject()
-                    self._companion_reconnect_prompted = False
-                    self._companion_reconnect_pending = True
-                except Exception:
-                    pass
-
-        dlg = getattr(self, "_companion_dialog", None)
-        if (
-            only_show_in_csp
-            and dlg is not None
-            and getattr(dlg, "_auto_prompt", False)
-            and not getattr(dlg, "is_scanning", lambda: False)()
-        ):
-            if is_drawing_active or is_our_focused:
-                if getattr(self, "_companion_dialog_fg_hidden", False) and not getattr(self, "_qr_hidden_dialog", False):
-                    self._companion_dialog_fg_hidden = False
-                    from ui.window.sync_mixin import _show_without_stealing_focus
-                    _show_without_stealing_focus(dlg, raise_win=True)
-            else:
-                if dlg.isVisible():
-                    self._companion_dialog_fg_hidden = True
-                    dlg.hide()
-
-        sync_qr = getattr(self, "_sync_qr_overlap_visibility", None)
-        if callable(sync_qr):
-            sync_qr(_in_foreground_tick=True)
-
-        menu_open = False
-        if hide_on_popup_menu and not is_our_focused:
-            # Never treat Colorink's own active QMenu popup as a drawing-app menu
-            app_has_popup = False
-            try:
-                from PyQt6.QtWidgets import QApplication
-                app = QApplication.instance()
-                if app is not None and app.activePopupWidget() is not None:
-                    app_has_popup = True
-            except Exception:
-                pass
-            if not app_has_popup:
-                last_drawing_pid = getattr(self, "_last_drawing_pid", None)
-                same_drawing_pid = bool(pid and last_drawing_pid and pid == last_drawing_pid)
-                is_menu_fg = bool(
-                    hwnd
-                    and _is_popup_menu_class(win_class, same_process=same_drawing_pid)
-                    and (not pid or same_drawing_pid or win_class.strip().lower() == "#32768")
-                )
-                probe_pid = pid or (last_drawing_pid if not hwnd else 0)
-                if is_drawing_active or is_menu_fg or (not hwnd and last_drawing_pid):
-                    menu_open = is_drawing_app_menu_open(
-                        hwnd,
-                        tid=tid,
-                        pid=probe_pid,
-                        win32gui_module=win32gui,
-                        win32process_module=win32process,
-                    )
-                    if not menu_open and detected_app == "photocraft" and sync_thread is not None:
-                        pc_sync = getattr(sync_thread, "photocraft_sync", None)
-                        if pc_sync is not None and getattr(pc_sync, "is_popup_menu_open", False):
-                            menu_open = True
-
-        if only_show_in_csp or hide_on_popup_menu:
-            if only_show_in_csp:
-                should_be_visible = is_drawing_active or is_our_focused
-            else:
-                should_be_visible = True
-
-            if hide_on_popup_menu and menu_open and not is_our_focused:
-                should_be_visible = False
-
-            # Keep the window up during an active color pick
-            picker = getattr(self, "picker_overlay", None)
-            if picker is not None and picker.is_active:
-                should_be_visible = True
-
-            # Temporarily hide when overlapping CSP's Companion QR dialog
-            if getattr(self, "_qr_obscuring_hidden", False):
-                should_be_visible = False
-
-            # If follow_mouse_active is enabled and the window is visible, avoid auto-hiding it.
-            if (getattr(self, "follow_mouse_active", False) and self.isVisible()
-                    and not only_show_in_csp
-                    and not (hide_on_popup_menu and menu_open)):
-                should_be_visible = True
-
-            if should_be_visible:
-                # 用户手动隐藏后不强制显示；再次手动显示时清除 _user_hidden。
-                if not self.isVisible() and not getattr(self, "_user_hidden", False):
-                    # Preserve drawing-app focus when auto-restoring the palette
-                    has_attr_api = hasattr(self, "testAttribute") and hasattr(self, "setAttribute")
-                    prev_no_activate = (
-                        self.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-                        if has_attr_api
-                        else None
-                    )
-                    if has_attr_api and not prev_no_activate:
-                        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-                    try:
-                        self.show()
-                    finally:
-                        if has_attr_api and prev_no_activate is False:
-                            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
-                    self.raise_()
-                self.auto_hidden = False
-            else:
-                dismiss = getattr(self, "dismiss_active_popup", None)
-                if callable(dismiss):
-                    dismiss(restore_pos=True)
-                if self.isVisible():
-                    self.hide()
-                self.auto_hidden = True
-
-            palette_visible = bool(should_be_visible
-                                   and not getattr(self, "_user_hidden", False))
-            sync_floating = getattr(self, "set_floating_foreground_visible", None)
-            if callable(sync_floating):
-                sync_floating(palette_visible)
 
     def on_settings_saved(self):
         prev_wheel_enabled = PickerActionsMixin._is_wheel_enabled(self)
@@ -1764,6 +1507,11 @@ class PickerActionsMixin:
         # Update follow mouse state
         self.follow_mouse_active = self.cfg.get("followMouseEnabled", False)
         
+        PickerActionsMixin._apply_workspace_settings(self, prev_wheel_enabled, prev_lab_enabled)
+
+    def _apply_workspace_settings(self, prev_wheel_enabled, prev_lab_enabled):
+        # Workspace edits must not rebind global shortcuts, restart sync or open
+        # software connection dialogs just to flip a module or preview a preset.
         # Apply color-space module (overrides legacy colorWheelMode/wheelMode)
         module = self.cfg.get("colorSpaceModule", self._current_module)
         if module != self._current_module:
@@ -1785,10 +1533,7 @@ class PickerActionsMixin:
             old_viz_mode = getattr(self.lab_square, "render_mode", "lab")
             self.lab_square.set_render_mode(viz_mode)
             if old_viz_mode != viz_mode and hasattr(self, "current_rgb"):
-                r, g, b = self.current_rgb
-                self.lab_square.set_color(r, g, b, block_signals=True)
-                if hasattr(self, "lab_slider") and self.lab_slider is not None:
-                    self.lab_slider.set_lightness(self.lab_square.L)
+                sync_lab_color(self)
                 lab_slider_column = getattr(self, "lab_slider_column", None)
                 if (lab_slider_column is not None and lab_slider_column.isVisible()
                         and hasattr(self, "_schedule_lab_gamut_range")):
@@ -1834,13 +1579,6 @@ class PickerActionsMixin:
             )
             self._update_sv_lock_button()
 
-        compare = getattr(self, "color_compare", None)
-        if compare is not None:
-            compare.set_enabled(bool(self.cfg.get("showColorCompare", True)))
-            sync_cmp = getattr(self, "_sync_preview_compare", None)
-            if callable(sync_cmp):
-                sync_cmp(animate=True)
-
         sync_hist = getattr(self, "_sync_history_commit_mode", None)
         if callable(sync_hist):
             sync_hist()
@@ -1848,6 +1586,14 @@ class PickerActionsMixin:
         update_vis = getattr(self, "update_mode_buttons_visibility", None)
         if callable(update_vis):
             update_vis()
+
+        # Restore the wheel's visibility before broadcasting the previous colour.
+        compare = getattr(self, "color_compare", None)
+        if compare is not None:
+            compare.set_enabled(compare_in_use(self.cfg))
+            sync_cmp = getattr(self, "_sync_preview_compare", None)
+            if callable(sync_cmp):
+                sync_cmp(animate=True)
 
         self.preview_box.position_mode = self.cfg.get("previewBoxPosition", "top-left")
         self.apply_theme()
@@ -1877,13 +1623,7 @@ class PickerActionsMixin:
             schedule_lab = getattr(self, "_schedule_lab_prerender", None)
             if callable(schedule_lab):
                 schedule_lab(50)
-            lab_square = getattr(self, "lab_square", None)
-            if lab_square is not None:
-                r, g, b = getattr(self, "current_rgb", (255, 255, 255))
-                lab_square.set_color(r, g, b, block_signals=True)
-                lab_slider = getattr(self, "lab_slider", None)
-                if lab_slider is not None:
-                    lab_slider.set_lightness(lab_square.L)
+            sync_lab_color(self)
         update_lab_avoid = getattr(self, "_update_lab_avoid", None)
         if callable(update_lab_avoid):
             update_lab_avoid()
@@ -2000,304 +1740,3 @@ class PickerActionsMixin:
         if hasattr(self, 'title_bar'):
             for btn in [self.title_bar.btn_settings, self.title_bar.btn_close, self.title_bar.btn_min]:
                 btn.setFocusPolicy(policy)
-
-    # ── Fullscreen & Window / Region Grayscale Filter ────────────────────
-
-    def _apply_grayscale_settings_from_cfg(self) -> None:
-        """Synchronize fullscreen and region grayscale controllers with ``self.cfg``."""
-        new_backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
-        if new_backend not in ("dcomp", "mag"):
-            new_backend = "dcomp"
-        new_mode = self.cfg.get("grayscaleFilterMode", "oklch")
-        if new_mode not in ("oklch", "luma"):
-            new_mode = "oklch"
-        cls_name = type(self.grayscale_overlay).__name__
-        if cls_name == "MagFilterController":
-            current_backend = "mag"
-        else:
-            current_backend = "dcomp"
-
-        was_fs_active = self.grayscale_overlay.is_active is True
-        if new_backend != current_backend:
-            self.grayscale_overlay.set_active(False)
-            close_fn = getattr(self.grayscale_overlay, "close", None)
-            if callable(close_fn):
-                close_fn()
-            if new_backend == "mag":
-                from core.mag_grayscale import MagFilterController
-                self.grayscale_overlay = MagFilterController(mode="luma")
-            else:  # dcomp
-                from core.dcomp_grayscale import DCompGrayscaleController
-                dcomp_ctrl = DCompGrayscaleController(mode=new_mode)
-                if dcomp_ctrl.is_available and dcomp_ctrl.is_healthy:
-                    self.grayscale_overlay = dcomp_ctrl
-                else:
-                    from core.mag_grayscale import MagFilterController
-                    self.grayscale_overlay = MagFilterController(mode="luma")
-        screen_target = self.cfg.get("grayscaleFilterScreen", "all")
-        self.grayscale_overlay.set_target(screen_target)
-        self.grayscale_overlay.set_mode(
-            "luma" if new_backend == "mag" else new_mode
-        )
-        if new_backend != current_backend and was_fs_active:
-            if not self.grayscale_overlay.set_active(True):
-                err = getattr(self.grayscale_overlay, "last_error", "")
-                if err:
-                    from PyQt6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "灰度滤镜", err)
-        region_ctrl = getattr(self, "region_grayscale_overlay", None)
-        if region_ctrl is not None:
-            from core.region_grayscale import (
-                active_region_tuples,
-                read_region_entries_from_config,
-            )
-            region_ctrl.set_backend("mag" if new_backend == "mag" else "auto")
-            region_ctrl.set_target(screen_target)
-            region_ctrl.set_mode("luma" if new_backend == "mag" else new_mode)
-            region_ctrl.set_regions(active_region_tuples(read_region_entries_from_config(self.cfg)))
-        sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
-        if callable(sync_ui):
-            sync_ui()
-
-    def _sync_sidebar_grayscale_ui(self) -> None:
-        sidebar = getattr(self, "settings_sidebar", None)
-        if sidebar is None:
-            return
-        sidebar.cfg["grayscaleFilterRegions"] = list(self.cfg.get("grayscaleFilterRegions") or [])
-        sidebar.cfg["grayscaleFilterRegion"] = self.cfg.get("grayscaleFilterRegion")
-        refresh_region = getattr(sidebar, "_refresh_grayscale_region_ui", None)
-        if callable(refresh_region):
-            refresh_region()
-        refresh_status = getattr(sidebar, "_refresh_grayscale_status_ui", None)
-        if callable(refresh_status):
-            refresh_status()
-
-    def toggle_fullscreen_grayscale(self) -> bool:
-        """Toggle the fullscreen grayscale filter with automatic Mag fallback."""
-        fs_ctrl = getattr(self, "grayscale_overlay", None)
-        if fs_ctrl is None:
-            return False
-        try:
-            region_ctrl = getattr(self, "region_grayscale_overlay", None)
-            if region_ctrl is not None and region_ctrl.is_active:
-                region_ctrl.set_active(False)
-            result = fs_ctrl.toggle()
-            if result is False:
-                from core.mag_grayscale import MagFilterController
-                if not isinstance(fs_ctrl, MagFilterController):
-                    backend_name = type(fs_ctrl).__name__
-                    err = getattr(fs_ctrl, "last_error", "")
-                    print(f"[Grayscale] Backend {backend_name} failed ({err}), falling back to Mag backend...")
-                    mag_ctrl = MagFilterController(mode="luma")
-                    if mag_ctrl.is_available:
-                        try:
-                            fs_ctrl.set_active(False)
-                            close_fn = getattr(fs_ctrl, "close", None)
-                            if callable(close_fn):
-                                close_fn()
-                        except Exception:
-                            pass
-                        self.grayscale_overlay = mag_ctrl
-                        self.cfg["grayscaleFilterBackend"] = "mag"
-                        config.save_hotkey_config(self.cfg)
-                        result = self.grayscale_overlay.toggle()
-                        if result:
-                            print("[Grayscale] Successfully fell back to Mag filter backend")
-                            self._sync_sidebar_grayscale_ui()
-                            return True
-                err = getattr(self.grayscale_overlay, "last_error", "")
-                if err:
-                    from PyQt6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "灰度滤镜", err)
-            self._sync_sidebar_grayscale_ui()
-            return bool(result)
-        except Exception as exc:
-            print(f"[Grayscale] Fullscreen toggle error: {exc}")
-            from core.mag_grayscale import MagFilterController
-            if not isinstance(getattr(self, "grayscale_overlay", None), MagFilterController):
-                try:
-                    mag_ctrl = MagFilterController(mode="luma")
-                    if mag_ctrl.is_available:
-                        self.grayscale_overlay = mag_ctrl
-                        self.cfg["grayscaleFilterBackend"] = "mag"
-                        config.save_hotkey_config(self.cfg)
-                        if self.grayscale_overlay.toggle():
-                            self._sync_sidebar_grayscale_ui()
-                            return True
-                except Exception:
-                    pass
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "灰度滤镜", f"切换失败: {exc}")
-            self._sync_sidebar_grayscale_ui()
-            return False
-
-    def toggle_region_grayscale(self) -> bool:
-        """Toggle the window/region grayscale filter (maximized by default or custom regions)."""
-        region_ctrl = getattr(self, "region_grayscale_overlay", None)
-        if region_ctrl is None:
-            return False
-        try:
-            # Deactivate fullscreen grayscale first if we are about to activate region grayscale
-            if not region_ctrl.is_active:
-                fs_ctrl = getattr(self, "grayscale_overlay", None)
-                if fs_ctrl is not None and fs_ctrl.is_active:
-                    fs_ctrl.set_active(False)
-                from core.region_grayscale import (
-                    active_region_tuples,
-                    read_region_entries_from_config,
-                )
-                entries = read_region_entries_from_config(self.cfg)
-                region_ctrl.set_regions(active_region_tuples(entries))
-            ok = region_ctrl.toggle()
-            if not ok and region_ctrl.last_error:
-                from PyQt6.QtWidgets import QMessageBox
-                QMessageBox.warning(self, "区域灰度滤镜", region_ctrl.last_error)
-            self._sync_sidebar_grayscale_ui()
-            return ok
-        except Exception as exc:
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "区域灰度滤镜", f"切换区域灰度失败: {exc}")
-            self._sync_sidebar_grayscale_ui()
-            return False
-
-    def _ensure_region_grayscale_selector(self):
-        selector = getattr(self, "region_grayscale_selector", None)
-        if selector is None:
-            from ui.region_grayscale_selector import RegionGrayscaleSelector
-            selector = RegionGrayscaleSelector(None)
-            selector.regionsSelected.connect(self._on_grayscale_regions_selected)
-            selector.regionReplaced.connect(self._on_grayscale_region_replaced)
-            selector.regionReset.connect(self._on_grayscale_region_reset)
-            selector.canceled.connect(self._on_grayscale_selection_canceled)
-            self.region_grayscale_selector = selector
-        return selector
-
-    def _restore_after_region_selection(self, activate_region: bool | None = None) -> None:
-        resume = getattr(self, "_resume_grayscale_after_select", None)
-        self._resume_grayscale_after_select = None
-
-        if activate_region is True:
-            region_ctrl = getattr(self, "region_grayscale_overlay", None)
-            if region_ctrl is not None and not region_ctrl.is_active:
-                fs_ctrl = getattr(self, "grayscale_overlay", None)
-                if fs_ctrl is not None and fs_ctrl.is_active:
-                    fs_ctrl.set_active(False)
-                if not region_ctrl.set_active(True):
-                    err = getattr(region_ctrl, "last_error", "")
-                    if err:
-                        from PyQt6.QtWidgets import QMessageBox
-                        QMessageBox.warning(self, "区域灰度滤镜", err)
-        elif activate_region is None:
-            if resume == "region":
-                region_ctrl = getattr(self, "region_grayscale_overlay", None)
-                if region_ctrl is not None and not region_ctrl.is_active:
-                    if not region_ctrl.set_active(True):
-                        err = getattr(region_ctrl, "last_error", "")
-                        if err:
-                            from PyQt6.QtWidgets import QMessageBox
-                            QMessageBox.warning(self, "区域灰度滤镜", err)
-            elif resume == "fullscreen":
-                fs_ctrl = getattr(self, "grayscale_overlay", None)
-                if fs_ctrl is not None and not fs_ctrl.is_active:
-                    fs_ctrl.set_active(True)
-
-        if getattr(self, "_restore_settings_after_select", False):
-            self._restore_settings_after_select = False
-            sw = getattr(self, "settings_window", None)
-            if sw is not None:
-                sw.show()
-                sw.raise_()
-        self._sync_sidebar_grayscale_ui()
-
-    def apply_grayscale_regions(self, entries: list, activate: bool = False) -> list[dict]:
-        """Persist region entries and sync the live RegionGrayscaleController + sidebar."""
-        from core.region_grayscale import (
-            active_region_tuples,
-            write_regions_to_config,
-        )
-        normalized = write_regions_to_config(self.cfg, entries)
-        config.save_hotkey_config(self.cfg)
-        region_ctrl = getattr(self, "region_grayscale_overlay", None)
-        if region_ctrl is not None:
-            if activate:
-                fs_ctrl = getattr(self, "grayscale_overlay", None)
-                if fs_ctrl is not None and fs_ctrl.is_active:
-                    fs_ctrl.set_active(False)
-            region_ctrl.set_regions(active_region_tuples(normalized))
-            if activate and not region_ctrl.is_active:
-                region_ctrl.set_active(True)
-        self._sync_sidebar_grayscale_ui()
-        return normalized
-
-    def start_select_grayscale_region(self, replace_index: int | None = None) -> None:
-        """Launch the interactive fullscreen multi-region selector for the grayscale filter."""
-        from core.region_grayscale import read_region_entries_from_config
-
-        selector = self._ensure_region_grayscale_selector()
-
-        region_ctrl = getattr(self, "region_grayscale_overlay", None)
-        fs_ctrl = getattr(self, "grayscale_overlay", None)
-        if region_ctrl is not None and region_ctrl.is_active:
-            self._resume_grayscale_after_select = "region"
-            region_ctrl.set_active(False)
-        elif fs_ctrl is not None and fs_ctrl.is_active:
-            self._resume_grayscale_after_select = "fullscreen"
-            fs_ctrl.set_active(False)
-        else:
-            self._resume_grayscale_after_select = None
-
-        sw = getattr(self, "settings_window", None)
-        if sw is not None and sw.isVisible():
-            self._restore_settings_after_select = True
-            sw.hide()
-        else:
-            self._restore_settings_after_select = False
-
-        entries = read_region_entries_from_config(self.cfg)
-        self._selecting_replace_index = replace_index
-        selector.start_selection(regions=entries, replace_index=replace_index)
-
-    def _on_grayscale_regions_selected(self, selected_entries: list) -> None:
-        """Persist multi-region selection (preserving disabled rows) and activate region grayscale."""
-        from core.region_grayscale import read_region_entries_from_config
-        existing = read_region_entries_from_config(self.cfg)
-        disabled_entries = [dict(e) for e in existing if not e.get("enabled", True)]
-        merged = list(selected_entries) + disabled_entries
-        self.apply_grayscale_regions(merged, activate=False)
-        self._restore_after_region_selection(activate_region=True)
-
-    def _on_grayscale_region_replaced(
-        self, index: int, x: int, y: int, width: int, height: int
-    ) -> None:
-        """Replace a single existing region entry while keeping others and its name intact."""
-        from core.region_grayscale import read_region_entries_from_config
-        entries = read_region_entries_from_config(self.cfg)
-        new_entry: dict = {
-            "x": x,
-            "y": y,
-            "width": width,
-            "height": height,
-            "enabled": True,
-        }
-        if 0 <= index < len(entries):
-            old_name = entries[index].get("name", "")
-            if old_name:
-                new_entry["name"] = old_name
-            entries[index] = new_entry
-        else:
-            entries.append(new_entry)
-        self.apply_grayscale_regions(entries, activate=False)
-        self._restore_after_region_selection(activate_region=True)
-
-    def _on_grayscale_region_reset(self) -> None:
-        """Callback when user resets to maximized inside the region selector."""
-        self.reset_grayscale_region_to_maximized()
-        self._restore_after_region_selection(activate_region=False)
-
-    def _on_grayscale_selection_canceled(self) -> None:
-        self._restore_after_region_selection(activate_region=None)
-
-    def reset_grayscale_region_to_maximized(self) -> None:
-        """Reset the region grayscale filter to its default frameless maximized window."""
-        self.apply_grayscale_regions([], activate=False)
-

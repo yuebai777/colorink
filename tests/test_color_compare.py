@@ -19,6 +19,7 @@ from ui.color_compare import (
 from ui.color_preview_box import ColorPreviewBox
 from ui.color_session import ColorSession, request_compare_revert
 
+from .test_picker_decoupling import workspace_host  # noqa: F401
 from .test_ringless_preview_support import canonical_layout, make_preview_box, mouse_press_event, qapp
 
 
@@ -150,28 +151,20 @@ class TestColorCompareSetting:
         assert defaults["showColorCompare"] is True
         assert "showColorCompare" in config._BOOL_KEYS
 
-    def test_settings_sidebar_loads_and_saves_show_color_compare(self, qapp, monkeypatch):
+    def test_workspace_loads_and_saves_show_color_compare(self, workspace_host):  # noqa: F811
+        from PyQt6.QtWidgets import QAbstractButton
+
         from core import config
-        from ui.settings_sidebar import SettingsSidebar
 
-        cfg = config.default_hotkey_config()
-        cfg["showColorCompare"] = False
-        saved_cfgs = []
-        monkeypatch.setattr(config, "load_hotkey_config", lambda: dict(cfg))
-        monkeypatch.setattr(config, "save_hotkey_config", lambda c: saved_cfgs.append(dict(c)))
-
-        sidebar = SettingsSidebar()
-        try:
-            assert hasattr(sidebar, "cb_show_color_compare")
-            sidebar.refresh_ui()
-            assert sidebar.cb_show_color_compare.isChecked() is False
-
-            sidebar.cb_show_color_compare.setChecked(True)
-            assert sidebar.cfg["showColorCompare"] is True
-            assert saved_cfgs and saved_cfgs[-1]["showColorCompare"] is True
-        finally:
-            sidebar.close()
-            sidebar.deleteLater()
+        main = workspace_host
+        main.workspace_set_option("showColorCompare", False)
+        before = config.load_hotkey_config()
+        assert before["showColorCompare"] is False
+        spot = main.elements.findChild(QAbstractButton, "showColorCompare")
+        assert not spot.isChecked() and not spot.isHidden()
+        spot.click()
+        assert spot.isChecked() and main.cfg["showColorCompare"] is True
+        assert config.load_hotkey_config() == dict(before, showColorCompare=True)
 
 
 # ── Geometry & hit-testing ───────────────────────────────────────────────

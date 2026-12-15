@@ -123,7 +123,7 @@ try:
         height_with_mixer = win.height()
 
         win.settings_sidebar.refresh_ui()
-        win.settings_sidebar.cb_mixer.setChecked(False)
+        win.workspace_hide('mixer')
         app.processEvents()
 
         assert win.panel_host.findChildren(QTabWidget) == [], (
@@ -135,7 +135,7 @@ try:
         assert win.height() < height_with_mixer, (
             f'window did not shrink: {win.height()} >= {height_with_mixer}')
 
-        win.settings_sidebar.cb_mixer.setChecked(True)
+        win.workspace_toggle('mixer')
         app.processEvents()
 
         assert win.panel_host.findChildren(QTabWidget) == [], (
@@ -158,7 +158,7 @@ try:
         app.processEvents()
         # NOTE: no settings_sidebar.refresh_ui() from here on — the window
         # stays open holding the T0 (Figure 2) snapshot.
-        assert win.settings_sidebar.cb_mixer.isChecked() is True
+        assert win.settings_sidebar.cfg['showSlidersMixer'] is True
 
         win._panel_rearranged(figure_one())
         app.processEvents()
@@ -170,7 +170,8 @@ try:
         win.cfg['historyColors'] = saved_history
         config.save_hotkey_config(win.cfg)
 
-        win.settings_sidebar.cb_mixer.setChecked(False)
+        win.workspace_hide('mixer')
+        win.settings_sidebar.cb_hide_on_menu.click()
         app.processEvents()
 
         assert win.panel_host.findChildren(QTabWidget) == [], (
@@ -219,14 +220,14 @@ try:
         assert win.slider_containers['Mixer'].isHidden() is True
 
         win.settings_sidebar.refresh_ui()
-        win.settings_sidebar.cb_mixer.setChecked(True)
+        win.workspace_toggle('mixer')
         app.processEvents()
 
         tabs = win.panel_host.findChildren(QTabWidget)[0]
         assert tabs.count() == 2, f'expected 2 tabs, got {tabs.count()}'
         assert tabs.tabText(0) == '历史颜色/中间色', tabs.tabText(0)
 
-        win.settings_sidebar.slider_rows['RGB'][0].setChecked(True)
+        win.workspace_toggle('sliders.rgb')
         app.processEvents()
 
         tabs = win.panel_host.findChildren(QTabWidget)[0]
@@ -266,7 +267,7 @@ try:
         assert tabs.tabText(1) == '中间色', tabs.tabText(1)
 
         win.settings_sidebar.refresh_ui()
-        win.settings_sidebar.cb_mixer.setChecked(False)
+        win.workspace_hide('mixer')
         app.processEvents()
 
         assert win.picker_drop.top_host.findChildren(QTabWidget) == [], (
@@ -274,7 +275,7 @@ try:
         assert win.picker_drop.top_host.visible_panels() == ('history',), (
             f'visible={win.picker_drop.top_host.visible_panels()!r}')
 
-        win.settings_sidebar.cb_mixer.setChecked(True)
+        win.workspace_toggle('mixer')
         app.processEvents()
 
         tab_widgets = win.picker_drop.top_host.findChildren(QTabWidget)

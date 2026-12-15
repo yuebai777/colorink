@@ -211,15 +211,17 @@ def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
     _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
     print(f"[Hotkeys] Bound global mouse hotkey: {hotkey_type} -> {hotkey_str}")
 
+
+def is_outside_click_button(name: str | None) -> bool:
+    # A bound button must only dispatch its hotkey, not dismiss + re-open.
+    return name in _OUTSIDE_CLICK_BUTTONS.values() and name not in _bound_mouse_names.values()
+
+
 def _outside_click_callback(event):
     if getattr(event, "event_type", None) not in (_mouse.DOWN, _mouse.DOUBLE):
         return
     btn_name = _OUTSIDE_CLICK_BUTTONS.get(getattr(event, "button", None))
-    if not btn_name:
-        return
-    # Never treat a button that is itself bound to a global mouse hotkey
-    # as an outside-click dismissal (avoids instant dismiss + re-open).
-    if btn_name in _bound_mouse_names.values():
+    if not is_outside_click_button(btn_name):
         return
     get_hotkey_signals().mouseClicked.emit(btn_name)
 

@@ -28,11 +28,13 @@ from core.foreground import (
     is_known_non_drawing_exe,  # noqa: F401  (re-export)
     find_running_drawing_software,  # noqa: F401  (re-export)
 )
+from ui.window.workspace import WorkspaceMixin
+from ui.window.lab_pages import standalone_lab_pages
 from ui.color_model import ColorState
 from ui.color_compare import ColorCompareState
+from ui.window.picker_elements import compare_in_use
 from ui.color_session import ColorSession
 from ui.sv_lock import SvLockState
-from ui.panels import registry
 from ui.panels.host import PanelHost
 from ui.color_picker_overlay import ColorPickerOverlay
 from ui.color_preview_box import ColorPreviewBox
@@ -57,7 +59,7 @@ from ui.window import (
     TrayMixin,
 )
 
-class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
+class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
                  TrayMixin, SyncMixin, HotkeyMixin, ColorSlotsMixin,
                  PanelProviderMixin, FloatingPanelsMixin, PopupPanelMixin, QMainWindow):
 
@@ -83,21 +85,22 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         host = getattr(self, "panel_host", None)
         if host is not None:
             self.sliders_container.setVisible(bool(host.visible_panels()))
-        self._adjust_content_height()
+        if getattr(self, "_syncing_picker_tabs", False):
+            self._adjust_content_height()
+            return
+        sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
+        if callable(sync_tabs):
+            self._syncing_picker_tabs = True
+            try:
+                sync_tabs()
+            finally:
+                self._syncing_picker_tabs = False
+        else:
+            self._adjust_content_height()
 
     def _can_accept_external_panel(self, panel_id: str) -> bool:
-        """Accept docked wheel pages and panels moving from color-map dock slots."""
-        if panel_id == registry.LAB_FLOAT_ID:
-            return False
-        try:
-            if panel_id in self.floating_windows():
-                return False
-        except Exception:
-            pass
-        if registry.is_wheel_panel(panel_id):
-            return True
-        pdrop = getattr(self, "picker_drop", None)
-        return bool(pdrop is not None and pdrop.owns_panel(panel_id))
+        from ui.window.placements import can_accept_grip
+        return can_accept_grip(self, panel_id)
 
     def _panel_rearranged(self, tree):
         """The user dragged a panel somewhere else.
@@ -110,6 +113,16 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         pdrop = getattr(self, "picker_drop", None)
         if pdrop is not None:
             QTimer.singleShot(0, lambda: pdrop.deduplicate_hosts(self.panel_host))
+            # A direct grip drop onto the slider column bypasses the picker
+            # drop controller, so release the detached LAB modes here too.
+            mounted = getattr(self.panel_host, "mounted_panels", None)
+            docked = set(mounted()) if callable(mounted) else set(tree.panels())
+            detach = getattr(pdrop, "detach_lab_tabs", None)
+            if callable(detach):
+                detach([pid for pid in tree.panels() if pid in docked])
+        from ui.panels import flip
+        if groups := flip.groups(self.cfg):
+            self.cfg[flip.KEY] = flip.follow_order(groups, tree.panels())
         self.save_panel_layout(tree)
         config.save_hotkey_config(self.cfg)
         self.refresh_slider_visibility_and_order()
@@ -120,6 +133,12 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
             record(self.panel_host.tree())
             config.save_hotkey_config(self.cfg)
         self._adjust_content_height()
+
+    def _on_wheel_panel_shown(self, panel: WheelModulePanel) -> None:
+        # Picker tabs and floating pages have their own activation paths.
+        # Raw dock tabs can become visible without a module or colour change.
+        if panel.window() is self and not self.wheel_stack.isAncestorOf(panel):
+            self._sync_wheel_page(panel.wheel)
 
     def __init__(self):
         super().__init__()
@@ -148,7 +167,7 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self.color_session.compareRevertRequested.connect(
             self.revert_to_compare_color)
         self.color_compare = ColorCompareState(
-            enabled=bool(self.cfg.get("showColorCompare", True)),
+            enabled=compare_in_use(self.cfg),
         )
         self.history_commit = HistoryCommitController(
             record_on_stroke=bool(self.cfg.get("historyRecordOnStroke", False)),
@@ -422,9 +441,11 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self._floating_wheel_pages = {}
         self._floating_preview_boxes = []
         self._wheel_float_origin = {}
+        self._floating_lab_pages = {}
         self._floating_lab_page = None
         for _module_key in _MODULE_ORDER:
             _panel = WheelModulePanel(_module_key, _MODULE_DEFS[_module_key]["wheel"])
+            _panel.shown.connect(self._on_wheel_panel_shown)
             _panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
             _panel.wheel.interactionFinished.connect(self.on_interaction_finished)
             self.wheel_panels[_module_key] = _panel
@@ -606,6 +627,7 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         if hasattr(self, "picker_drop"):
             self.picker_drop.restore_from_config()
             self.refresh_slider_visibility_and_order()
+        self._restore_workspace_view()
         self.update_mode_buttons_visibility()
         self.update_no_focus_policies()
 
@@ -614,7 +636,8 @@ class MainWindow(PickerActionsMixin, ThemeMixin, LayoutMixin, ColorUpdatesMixin,
         self._sync_ringless_mode()
         self._update_lab_avoid()
         has_floating_wheel = bool(getattr(self, "_floating_wheel_pages", None))
-        has_floating_lab = getattr(self, "_floating_lab_page", None) is not None
+        has_floating_lab = (getattr(self, "_floating_lab_page", None) is not None
+                            or bool(standalone_lab_pages(self)))
         if self._is_wheel_enabled() or has_floating_wheel:
             self.color_wheel.schedule_slice_prewarm(350)
         if self._is_lab_enabled() or has_floating_lab:

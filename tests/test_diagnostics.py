@@ -153,6 +153,31 @@ class TestCollectDiagnostics:
         assert "perAppAppearanceEnabled: False" in report
         assert "effective_theme_source: global" in report
 
+    def test_includes_udm_status_lite_details(self):
+        thread = _fake_sync_thread()
+
+        class FakeUDM:
+            def status_lite(self):
+                return {
+                    "connected": False,
+                    "processName": "UDMPaintPRO.exe",
+                    "version": "udm4.0",
+                    "exeVersion": "3.0.4.0",
+                    "strategy": "aob:call-vote",
+                    "baseOffset": "0x4123450",
+                    "subDelta": "0x58",
+                    "lastError": "测试错误",
+                    "permissionIssue": True,
+                }
+
+        thread.udm_sync = FakeUDM()
+        report = diagnostics.collect_diagnostics(thread, {}, FakeMixin())
+        assert "UDM:" in report
+        assert "exeVersion=3.0.4.0" in report
+        assert "strategy=aob:call-vote" in report
+        assert "baseOffset=0x4123450" in report
+        assert "permissionIssue=True" in report
+
 
 class TestWriteReport:
     def test_writes_file(self, tmp_path):

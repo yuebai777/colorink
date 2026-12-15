@@ -5,6 +5,7 @@
 """
 
 import pytest
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QLabel
 
 from ui.panels import registry, store
@@ -117,7 +118,7 @@ def test_floating_every_panel_leaves_an_empty_host(host):
     host.set_floating_panels(set())
     assert host.mounted_panels() == (RGB, HSV, HSL)
 
-# ── 抓手：拖到窗口外 = 浮出 ───────────────────────────────────────────────
+# ── 抓手：只排序，拖到窗口外取消 ──────────────────────────────────────────
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PyQt6.QtGui import QMouseEvent  # noqa: E402
@@ -135,12 +136,20 @@ def _press(widget, local, button=Qt.MouseButton.LeftButton):
     return event
 
 
-def test_a_drop_nobody_accepted_asks_to_float(qapp):
+def _drag_outside(bar):
+    _press(bar, QPoint(18, 8))
+    outside = QPointF(-100, -100)
+    bar.mouseMoveEvent(QMouseEvent(QEvent.Type.MouseMove, outside, outside,
+                                  Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                                  Qt.KeyboardModifier.NoModifier))
+
+
+def test_a_drop_nobody_accepted_does_not_float(qapp):
     bar = PanelTitleBar(RGB, "RGB")
     seen = []
     bar.float_requested.connect(seen.append)
     bar._finish_reorder_drag(Qt.DropAction.IgnoreAction)
-    assert seen == [RGB]
+    assert seen == []
 
 
 def test_a_drop_the_host_took_does_not_float(qapp):
@@ -299,6 +308,16 @@ def test_floating_takes_the_panel_out_of_the_host(window):
     assert window.float_panel(HSV) is True
     assert window.panel_host.mounted_panels() == (RGB, HSL)
     assert window.floating_windows()[HSV].panel() is window.panel_widget(HSV)
+
+
+def test_floating_context_menu_keeps_window_actions_without_hiding_modules(window):
+    from ui.panels import menu
+
+    assert window.float_panel(HSV)
+    actions = dict(window.panel_menu_for(HSV))
+    assert menu.DOCK in actions
+    assert menu.HIDE not in actions
+    assert "reset" not in actions
 
 
 def test_floating_opens_exactly_one_window(window):
@@ -509,26 +528,69 @@ def test_toggling_no_focus_reaches_windows_that_are_already_out(window):
             & Qt.WindowType.WindowDoesNotAcceptFocus)
 
 
-def test_double_clicking_a_grip_floats_it(window):
-    """双击抓手 = 拖出窗口，但没人猜得到要"拖到窗口外面"。"""
+def test_double_clicking_a_grip_never_floats_it(window):
     window.panel_host.set_drag_enabled(True)
-    window.panel_host.frame_for(HSV).title_bar.toggled.emit(HSV)
-    assert HSV in window.floating_windows()
+    bar = window.panel_host.frame_for(HSV).title_bar
+    QTest.mouseDClick(bar, Qt.MouseButton.LeftButton, pos=QPoint(18, 8))
+    assert not window.floating_windows()
+    assert window.panel_host.widget_for(HSV) is window.panel_widget(HSV)
 
 
 def test_double_clicking_a_floating_title_docks_it(window):
     window.float_panel(HSV)
-    window.floating_windows()[HSV].title_bar.toggled.emit(HSV)
+    bar = window.floating_windows()[HSV].title_bar
+    QTest.mouseDClick(bar, Qt.MouseButton.LeftButton, pos=bar.title_rect().center())
     assert HSV not in window.floating_windows()
     assert window.panel_widget(HSV).parent() is not None
 
 
-def test_the_grip_asks_the_window_to_float_it(window):
-    """抓手拖到窗口外 → 宿主转发 → 真的浮出来。"""
+@pytest.mark.parametrize("kind", ["docked", "group", "wheel", "lab"])
+def test_dragging_grips_outside_cancels_without_preview_or_handoff(window, kind, monkeypatch):
+    from unittest.mock import Mock
+
+    from PyQt6.QtGui import QDrag
+
+    from ui.panels import transitions
+    from ui.panels.drag import PANEL_MIME, is_panel_drag_active
+    from ui.wheel_grip import WheelGripBar
+
     window.panel_host.set_drag_enabled(True)
-    bar = window.panel_host.frame_for(HSV).title_bar
-    bar._finish_reorder_drag(Qt.DropAction.IgnoreAction)
-    assert HSV in window.floating_windows()
+    if kind == "group":
+        window.float_panel(RGB)
+        win = window.floating_windows()[RGB]
+        win.set_drag_enabled(True)
+        window.floating_windows()[HSV] = win
+        window.panel_host.set_floating_panels({RGB, HSV})
+        win.add_panel(HSV, window.panel_widget(HSV))
+        bar = win.panel_host.frame_for(HSV).title_bar
+    elif kind in ("wheel", "lab"):
+        pid = registry.LAB_FLOAT_ID if kind == "lab" else registry.wheel_panel_id("hsv")
+        bar = WheelGripBar(pid, kind, window)
+    else:
+        bar = window.panel_host.frame_for(HSV).title_bar
+    before = window.floating_windows().copy()
+    signals = []
+    bar.float_requested.connect(signals.append)
+    bar.toggled.connect(signals.append)
+    preview = Mock()
+    monkeypatch.setattr(transitions, "start_drag_tear_preview", preview)
+    drags = []
+
+    def cancel(drag, action):
+        drags.append((bytes(drag.mimeData().data(PANEL_MIME)), action, is_panel_drag_active()))
+        return Qt.DropAction.IgnoreAction
+
+    monkeypatch.setattr(QDrag, "exec", cancel)
+    QTest.mouseDClick(bar, Qt.MouseButton.LeftButton, pos=QPoint(18, 8))
+    _drag_outside(bar)
+    pump_events()
+    assert drags == [(bar.panel_id.encode(), Qt.DropAction.MoveAction, True)]
+    assert not is_panel_drag_active()
+    preview.assert_not_called()
+    assert not transitions.has_pending_drag_handoff(bar.panel_id)
+    assert not signals and window.floating_windows() == before
+    if kind == "group":
+        assert win.panel_ids == (RGB, HSV)
 
 # ── 浮窗要能调大小 ───────────────────────────────────────────────────────
 
@@ -732,27 +794,25 @@ def test_floating_all_panels_in_tab_page_cleanly(window):
     assert window.panel_host.mounted_panels() == (RGB, HSV, HSL)
 
 
-def test_deferred_drag_finish_survives_a_deleted_grip(qapp):
-    """拖拽落定后的 0ms 回调不能因为抓杆已被删除而崩溃。
-
-    拖到另一个宿主/浮窗时，源 PanelFrame/标题栏可能在延时回调之前被
-    deleteLater（重挂清理、浮窗合并等路径）。_finish_reorder_drag 必须
-    容忍 "wrapped C/C++ object of type PanelTitleBar has been deleted"，
-    而不是把异常抛进 Qt 的事件循环。
-    """
+def test_drop_target_can_retire_the_grip_during_drag(qapp, monkeypatch):
+    """落点在拖拽结束前拆掉原抓手，源端不能再访问它或排队创建浮窗。"""
     from PyQt6 import sip
-    from PyQt6.QtCore import Qt
-    from ui.panels.drag import PanelFrame
+    from PyQt6.QtGui import QDrag
+
+    from ui.panels.drag import PanelFrame, is_panel_drag_active
 
     frame = PanelFrame(RGB, "RGB")
-    bar = frame.title_bar
+    frame.set_panel(QLabel("RGB"))
     frame.show()
-    # 立即销毁 C++ 对象（不 post 全局 DeferredDelete，避免影响其它测试）
-    sip.delete(frame)
 
-    # 修复前这里抛 RuntimeError（C++ 对象已被删除）
-    bar._finish_reorder_drag(Qt.DropAction.IgnoreAction)
-    bar._finish_reorder_drag(Qt.DropAction.MoveAction)
+    def accept(drag, action):
+        sip.delete(frame)
+        return Qt.DropAction.MoveAction
+
+    monkeypatch.setattr(QDrag, "exec", accept)
+    _drag_outside(frame.title_bar)
+    pump_events()
+    assert sip.isdeleted(frame) and not is_panel_drag_active()
 
 
 # ── 本轮修掉的四个缺陷（每个都对应探针里的一条失败） ─────────────────────
@@ -785,7 +845,7 @@ def test_a_panel_torn_out_of_a_group_leaves_the_group_visible(qapp, monkeypatch)
     pump_events()
     assert len(target.panel_ids) == 2
 
-    # 真实路径：浮窗标题栏双击/抓手拖出 → 窗口转成 float_requested
+    # 直接请求分离，验证保留的底层接口；抓手本身不再发出这个请求。
     target.panel_host.float_requested.emit(HSV)
     pump_events()
 
@@ -1076,3 +1136,25 @@ def test_a_hand_sized_flag_round_trips_through_the_config():
     loaded = store.load_floating_from(cfg)
     assert loaded[RGB].user_resized is True
     assert loaded[HSV].user_resized is False
+
+
+def test_restore_ignores_the_transient_height_of_an_unmounted_slider(qapp, monkeypatch):
+    monkeypatch.setattr(core_config, "save_hotkey_config", lambda cfg: None)
+    rect = (30, 40, 348, 160)
+    cfg = {}
+    store.save_floating_into(cfg, {HSV: store.FloatingState(rect, user_resized=True)})
+    win = _Window(cfg)
+    widget = win.panel_widget(HSV)
+    # A detached local slider can still have the default top-level height.
+    win.panel_host.set_floating_panels({HSV})
+    widget.resize(640, 480)
+    try:
+        win.restore_floating_panels()
+        pump_events()
+        floating = win.floating_windows()[HSV]
+        assert floating.panel() is widget
+        assert floating.geometry_record() == rect
+        assert floating.minimumHeight() <= rect[3]
+    finally:
+        win.dock_panel(HSV)
+        win.deleteLater()

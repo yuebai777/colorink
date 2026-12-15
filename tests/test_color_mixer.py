@@ -21,8 +21,8 @@ from ui.color_mixer import (
     mix_colors_rgb_float,
 )
 from ui.panels import registry
-from ui.settings_sidebar import SettingsSidebar
 
+from .test_picker_decoupling import workspace_host  # noqa: F401
 from .test_ringless_preview_support import qapp  # noqa: F401
 
 
@@ -201,55 +201,60 @@ def test_mixer_stepped_sampling_and_external_marker_clear(qapp):
     assert w._active_t is None
 
 
-def test_mixer_config_and_settings_sidebar_roundtrip(qapp, tmp_path):
-    cfg_dir = str(tmp_path)
-    with patch("core.config.get_user_data_dir", return_value=cfg_dir):
-        cfg = core_config.load_hotkey_config()
-        assert cfg["showSlidersMixer"] is True
-        assert cfg["mixerRows"] == 4
-        assert cfg["mixerRowHeight"] == 16
-        assert cfg["mixerRowSpacing"] == 2
-        assert cfg["mixerStepped"] is False
-        assert cfg["mixerSteps"] == 5
-        assert cfg["mixerColorSpace"] == "srgb"
-        assert len(cfg["mixerColors"]) == 4
+def test_mixer_config_and_workspace_roundtrip(workspace_host):  # noqa: F811
+    from PyQt6.QtWidgets import QAbstractButton
 
-        sidebar = SettingsSidebar()
-        sidebar.cb_mixer.setChecked(False)
-        sidebar.slider_mixer_rows.setValue(12)
-        assert sidebar.spin_mixer_rows.value() == 12
-        sidebar.spin_mixer_rows.setValue(9)
-        assert sidebar.slider_mixer_rows.value() == 9
+    main = workspace_host
+    cfg = core_config.load_hotkey_config()
+    assert cfg["showSlidersMixer"] is True
+    assert cfg["mixerRows"] == 4
+    assert cfg["mixerRowHeight"] == 16
+    assert cfg["mixerRowSpacing"] == 2
+    assert cfg["mixerStepped"] is False
+    assert cfg["mixerSteps"] == 5
+    assert cfg["mixerColorSpace"] == "srgb"
+    assert len(cfg["mixerColors"]) == 4
 
-        sidebar.slider_mixer_height.setValue(22)
-        assert sidebar.spin_mixer_height.value() == 22
+    page = main.settings_sidebar.workspace_properties(registry.MIXER, main)
+    card = main.library.findChild(QAbstractButton, "module_" + registry.MIXER)
+    assert card.isChecked()
+    card.click()
+    assert not card.isChecked() and not main.workspace_visible(registry.MIXER)
+    assert core_config.load_hotkey_config() == dict(cfg, showSlidersMixer=False)
+    # A live change not yet on disk must survive a property edit as well.
+    main.cfg["historyColors"] = [[78, 90, 123]]
+    page.slider_mixer_rows.setValue(12)
+    assert core_config.load_hotkey_config()["historyColors"] == [[78, 90, 123]]
+    assert page.spin_mixer_rows.value() == 12
+    page.spin_mixer_rows.setValue(9)
+    assert page.slider_mixer_rows.value() == 9
+    page.slider_mixer_height.setValue(22)
+    assert page.spin_mixer_height.value() == 22
+    page.slider_mixer_spacing.setValue(6)
+    assert page.spin_mixer_spacing.value() == 6
 
-        sidebar.slider_mixer_spacing.setValue(6)
-        assert sidebar.spin_mixer_spacing.value() == 6
+    assert not page.slider_mixer_steps.isEnabled()
+    page.cb_mixer_stepped.click()
+    assert page.slider_mixer_steps.isEnabled()
+    page.slider_mixer_steps.setValue(24)
+    assert page.spin_mixer_steps.value() == 24
+    idx_ok = page.combo_mixer_space.findData("oklab")
+    assert idx_ok >= 0
+    page.combo_mixer_space.setCurrentIndex(idx_ok)
 
-        sidebar.cb_mixer_stepped.setChecked(True)
-        assert sidebar.slider_mixer_steps.isEnabled() is True
-        sidebar.slider_mixer_steps.setValue(24)
-        assert sidebar.spin_mixer_steps.value() == 24
-
-        idx_ok = sidebar.combo_mixer_space.findData("oklab")
-        sidebar.combo_mixer_space.setCurrentIndex(idx_ok)
-        sidebar.save_settings()
-
-        reloaded = core_config.load_hotkey_config()
-        assert reloaded["showSlidersMixer"] is False
-        assert reloaded["mixerRows"] == 9
-        assert reloaded["mixerRowHeight"] == 22
-        assert reloaded["mixerRowSpacing"] == 6
-        assert reloaded["mixerStepped"] is True
-        assert reloaded["mixerSteps"] == 24
-        assert reloaded["mixerColorSpace"] == "oklab"
-
-        # Turning off stepped mode immediately returns to continuous while keeping steps.
-        sidebar.cb_mixer_stepped.setChecked(False)
-        assert sidebar.slider_mixer_steps.isEnabled() is False
-        assert sidebar.cfg["mixerStepped"] is False
-        assert sidebar.cfg["mixerSteps"] == 24
+    expected = dict(
+        cfg, historyColors=[[78, 90, 123]], showSlidersMixer=False,
+        mixerRows=9, mixerRowHeight=22, mixerRowSpacing=6,
+        mixerStepped=True, mixerSteps=24, mixerColorSpace="oklab",
+    )
+    assert core_config.load_hotkey_config() == expected
+    # Continuous mode must retain the previous step count on disk and in the UI.
+    page.cb_mixer_stepped.click()
+    assert not page.slider_mixer_steps.isEnabled()
+    assert not page.spin_mixer_steps.isEnabled() and page.spin_mixer_steps.value() == 24
+    assert main.settings_sidebar.cfg["mixerStepped"] is False
+    assert main.settings_sidebar.cfg["mixerSteps"] == 24
+    assert core_config.load_hotkey_config() == dict(expected, mixerStepped=False)
 
     assert registry.panel(registry.MIXER) is not None
     assert registry.group_of(registry.MIXER) == "Mixer"

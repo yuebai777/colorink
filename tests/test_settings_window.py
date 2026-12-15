@@ -9,7 +9,8 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
-from PyQt6.QtWidgets import QPushButton
+from PyQt6.QtCore import QEvent
+from PyQt6.QtWidgets import QWidget
 
 from core import i18n
 from core.config import load_hotkey_config
@@ -78,7 +79,12 @@ def stub_main_window(qapp, tmp_path, monkeypatch):
         def update_no_focus_policies(self):
             pass
 
-    return StubMainWindow()
+    # These widgets hold Python references to one another. Release their Qt
+    # children while the application is alive, rather than during pytest GC.
+    host = StubMainWindow()
+    yield host
+    host.deleteLater()
+    qapp.sendPostedEvents(host, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture
@@ -101,7 +107,10 @@ def settings_window(stub_main_window, sidebar, qapp):
     from ui.settings_window import SettingsWindow
 
     sw = SettingsWindow(stub_main_window, sidebar)
-    return sw
+    yield sw
+    sw.hide()
+    sw.deleteLater()
+    qapp.sendPostedEvents(sw, QEvent.Type.DeferredDelete)
 
 
 # ── Tests ───────────────────────────────────────────────────────────────
@@ -266,10 +275,10 @@ class TestTabStructure:
     def test_pages_exist(self, sidebar):
         assert hasattr(sidebar, "stack")
         assert sidebar.stack is not None
-        assert sidebar.stack.count() == 11
+        assert sidebar.stack.count() == sidebar.nav.count() == 7
 
     def test_nav_labels(self, sidebar):
-        expected = ["快捷键", "界面", "窗口", "色环", "LAB", "滑块", "面板", "屏幕取色", "灰度滤镜", "同步", "系统"]
+        expected = ["快捷键", "界面", "窗口", "屏幕取色", "灰度滤镜", "同步", "系统"]
         for i, text in enumerate(expected):
             assert sidebar.nav.item(i).text() == text
 
@@ -278,10 +287,11 @@ class TestTabStructure:
         for i in range(sidebar.stack.count()):
             assert isinstance(sidebar.stack.widget(i), QScrollArea)
 
-    def test_combo_module_in_picker_page(self, sidebar):
-        # Page index 3 = "取色器"
-        picker_page = sidebar.stack.widget(3)
-        assert picker_page.isAncestorOf(sidebar.combo_module)
+    def test_workspace_controls_are_outside_the_preferences_stack(self, sidebar):
+        host = QWidget()
+        wheel = sidebar.workspace_properties("picker", host)
+        assert wheel.isAncestorOf(wheel.combo_module)
+        assert not sidebar.stack.isAncestorOf(wheel.combo_module)
 
     def test_combo_theme_in_interface_page(self, sidebar):
         # Page index 1 = "界面"
@@ -290,12 +300,12 @@ class TestTabStructure:
 
     def test_language_combo_in_system_page(self, sidebar):
         # 语言放在“系统”页
-        system_page = sidebar.stack.widget(10)
+        system_page = sidebar.stack.widget(6)
         assert system_page.isAncestorOf(sidebar.cmb_language)
 
     def test_grayscale_in_filter_page(self, sidebar):
-        # Page index 8 = "灰度滤镜"
-        filter_page = sidebar.stack.widget(8)
+        # Page index 4 = "灰度滤镜"
+        filter_page = sidebar.stack.widget(4)
         assert filter_page.isAncestorOf(sidebar.combo_grayscale_backend)
 
     def test_btn_pick_in_hotkeys_page(self, sidebar):
@@ -319,13 +329,15 @@ class TestCleanupAndHistoryOptions:
 
     def test_history_combo_options_expanded(self, sidebar):
         """combo_history_cols contains '16' and not '2'; combo_history_rows contains '8'."""
-        cols_items = [sidebar.combo_history_cols.itemText(i)
-                      for i in range(sidebar.combo_history_cols.count())]
+        host = QWidget()
+        history = sidebar.workspace_properties("history", host)
+        cols_items = [history.combo_history_cols.itemText(i)
+                      for i in range(history.combo_history_cols.count())]
         assert "16" in cols_items
         assert "2" not in cols_items
 
-        rows_items = [sidebar.combo_history_rows.itemText(i)
-                      for i in range(sidebar.combo_history_rows.count())]
+        rows_items = [history.combo_history_rows.itemText(i)
+                      for i in range(history.combo_history_rows.count())]
         assert "8" in rows_items
 
     def test_max_cols_rows_updated(self):
@@ -364,22 +376,10 @@ class TestReorganizedSettings:
         assert hotkeys_page.isAncestorOf(sidebar.cb_follow_mouse)
 
     def test_picker_zoom_in_eyedropper_page(self, sidebar):
-        wheel_page = sidebar.stack.widget(3)
-        eyedropper_page = sidebar.stack.widget(7)
-        assert not wheel_page.isAncestorOf(sidebar.btn_zoom_dec)
+        eyedropper_page = sidebar.stack.widget(3)
         assert eyedropper_page.isAncestorOf(sidebar.btn_zoom_dec)
         assert eyedropper_page.isAncestorOf(sidebar.combo_picker_sample_size)
         assert eyedropper_page.isAncestorOf(sidebar.cb_picker_shortcuts_hint)
-
-    def test_wheel_page_is_grouped_into_five_cards(self, sidebar):
-        from PyQt6.QtWidgets import QLabel
-        wheel_page = sidebar.stack.widget(3)
-        headers = [
-            lbl.text() for lbl in wheel_page.findChildren(QLabel)
-            if lbl.objectName() == "SectionHeader"
-        ]
-        assert headers == ["取色区显示", "基础与布局", "取色辅助",
-                           "模块标签栏", "浮出色图窗口"]
 
     def test_eyedropper_settings_round_trip(self, sidebar):
         idx = sidebar.combo_picker_sample_size.findData(5)
@@ -398,37 +398,15 @@ class TestReorganizedSettings:
         assert sidebar.combo_picker_sample_size.currentData() == 3
         assert sidebar.cb_picker_shortcuts_hint.isChecked() is True
 
-    def test_history_settings_merged(self, sidebar):
-        assert "History" not in sidebar.slider_rows
-        assert hasattr(sidebar, "cb_history")
-        sliders_page = sidebar.stack.widget(5)
-        assert sliders_page.isAncestorOf(sidebar.cb_history)
-        assert sliders_page.isAncestorOf(sidebar.combo_history_cols)
-        assert sliders_page.isAncestorOf(sidebar.combo_history_rows)
-
-    def test_slider_rows_are_show_switches_only(self, sidebar):
-        """顺序改成拖面板了，这里只剩"显示/隐藏"。"""
-        cb, row = sidebar.slider_rows["HSV"]
-        assert cb.isCheckable()
-        assert not sidebar.findChildren(QPushButton, "OrderButton")
-        assert not hasattr(sidebar, "btn_hist_up")
-
-    def test_advanced_is_regular_section(self, sidebar):
-        """高级 is a plain section (no collapse toggle) with its controls."""
-        from PyQt6.QtWidgets import QLabel
-        sliders_page = sidebar.stack.widget(5)
-        panels_page = sidebar.stack.widget(6)
-        headers = [
-            lbl.text() for lbl in sliders_page.findChildren(QLabel)
-            if lbl.objectName() == "SectionHeader"
-        ]
-        assert "高级" in headers
-        assert sliders_page.isAncestorOf(sidebar.btn_scroll_dec)
-        assert panels_page.isAncestorOf(sidebar.lbl_same_space)
-        assert panels_page.isAncestorOf(sidebar.lbl_diff_space)
-        # No collapsible headers remain anywhere
-        assert not sliders_page.findChildren(QPushButton, "CollapseHeader")
-        assert not panels_page.findChildren(QPushButton, "CollapseHeader")
+    def test_slider_and_layout_controls_are_separate(self, sidebar):
+        host = QWidget()
+        sliders = sidebar.workspace_properties("sliders.hsv", host)
+        layout = sidebar.workspace_properties("layout", host)
+        assert sliders.isAncestorOf(sliders.btn_scroll_dec)
+        assert layout.isAncestorOf(layout.lbl_same_space)
+        assert layout.isAncestorOf(layout.lbl_diff_space)
+        assert not hasattr(sliders, "slider_rows")
+        assert not hasattr(layout, "cb_panel_drag")
 
     def test_last_tab_is_remembered(self, sidebar):
         sidebar.stack.setCurrentIndex(3)
@@ -451,26 +429,8 @@ class TestReorganizedSettings:
         assert sidebar.cfg["toggleTitleBarKey"] == "Ctrl+Alt+T"
         assert sidebar.cfg["showTitleBar"] is False
 
-    def test_slider_rows_follow_the_configured_order(self, sidebar):
-        """行的先后要跟窗口里一致——这是这张卡现在唯一的顺序职责。"""
-        sidebar.cfg["orderSlidersRGB"] = 6
-        sidebar.cfg["orderSlidersOKLCh"] = 1
-        sidebar._reorder_slider_rows_ui()
-        layout = sidebar._sl_order_layout
-        rows = [layout.itemAt(i) for i in range(layout.count())]
-        order = [key for key, (_cb, row) in sidebar.slider_rows.items()
-                 if row in rows]
-        placed = [key for key, (_cb, row) in sidebar.slider_rows.items()]
-        assert set(order) == set(placed)
-        first = rows.index(sidebar.slider_rows["OKLCh"][1])
-        last = rows.index(sidebar.slider_rows["RGB"][1])
-        assert first < last
-        # 顺序按钮(btn_hist_up/down)已随"拖面板来排顺序"移除;
-        # test_slider_rows_are_show_switches_only 负责断言没有任何残留。
-        assert not hasattr(sidebar, "btn_hist_down")
-
     def test_sync_and_versions_share_one_card(self, sidebar):
-        software_page = sidebar.stack.widget(9)
+        software_page = sidebar.stack.widget(5)
         assert software_page.isAncestorOf(sidebar.combo_software)
         assert software_page.isAncestorOf(sidebar.combo_csp)
 
@@ -564,14 +524,12 @@ class TestGrayscaleFilterSettings:
         }
 
 
-def test_lab_checkerboard_setting_round_trip(sidebar):
-    sidebar.cb_show_lab_checkerboard.setChecked(False)
+def test_lab_checkerboard_is_owned_by_workspace(sidebar):
+    from core import config
+    config.save_hotkey_config(dict(sidebar.cfg, showLabCheckerboard=False))
     sidebar.save_settings()
-    assert sidebar.cfg["showLabCheckerboard"] is False
-
-    sidebar.cb_show_lab_checkerboard.setChecked(True)
-    sidebar.save_settings()
-    assert sidebar.cfg["showLabCheckerboard"] is True
+    assert not hasattr(sidebar, "cb_show_lab_checkerboard")
+    assert config.load_hotkey_config()["showLabCheckerboard"] is False
 
 
 def test_settings_show_hide_tolerate_a_deleted_main_window(sidebar, stub_main_window):
@@ -650,5 +608,224 @@ def test_update_geometries_does_not_reposition_open_settings_window():
     assert "position_near_main_window" not in src
 
 
+class TestHotkeyLayout:
+    def test_single_visibility_option_updates_hint_and_persists(self, settings_window, sidebar, qapp):
+        assert not hasattr(sidebar, 'cb_share_visibility')
+        settings_window.show()
+        qapp.processEvents()
+        sidebar.btn_hide._finish_capture('J')
+        assert not sidebar.cb_follow_mouse.isChecked()
+        assert '原位' in sidebar._visibility_hint.text()
+        assert 'J' in sidebar._visibility_hint.text()
+        assert sidebar._visibility_hint.objectName() == 'StatusMuted'
+
+        sidebar.cb_follow_mouse.setChecked(True)
+        assert load_hotkey_config()['followMouseEnabled'] is True
+        assert '按 J 隐藏' in sidebar._visibility_hint.text()
+        assert sidebar._visibility_hint.objectName() == 'StatusLinked'
+
+        sidebar.refresh_ui()
+        assert sidebar.cb_follow_mouse.isChecked()
+        assert '按 J 隐藏' in sidebar._visibility_hint.text()
+        assert sidebar.btn_hide.isVisible() and sidebar.btn_follow.isVisible()
+        settings_window.hide()
+
+    def test_position_lock_explains_restore_in_place(self, sidebar):
+        sidebar.btn_hide._finish_capture('J')
+        sidebar.cb_follow_mouse.setChecked(True)
+        sidebar.cb_lock_position.setChecked(True)
+        assert '锁定' in sidebar._visibility_hint.text()
+        assert not sidebar.cb_follow_mouse.isEnabled()
+        sidebar.cb_lock_position.setChecked(False)
+        assert sidebar.cb_follow_mouse.isEnabled()
+        assert '鼠标处' in sidebar._visibility_hint.text()
+
+    def test_duplicate_hide_and_follow_keys_conflict(self, settings_window, sidebar, qapp):
+        settings_window.show()
+        qapp.processEvents()
+        with patch('PyQt6.QtWidgets.QMessageBox.exec') as prompt:
+            sidebar.btn_hide._finish_capture('X1')
+            sidebar.btn_follow._finish_capture('X1')
+            prompt.assert_called_once()
+        assert sidebar._conflict_banner.isVisible()
+        assert all(b.property('hotkeyConflict') for b in (sidebar.btn_hide, sidebar.btn_follow))
+        assert '移到鼠标位置' in sidebar._lbl_hotkey_conflict.text()
+        sidebar.btn_follow_none.click()
+        assert not sidebar._conflict_banner.isVisible()
+        assert '鼠标侧键1' in sidebar._visibility_hint.text()
+        settings_window.hide()
+
+    def test_hotkey_columns_and_scopes(self, settings_window, sidebar, qapp):
+        from PyQt6.QtWidgets import QLabel
+
+        settings_window.show()
+        qapp.processEvents()
+        page = sidebar.stack.widget(0)
+        labels = {label.text() for label in page.findChildren(QLabel)}
+        assert {'翻转当前组', '主取色区翻面', '切换标签页', '指针处', '全局'} <= labels
+        assert '鼠标' in sidebar.cb_follow_mouse.text()
+        buttons = (sidebar.btn_hide, sidebar.btn_follow, sidebar.btn_lab_local,
+                   sidebar.btn_lab_global, sidebar.btn_pick, sidebar.btn_popup_main)
+        assert len({(b.mapTo(page, b.rect().topLeft()).x(), b.width()) for b in buttons}) == 1
+        assert page.horizontalScrollBar().maximum() == 0
+        settings_window.hide()
+
+    def test_visibility_hint_mouse_key_is_localized(self, sidebar):
+        i18n.set_language(i18n.LANG_EN)
+        try:
+            sidebar.retranslate()
+            sidebar.btn_hide._finish_capture('X1')
+            sidebar.cb_follow_mouse.setChecked(True)
+            assert sidebar.btn_hide.text() == 'Mouse 4'
+            assert 'Mouse 4' in sidebar._visibility_hint.text()
+            assert sidebar.btn_hide_none.text() == 'Clear'
+            assert sidebar.btn_lab_local.accessibleName() == 'Flip group · Hover'
+        finally:
+            i18n.set_language(i18n.LANG_ZH)
+
+    def test_legacy_same_key_config_migrates_without_conflict(self, sidebar):
+        from core import config
+
+        config.save_hotkey_config(dict(sidebar.cfg, hideWindowKey='J', followMouseKey='j'))
+        sidebar.refresh_ui()
+        assert sidebar.btn_hide.val == 'J'
+        assert not sidebar.btn_follow.val
+        assert sidebar.cb_follow_mouse.isChecked()
+        assert sidebar._conflict_banner.isHidden()
+        assert 'J' in sidebar._visibility_hint.text()
 
 
+class TestGroupShortcutSettings:
+    @pytest.fixture
+    def grouped(self, sidebar, stub_main_window):
+        from types import SimpleNamespace
+
+        from core import config
+        from ui.panels import flip
+        from ui.window.workspace import WorkspaceMixin
+
+        main = stub_main_window
+
+        def group(front, back):
+            return {'name': '明暗', 'front': [front], 'back': [back], 'flipped': False}
+
+        main.cfg[flip.KEY] = [group('picker', 'lab.visualizer'), group('history', 'mixer')]
+        opts = {'groups': [group('sliders.hsv', 'sliders.rgb')], 'spacing': 2, 'tabs': False}
+        main.cfg[flip.FLOATS] = {'sliders.hsv': opts}
+        win = SimpleNamespace(panel_id='sliders.hsv', panel_ids=['sliders.hsv', 'sliders.rgb'])
+        main._unique_floating_windows = lambda: [win]
+        main.floating_windows = lambda: dict.fromkeys(win.panel_ids, win)
+        main._workspace_restoring = main._float_mutating = False
+        main.editor_for = lambda window: None
+
+        sidebar.settingChanged.connect(lambda: setattr(main, 'cfg', config.load_hotkey_config()))
+        main._window_faces = WorkspaceMixin._window_faces.__get__(main)
+        main.set_workspace_flip_hotkey = WorkspaceMixin.set_workspace_flip_hotkey.__get__(main)
+        main.update_hotkey_bindings = MagicMock()
+        config.save_hotkey_config(main.cfg)
+        sidebar.refresh_ui()
+        return sidebar, win
+
+    def test_same_names_in_separate_windows_and_clear(self, grouped):
+        sidebar, win = grouped
+        first, second, floating = sidebar._group_hotkey_buttons
+        assert first.accessibleName() != second.accessibleName() != floating.accessibleName()
+        assert '主窗口' in first.accessibleName() and '浮窗' in floating.accessibleName()
+        second._finish_capture('F6')
+        floating._finish_capture('X2')
+        assert win._workspace_options['groups'][0]['hotkey'] == 'X2'
+        saved = load_hotkey_config()
+        assert saved['floatingWorkspaces']['sliders.hsv']['groups'][0]['hotkey'] == 'X2'
+        assert 'hotkey' not in saved['workspaceFlips'][0]
+        assert saved['workspaceFlips'][1]['hotkey'] == 'F6'
+        sidebar.refresh_ui()
+        assert [b.val for b in sidebar._group_hotkey_buttons] == ['', 'F6', 'X2']
+        sidebar._group_hotkey_buttons[1].unbind()
+        assert 'hotkey' not in load_hotkey_config()['workspaceFlips'][1]
+
+    def test_group_conflicts_with_hide_action(self, grouped):
+        sidebar, _ = grouped
+        group = sidebar._group_hotkey_buttons[-1]
+        group._finish_capture(sidebar.btn_hide.val)
+        assert group.property('hotkeyConflict') and sidebar.btn_hide.property('hotkeyConflict')
+        assert '明暗' in sidebar._lbl_hotkey_conflict.text()
+        assert '移到鼠标位置' not in sidebar._lbl_hotkey_conflict.text()
+        sidebar.btn_hide.unbind()
+        assert sidebar._conflict_banner.isHidden()
+
+    def test_stale_row_never_writes_to_another_group(self, grouped):
+        from core import config
+
+        sidebar, _ = grouped
+        old = sidebar._group_hotkey_buttons[0]
+        current = sidebar._parent.cfg
+        current['workspaceFlips'].pop(0)
+        current['workspaceFlips'][0]['flipped'] = True
+        config.save_hotkey_config(current)
+        old._finish_capture('F7')
+        assert load_hotkey_config()['workspaceFlips'] == [
+            {'name': '明暗', 'front': ['history'], 'back': ['mixer'], 'flipped': True}]
+        assert len(sidebar._group_hotkey_buttons) == 2
+
+    def test_long_name_keeps_buttons_aligned(self, grouped, settings_window, qapp):
+        sidebar, _ = grouped
+        sidebar._parent.cfg['workspaceFlips'][0]['name'] = 'W' * 24
+        settings_window.show()
+        qapp.processEvents()
+        page = sidebar.stack.widget(0)
+        buttons = [sidebar.btn_hide, *sidebar._group_hotkey_buttons]
+        assert len({(b.mapTo(page, b.rect().topLeft()).x(), b.width()) for b in buttons}) == 1
+        assert page.horizontalScrollBar().maximum() == 0
+        settings_window.hide()
+
+    def test_replacing_hide_binding_from_float_and_back(self, grouped, settings_window, qapp):
+        from PyQt6.QtWidgets import QMessageBox
+
+        sidebar, _ = grouped
+        settings_window.show()
+        qapp.processEvents()
+
+        def replace(box):
+            next(b for b in box.buttons() if box.buttonRole(b) == QMessageBox.ButtonRole.AcceptRole).click()
+
+        with patch.object(QMessageBox, 'exec', replace):
+            key = sidebar.btn_hide.val
+            sidebar._group_hotkey_buttons[-1]._finish_capture(key)
+            saved = load_hotkey_config()
+            assert not saved['hideWindowKey']
+            assert saved['floatingWorkspaces']['sliders.hsv']['groups'][0]['hotkey'] == key
+            sidebar.btn_hide._finish_capture(key)
+            saved = load_hotkey_config()
+            assert saved['hideWindowKey'] == key
+            assert 'hotkey' not in saved['floatingWorkspaces']['sliders.hsv']['groups'][0]
+            assert not sidebar._conflict_banner.isVisible()
+        settings_window.hide()
+
+    def test_group_and_hover_mouse_collision_is_visible(self, grouped):
+        sidebar, _ = grouped
+        sidebar.btn_lab_local._finish_capture('X1')
+        sidebar._group_hotkey_buttons[0]._finish_capture('X1')
+        assert sidebar.btn_lab_local.property('hotkeyConflict')
+        assert sidebar._group_hotkey_buttons[0].property('hotkeyConflict')
+
+    def test_group_remains_editable_if_its_float_has_no_visible_content(self, grouped):
+        sidebar, _ = grouped
+        sidebar._parent._floating_window_has_visible_content = lambda window: False
+        sidebar.refresh_ui()
+        assert len(sidebar._group_hotkey_buttons) == 3
+        sidebar._group_hotkey_buttons[-1]._finish_capture('F10')
+        assert load_hotkey_config()['floatingWorkspaces']['sliders.hsv']['groups'][0]['hotkey'] == 'F10'
+
+    @pytest.mark.parametrize('slot', [0, 2])
+    def test_edit_preserves_other_preferences_and_updates_export(self, grouped, slot):
+        from core import config
+
+        sidebar, _ = grouped
+        latest = load_hotkey_config()
+        latest['skippedUpdateVersion'] = '1.5.6'
+        config.save_hotkey_config(latest)
+        sidebar._group_hotkey_buttons[slot]._finish_capture('F10')
+        saved = load_hotkey_config()
+        assert saved['skippedUpdateVersion'] == '1.5.6'
+        for key in ('workspaceFlips', 'floatingWorkspaces'):
+            assert sidebar.cfg[key] == saved[key]

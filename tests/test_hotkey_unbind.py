@@ -1,4 +1,4 @@
-"""Unbinding ("无") a hotkey from the settings UI.
+"""Unbinding ("清除") a hotkey from the settings UI.
 
 The stored value for an unbound hotkey is an empty string: ``config`` keeps it
 verbatim, ``global_hotkeys.bind_hotkey`` returns early on it and the local
@@ -9,6 +9,7 @@ across restarts until the user binds something again.
 import os
 
 import pytest
+from PyQt6.QtCore import QEvent
 
 from core import i18n
 from core.config import load_hotkey_config
@@ -97,11 +98,13 @@ def sidebar(qapp, tmp_path, monkeypatch):
     s = SettingsSidebar(parent)
     s.setVisible(False)
     parent.settings_sidebar = s
-    return s
+    yield s
+    parent.deleteLater()
+    qapp.sendPostedEvents(parent, QEvent.Type.DeferredDelete)
 
 
 def _shown(none_btn):
-    """Would the「无」button be visible once its ancestors are on screen?
+    """Would the「清除」button be visible once its ancestors are on screen?
 
     ``isVisibleTo`` (not ``isVisible``) — the sidebar's own parent is a stub
     that is never shown, which hides every child regardless of the flag.
@@ -114,10 +117,10 @@ def test_every_hotkey_has_an_unbind_button(sidebar):
         button = getattr(sidebar, f"btn_{stem}")
         none_btn = getattr(sidebar, f"btn_{stem}_none")
         assert button.val == sidebar.cfg[config_key]
-        assert none_btn.text() == "无"
+        assert none_btn.text() == i18n.tr("清除")
         assert none_btn.objectName() == "HotkeyNoneButton"
-        assert none_btn.isEnabled(), f"{config_key} is bound →「无」must be clickable"
-        assert _shown(none_btn), f"{config_key} is bound →「无」must be shown"
+        assert none_btn.isEnabled(), f"{config_key} is bound →「清除」must be clickable"
+        assert _shown(none_btn), f"{config_key} is bound →「清除」must be shown"
 
 
 def test_none_button_unbinds_and_persists_empty_value(sidebar, monkeypatch):

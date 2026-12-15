@@ -121,13 +121,15 @@ class GradientSlider(QSlider):
         self.update()
 
     def wheelEvent(self, event):
-        # Read the step size from configuration or parent window
-        step = 1
+        # Sliders can move between windows; resolve the current host on each tick.
         win = self.window()
-        if win is not None:
-            win_cfg = getattr(win, "cfg", None)
-            if win_cfg is not None:
-                step = win_cfg.get("sliderScrollStep", 1)
+        options = getattr(win, "_workspace_options", None) or {}
+        step = options.get("sliderScrollStep")
+        if step is None:
+            cfg = getattr(win, "cfg", None)
+            if cfg is None and win is not None:
+                cfg = getattr(win.parentWidget(), "cfg", None)
+            step = (cfg or {}).get("sliderScrollStep", 1)
 
         delta = event.angleDelta().y()
         if delta == 0:

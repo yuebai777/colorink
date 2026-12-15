@@ -30,7 +30,14 @@ STDERR_LOG_NAME = "stderr.log"
 _BACKEND_ATTRS = {
     "csp": ("process_name", "current_version", "unsupported_reason"),
     "sai": ("process_name", "version"),
-    "udm": ("process_name", "current_version"),
+    "udm": (
+        "process_name",
+        "current_version",
+        "exe_version",
+        "resolve_strategy",
+        "last_error",
+        "permission_issue",
+    ),
 }
 
 _MODE_NAMES = {
@@ -216,6 +223,10 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         for key, attrs in _BACKEND_ATTRS.items():
             backend = getattr(sync_thread, f"{key}_sync", None)
             if backend is None:
+                continue
+            status_lite_fn = getattr(backend, "status_lite", None)
+            if callable(status_lite_fn):
+                _safe(lambda fn=status_lite_fn: _fmt_dict(fn()), key.upper(), lines)
                 continue
             parts = []
             for attr in attrs:

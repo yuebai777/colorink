@@ -2,7 +2,17 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
+
+from core.color_modules import (
+    SLIDER_SPACES,
+    WHEEL_ELEMENTS,
+    WHEEL_ORDER,
+    clean_wheel_elements,
+    normalize_lab_visualizer_order,
+)
 
 CFG_NAME = "window-config.json"
 HOTKEY_CFG_NAME = "hotkey-config.json"
@@ -30,7 +40,7 @@ SETTINGS_EXPORT_FORMAT = "colorink-settings"
 # reasons about slider order (main window layout, settings sidebar moves,
 # config normalization) must go through this list and the helpers below so
 # the default values and tie-breaks can never drift apart.
-SLIDER_GROUPS = ["SwatchBar", "RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh", "History", "Mixer"]
+SLIDER_GROUPS = ["SwatchBar", *SLIDER_SPACES, "History", "Mixer"]
 
 
 def slider_order_key(group: str) -> str:
@@ -85,7 +95,7 @@ def load_window_config():
     path = os.path.join(get_user_data_dir(), CFG_NAME)
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 return loaded
@@ -106,6 +116,7 @@ def default_hotkey_config():
         "pickKey": "Ctrl+Alt+Q",
         "followMouseKey": "Ctrl+Alt+J",
         "popupMainWindowKey": "",         # 全局快捷键: 主窗口 CSP 式笔尖弹出/弹回
+        "popupBlockOutsideClick": False,   # 弹回时拦截面板外的整次点击或落笔
         "hideWindowKey": "Ctrl+Alt+Y",
         "toggleTitleBarKey": "Ctrl+Alt+K",  # 全局快捷键: 切换标题栏（设置/最小化/关闭那一栏）显隐
         "grayscaleFilterKey": "Ctrl+Alt+D",
@@ -113,10 +124,10 @@ def default_hotkey_config():
         "toggleLabKey": "Space",          # 局域快捷键: 悬停色轮/LAB或滑条标签页区域切换到下一个标签页
         "toggleWheelTabGlobalKey": "",    # 全局快捷键: 任意位置切换色轮/LAB标签页（及跟随的浮窗）
         "toggleSliderTabGlobalKey": "",   # 全局快捷键: 任意位置切换滑条标签页（及跟随的浮窗）
-        "toggleLabLocalKey": "",          # 局域快捷键: 悬停色轮/LAB/浮出轮盘区域切换色轮与LAB视图（默认未绑定）
-        "toggleLabGlobalKey": "Ctrl+Alt+L",   # 全局快捷键: 任意位置切换色轮/LAB视图
+        "toggleLabLocalKey": "",          # 局域快捷键: 翻转悬停分组，未分组时仅主取色区在色轮/LAB 间切换
+        "toggleLabGlobalKey": "Ctrl+Alt+L",   # 全局快捷键: 任意位置切换主取色区的色轮/LAB视图
         "floatingWindowHotkeys": {},      # 各独立浮窗的跟随设置与独立快捷键: {panel_id: {...}}
-        "showLabToggleButton": True,      # 显示/隐藏色轮与LAB之间的浮动切换按钮
+        "showLabToggleButton": True,      # 主取色区未分组时的色轮/LAB 切换按钮
         "showLabShapeButton": True,       # 显示/隐藏 LAB 视图形状切换按钮
         "showLabHarmonyButton": True,     # 显示/隐藏 LAB 调和模式按钮
         "showSvLockButton": True,         # 显示/隐藏明度/饱和度锁定按钮
@@ -127,6 +138,7 @@ def default_hotkey_config():
         # 正交的取色器显隐开关：主窗口色轮 / LAB 视图 / 浮窗范围 / 色块。
         "showColorWheel": True,
         "showLabVisualizer": True,
+        "workspaceView": "wheel",  # Preferred pane when both views are available.
         "hideWheelAffectsFloating": False,
         "showPickerSwatches": True,
         # Reserved for Batch 2 (swatch bar); kept in the v9 schema so the
@@ -182,17 +194,18 @@ def default_hotkey_config():
         "showSlidersOKLCh": True,
         "orderSlidersOKLab": 6,
         "orderSlidersOKLCh": 7,
-        "visualizerMode": "lab",
+        "visualizerMode": "oklab",
         "labViewShape": "square",
         "labHarmonyMode": "analogous",
         "colorSpaceModule": "hsv",          # "hsv" | "vhsv" | "hls" | "rgb" | "lch"
         "showModuleSwitchButton": True,     # show/hide picker module tab bar
-        "wheelModuleTabs": ["hsv", "vhsv", "hls", "rgb", "lch"],
-        "wheelModuleOrder": ["hsv", "vhsv", "hls", "rgb", "lch"],
+        "wheelModuleTabs": list(WHEEL_ORDER),
+        "wheelModuleOrder": list(WHEEL_ORDER),
         "labVisualizerOrder": ["lab", "oklab"],
+        "labVisualizerTabs": ["oklab"],
         "floatingWheelShowSwatches": True,  # floating colour map: fg/bg + transparent
-        "floatingWheelShowButtons": True,   # floating colour map: mode button
-        "floatingWheelPageOptions": {},     # per-page overrides: view/swatches/buttons
+        "floatingWheelShowButtons": True,   # legacy default for the SV lock
+        "floatingWheelPageOptions": {},     # legacy overrides; never restore an embedded LAB view
         "sliderScrollStep": 1,
         "sliderSameSpace": 6,
         "sliderDiffSpace": 8,
@@ -569,7 +582,7 @@ _BOOL_KEYS = frozenset({
     "showTitleBar", "showWindowBorder", "showTaskbarIcon", "lockWindowSize", "lockWindowPosition",
     "onlyShowInCsp", "hideOnPopupMenu", "openAtLogin", "checkUpdatesOnStartup",
     "followMouseEnabled", "noFocusMode", "showLabLightnessSlider",
-    "mouseHotkeyZoneFilter",
+    "mouseHotkeyZoneFilter", "popupBlockOutsideClick",
     "slidersTabs", "panelDrag",
     "flipColorWheelHorizontally", "hideHueRing", "showModuleSwitchButton",
     "showLabToggleButton", "showLabShapeButton", "showLabHarmonyButton",
@@ -599,6 +612,10 @@ _VALID_SV_LOCK_SPACES = frozenset({
 
 def _sanitize_types(cfg: dict) -> dict:
     """Coerce known keys to bool/int/enum, dropping values that cannot convert."""
+    if WHEEL_ELEMENTS in cfg:
+        overrides = clean_wheel_elements(cfg.pop(WHEEL_ELEMENTS))
+        if overrides:
+            cfg[WHEEL_ELEMENTS] = overrides
     for key in _BOOL_KEYS:
         value = cfg.get(key)
         if isinstance(value, bool):
@@ -716,17 +733,83 @@ def set_floating_window_hotkey_field(
     cfg["floatingWindowHotkeys"] = all_prefs
 
 
+class StartupConfigError(Exception):
+    """Startup must stop before any settings can be saved."""
+
+    def __init__(self, reason, path, language=None):
+        super().__init__(f"{reason}: {path}")
+        self.reason = reason
+        self.path = path
+        self.language = language
+
+
+def _read_if_present(path: Path) -> bytes | None:
+    """An empty or inaccessible file is not the same as a missing one."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _backup_before_workspace(backup: Path, raw: bytes) -> None:
+    if (backup / HOTKEY_CFG_NAME).is_file():
+        return
+    # Publish the whole snapshot at once. A failed copy must not look like
+    # a completed backup on retry, or replace an existing snapshot.
+    with TemporaryDirectory(dir=backup.parent, prefix=".before-workspace-") as tmp:
+        pending = Path(tmp)
+        (pending / HOTKEY_CFG_NAME).write_bytes(raw)
+        window = _read_if_present(backup.parent / CFG_NAME)
+        if window is not None:
+            (pending / CFG_NAME).write_bytes(window)
+        pending.rename(backup)
+
+
+def load_startup_config() -> dict:
+    """Strict load for the lock holder only, before the first settings write."""
+    path = None
+    language = None
+    try:
+        path = Path(get_user_data_dir()) / HOTKEY_CFG_NAME
+        raw = _read_if_present(path)
+        if raw is None:
+            return merge_imported_config({})
+        loaded = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(loaded, dict):
+            raise TypeError("Expected a settings object")
+        language = loaded.get("language")
+        version = loaded.get(CONFIG_SCHEMA_KEY, 0)
+        if isinstance(version, str):
+            version = int(version)
+        if type(version) is not int or version < 0:
+            raise ValueError("Invalid schema version")
+        if version > CONFIG_SCHEMA_VERSION:
+            raise StartupConfigError("newer", path, language)
+        # Pre-workspace releases also used schema 9. Inspect the original
+        # keys, not the result of back-filling defaults.
+        legacy = "workspaceView" not in loaded
+        cfg = merge_imported_config(loaded)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise StartupConfigError("read", path or exc, language) from exc
+
+    if legacy:
+        backup = path.parent / "before-workspace"
+        try:
+            _backup_before_workspace(backup, raw)
+        except OSError as exc:
+            raise StartupConfigError("backup", backup, language) from exc
+    return cfg
+
+
 def load_hotkey_config():
     path = os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME)
     if os.path.exists(path):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
                 if not isinstance(loaded, dict):
                     return dict(default_hotkey_config())
-                loaded = migrate_config(loaded)
-                loaded = _sanitize_types(loaded)
-                return normalize_slider_orders(_merge_with_defaults(loaded))
+                return merge_imported_config(loaded)
         except Exception:
             pass
     return normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
@@ -758,11 +841,30 @@ def export_settings(cfg: dict) -> dict:
     }
 
 
+def _normalize_window_hotkeys(cfg: dict) -> dict:
+    """Migrate legacy shared hide/follow bindings into followMouseEnabled."""
+    hide = cfg.get("hideWindowKey")
+    follow = cfg.get("followMouseKey")
+    if (isinstance(hide, str) and isinstance(follow, str)
+            and hide.strip() and hide.strip().lower() == follow.strip().lower()):
+        cfg["followMouseEnabled"] = True
+        cfg["followMouseKey"] = ""
+    cfg.pop("separateWindowKeys", None)
+    return cfg
+
+
 def merge_imported_config(imported: dict) -> dict:
     """Migrate + sanitize + back-fill + normalize a raw config dict for import."""
+    # Existing configs predating ``labVisualizerTabs`` kept both LAB/OKLab
+    # tabs available. Preserve that setup rather than applying today's fresh
+    # single-OKLab default; a truly empty import still gets the defaults.
+    legacy_lab_tabs = bool(imported) and "labVisualizerTabs" not in imported
     merged = migrate_config(dict(imported))
     merged = _sanitize_types(merged)
-    return normalize_slider_orders(_merge_with_defaults(merged))
+    if legacy_lab_tabs and "labVisualizerTabs" not in merged:
+        merged["labVisualizerTabs"] = normalize_lab_visualizer_order(
+            merged.get("labVisualizerOrder"))
+    return normalize_slider_orders(_normalize_window_hotkeys(_merge_with_defaults(merged)))
 
 
 def import_settings(data) -> dict:
@@ -796,4 +898,3 @@ def import_settings_from_file(path: str) -> dict:
     """Load and validate a settings export from *path*."""
     with open(path, "r", encoding="utf-8") as f:
         return import_settings(json.load(f))
-

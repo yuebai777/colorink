@@ -420,9 +420,41 @@ class LabPane(PaneWithModeButton):
             painter.end()
 
 
-def _visible_picker_tab_height(tab_bar) -> int:
+def _is_chrome_effectively_visible(widget, container=None) -> bool:
+    """Whether *widget* counts as visible chrome, including before show().
+
+    During MainWindow.__init__() the top-level window is not shown yet, so
+    Qt reports isVisible() as False even for widgets that are explicitly
+    visible. Fall back to explicit hiddenness until the window is shown, and
+    honour an explicitly hidden container in both states.
+    """
+    if widget is None:
+        return False
+    is_hidden = getattr(widget, "isHidden", None)
+    win_fn = getattr(widget, "window", None)
+    if callable(win_fn):
+        win = win_fn()
+        if (win is not None
+                and callable(getattr(win, "isVisible", None))
+                and not win.isVisible()):
+            if callable(is_hidden) and is_hidden():
+                return False
+            if container is not None:
+                container_hidden = getattr(container, "isHidden", None)
+                if callable(container_hidden) and container_hidden():
+                    return False
+            return True
+    visible_fn = getattr(widget, "isVisible", None)
+    if callable(visible_fn):
+        return bool(visible_fn())
+    if callable(is_hidden):
+        return not bool(is_hidden())
+    return False
+
+
+def _visible_picker_tab_height(tab_bar, container=None) -> int:
     """Height of the picker tab bar when visible; 0 when absent or hidden."""
-    if tab_bar is None or not tab_bar.isVisible():
+    if not _is_chrome_effectively_visible(tab_bar, container):
         return 0
     sh = getattr(tab_bar, "sizeHint", None)
     if callable(sh):
@@ -444,10 +476,17 @@ def _visible_picker_tab_height(tab_bar) -> int:
 def visible_picker_chrome_height(owner) -> int:
     """Tab strip + wheel grip strip: the chrome above the picker squared area."""
     from ui.wheel_grip import visible_wheel_grip_height
-    total = (_visible_picker_tab_height(getattr(owner, "picker_tab_bar", None))
-             + visible_wheel_grip_height(getattr(owner, "wheel_grip_bar", None)))
+    container = getattr(owner, "picker_tab_container", None)
+    total = (
+        _visible_picker_tab_height(
+            getattr(owner, "picker_tab_bar", None), container
+        )
+        + visible_wheel_grip_height(
+            getattr(owner, "wheel_grip_bar", None), container
+        )
+    )
     gap = getattr(owner, "picker_top_gap", None)
-    if gap is not None and gap.isVisible():
+    if _is_chrome_effectively_visible(gap, container):
         total += max(0, int(gap.height()))
     return total
 
@@ -476,6 +515,86 @@ class PickerTabBar(QTabBar):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._panel_css = None
         self._drop_controller = None
+        self._tab_press = None
+        self._minimum_before_hint = None
+        self._hint_color = None
+
+    def set_return_hint(self, enabled: bool) -> None:
+        """Keep the empty strip tall enough to receive a wheel grip."""
+        if enabled and not self.count():
+            if self._minimum_before_hint is None:
+                self._minimum_before_hint = self.minimumHeight()
+            self.setMinimumHeight(max(self._minimum_before_hint, 20, self.fontMetrics().height() + 6))
+        elif self._minimum_before_hint is not None:
+            self.setMinimumHeight(self._minimum_before_hint)
+            self._minimum_before_hint = None
+        else:
+            return
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._minimum_before_hint is None or self.count():
+            return
+        from core import i18n
+
+        text = ("Drop a wheel here to restore its tab" if i18n.get_language() == i18n.LANG_EN
+                else "拖入色轮以恢复标签")
+        painter = QPainter(self)
+        painter.setPen(self._hint_color or self.palette().windowText().color())
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, text)
+        painter.end()
+
+    def _track_tab_mouse(self, handler, event):
+        # Let Qt track and animate its pressed tab, but don't publish its
+        # press-time selection or the intermediate crossings to undo history.
+        from PyQt6.QtCore import QSignalBlocker
+
+        active = self.current_key()
+        with QSignalBlocker(self):
+            handler(event)
+            if active is not None and self.current_key() != active:
+                self.setCurrentIndex(self.tab_keys().index(active))
+
+    def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        index = self.tabAt(pos)
+        if (event.button() != Qt.MouseButton.LeftButton or not self.isMovable()
+                or index < 0 or not self.isTabEnabled(index)):
+            return super().mousePressEvent(event)
+        self._tab_press = index, self.tabData(index), self.currentIndex()
+        self._click_pos = pos
+        self._track_tab_mouse(super().mousePressEvent, event)
+
+    def mouseMoveEvent(self, event):
+        if self._tab_press is None or not event.buttons() & Qt.MouseButton.LeftButton:
+            return super().mouseMoveEvent(event)
+        from PyQt6.QtWidgets import QApplication
+
+        if self._click_pos is not None:
+            moved = (event.position().toPoint() - self._click_pos).manhattanLength()
+            if moved >= QApplication.startDragDistance():
+                self._click_pos = None  # Dragging back to the origin isn't a click.
+        self._track_tab_mouse(super().mouseMoveEvent, event)
+
+    def mouseReleaseEvent(self, event):
+        if self._tab_press is None or event.button() != Qt.MouseButton.LeftButton:
+            return super().mouseReleaseEvent(event)
+        start, key, previous_index = self._tab_press
+        self._tab_press = None
+        self._track_tab_mouse(super().mouseReleaseEvent, event)
+        keys = self.tab_keys()
+        if key not in keys:
+            return
+        end = keys.index(key)
+        if start != end:
+            # Publish one final move, then the active tab's new index, in Qt order.
+            self.tabMoved.emit(start, end)
+            if previous_index != self.currentIndex():
+                self.currentChanged.emit(self.currentIndex())
+        elif self._click_pos is not None and self.tabAt(event.position().toPoint()) == start:
+            self.tabBarClicked.emit(start)
+            self.setCurrentIndex(start)
 
     def set_drop_controller(self, controller) -> None:
         """Delegate drag hover preview and non-wheel drops to MainWindow's controller."""
@@ -550,8 +669,7 @@ class PickerTabBar(QTabBar):
                 if hit is not None:
                     zone, _ = hit
                     event.acceptProposedAction()
-                    from PyQt6.QtCore import QTimer
-                    QTimer.singleShot(0, lambda pid=any_pid, z=zone: ctrl.apply_panel_drop((pid,), z))
+                    ctrl.defer_panel_drop(any_pid, zone)
                     return
         super().dropEvent(event)
 
@@ -630,6 +748,7 @@ class PickerTabBar(QTabBar):
             return
         from ui.theme_contrast import build_tab_bar_css
 
+        self._hint_color = QColor(chrome.text) if getattr(chrome, "text", None) else None
         scale = max(0.5, float(getattr(chrome, "scale", 1.0) or 1.0))
         pad_y = max(2, int(round(3 * scale)))
         css = build_tab_bar_css(

@@ -34,16 +34,30 @@ Because Colorink is a 100% free, independent open-source project without a comme
 
 ## 3. Core Workspace Overview
 
-1. **Title Bar & Quick Grip Toggle**: Top-left menu plus a **one-click panel grips toggle button** (show drag grips when rearranging panels, hide them while painting). Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
-2. **Module Tab Bar**: Switch instantly between `HSV / VHSV / HLS / RGB / LCH` wheels and `LAB / OKLab` views via click or scroll wheel, or tear off any view into its own floating window.
+1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Click **Done** to finish editing. Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
+2. **Module Tab Bar**: Click or scroll to switch between `HSV / VHSV / HLS / RGB / LCH` wheels. Drag tabs to reorder them. New installations start with `OKLab` in the LAB picker. Add **LAB view** under **Edit workspace → Modules → Pickers** to switch between the two views using the same tab strip.
 3. **Dual Swatches, Color Compare & Transparent Capsule**:
    - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
    - Adjusting a color smoothly slides out a **30% seamless crescent compare swatch** (or an angled split in Ringless mode); hover and click to revert to the exact prior anchor color.
    - Click the checkerboard capsule to toggle **Transparent Eraser** (native sync with CSP / UDM PAINT).
    - Toggle **SV Lock** with the top-left lock button to keep perceptual lightness & chroma steady across hue sweeps.
 4. **Inline Color Readout**: Displayed right inside the wheel and floating panes — left-click to cycle formats, right-click to copy without stealing focus.
-5. **Modular Sliders, Stroke-Committed History & SAI Color Mixer**: Reorder, fold into tabs, or float independently; enable **Record on Stroke** so history only logs colors you actually paint with.
-6. **10-Category Control Center**: Organized into `Hotkeys / Interface / Window / Wheel / LAB / Sliders / Panels / Grayscale / Sync / System`, featuring **Per-App Appearance Overrides** and **3-Flavor Auto-Update**.
+5. **Modular Sliders, History & SAI Color Mixer**: Reorder panels, stack them in tabs, or use them in a floating window. Enable **Record on Stroke** so History only logs colors you paint with.
+6. **Settings**: Organized into `Hotkeys / Interface / Window / Eyedropper / Grayscale filter / Sync / System`, featuring **Per-App Appearance Overrides** and **3-Flavor Auto-Update**.
+
+**See LAB and OKLab together:** Show LAB in the main picker and open **Edit workspace**. Drag **OKLab view** from **Modules → Pickers** to the bottom edge of **History**. Drag the OKLab panel’s grip back to the top tab strip to merge the views again.
+
+**Customize one wheel:** In **Edit workspace → Modules**, click the adjustment icon on that wheel’s card. Click the swatches, previous-color comparison, SV lock button, or color readout in the preview to show or hide it. Each wheel keeps its settings when you move it.
+
+### Create your first floating window
+
+1. In the main window, choose **Edit workspace → Modules → ＋ New floating window**. An empty window opens with its own editor.
+2. In the new editor, click an available module or drag it into position inside the window. A gray row with a lock means another window is using that module. **Dropping a module outside cancels the drag. It doesn’t create a window.**
+3. Click **Done**. To edit that window again, click the **overlapping windows icon** in its upper-left corner. You can change modules, set up face groups, adjust the layout, or apply a preset. Floating windows share a preset library separate from the main workspace library.
+
+Floating wheels no longer have a built-in LAB mode. In the floating window, open **Modules → Pickers** and add **LAB view** or **OKLab view** as a separate module.
+
+Click **⇄** next to the workspace icon at the top left of the main window or a floating window to flip a group. By default, each group with modules on both faces gets one button. To hide it, clear **Show button** for that group in **Faces**. In narrow windows, look for the group number or open **•••**. See [Floating windows and face groups](/en/guide/floating-and-layout).
 
 ---
 
@@ -51,22 +65,26 @@ Because Colorink is a 100% free, independent open-source project without a comme
 
 Colorink uses `Ctrl + Alt` defaults to stay out of the way of Photoshop, CSP, PhotoCraft, and SAI2 hotkeys:
 
-![Conflict-Free Hotkeys & 3-Flavor Auto-Update Settings](/shots/settings-diagnostics-update.webp)
-
 | Action | Default Shortcut | Scope | Notes |
 | :--- | :--- | :--- | :--- |
 | **Global Pixel Magnifier** | `Ctrl + Alt + Q` | Global | Opens full-screen magnifier (`1/2/3` multi-pixel average, `Alt` freeze, `Ctrl` multi-pick) |
-| **Follow Mouse Summon** | `Ctrl + Alt + J` | Global | Summons Colorink directly to your cursor in a single press |
+| **Move to cursor** | `Ctrl + Alt + J` | Global | Summons Colorink directly to your cursor in a single press |
 | **Show / Hide Window** | `Ctrl + Alt + Y` | Global | Toggle window visibility to/from system tray |
 | **Show / Hide Title Bar** | `Ctrl + Alt + K` | Global | Switch to minimal borderless floating mode |
 | **Fullscreen / Monitor Grayscale** | `Ctrl + Alt + D` | Global | Toggle OKLCh perceptual grayscale on all screens or a chosen pen display |
 | **Multi-Region Grayscale** | `Ctrl + Alt + G` | Global | Toggle up to 64 custom hardware B&W value-check regions |
-| **Cycle Tab / View (Hover)** | `Space` | Hover | Hover wheel to toggle Wheel ⇄ LAB; hover tabbed sliders to switch tab |
-| **Toggle LAB View (Global)** | `Ctrl + Alt + L` | Global | Switch between Color Wheel and LAB Disc from anywhere |
+| **Cycle tabs (hover)** | `Space` | Hover | Hover over the wheel or a tabbed slider panel to cycle through its tabs |
+| **Flip a specific group** | Unassigned | Global | Give each main or floating group its own shortcut. No hovering required. |
+| **Flip group** | Unassigned | Hover | Flip the group under the pointer, or switch between the wheel and LAB over the ungrouped main picker |
+| **Flip picker** | `Ctrl + Alt + L` | Global | Switch the main picker between wheel and LAB without changing any floating window |
 | **Failsafe Open Settings** | `Ctrl + Alt + Shift + ,` | Hardcoded | Cannot be unbound — always opens Settings even if hidden |
 
+**Hide and recall with one key:** In **Settings → Hotkeys → Window controls**, check **Move to cursor when showing**. Press your **Show / hide window** shortcut (such as `J`) once to hide, move the pointer, then press again to show the window at the cursor. A locked window reappears in place. Keep **Move to cursor** if you also want a one-press shortcut to pull an already visible window straight to the cursor without hiding it first (or click **Clear** if you do not need it).
+
+![One shortcut to hide and restore at the cursor, plus individual group shortcuts](/shots/shortcut-settings-en.png)
+
 > [!TIP] Mouse Side Buttons, Stylus Keys & Pen-Tip Popup
-> In **Settings → Hotkeys**, any action can be bound to **mouse side/middle buttons or stylus keys** (taskbar/tray exclusion is enabled by default so Windows context menus are never blocked). Click **None** or press `Delete` to unbind any hotkey, or bind **CSP-style Pen-Tip Popup** keys for the main window and any floating panel.
+> In **Settings → Hotkeys**, any action can be bound to **mouse side/middle buttons or stylus keys** (taskbar/tray exclusion is enabled by default so Windows context menus are never blocked). Click **Clear** or press `Delete` to unbind any hotkey, or bind **CSP-style Pen-Tip Popup** keys for the main window and any floating panel.
 
 ---
 

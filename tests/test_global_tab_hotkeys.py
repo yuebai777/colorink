@@ -15,7 +15,7 @@ from ui.panels.floating import FloatingPanelWindow
 from ui.panels.tree import Leaf, Tabs
 from ui.settings_sidebar import SettingsSidebar
 from ui.window.floating_mixin import FloatingPanelsMixin
-from ui.window.hotkey_mixin import FLOAT_LAB_HOTKEY_PREFIX, FLOAT_TAB_HOTKEY_PREFIX, HotkeyMixin
+from ui.window.hotkey_mixin import FLOAT_POPUP_HOTKEY_PREFIX, FLOAT_TAB_HOTKEY_PREFIX, HotkeyMixin
 from ui.window.picker_actions import PickerActionsMixin
 from ui.picker_panes import PickerTabBar
 
@@ -36,42 +36,14 @@ class _DummyWheelPage(QWidget):
     is_floating_wheel_page = True
     is_floating_lab_page = False
 
-    def __init__(self, panel_id: str, *, lab_enabled: bool = True,
-                 follow_global_lab: bool = False):
+    def __init__(self, panel_id: str):
         super().__init__()
         self.panel_id = panel_id
-        self.lab_enabled = lab_enabled
-        self.follow_global_lab = follow_global_lab
-        self.show_swatches = True
-        self.show_buttons = True
-        self.view_mode = "wheel"
-
-    def set_follow_global_lab(self, enabled: bool, remember: bool = False):
-        self.follow_global_lab = bool(enabled)
-
-    def set_lab_enabled(self, enabled: bool, remember: bool = False):
-        self.lab_enabled = bool(enabled)
-        if not self.lab_enabled:
-            self.view_mode = "wheel"
-
-    def set_show_swatches(self, visible: bool, remember: bool = False):
-        self.show_swatches = bool(visible)
-
-    def set_show_buttons(self, visible: bool, remember: bool = False):
-        self.show_buttons = bool(visible)
-
-    def set_view_mode(self, mode: str, remember: bool = False):
-        self.view_mode = mode
-
-    def toggle_view(self):
-        if self.lab_enabled:
-            self.view_mode = "lab" if self.view_mode == "wheel" else "wheel"
 
 
 class _DummyLabPage(QWidget):
     is_floating_wheel_page = False
     is_floating_lab_page = True
-    show_swatches = True
 
 
 class _HostHarness(FloatingPanelsMixin, PickerActionsMixin, HotkeyMixin, QWidget):
@@ -206,12 +178,14 @@ def test_dedicated_per_floating_window_hotkeys_bind_and_dispatch(qapp, tmp_path,
     cfg["toggleWheelTabGlobalKey"] = "Ctrl+Alt+W"
     cfg["toggleSliderTabGlobalKey"] = "Ctrl+Alt+S"
     config.set_floating_window_hotkey_field(cfg, "wheel.hsv", "tab_key", "F6")
-    config.set_floating_window_hotkey_field(cfg, "wheel.hsv", "lab_key", "F7")
+    config.set_floating_window_hotkey_field(cfg, "wheel.hsv", "popup_key", "F9")
+    cfg["floatingWindowHotkeys"]["wheel.hsv"]["lab_key"] = "F7"  # old settings file
     config.set_floating_window_hotkey_field(cfg, "sliders.rgb", "tab_key", "F8")
 
     win = _HostHarness(cfg)
-    w1 = _DummyWheelPage("wheel.hsv", lab_enabled=True)
-    w2 = _DummyWheelPage("wheel.hls", lab_enabled=True)
+    w1 = _DummyWheelPage("wheel.hsv")
+    w1.lab_enabled = True  # Even a legacy page cannot opt back into the binding.
+    w2 = _DummyWheelPage("wheel.hls")
     wheel_float = _make_floating(
         win, "wheel.hsv", {"wheel.hsv": w1, "wheel.hls": w2},
         Tabs(("wheel.hsv", "wheel.hls")),
@@ -230,7 +204,10 @@ def test_dedicated_per_floating_window_hotkeys_bind_and_dispatch(qapp, tmp_path,
     assert bound_dict["toggleWheelTabGlobalKey"] == "Ctrl+Alt+W"
     assert bound_dict["toggleSliderTabGlobalKey"] == "Ctrl+Alt+S"
     assert bound_dict[f"{FLOAT_TAB_HOTKEY_PREFIX}wheel.hsv"] == "F6"
-    assert bound_dict[f"{FLOAT_LAB_HOTKEY_PREFIX}wheel.hsv"] == "F7"
+    assert bound_dict[f"{FLOAT_POPUP_HOTKEY_PREFIX}wheel.hsv"] == "F9"
+    assert bound_dict["toggleLabGlobalKey"] == cfg["toggleLabGlobalKey"]
+    assert "__float_lab__:wheel.hsv" not in bound_dict
+    assert "F7" not in bound_dict.values()
     assert bound_dict[f"{FLOAT_TAB_HOTKEY_PREFIX}sliders.rgb"] == "F8"
 
     # Dedicated wheel tab hotkey flips ONLY wheel_float.
@@ -239,21 +216,77 @@ def test_dedicated_per_floating_window_hotkeys_bind_and_dispatch(qapp, tmp_path,
     assert win.picker_tab_bar.current_key() == "hsv"
     assert slider_float.current_panel_id() == "sliders.rgb"
 
-    # Dedicated wheel LAB hotkey toggles ONLY wheel_float pages.
-    HotkeyMixin.on_hotkey_triggered(win, f"{FLOAT_LAB_HOTKEY_PREFIX}wheel.hsv")
-    assert w1.view_mode == "lab" and w2.view_mode == "lab"
-
     # Dedicated slider tab hotkey flips ONLY slider_float.
     HotkeyMixin.on_hotkey_triggered(win, f"{FLOAT_TAB_HOTKEY_PREFIX}sliders.rgb")
     assert slider_float.current_panel_id() == "sliders.lch"
     assert win.panel_host.current_panel_id() == "sliders.hsv"
 
-    # When lab_enabled is turned off on the wheel float, lab_key stops registering.
-    w1.set_lab_enabled(False)
-    w2.set_lab_enabled(False)
-    kb_binds.clear()
-    win.update_hotkey_bindings()
-    assert f"{FLOAT_LAB_HOTKEY_PREFIX}wheel.hsv" not in dict(kb_binds)
+
+def test_stale_float_lab_signal_is_ignored_and_global_key_uses_main_entry(qapp):
+    win = _HostHarness({})
+    legacy = mock.Mock(lab_enabled=True, follow_global_lab=True)
+    win._floating_wheel_pages = {"wheel.hsv": legacy}
+    win.toggle_floating_window_lab = mock.Mock()
+    win.toggle_picker_mode = mock.Mock()
+
+    win.on_hotkey_triggered("__float_lab__:wheel.hsv")
+    win.toggle_picker_mode.assert_not_called()
+    win.on_hotkey_triggered("toggleLabGlobalKey")
+    win.toggle_picker_mode.assert_called_once_with()
+    win.toggle_floating_window_lab.assert_not_called()
+    legacy.toggle_view.assert_not_called()
+    legacy.set_view_mode.assert_not_called()
+
+
+@pytest.mark.parametrize("right_click", [False, True])
+def test_float_menus_keep_group_actions_without_element_or_lab_switches(qapp, right_click):
+    win = _HostHarness({})
+    pid = "wheel.hsv"
+    window = _make_floating(win, pid, {pid: _DummyWheelPage(pid)}, Leaf(pid))
+    window._workspace_options = {"groups": []}
+    win.workspace_face_menu = mock.Mock(side_effect=lambda menu, _: menu.addAction("Group → Back"))
+    labels = []
+
+    def inspect_menu(menu, _pos):
+        labels.extend(action.text() for action in menu.actions() if not action.isSeparator())
+
+    with mock.patch.object(QMenu, "exec", inspect_menu):
+        if right_click:
+            win.show_panel_menu(pid, QPoint())
+        else:
+            win._show_floating_options(window, QPoint())
+    assert set(labels) == {"Group → Back", i18n.tr("跟随全局色轮标签快捷键"), i18n.tr("本浮窗快捷键设置...")}
+
+
+def test_lab_visibility_only_suppresses_standalone_planes(qapp):
+    win = _HostHarness({"hideWheelAffectsFloating": True, "showLabVisualizer": False})
+    wheel = _DummyWheelPage("wheel.hsv")
+    wheel.lab_enabled = True
+    wheel.set_lab_enabled = mock.Mock()
+    panels = {"wheel.hsv": wheel, "lab.visualizer": _DummyLabPage(), "oklab.visualizer": _DummyLabPage()}
+    window = _make_floating(win, "wheel.hsv", panels, Tabs(tuple(panels)))
+    win.sync_floating_picker_visibility()
+    assert window.panel_host.hidden_panels() == {"lab.visualizer", "oklab.visualizer"}
+    win.cfg["showLabVisualizer"] = True
+    win.sync_floating_picker_visibility()
+    assert not window.panel_host.hidden_panels()
+    wheel.set_lab_enabled.assert_not_called()
+
+
+def test_restored_color_sync_skips_legacy_lab_controls_on_wheels(qapp):
+    win = _HostHarness({})
+    win.color_state = SimpleNamespace(current=SimpleNamespace(rgb=(12, 34, 56)))
+    wheel = _DummyWheelPage("wheel.hsv")
+    wheel.panel = SimpleNamespace(wheel=mock.Mock())
+    wheel.lab_square = mock.Mock()
+    lab = _DummyLabPage()
+    lab._sync_lab_from_owner = mock.Mock()
+    panels = {"wheel.hsv": wheel, "lab.visualizer": lab}
+    window = _make_floating(win, "wheel.hsv", panels, Tabs(tuple(panels)))
+    win._sync_restored_floating_color(window)
+    wheel.panel.wheel.set_color.assert_called_once_with(12, 34, 56, block_signals=True)
+    lab._sync_lab_from_owner.assert_called_once_with()
+    wheel.lab_square.set_color.assert_not_called()
 
 
 def test_dropdown_and_settings_sidebar_floating_hotkeys_sync(qapp, tmp_path, monkeypatch):
@@ -273,9 +306,12 @@ def test_dropdown_and_settings_sidebar_floating_hotkeys_sync(qapp, tmp_path, mon
     sidebar.refresh_floating_hotkeys_ui()
     assert sidebar.card_floating_hotkeys.isHidden()
 
+    # Old LAB bindings must not surface as editable rows or conflict slots.
+    cfg["floatingWindowHotkeys"] = {"wheel.hsv": {"lab_key": "F9"}}
     # Open a wheel float + a slider float + a standalone LAB float.
-    w1 = _DummyWheelPage("wheel.hsv", lab_enabled=True)
-    w2 = _DummyWheelPage("wheel.hls", lab_enabled=True)
+    w1 = _DummyWheelPage("wheel.hsv")
+    w1.lab_enabled = True
+    w2 = _DummyWheelPage("wheel.hls")
     wheel_float = _make_floating(
         win, "wheel.hsv", {"wheel.hsv": w1, "wheel.hls": w2},
         Tabs(("wheel.hsv", "wheel.hls")),
@@ -298,7 +334,8 @@ def test_dropdown_and_settings_sidebar_floating_hotkeys_sync(qapp, tmp_path, mon
     w_refs = sidebar._floating_hotkey_entries["wheel.hsv"]
     s_refs = sidebar._floating_hotkey_entries["sliders.rgb"]
     assert not w_refs["cb_follow_wheel_tab"].isChecked()
-    assert not w_refs["cb_follow_lab"].isChecked()
+    assert {"cb_follow_lab", "btn_lab", "btn_lab_none"}.isdisjoint(w_refs)
+    assert all(btn is not None and key != "F9" for _, key, btn in sidebar._collect_hotkey_slots())
     assert not s_refs["cb_follow_slider_tab"].isChecked()
 
     # Toggle slider dropdown -> updates cfg & syncs Settings checkbox 1:1.
@@ -315,15 +352,11 @@ def test_dropdown_and_settings_sidebar_floating_hotkeys_sync(qapp, tmp_path, mon
     assert config.get_floating_window_hotkeys(cfg, "sliders.rgb")["follow_global_slider_tab"] is True
     assert sidebar._floating_hotkey_entries["sliders.rgb"]["cb_follow_slider_tab"].isChecked()
 
-    # Toggle wheel follow wheel-tab & follow-lab from dropdown -> syncs Settings!
+    # Follow the global wheel tab shortcut from the dropdown -> syncs Settings.
     with mock.patch.object(QMenu, "exec", _pick_menu_action("跟随全局色轮标签快捷键")):
         win._show_floating_options(wheel_float, QPoint(0, 0))
-    with mock.patch.object(QMenu, "exec", _pick_menu_action("跟随全局 LAB 切换快捷键")):
-        win._show_floating_options(wheel_float, QPoint(0, 0))
     assert config.get_floating_window_hotkeys(cfg, "wheel.hsv")["follow_global_wheel_tab"] is True
-    assert w1.follow_global_lab is True and w2.follow_global_lab is True
     assert sidebar._floating_hotkey_entries["wheel.hsv"]["cb_follow_wheel_tab"].isChecked()
-    assert sidebar._floating_hotkey_entries["wheel.hsv"]["cb_follow_lab"].isChecked()
 
     # Dropdown action "本浮窗快捷键设置..." jumps straight to page 0 (Hotkeys).
     with mock.patch.object(QMenu, "exec", _pick_menu_action("本浮窗快捷键设置")):
@@ -344,9 +377,14 @@ def test_dropdown_and_settings_sidebar_floating_hotkeys_sync(qapp, tmp_path, mon
     s_refs["cb_follow_slider_tab"].setChecked(False)
     assert config.load_hotkey_config().get("floatingWindowHotkeys", {}).get("sliders.rgb") is None
 
-    # Standalone LAB float menu still offers Swatches & Close cleanly.
+    # Standalone LAB still has its own close action, not an element switch.
     lab_win = win.floating_windows()["lab.visualizer"]
-    with mock.patch.object(QMenu, "exec", _pick_menu_action("关闭 LAB 浮窗")):
+
+    def close_lab(menu, pos):
+        assert not any(action.isCheckable() for action in menu.actions())
+        return _pick_menu_action("关闭 LAB 浮窗")(menu, pos)
+
+    with mock.patch.object(QMenu, "exec", close_lab):
         win._show_floating_options(lab_win, QPoint(0, 0))
     assert "lab.visualizer" not in win.floating_windows()
 
@@ -365,7 +403,7 @@ def test_mixed_floating_window_and_lifecycle_cleanup(qapp, tmp_path, monkeypatch
     sidebar.settingChanged.connect(win.on_settings_saved)
     win.settings_sidebar = sidebar
 
-    mixed_wheel = _DummyWheelPage("wheel.hsv", lab_enabled=True)
+    mixed_wheel = _DummyWheelPage("wheel.hsv")
     mixed_slider = QLabel("RGB sliders")
     mixed_float = _make_floating(
         win, "wheel.hsv",
@@ -378,10 +416,10 @@ def test_mixed_floating_window_and_lifecycle_cleanup(qapp, tmp_path, monkeypatch
 
     refs = sidebar._floating_hotkey_entries["wheel.hsv"]
     assert "cb_follow_wheel_tab" in refs
-    assert "cb_follow_lab" in refs
+    assert "cb_follow_lab" not in refs
     assert "cb_follow_slider_tab" in refs
     assert "btn_tab" in refs
-    assert "btn_lab" in refs
+    assert "btn_lab" not in refs
 
     # Follow ONLY global slider shortcut -> global wheel hotkey leaves it alone,
     # global slider hotkey advances it!
@@ -397,3 +435,42 @@ def test_mixed_floating_window_and_lifecycle_cleanup(qapp, tmp_path, monkeypatch
     win._retire_floating_window(mixed_float)
     assert sidebar.card_floating_hotkeys.isHidden()
     assert sidebar._floating_hotkey_entries == {}
+
+
+def test_dual_plane_float_exposes_tab_switching_but_not_a_wheel_mode_toggle(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QEvent
+    from ui.panels import registry
+
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr("core.global_hotkeys.unbind_all", lambda: None)
+    monkeypatch.setattr("core.global_hotkeys.bind_mouse_hotkey", lambda *a: True)
+    bind = mock.Mock(return_value=True)
+    monkeypatch.setattr("core.global_hotkeys.bind_hotkey", bind)
+    cfg = config.load_hotkey_config()
+    lab, ok = registry.LAB_PANELS
+    config.set_floating_window_hotkey_field(cfg, lab, "tab_key", "F8")
+    config.set_floating_window_hotkey_field(cfg, lab, "follow_global_wheel_tab", True)
+    win = _HostHarness(cfg)
+    sidebar = win.settings_sidebar = SettingsSidebar(win)
+    window = _make_floating(win, lab, {lab: _DummyLabPage(), ok: _DummyLabPage()}, Tabs((lab, ok)))
+    try:
+        win.show()
+        window.show()
+        qapp.processEvents()
+        sidebar.refresh_floating_hotkeys_ui()
+        refs = sidebar._floating_hotkey_entries[lab]
+        assert refs["cb_follow_wheel_tab"].isChecked()
+        assert "btn_tab" in refs and "btn_lab" not in refs and "cb_follow_lab" not in refs
+        win.update_hotkey_bindings()
+        assert any(call.args[:2] == (FLOAT_TAB_HOTKEY_PREFIX + lab, 'F8') for call in bind.call_args_list)
+        win.toggle_wheel_tab_global()
+        assert window.current_panel_id() == ok
+        def choose(menu, *_):
+            return next(action for action in menu.actions() if action.text() == i18n.tr('切换到下一个标签页'))
+        with mock.patch.object(QMenu, 'exec', choose):
+            win._show_floating_options(window, QPoint())
+        assert window.current_panel_id() == lab
+    finally:
+        win.hide()
+        win.deleteLater()
+        qapp.sendPostedEvents(win, QEvent.Type.DeferredDelete)

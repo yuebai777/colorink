@@ -19,7 +19,8 @@ from ui.widgets.color_value_readout import (
     resolve_readout_mode,
 )
 
-from .test_settings_tooltips import qapp, sidebar  # noqa: F401
+from .test_picker_decoupling import workspace_host  # noqa: F401
+from .test_settings_tooltips import qapp  # noqa: F401
 
 
 def test_format_readout_spec_all_modes_and_sign():
@@ -122,27 +123,30 @@ def test_widget_click_cycle_and_context_menu(qapp, monkeypatch):  # noqa: F811
     qapp.processEvents()
 
 
-def test_settings_sidebar_readout_toggle(sidebar):
-    assert hasattr(sidebar, "cb_show_color_readout")
-    cb = sidebar.cb_show_color_readout
-    assert cb.toolTip()
+def test_workspace_readout_toggle(workspace_host):  # noqa: F811
+    from PyQt6.QtWidgets import QAbstractButton
 
-    prev = sidebar.cfg.get("showColorValueReadout", True)
+    main = workspace_host
+    spot = main.elements.findChild(QAbstractButton, "showColorValueReadout")
+    assert spot.toolTip() and not spot.isHidden()
+    before = config.load_hotkey_config()
+    assert before["showColorValueReadout"] is True and spot.isChecked()
+    spot.click()
+    assert not spot.isChecked() and main.cfg["showColorValueReadout"] is False
+    assert config.load_hotkey_config() == dict(before, showColorValueReadout=False)
+    spot.click()
+    assert spot.isChecked() and main.cfg["showColorValueReadout"] is True
+    assert config.load_hotkey_config() == before
+
+    previous = i18n.get_language()
     try:
-        cb.setChecked(False)
-        sidebar.save_settings()
-        assert sidebar.cfg["showColorValueReadout"] is False
-        cb.setChecked(True)
-        sidebar.save_settings()
-        assert sidebar.cfg["showColorValueReadout"] is True
+        i18n.set_language("en")
+        assert spot.accessibleName() == "Color values"
+        assert i18n.tr("显示颜色数值") == "Show color values"
+        i18n.set_language("zh")
+        assert spot.accessibleName() == "颜色数值"
     finally:
-        sidebar.cfg["showColorValueReadout"] = prev
-        sidebar.refresh_ui()
-
-    # Bilingual check
-    i18n.set_language("en")
-    assert i18n.tr("显示颜色数值") == "Show color values"
-    i18n.set_language("zh")
+        i18n.set_language(previous)
 
 
 def test_main_window_readout_layout_and_sync():
@@ -252,7 +256,7 @@ with patch("core.config.load_hotkey_config", return_value=dict(cfg)), \
         app.processEvents()
         assert wpage.readout.mode == "hsv"
         assert wpage.readout.isVisible()
-        assert not wpage.readout.geometry().intersects(wpage.mode_btn.geometry())
+        assert not wpage.readout.geometry().intersects(wpage.sv_lock_btn.geometry())
         wpage_ro = wpage.readout
         QTest.mouseClick(wpage_ro, Qt.MouseButton.LeftButton, pos=QPoint(wpage_ro.width() // 2, wpage_ro.height() // 2))
         app.processEvents()

@@ -12,22 +12,25 @@ usable while the drawing program keeps the keyboard.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import QSizePolicy, QStyle, QStyleOption, QVBoxLayout, QWidget
 
+from ui.panels import registry
 from ui.panels.drag import DropIndicator, PanelHolder, PanelTitleBar
+from ui.panels.edit_controls import module_label, on_language_change
 from ui.panels.host import PanelHost
 from ui.panels.transitions import (
     animate_window_opacity,
     cancel_window_animations,
     reveal_floating_window,
 )
-from ui.panels.tree import Leaf, Node, Split, Tabs
+from ui.panels.tree import Leaf, Node, Tabs
+
 
 @dataclass(frozen=True, slots=True)
 class PanelChrome:
@@ -64,9 +67,9 @@ class PanelChrome:
     #: Breathing room between a grip strip and the panel under it.
     grip_gap: int = 4
     #: Extra space between the tab strip / window top and the first panel,
-    #: in px (already scaled). The "顶部以及底部距离" setting.
+    #: in px (already scaled). The "上下边距" setting.
     top_gap: int = 0
-    #: Spacing between different panels/modules in px. The "面板之间间距" setting.
+    #: Spacing between different panels/modules in px. The "面板间距" setting.
     diff_space: int = 8
     #: Theme-derived chrome styling shared with tabs, wheels, sliders, swatches, buttons.
     tab_style: str = "default"
@@ -218,7 +221,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
     options_requested = pyqtSignal(object)
     #: The window settled somewhere new — worth writing down.
     geometry_changed = pyqtSignal(str)
-    #: A panel was dragged out of this window: (panel id, window).
+    #: An explicit request to separate a panel: (panel id, window).
     panel_float_requested = pyqtSignal(str, object)
     #: A panel was dropped into this window: (panel id, target).
     panel_dropped_here = pyqtSignal(str, object)
@@ -233,8 +236,10 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self._tree: Node = Leaf(panel_id)
         self._no_focus = bool(no_focus or preview_only)
         self._preview_only = bool(preview_only)
+        self._closing_via_event = False
         self._chrome = None
-        self._drag_enabled_pref = not self._preview_only
+        cfg = getattr(parent, "cfg", None) or {}
+        self._drag_enabled_pref = not self._preview_only and bool(cfg.get("panelDrag", False))
         self._provider = getattr(parent, "panel_provider", None) if parent else None
         if callable(self._provider):
             self._provider_func = self._provider()
@@ -280,6 +285,9 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self.title_bar = PanelTitleBar(
             panel_id, title, self, closable=True, moves_window=True,
             pinnable=True, height=PanelTitleBar.FLOATING_HEIGHT)
+        self.title_bar.btn_panels.clicked.connect(self._toggle_workspace)
+        self.title_bar.face_buttons.requested.connect(
+            lambda target: self.parentWidget().workspace_flip_target(self, target, from_button=True))
         self.title_bar.close_requested.connect(self._on_close_requested)
         self.title_bar.toggled.connect(self._on_close_requested)
         self.title_bar.pin_toggled.connect(
@@ -303,6 +311,9 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         body_box.setSpacing(0)
 
         self.panel_host = PanelHost(self._resolve_panel, self.body)
+        # Before the first mount the host otherwise reports the main layout.
+        # Seed the leaf without asking the provider to adopt any widgets yet.
+        self.panel_host._tree = self._tree
         self.panel_host.rearranged.connect(self._on_host_rearranged)
         self.panel_host.tab_changed.connect(self._on_host_tab_changed)
         self.panel_host.mount_finished.connect(self._sync_body_fill_policy)
@@ -317,6 +328,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         body_box.addStretch(1)
 
         box.addWidget(self.body, 1)
+        on_language_change(self._update_window_title)
 
     # ── panel & tree management ──────────────────────────────────────────
 
@@ -338,9 +350,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
             pids = node.panels()
             if pids:
                 self.panel_id = pids[0]
-            if self.panel_host is not None:
-                pref = getattr(self, "_drag_enabled_pref", True)
-                self.panel_host.set_drag_enabled(bool(pref and len(pids) > 1))
+            self._sync_grips(len(pids))
             self.panel_host.set_tree(node)
             self._update_window_title()
         finally:
@@ -351,13 +361,9 @@ class FloatingPanelWindow(PanelHolder, QWidget):
 
     @property
     def panel_ids(self) -> tuple[str, ...]:
-        if self.panel_host is not None:
-            mounted = self.panel_host.mounted_panels()
-            if mounted:
-                return mounted
-        if self._tree is not None:
-            return self._tree.panels()
-        return (self.panel_id,) if self.panel_id else ()
+        # Membership survives flipping a face or suppressing a picker scope.
+        # Only the visible subset is mounted, never use it to save the group.
+        return self.tree().panels()
 
     def panels(self) -> tuple[str, ...]:
         return self.panel_ids
@@ -419,37 +425,26 @@ class FloatingPanelWindow(PanelHolder, QWidget):
     def add_panel(self, panel_id: str, widget: QWidget | None = None,
                   target_panel_id: str | None = None, zone: str = "bottom") -> bool:
         from ui.panels import rearrange
-        if widget is not None:
-            self._panels[panel_id] = widget
-            widget.removeEventFilter(self)
-            widget.installEventFilter(self)
         current = self.tree()
         placed = current.panels()
-        if not placed:
-            self.set_tree(Leaf(panel_id))
-            return True
-        target = target_panel_id if (target_panel_id and target_panel_id in placed) else placed[-1]
-        if zone == rearrange.MERGE_PAGE:
-            if panel_id in placed:
-                new_tree = rearrange.merge_panel_into_page(current, panel_id, target)
-            else:
-                if isinstance(current, Tabs):
-                    pages = [list(page) for page in current.pages]
-                    for p in pages:
-                        if target in p:
-                            p.insert(p.index(target) + 1, panel_id)
-                            break
-                    new_tree = Tabs((), current.current, tuple(tuple(p) for p in pages))
-                else:
-                    new_tree = rearrange.insert_panel(current, panel_id, target, rearrange.CENTER)
-        else:
-            new_tree = rearrange.move_panel(current, panel_id, target, zone)
-            if new_tree == current:
-                new_tree = rearrange.insert_panel(current, panel_id, target, zone)
-        self.set_tree(new_tree)
+        target = target_panel_id or (placed[-1] if placed else None)
+        moved = rearrange.drop_panels(current, (panel_id,), target, zone)
+        if moved is None or moved == current:
+            return False
+        self.adopt_panels({panel_id: widget} if widget is not None else {}, moved)
+        return True
+
+    def adopt_panels(self, widgets: dict[str, QWidget], node: Node) -> None:
+        """Mount an already validated drop in one pass, after source release."""
+        for pid, widget in widgets.items():
+            self._panels[pid] = widget
+            widget.removeEventFilter(self)
+            widget.installEventFilter(self)
+        self.set_tree(node)
+        if widgets:
+            self.panel_host.select_drop_page(next(reversed(widgets)))
         self.adjust_size_for_content()
         self.geometry_changed.emit(self.panel_id)
-        return True
 
     def _sync_body_fill_policy(self) -> None:
         """Let wheel/LAB pages expand with the window; keep slider stacks top-anchored."""
@@ -535,10 +530,23 @@ class FloatingPanelWindow(PanelHolder, QWidget):
             self.resize(max(self.width(), min_w), max(self.height(), needed_h))
 
     def set_drag_enabled(self, enabled: bool) -> None:
-        self._drag_enabled_pref = bool(enabled)
-        if self.panel_host is not None:
-            has_multiple = len(self.panel_ids) > 1
-            self.panel_host.set_drag_enabled(enabled and has_multiple)
+        self._drag_enabled_pref = bool(enabled) and not self._preview_only
+        self._sync_grips(len(self.panel_ids))
+        self._update_window_title()
+
+    def _toggle_workspace(self) -> None:
+        # The owner toggles only this window’s editor, preserving other sessions.
+        self.title_bar.btn_panels.setChecked(self._drag_enabled_pref)
+        toggle = getattr(self.parentWidget(), "toggle_floating_workspace", None)
+        if callable(toggle) and not self._preview_only:
+            toggle(self)
+
+    def _sync_grips(self, count: int) -> None:
+        # A group has one editable grip per module; its outer bar moves the
+        # whole window and must not silently edit the first module.
+        self.title_bar.btn_panels.setChecked(self._drag_enabled_pref)
+        self.title_bar.set_edit_controls(self._drag_enabled_pref and count == 1)
+        self.panel_host.set_drag_enabled(self._drag_enabled_pref and count > 1)
 
     def set_allow_tab_drops(self, enabled: bool) -> None:
         self._allow_tab_drops = bool(enabled)
@@ -562,13 +570,26 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         target = self.panel_host.drop_target_at(host_pos)
         if target is not None:
             return target
-        pids = self.panel_ids
+        pids = self.panel_host.visible_panels() or self.panel_ids
         if not pids:
             return None
         rect = self.rect()
         if not rect.contains(local_pos):
             return None
         from ui.panels import rearrange
+        # Padding just above the first row or below the last row is an edge,
+        # never the center/tab zone. Ignore hidden faces when picking a row.
+        if getattr(self, '_workspace_options', None):
+            for pid in pids:
+                box = self.panel_host._panel_box(pid)
+                if (box is None or not self.panel_host._box_is_mine(box)
+                        or not box.isVisibleTo(self.panel_host)):
+                    continue
+                top = box.mapTo(self.panel_host, QPoint()).y()
+                if host_pos.y() < top:
+                    return pid, rearrange.TOP
+            if host_pos.y() >= self.panel_host.height():
+                return pids[-1], rearrange.BOTTOM
         allow_tab = bool(getattr(self, "_allow_tab_drops", False)
                          or getattr(self.panel_host, "_allow_tab_drops", False))
         if allow_tab and rect.adjusted(10, 10, -10, -10).contains(local_pos):
@@ -626,6 +647,8 @@ class FloatingPanelWindow(PanelHolder, QWidget):
 
     def _on_host_rearranged(self, new_tree):
         self._tree = new_tree
+        if new_tree.panels():
+            self.panel_id = new_tree.panels()[0]
         self._update_window_title()
         # A re-arrangement can change what is on screen (page collapses,
         # panels move into a tab that shows only one page): follow the
@@ -642,6 +665,10 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self.geometry_changed.emit(self.panel_id)
 
     def _on_close_requested(self, _pid: str = "") -> None:
+        close_local = getattr(self.parentWidget(), 'close_floating_workspace', None)
+        if getattr(self, '_workspace_options', None) and callable(close_local):
+            close_local(self)
+            return
         pids = self.panel_ids
         if len(pids) <= 1:
             self.dock_requested.emit(self.panel_id)
@@ -650,28 +677,30 @@ class FloatingPanelWindow(PanelHolder, QWidget):
                 self.dock_requested.emit(pid)
 
     def _update_window_title(self) -> None:
-        from ui.panels import registry
-        if self._title_override:
-            title = self._title_override
-            self.setWindowTitle(title)
-            self.title_bar.title = title
-            self.title_bar.update()
-            return
         pids = self.panel_ids
         if not pids:
             return
-        if len(pids) == 1:
-            spec = registry.panel(pids[0])
-            title = spec.title if spec else pids[0]
-        else:
-            names = []
-            for pid in pids:
-                spec = registry.panel(pid)
-                names.append(spec.title if spec else pid)
-            title = " / ".join(names)
+        self.title_bar.panel_id = pids[0]
+        names = []
+        for pid in pids:
+            spec = registry.panel(pid)
+            name = spec.title if spec else pid
+            if self._title_override and len(pids) == 1:
+                name = self._title_override
+            if registry.is_lab_panel(pid):
+                plane = getattr(self.panel(pid), "lab_square", None)
+                if plane is not None:
+                    name = "OKLab" if plane.render_mode == "oklab" else "LAB"
+            if self._drag_enabled_pref and len(pids) > 1:
+                name = module_label(pid, name)
+            names.append(name)
+        title = " / ".join(names)
         self.setWindowTitle(title)
-        self.title_bar.title = title
-        self.title_bar.update()
+        # Keep a stable window identity for the task switcher / shortcuts,
+        # but describe only the current face on the visible title strip.
+        hidden = self.panel_host.hidden_panels() if self.panel_host else ()
+        shown = [name for pid, name in zip(pids, names) if pid not in hidden]
+        self.title_bar.set_title(" / ".join(shown) or title)
 
     def _drag_target_alive(self) -> bool:
         """True while this window and its panel host still have C++ objects."""
@@ -685,30 +714,26 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         except Exception:
             return False
 
-    def dragEnterEvent(self, event):
+    def _incoming_panel(self, event):
         if not getattr(self, "_drag_enabled_pref", True) or not self._drag_target_alive():
-            event.ignore()
-            return
-        from ui.lab_float import LAB_FLOAT_ID
-        if (self.panel_host is not None
-                and self.panel_host._dragged_panel(event) == LAB_FLOAT_ID):
-            event.ignore()
-            return
-        if self.panel_host is not None and self.panel_host._dragged_panel(event):
+            return None
+        pid = self.panel_host._dragged_panel(event)
+        if not pid or registry.is_lab_panel(pid):
+            return None  # LAB can only be reordered inside its own host.
+        accept = getattr(self.parentWidget(), '_can_receive_floating_drop', None)
+        if callable(accept) and not accept(pid, self, event.source()):
+            self.clear_drop_hint()
+            return None
+        return pid
+
+    def dragEnterEvent(self, event):
+        if self._incoming_panel(event):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if not getattr(self, "_drag_enabled_pref", True) or not self._drag_target_alive():
-            event.ignore()
-            return
-        from ui.lab_float import LAB_FLOAT_ID
-        if (self.panel_host is not None
-                and self.panel_host._dragged_panel(event) == LAB_FLOAT_ID):
-            event.ignore()
-            return
-        if self.show_drop_hint(event.position().toPoint()) is not None:
+        if self._incoming_panel(event) and self.show_drop_hint(event.position().toPoint()) is not None:
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -719,19 +744,9 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self.clear_drop_hint()
 
     def dropEvent(self, event):
-        if not getattr(self, "_drag_enabled_pref", True) or not self._drag_target_alive():
-            event.ignore()
-            return
-        local_pos = event.position().toPoint()
-        panel_id = self.panel_host._dragged_panel(event)
-        from ui.lab_float import LAB_FLOAT_ID
-        if panel_id == LAB_FLOAT_ID:
-            # Dragging the docked LAB grip over a float means "tear off a
-            # standalone LAB copy"; let the drag source handle that.
-            event.ignore()
-            return
+        panel_id = self._incoming_panel(event)
         if panel_id is not None:
-            target = self.drop_target_at(local_pos)
+            target = self.drop_target_at(event.position().toPoint())
             self.clear_drop_hint()
             if target is not None:
                 self.panel_dropped_here.emit(panel_id, target)
@@ -1100,6 +1115,25 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self.dropped_at.emit(self.panel_id, global_pos)
         self.geometry_changed.emit(self.panel_id)
 
+    def closeEvent(self, event):
+        parent = self.parentWidget()
+        cancel = getattr(parent, '_cancel_floating_drops', None)
+        if callable(cancel):
+            cancel(self)
+        if (parent is not None
+                and not getattr(self, '_preview_only', False)
+                and not self._closing_via_event
+                and self not in getattr(parent, '_retired_floating_windows', ())):
+            floating = getattr(parent, 'floating_windows', None)
+            in_windows = callable(floating) and self in floating().values()
+            if in_windows or getattr(self, '_workspace_draft', False):
+                self._closing_via_event = True
+                try:
+                    self._on_close_requested()
+                finally:
+                    self._closing_via_event = False
+        super().closeEvent(event)
+
     def hideEvent(self, event):
         self._drag_dimmed = False
         cancel_window_animations(self, restore_opacity=1.0)
@@ -1119,4 +1153,3 @@ class FloatingPanelWindow(PanelHolder, QWidget):
             except Exception:
                 pass
         return False, 0
-

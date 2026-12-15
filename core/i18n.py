@@ -66,6 +66,8 @@ _EN: dict[str, str] = {
     # ── Title-bar / tray ──
     "跟随鼠标": "Follow mouse",
     "无焦点选色模式": "No-focus pick mode",
+    "编辑工作区": "Edit workspace",
+    "编辑工作区：添加模块、拖动布局或切换预设": "Edit workspace: add modules, arrange panels or switch presets",
     "打开设置": "Open settings",
     "显示/隐藏": "Show / hide",
     "显示标题栏": "Show title bar",
@@ -73,17 +75,54 @@ _EN: dict[str, str] = {
     "退出": "Quit",
     "设置": "Settings",
     # ── Hotkeys ──
+    "鼠标左键": "Left click",
+    "鼠标右键": "Right click",
+    "鼠标中键": "Middle click",
+    "鼠标侧键1": "Mouse 4",
+    "鼠标侧键2": "Mouse 5",
+    "窗口控制": "Window controls",
+    "窗口位置已锁定，只能在原位显示。可在「窗口」中解除锁定。": "Position locked. The window stays in place until unlocked under Window.",
+    "显示 / 隐藏窗口": "Show / hide window",
+    "移到鼠标位置": "Move to cursor",
+    "不隐藏窗口，直接移到光标处": "Move straight to cursor without hiding",
+    "重新显示时移到鼠标位置": "Move to cursor when showing",
+    "按 {key} 隐藏，再按一次在鼠标处显示。": "Press {key} to hide, then again to show at the cursor.",
+    "重新显示窗口时会自动移到鼠标位置。": "The window moves to the cursor whenever it is shown again.",
+    "未勾选时原位显隐；勾选后按 {key} 在鼠标处显隐。": "Restores in place. Check to show at the cursor with {key}.",
+    "未勾选时原位显隐；勾选后重新显示时移到鼠标处。": "Restores in place. Check to move to the cursor when shown.",
+    "指定组翻面": "Flip a specific group",
+    "无需悬停，只翻转对应的组。": "Flip only this group, without hovering.",
+    "在「编辑工作区 → 翻面组」中添加模块后，即可为每组单独设键。": "Add modules in Edit workspace → Faces to assign a shortcut to each group.",
+    "浮窗 {number}": "Float {number}",
+    "翻面与标签页": "Faces and tabs",
+    "翻转当前组": "Flip group",
+    "切换标签页": "Cycle tabs",
+    "主取色区翻面": "Flip main picker",
+    "切换色轮标签": "Cycle wheel tabs",
+    "切换滑条标签": "Cycle slider tabs",
+    "全局": "Global",
+    "指针处": "Hover",
+    "取色与灰度": "Picking and grayscale",
+    "快捷键选项": "Shortcut options",
+    "鼠标按键在任务栏、托盘和系统菜单上不触发快捷键。": "Ignore mouse shortcuts over the taskbar, tray and system menus.",
+    "随时打开设置：Ctrl+Alt+Shift+,（不可更改）": "Always open Settings: Ctrl+Alt+Shift+, (fixed)",
+    "清除": "Clear",
+    "清除「{action}」快捷键": "Clear the shortcut for {action}",
+    "快捷键冲突：{key} 已用于 {slots}。请清除或更换重复的按键。": "Shortcut conflict: {key} is assigned to {slots}. Clear or reassign the duplicate keys.",
+    "按快捷键将面板移到笔尖，再按一次或点击外部即可返回。": "Show the panel at the pen tip. Press again or click outside to send it back.",
+    "浮窗可跟随全局标签切换快捷键，也可单独设键。": "Floating windows can use the global tab shortcuts or their own.",
+    "在模块库中新建浮窗后，可在这里设置它的弹出快捷键。": "Create a floating window in Modules to assign its pop-up shortcut here.",
+    "显示或隐藏窗口；勾选下方「重新显示时移到鼠标位置」后，隐藏再按即可在鼠标处显示": "Show or hide the window. Check 'Move to cursor when showing' below to restore at the cursor.",
+    "无论窗口当前是否已显示，按一次直接移到鼠标或笔尖位置（无需先隐藏），并开启「重新显示时移到鼠标位置」": "Move the window straight to the cursor or pen tip without hiding it first, and enable 'Move to cursor when showing'.",
+    "勾选后，按「显示 / 隐藏窗口」或从托盘恢复窗口时，自动移到鼠标位置": "Automatically move the window to the cursor when restoring via Show / hide window or the system tray.",
+    "翻转指针所在的整组模块。指向主窗口中未分组的取色区时，切换色轮和 LAB 视图。无需聚焦窗口。": "Flip the group under the pointer. Over an ungrouped picker in the main window, switch between the wheel and LAB. No focus required.",
+    "无论指针在哪里，都只切换主窗口的色轮和 LAB 视图。": "Switch between the wheel and LAB in the main window only, wherever the pointer is.",
     "全局取色": "Pick color",
     "隐藏界面": "Hide window",
     "隐藏窗口": "Hide window",
     "随鼠标移动": "Follow mouse",
     "启用": "Enable",
     "黑白滤镜": "Grayscale filter",
-    "LAB切换(色轮)": "Toggle LAB (wheel)",
-    "LAB切换(全局)": "Toggle LAB (global)",
-    "切换标签页（色轮/滑条）": "Switch tabs (wheel / sliders)",
-    "LAB 切换（色轮区）": "Toggle LAB (picker hover)",
-    "LAB 切换（全局）": "Toggle LAB (global)",
     "标题栏显隐": "Toggle title bar",
     "标题栏显示/隐藏": "Toggle title bar",
     "排除任务栏与托盘区域": "Exclude taskbar and tray areas",
@@ -167,13 +206,6 @@ _EN: dict[str, str] = {
     "在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序":
         "Show the wheel module / LAB mode tab bar above the picker; drag tabs to reorder",
     "标签栏显示的模块": "Modules shown as tabs",
-    "浮出色图窗口": "Floating colour map window",
-    "浮出色图显示前景/背景色": "Show foreground/background swatches in floating colour map",
-    "浮出色图显示模式按钮": "Show mode button in floating colour map",
-    "控制拖出后的色图浮窗里是否带前景/背景色、透明色块和模式按钮":
-        "Choose whether a torn-off colour map window carries the foreground/background swatches, transparent tile and mode button",
-    "显示LAB切换按钮": "Show LAB toggle button",
-    "显示 LAB 切换按钮": "Show LAB toggle button",
     "显示 LAB 视图形状按钮": "Show LAB shape toggle",
     "在 LAB 区域显示方形/圆形切换按钮": "Show the square/circle shape toggle in the LAB area",
     "显示 LAB 调和按钮": "Show LAB harmony toggle",
@@ -244,7 +276,7 @@ _EN: dict[str, str] = {
     "同色空间滑块间距": "Same color-space spacing",
     "不同空间间距": "Different-space spacing",
     "不同色空间滑块间距": "Between color-space spacing",
-    "顶部以及底部距离": "Top & bottom margin",
+    "上下边距": "Top & bottom margins",
     # ── Software ──
     "同步软件": "Sync software",
     "同步目标": "Sync target",
@@ -399,7 +431,6 @@ _EN: dict[str, str] = {
     "画图软件不在前台时自动隐藏悬浮面板": "Auto-hide the floating panel when the drawing app is not in the foreground",
     "开启后不会抢占画图软件的键盘焦点，适合边画边选色": "Does not steal keyboard focus from the drawing app — ideal for picking while drawing",
     "在色环区域显示色彩空间模块切换按钮": "Show the color space module switch button on the wheel",
-    "在色轮/LAB区域显示色轮与LAB之间的切换按钮": "Show the wheel/LAB toggle button in the wheel/LAB area",
     "选择黑白滤镜作用在哪个屏幕，默认作用于全部屏幕": "Choose which screen the grayscale filter applies to (default: all screens)",
     "OKLCh 更接近人眼感知；Luma 是标准亮度转换": "OKLCh is closer to human perception; Luma is the standard luminance conversion",
     "绘画软件标题栏/边框的深色": "Dark color of the drawing app title bar/border",
@@ -462,7 +493,7 @@ _EN: dict[str, str] = {
     "类 SAI": "SAI-like",
     "类 PS": "PS-like",
     "未绑定": "Unbound",
-    "请按键盘或鼠标键...": "Press a key or mouse button...",
+    "请按键盘或鼠标键...": "Press a key or click…",
     "请按键盘...": "Press a key...",
     "复制 RGB": "Copy RGB",
     "复制 HEX": "Copy HEX",
@@ -478,30 +509,10 @@ _EN: dict[str, str] = {
         "While hovering a tabbed wheel/LAB pane or slider tab stack, press this key/mouse button "
         "to advance to the next tab. Supports keyboard, mouse buttons and pen buttons. No focus "
         "required; also works in no-focus pick mode.",
-    "鼠标悬停在色轮、LAB 视图或浮出轮盘区域时，按此键/鼠标键切换色轮与 LAB 视图；"
-    "支持键盘、鼠标按键或数位板笔按键（建议侧键/中键，左键会与取色操作冲突）；"
-    "无需聚焦本窗口，无焦点取色模式下也可用":
-        "While hovering the wheel, LAB view or a floating wheel, press this key/mouse button "
-        "to toggle between wheel and LAB views. Supports keyboard, mouse buttons and pen "
-        "buttons (side/middle button recommended — left click conflicts with picking). No focus "
-        "required; also works in no-focus pick mode.",
-    "任意位置全局切换色轮/LAB视图，无需聚焦本窗口；支持键盘或鼠标按键（鼠标按键作为全局快捷键时不拦截点击，画画软件仍会收到）": "Toggle the wheel/LAB view globally from anywhere, no focus required. Supports keyboard or mouse buttons (mouse hotkeys are not suppressed, so the drawing app still receives the click).",
     "显示或隐藏标题栏（设置/最小化/关闭按钮那一栏）；隐藏后顶部边框与四周一致": "Show or hide the title bar (settings/minimize/close buttons). When hidden the top border matches the other edges.",
     # ── Settings hover tooltips ──
     "设置全局取色快捷键；按快捷键后在屏幕任意位置取色": "Set the global color-pick hotkey; pressing it picks a color anywhere on the screen",
-    "设置显示/隐藏悬浮面板的快捷键": "Set the hotkey that shows/hides the floating panel",
-    "设置「跟随鼠标」快捷键；按下后立即将窗口移动（并显示）到当前光标位置": "Set the \"Follow mouse\" hotkey; pressing it immediately moves (and shows) the window at the current cursor position",
-    "启用后，通过快捷键或托盘重新显示窗口时会自动移动到当前光标位置；按「跟随鼠标」快捷键也会立即生效": "When enabled, re-showing the window via hotkey or tray moves it to the current cursor position; pressing the Follow Mouse hotkey also enables and moves immediately",
     "设置开关全屏灰度滤镜的快捷键": "Set the hotkey that toggles the fullscreen grayscale filter",
-    "解绑此快捷键（设为「无」）": "Unbind this hotkey (set it to \"None\")",
-    "解绑「全局取色」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Pick color\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「隐藏窗口」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Hide window\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「跟随鼠标」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Follow mouse\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「灰度滤镜」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Grayscale filter\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「切换标签页（色轮/滑条）」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Switch tabs (wheel / sliders)\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「LAB 切换（色轮区）」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Toggle LAB (picker hover)\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「LAB 切换（全局）」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Toggle LAB (global)\" hotkey (set it to \"None\") so the key is free again",
-    "解绑「标题栏显示/隐藏」快捷键（设为「无」），让该键位不再被占用": "Unbind the \"Toggle title bar\" hotkey (set it to \"None\") so the key is free again",
     "选择界面主题：自动匹配绘画软件、屏幕取色或固定灰/白/黑": "Choose the UI theme: auto-match the drawing app, eyedropper, or fixed gray/white/black",
     "选择窗口边框、分组框与数值框的外观样式；「跟随滑块样式」会自动匹配当前滑块主题": "Choose the window frame, group frame and value-box look; \"Match slider style\" follows the active slider theme",
     "选择色彩滑块的外观样式": "Choose the visual style of the color sliders",
@@ -590,9 +601,9 @@ _EN: dict[str, str] = {
     "默认最大化": "Default (Maximized)",
     "框选区域": "Select Region",
     "重置最大化": "Reset to Maximized",
+    "复位色图标签顺序": "Reset wheel tab order",
     "拖拽框选灰度区域 · 双击或按空格恢复最大化 · 右键/ESC 取消": "Drag to select grayscale region · Double-click or Space to maximize · Right-click/ESC to cancel",
     "设置开关窗口/区域灰度滤镜的快捷键（默认最大化无边框窗口，支持框选局部灰度区域）": "Set the shortcut to toggle the window/region grayscale filter (frameless maximized window by default, or a custom selected region)",
-    "解绑「区域灰度滤镜」快捷键（设为「无」），让该键位不再被占用": "Unbind the Region Grayscale Filter shortcut (set to None) so the key is freed",
     "在屏幕上拖拽框选灰度滤镜生效区域；框选时双击或按空格可恢复默认最大化": "Drag on screen to select the active grayscale region; double-click or press Space while selecting to restore default maximized mode",
     "将区域灰度滤镜重置为默认最大化无边框窗口（铺满屏幕且不显示任务栏图标）": "Reset the region grayscale filter to a frameless maximized window covering the screen without a taskbar icon",
     "恢复自启动": "Restore autostart",
@@ -604,37 +615,20 @@ _EN: dict[str, str] = {
     "在色轮与 LAB 视图显示当前颜色数值（点击可切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX）": "Show current color values in the wheel and LAB view (click to cycle RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX)",
     "左键点击切换格式 · 右键选择或复制": "Left-click to cycle format · Right-click to choose or copy",
     "复制 {value}": "Copy {value}",
-    "切换色轮标签（全局）": "Cycle wheel tabs (global)",
-    "切换滑条标签（全局）": "Cycle slider tabs (global)",
     "任意位置全局切换主色轮/LAB标签页，并同步勾选「跟随全局色轮标签快捷键」的浮窗；无需聚焦本窗口": (
-        "Globally cycle main wheel/LAB tabs and any floating wheel windows opted into following it, without focusing this window"
+        "Cycle the main window’s wheel or LAB tabs from anywhere. Floating windows with “Follow global wheel tab shortcut” enabled also cycle their tabs."
     ),
     "任意位置全局切换主窗口滑条/面板标签页，并同步勾选「跟随全局滑条标签快捷键」的浮窗；无需聚焦本窗口": (
         "Globally cycle main slider/panel tab stacks and any floating slider windows opted into following it, without focusing this window"
     ),
-    "解绑「切换色轮标签（全局）」快捷键（设为「无」），让该键位不再被占用": (
-        "Unbind the Cycle Wheel Tabs (Global) shortcut (set to None) so the key is freed"
-    ),
-    "解绑「切换滑条标签（全局）」快捷键（设为「无」），让该键位不再被占用": (
-        "Unbind the Cycle Slider Tabs (Global) shortcut (set to None) so the key is freed"
-    ),
     "浮窗快捷键": "Floating Window Hotkeys",
-    "仅为当前打开的浮窗配置：可勾选跟随主窗口全局快捷键，或为该浮窗单独绑定专属热键": (
-        "Configure currently open floating windows: follow the main global shortcuts or bind per-window global hotkeys"
-    ),
-    "跟随全局 LAB 切换快捷键": "Follow global LAB toggle shortcut",
     "跟随全局色轮标签快捷键": "Follow global wheel tab shortcut",
     "跟随全局滑条标签快捷键": "Follow global slider tab shortcut",
-    "本浮窗标签切换": "This window tab switch",
-    "本浮窗 LAB 切换": "This window LAB toggle",
+    "本浮窗标签切换": "Cycle tabs in this window",
     "切换到下一个标签页": "Switch to next tab",
     "本浮窗快捷键设置...": "Floating window hotkeys...",
-    "显示前景/背景色": "Show FG/BG swatches",
-    "显示模式按钮": "Show mode button",
-    "隐藏 LAB 图（本浮窗）": "Hide LAB view (this window)",
     "关闭 LAB 浮窗": "Close LAB float",
     "此浮窗没有色图页": "No colour map in this window",
-    "切换为 LAB 图（本浮窗）": "Switch to LAB view (this window)",
     "在屏幕上拖拽框选一个或多个灰度区域；支持拖动边框调整、删除与多区管理": "Drag on screen to select one or more grayscale regions; supports resizing, deleting, and multi-region editing",
     "清空所有自定义区域，将区域灰度滤镜重置为默认最大化无边框窗口": "Clear all custom regions and reset the region grayscale filter to a frameless maximized window",
     "立即开启或关闭区域灰度滤镜": "Toggle the region grayscale filter immediately",
@@ -687,7 +681,6 @@ _EN: dict[str, str] = {
     "清空": "Clear",
     "恢复最大化": "Maximize",
     "取消": "Cancel",
-    "切换为色环视图（本浮窗）": "Switch to wheel view (this window)",
     # ── CSP Companion reconnect & QR auto-hide ──
     "连接 / 重连 CSP 智能手机...": "Connect / Reconnect CSP Smartphone...",
     "CSP 智能手机需要重新连接": "CSP Smartphone Reconnection Needed",
@@ -754,29 +747,21 @@ _EN: dict[str, str] = {
     ),
     "已检测到 CSP「连接智能手机」窗口，准备自动扫描...": "Detected CSP \"Connect to smartphone\" dialog, preparing auto-scan...",
     "✓ CSP 智能手机已连接": "✓ CSP Smartphone connected",
-    "笔尖弹出面板 (CSP 模式)": "Pop-up Panels at Pen Tip (CSP Style)",
-    "按下快捷键将面板居中弹出到笔尖位置；取色后再次按快捷键或点击面板外区域瞬间弹回原位": (
-        "Press a shortcut to pop the panel centered at the pen tip; press it again or click outside to snap back"
+    "弹回时拦截外部点击（防止误画）": "Block outside clicks to prevent stray strokes",
+    "点击面板外或在外部落笔时，面板立即弹回。松开鼠标或抬笔后，下一笔即可正常绘制。": (
+        "Click or touch the pen down outside the panel to snap it back without drawing. "
+        "Release the mouse button or lift the pen to draw the next stroke normally."
     ),
+    "笔尖弹出面板 (CSP 模式)": "Pop-up Panels at Pen Tip (CSP Style)",
+    "新建浮窗": "New floating window",
     "主窗口": "Main Window",
     "浮窗 · {title}": "Float · {title}",
-    "将任意面板拖出主窗口成为独立浮窗后，可在此为各浮窗分别绑定笔尖弹出快捷键": (
-        "Tear any panel out into a floating window to bind its own pen-tip pop-up shortcut here"
-    ),
     "CSP 式笔尖弹出：按下后将主窗口居中弹出到当前笔尖位置；取色后再次按快捷键或点击窗口外区域瞬间弹回原位": (
         "CSP-style pop-up: summon the main window centered at the pen tip; press again or click outside to snap back"
     ),
-    "解绑「主窗口笔尖弹出」快捷键（设为「无」），让该键位不再被占用": (
-        "Unbind the \"Main Window Pen-Tip Pop-up\" shortcut (set to None)"
-    ),
     "主窗口笔尖弹出": "Main Window Pen-Tip Pop-up",
     "标签切换": "Tab Switch",
-    "LAB 切换": "LAB Toggle",
     "笔尖弹出": "Pen-Tip Pop-up",
-    "快捷键冲突：{key} 同时绑定给了 {slots}，后一项不会生效（请解绑其中一项或更换按键）": (
-        "Hotkey conflict: {key} is bound to {slots}; the later binding will not fire "
-        "(unbind one of them or choose another key)"
-    ),
     "快捷键冲突": "Hotkey Conflict",
     "快捷键「{key}」已被「{owner}」占用。\n\n是否解绑「{owner}」并将此快捷键改绑到「{current}」？": (
         "Shortcut \"{key}\" is already assigned to \"{owner}\".\n\n"
@@ -903,14 +888,10 @@ _EN: dict[str, str] = {
     ),
     "取色辅助": "Picking assists",
     "模块标签栏": "Module tab bar",
+    "点击选择顶部标签栏中的模块，至少保留一个。": "Choose the tabs to show. Keep at least one.",
+    "点击选择顶部标签栏中的 LAB 模块，至少保留一个。": "Choose the LAB tabs to show. Keep at least one.",
     "至少保留一个模块；勾选后显示在取色区顶部标签栏": (
         "Keep at least one module checked; selected modules appear in the top tab bar"
-    ),
-    "拖出后的色图浮窗保留前景/背景色块与透明色块": (
-        "Keep foreground/background and transparent swatches in torn-off color wheel windows"
-    ),
-    "拖出后的色图浮窗保留 LAB 切换、形状与调和等模式按钮": (
-        "Keep LAB toggle, shape, and harmony mode buttons in torn-off color wheel windows"
     ),
     "默认采样范围": "Default sample size",
     "1×1（单像素）": "1×1 (single pixel)",
@@ -961,6 +942,30 @@ _EN: dict[str, str] = {
     "显示独立前景/背景色条": "Show standalone foreground/background swatch bar",
     "作为独立面板显示前景/背景色、透明色、对比月牙、SV 锁定与数值读数，支持自由拖拽停靠与浮出独立窗口": (
         "Show foreground/background colors, the transparent tile, compare crescent, SV lock and numeric readout as a standalone panel that can be docked or floated in its own window"
+    ),
+    "LAB 视图与调和": "LAB view & harmony",
+    "色彩滑块": "Color sliders",
+    "排布模式": "Arrangement",
+    "用标签切换滑块组": "Stack slider groups in tabs",
+    "每次只显示一组滑块，节省垂直空间。": "Show one slider group at a time to save space.",
+    "将多个色彩空间的滑块组转为 Tab 标签页叠放显示，节省垂直空间": (
+        "Switch between slider groups using tabs to save vertical space."
+    ),
+    "独立窗口": "Floating windows",
+    "浮出的面板：无": "No floating panels",
+    "浮出的面板：": "Floating panels: ",
+    "全部收回": "Dock all",
+    "把所有浮出的面板收回主窗口 —— 拖到屏幕外找不着时用这个": (
+        "Return all floating panels to the main window, including panels outside the screen."
+    ),
+    "间距": "Spacing",
+    "同组滑块间距": "Between sliders",
+    "面板间距": "Panel spacing",
+    "已单独放置，移回主取色区后可选。": "Placed separately. Return it to the main picker to use it here.",
+    "本次编辑": "Current edit",
+    "复位到编辑前": "Reset to before edit",
+    "恢复到进入编辑工作区之前的布局与设置（保留编辑模式，可撤销）": (
+        "Restore the layout and settings from before entering edit mode (stays in edit mode, undoable)"
     ),
 }
 

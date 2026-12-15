@@ -33,13 +33,43 @@ def test_lab_order_normalizes():
     assert normalize_lab_visualizer_order(None) == ["lab", "oklab"]
 
 
+def test_empty_picker_tab_return_hint(monkeypatch):
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    from PyQt6.QtWidgets import QApplication
+
+    from core import i18n
+    from ui.picker_panes import PickerTabBar
+
+    app = QApplication.instance() or QApplication([])
+    bar = PickerTabBar()
+    bar.setStyleSheet('QTabBar { font-size: 16px; }')
+    bar.setMinimumHeight(5)
+    bar.resize(640, 5)
+    bar.show()
+    app.processEvents()
+    original = bar.minimumHeight(), bar.styleSheet()
+    images = []
+    for language in (i18n.LANG_ZH, i18n.LANG_EN):
+        monkeypatch.setattr(i18n, 'get_language', lambda lang=language: lang)
+        bar.set_return_hint(True)
+        assert bar.height() >= max(20, bar.fontMetrics().height() + 6)
+        assert not bar.count() and bar.acceptDrops()
+        images.append(bar.grab().toImage())
+    assert images[0] != images[1]
+    bar.set_return_hint(False)
+    assert (bar.minimumHeight(), bar.styleSheet()) == original
+    bar.close()
+
+
 _SCRIPT = r"""
 import os, sys
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, r'ROOT')
 from unittest.mock import patch
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QPoint
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtTest import QTest
 from core import config
 import ui.main_window as main_window
 
@@ -49,7 +79,8 @@ cfg.update({'colorSpaceModule': 'hsv', 'hideHueRing': False, 'onlyShowInCsp': Fa
             'floatingPanels': {}, 'visualizerMode': 'lab', 'showModuleSwitchButton': True,
             'wheelModuleTabs': ['hsv', 'vhsv', 'hls', 'rgb', 'lch'],
             'wheelModuleOrder': ['hsv', 'vhsv', 'hls', 'rgb', 'lch'],
-            'labVisualizerOrder': ['lab', 'oklab']})
+            'labVisualizerOrder': ['lab', 'oklab'],
+            'labVisualizerTabs': ['lab', 'oklab']})
 with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
      patch('core.config.save_hotkey_config'), \
      patch('core.memory_sync.MemorySyncThread.start'), \
@@ -73,14 +104,48 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
     win._adjust_content_height(); app.processEvents()
     assert win.stack.width() == win.stack.height(), (win.stack.width(), win.stack.height())
 
-    bar.setCurrentIndex(bar.tab_keys().index('rgb')); app.processEvents()
-    assert win._current_module == 'rgb'
-    assert win.color_wheel.wheel_mode == 'rgb-slice'
+    # Exercise the real press path: the editor records changes synchronously.
+    editor = win.open_workspace()
+    app.processEvents()
+    before = editor.history_states()
+    order = bar.tab_keys()
+    rgb = bar.tabRect(order.index('rgb')).center()
+    first = bar.tabRect(0).center()
+    left = Qt.MouseButton.LeftButton
+    assert win._current_module == bar.current_key() == 'hsv'
+    QTest.mousePress(bar, left, pos=rgb)
+    assert win._current_module == bar.current_key() == 'hsv', win._current_module
+    QTest.mouseMove(bar, first)
+    assert bar.tab_keys()[0] == 'rgb'
+    assert bar.current_key() == win._current_module == 'hsv'
+    QTest.mouseMove(bar, rgb)
+    QTest.mouseRelease(bar, left, pos=rgb)
+    assert bar.tab_keys() == order and bar.current_key() == 'hsv'
+    assert editor.history_states() == before, 'dragging back is neither a click nor an edit'
 
-    # Drag-reorder persists the order.
-    bar.moveTab(bar.tab_keys().index('rgb'), 0); app.processEvents()
+    QTest.mousePress(bar, left, pos=rgb)
+    QTest.mouseMove(bar, first)
+    QTest.mouseRelease(bar, left, pos=first)
+    assert bar.tab_keys() == ['rgb', 'hsv', 'vhsv', 'hls', 'lch'], bar.tab_keys()
     assert win.cfg['wheelModuleOrder'][0] == 'rgb', win.cfg['wheelModuleOrder']
     assert win.wheel_stack.widget(0).key == 'rgb', win.wheel_stack.widget(0).key
+    assert win._current_module == bar.current_key() == 'hsv', win._current_module
+    assert win.wheel_stack.currentWidget().key == 'hsv'
+    assert len(editor.history_states()) == len(before) + 1, 'one reorder, no intermediate selections'
+
+    QTest.mouseClick(bar, left, pos=bar.tabRect(0).center())
+    assert win._current_module == 'rgb'
+    assert win.color_wheel.wheel_mode == 'rgb-slice'
+    assert len(editor.history_states()) == len(before) + 2
+    editor.done.click()
+    app.processEvents()
+
+    QTest.keyClick(bar, Qt.Key.Key_Right)
+    assert bar.current_key() == win._current_module == 'hsv'
+    app.sendEvent(bar, QWheelEvent(QPointF(first), QPointF(bar.mapToGlobal(first)),
+                                  QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                                  Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    assert bar.current_key() == win._current_module == 'rgb'
 
     # Grip mode is a real panel grip: the active wheel page can be torn
     # off into a floating window, and the tab strip loses that page until it
@@ -117,7 +182,12 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
     float_page = float_win.panel()
     assert float_page.panel is win.wheel_panels[active_before]
     assert float_page.preview.isVisible()
-    assert float_page.mode_btn.isVisible()
+    assert not hasattr(float_page, 'mode_btn') and float_page.sv_lock_btn.isVisible()
+    assert not float_win.title_bar.face_buttons.isVisible()
+    with patch('PyQt6.QtWidgets.QApplication.widgetAt', return_value=float_page.panel.wheel):
+        pos = float_page.mapToGlobal(float_page.rect().center())
+        assert not win._is_lab_view_shortcut_zone(pos)
+        assert not win._run_lab_view_shortcut(pos)
     assert float_win.height() > 300, float_win.height()
     assert bar.current_key() != active_before or active_before not in bar.tab_keys()
     assert win.wheel_stack.indexOf(win.wheel_panels[active_before]) < 0
@@ -169,6 +239,8 @@ with patch('core.config.load_hotkey_config', return_value=dict(cfg)), \
     app.processEvents()
     assert win.cfg['visualizerMode'] == 'oklab'
     assert win.lab_square.render_mode == 'oklab'
+    QTest.mouseClick(bar, left, pos=bar.tabRect(0).center())
+    assert bar.current_key() == win.cfg['visualizerMode'] == win.lab_square.render_mode == 'lab'
     assert win.stack.currentIndex() == 1
     assert win._run_lab_view_shortcut(lab_body_pos)
     app.processEvents()

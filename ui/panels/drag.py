@@ -12,6 +12,10 @@ together, and *where a drop would land* is decided by ui/panels/rearrange
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from PyQt6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -35,12 +39,21 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
 
+from core import i18n
+from ui.panels.edit_controls import EditButton, module_label, on_language_change
+from ui.theme_contrast import derive_chrome_palette
+from ui.widgets.face_buttons import FaceButtons
+from ui.widgets.title_bar import PanelGripsButton
+
+if TYPE_CHECKING:
+    from ui.panels.host import PanelHost
+
 #: Payload of a panel drag: the panel id, UTF-8.
 PANEL_MIME = "application/x-colorink-panel"
 
 # Refcounted active-drag tracker so external observers (e.g. stroke-committed
-# color history) never mistake a grip reorder, floating-window drag, or panel
-# tear-off onto the drawing canvas for a brush stroke.
+# color history) never mistake a grip reorder or floating-window move for
+# a brush stroke when released over the drawing canvas.
 _ACTIVE_PANEL_DRAG_COUNT = 0
 
 
@@ -57,6 +70,43 @@ def _end_panel_drag() -> None:
 def is_panel_drag_active() -> bool:
     """Return True while any panel grip reorder or floating-window move is active."""
     return _ACTIVE_PANEL_DRAG_COUNT > 0
+
+
+@dataclass
+class LibraryDrag:
+    """The native drop records a destination; the source commits after exec()."""
+
+    panel_id: str
+    hosts: tuple[PanelHost, ...]
+    host_drop: tuple[PanelHost, str, str] | None = None
+    picker_zone: str | None = None
+    prefer_tabs: bool = False
+    member_source: QWidget | None = None  # a local face row, never a floating transfer
+
+
+_library_drag: LibraryDrag | None = None
+
+
+def active_library_drag() -> LibraryDrag | None:
+    return _library_drag
+
+
+@contextmanager
+def library_drag(panel_id: str, hosts: tuple[PanelHost, ...], *, prefer_tabs: bool = False):
+    # Only a local library gesture may introduce an unmounted panel. An
+    # ordinary panel MIME payload alone must not bypass host ownership.
+    global _library_drag
+    previous = _library_drag
+    _library_drag = LibraryDrag(panel_id, hosts, prefer_tabs=prefer_tabs)
+    _begin_panel_drag()
+    try:
+        yield _library_drag
+    finally:
+        _library_drag = previous
+        _end_panel_drag()
+        for host in hosts:
+            host.clear_drop_hint()
+
 
 # The ToParent variants are needed for Qt bookkeeping (a panel that is
 # shown while its window is still hidden reports ShowToParent, not Show),
@@ -75,18 +125,18 @@ class PanelTitleBar(QWidget):
     Deliberately thin: it is chrome the classic layout never had, so every
     pixel it takes is a pixel the sliders lose.
 
-    Two modes, because the same strip does both jobs. Docked, dragging it
-    starts a QDrag and the host decides where the panel lands; a drop nobody
-    accepted means "outside every window", which is the request to float.
-    In a floating window there is nothing to re-dock into, so dragging moves
-    the window itself and the release position is reported instead.
+    Module grips reorder through QDrag. Only a drop target can change the
+    layout; dropping outside or pressing Escape leaves the module in place.
+    A floating window's outer title moves the existing window instead.
     """
 
     HEIGHT = 16
-    FLOATING_HEIGHT = 20
+    EDGE_SLACK = 4  # Keep the top resize strip free even over the button.
+    FLOATING_HEIGHT = PanelGripsButton.BASE_SIZE + EDGE_SLACK
     _BUTTON_WIDTH = 16
+    _MIN_TITLE_WIDTH = 35  # OKLCh at the standard 11px title font, plus room to drag.
 
-    #: Docked: the drag ended somewhere no host would take it.
+    #: Legacy signal; grip gestures no longer request a new window.
     float_requested = pyqtSignal(str)
     #: Floating: the × was pressed.
     close_requested = pyqtSignal(str)
@@ -96,7 +146,7 @@ class PanelTitleBar(QWidget):
     dropped_at = pyqtSignal(object)
     #: Floating: the window is being dragged past this global position.
     moving_at = pyqtSignal(object)
-    #: Double click — the shortcut for "put it out" / "put it back".
+    #: Double-click on a floating title requests docking.
     toggled = pyqtSignal(str)
     #: Right click — (panel id, global position) for the panel menu.
     menu_requested = pyqtSignal(str, object)
@@ -115,10 +165,14 @@ class PanelTitleBar(QWidget):
         self.pinned = True
         self.setFixedHeight(int(height or self.HEIGHT))
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setToolTip(
-            f"{title} — 拖动可重新排列，拖到窗口外或双击可独立成窗口"
-            if not moves_window
-            else f"{title} — 左上角菜单；拖动移动窗口，双击收回")
+        self._edit_buttons = ()
+        self._editing = False
+        if self.moves_window:
+            self.btn_panels = PanelGripsButton(self)
+            self._workspace_size = PanelGripsButton.BASE_SIZE
+            self.face_buttons = FaceButtons(self)
+        on_language_change(self._retranslate)
+        self._retranslate()
         self._press = None
         self._window_offset = None
         self._window_move_tracked = False
@@ -129,6 +183,99 @@ class PanelTitleBar(QWidget):
         # black base and "opacity down" turns into "black bar".
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+
+    def workspace_panel_id(self) -> str:
+        return self.panel_id
+
+    def set_title(self, title: str) -> None:
+        self.title = title
+        self._retranslate()
+
+    def _retranslate(self) -> None:
+        name = module_label(self.panel_id, self.title) if self._editing else self.title
+        self.setAccessibleName(name)
+        en = i18n.get_language() == i18n.LANG_EN
+        if self.moves_window:
+            self.btn_panels.setAccessibleName(i18n.tr("编辑工作区"))
+            self.btn_panels.setToolTip(i18n.tr("编辑工作区：添加模块、拖动布局或切换预设"))
+            hint = ("Menu at left; drag to move, double-click to dock" if en
+                    else "左上角菜单；拖动移动窗口，双击收回")
+        else:
+            hint = ("Drag to reorder, right-click for options" if en
+                    else "拖动可重新排列，右键有更多操作")
+        self.setToolTip(f"{name} — {hint}")
+        for button in self._edit_buttons:
+            button.retranslate(name)
+        self.update()
+
+    def set_edit_controls(self, enabled: bool) -> None:
+        if self._editing == enabled:
+            return
+        self._editing = enabled
+        if enabled and not self._edit_buttons:
+            self._edit_buttons = (EditButton(self, hide=False), EditButton(self, hide=True))
+        self._position_buttons()
+        for button in self._edit_buttons:
+            button.setVisible(enabled)
+        self._retranslate()
+
+    @classmethod
+    def workspace_button_size(cls, scale, ratio, base=PanelGripsButton.BASE_SIZE) -> int:
+        # Leave the floating resize strip intact even at small UI scales.
+        available = round(cls.FLOATING_HEIGHT * scale) - cls.EDGE_SLACK
+        return max(8, min(round(base * scale / ratio), available))
+
+    def _position_buttons(self) -> None:
+        top = self.EDGE_SLACK if self.moves_window else 0
+        height = self.height() - top
+        right = self.width() - self.pin_rect().width() - self.close_rect().width() - 2
+        width = max(self._BUTTON_WIDTH, min(24, height + 2, self.width() // 8))
+        if self.moves_window:
+            # Fit all three actions even at 120px without shrinking the pin,
+            # close or menu targets, or shifting the entry when grips toggle.
+            left = self.dropdown_rect().width()
+            space = max(12, (right - left - self._MIN_TITLE_WIDTH) // 3)
+            width = min(width, space)
+            side = min(height, self._workspace_size)
+            y = max(top, (self.height() - side) // 2)
+            self.btn_panels.setGeometry(left, y, min(space, side), side)
+            self.position_face_buttons()
+        if not self._editing:
+            return
+        for button in reversed(self._edit_buttons):
+            right -= width
+            button.setGeometry(right, top, width, height)
+
+    def position_face_buttons(self):
+        strip = self.face_buttons
+        entry = self.btn_panels.geometry()
+        left = entry.right() + 3
+        right = self.width() - self.pin_rect().width() - self.close_rect().width()
+        free = right - left - (2 * self._BUTTON_WIDTH if self._editing else 0)
+        keep = min(self._MIN_TITLE_WIDTH, max(0, free - entry.height() - 2))
+        width = max(0, min(free - keep, strip.sizeHint().width()))
+        strip.setGeometry(left, entry.top(), width, entry.height())
+        strip.ink = self.grip_ink()
+        strip.arrange()
+        self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_buttons()
+
+    def _grip_label(self, metrics, width: int) -> str:
+        name = self.accessibleName()
+        # Drop a descriptive suffix before losing the color space itself.
+        if name.startswith(self.title + " ") and metrics.horizontalAdvance(name) > width:
+            name = self.title
+        if metrics.horizontalAdvance(name) <= width:
+            return name
+        return metrics.elidedText(name, Qt.TextElideMode.ElideRight, max(0, width))
+
+    def grip_ink(self) -> QColor:
+        if self._chrome and self._chrome.bar_text:
+            return QColor(self._chrome.bar_text)
+        return self.palette().color(QPalette.ColorRole.WindowText)
 
     def apply_chrome(self, chrome) -> None:
         """Wear the window theme: title band, text colour, divider, scale, gap.
@@ -145,6 +292,21 @@ class PanelTitleBar(QWidget):
         if chrome is not None and chrome.scale:
             self.setFixedHeight(max(12, int(round(self._base_height
                                                   * chrome.scale))))
+        if self.moves_window:
+            owner_bar = getattr(self.window().parentWidget(), "title_bar", None)
+            entry = getattr(owner_bar, "btn_panels", None)
+            scale = chrome.scale if chrome else 1.0
+            self._workspace_size = (entry.width() if isinstance(entry, PanelGripsButton)
+                                    else self.workspace_button_size(scale, self.devicePixelRatioF()))
+            self._position_buttons()
+            if chrome and chrome.bar_bg:
+                palette = derive_chrome_palette(chrome.bar_bg, chrome.bar_bg, chrome.border_color)
+                self.btn_panels.set_workspace_style(self.grip_ink(), palette["bar_accent"],
+                                                    palette["bar_accent_bg"], palette["bar_hover_bg"])
+            else:
+                self.btn_panels.set_workspace_style(self.grip_ink())
+        for button in self._edit_buttons:
+            button.update()
         self.update()
 
     def dropdown_rect(self) -> QRect:
@@ -152,6 +314,22 @@ class PanelTitleBar(QWidget):
         if not self.moves_window:
             return QRect()
         return QRect(0, 0, 15, self.height())
+
+    def title_rect(self) -> QRect:
+        """Leave the title and its drag area between the live controls."""
+        left = self.btn_panels.geometry().right() + 1 if self.moves_window else 14
+        if self.moves_window and not self.face_buttons.isHidden():
+            left = self.face_buttons.geometry().right() + 1
+        right = self.width() - (self.pin_rect().width() + self.close_rect().width() or 4)
+        if self._editing:
+            right = self._edit_buttons[0].x()
+        if self.moves_window:
+            gap = max(0, min(2, (right - left - self._MIN_TITLE_WIDTH) // 2))
+            left += gap
+            right -= gap
+        elif self._editing:
+            right -= 2
+        return QRect(left, 0, max(0, right - left), self.height())
 
     def close_rect(self) -> QRect:
         """Where the × is, or an empty rect when there is none."""
@@ -183,9 +361,6 @@ class PanelTitleBar(QWidget):
 
     # ── dragging ─────────────────────────────────────────────────────────
 
-    #: Presses this close to a window edge belong to the resize border.
-    EDGE_SLACK = 4
-
     def _on_window_edge(self, point) -> bool:
         """True when this press is really aimed at the window's border.
 
@@ -201,7 +376,8 @@ class PanelTitleBar(QWidget):
 
     def mousePressEvent(self, event):
         parent = self.parentWidget()
-        if isinstance(parent, PanelHolder) and parent.panel() is None:
+        if (isinstance(parent, PanelHolder) and parent.panel() is None
+                and not (self.moves_window and getattr(parent, '_draft_hint', None))):
             return
         if event.button() != Qt.MouseButton.LeftButton:
             return
@@ -234,7 +410,8 @@ class PanelTitleBar(QWidget):
 
     def mouseMoveEvent(self, event):
         parent = self.parentWidget()
-        if isinstance(parent, PanelHolder) and parent.panel() is None:
+        if (isinstance(parent, PanelHolder) and parent.panel() is None
+                and not (self.moves_window and getattr(parent, '_draft_hint', None))):
             self._press = None
             return
         if self._press is None:
@@ -254,76 +431,16 @@ class PanelTitleBar(QWidget):
         drag.setMimeData(self.mime_data())
         self._dress_drag(drag, grab)
 
-        from ui.panels.transitions import start_drag_tear_preview
-        source_widget, overlay_widget = self._drag_source_widget()
-        top = self.window()
-        no_focus = bool(getattr(top, "_no_focus", False))
-        cfg = getattr(top, "cfg", None)
-        if isinstance(cfg, dict):
-            no_focus = bool(cfg.get("noFocusMode", no_focus))
-        chrome = (
-            getattr(top, "_floating_chrome", None)
-            or getattr(top, "_chrome", None)
-            or getattr(self, "_chrome", None)
-        )
-        tear_session = start_drag_tear_preview(
-            self.panel_id,
-            self.title,
-            source_widget,
-            grab,
-            chrome=chrome,
-            overlay_widget=overlay_widget,
-            no_focus=no_focus,
-            drag=drag,
-        )
-        action = Qt.DropAction.IgnoreAction
-        completed = False
+        # The target owns the move. It can also retire the source grip during
+        # exec(), so don't address the grip or schedule a callback afterwards.
         _begin_panel_drag()
         try:
-            action = drag.exec(Qt.DropAction.MoveAction)
-            completed = True
+            drag.exec(Qt.DropAction.MoveAction)
         finally:
             _end_panel_drag()
-            tear_session.finish(
-                accepted=(not completed) or (action != Qt.DropAction.IgnoreAction)
-            )
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(0, lambda a=action: self._finish_reorder_drag(a))
-
-    def _drag_source_widget(self) -> tuple[QWidget | None, QWidget | None]:
-        """Return (live content widget, optional overlay widget) for tear preview."""
-        parent = self.parentWidget()
-        if isinstance(parent, PanelHolder):
-            panel = parent.panel()
-            if panel is not None and panel.isVisible() and panel.width() > 0:
-                return panel, None
-            if parent.isVisible() and parent.width() > 0:
-                return parent, None
-            return panel, None
-        top = self.window()
-        if top is not None and getattr(top, "wheel_grip_bar", None) is self:
-            stack = getattr(top, "stack", None)
-            if stack is not None and stack.isVisible() and stack.width() > 0:
-                overlay = (
-                    None
-                    if self.panel_id == "lab.visualizer"
-                    else getattr(top, "preview_box", None)
-                )
-                return stack, overlay
-        if parent is not None and parent.isVisible() and parent.width() > 0:
-            return parent, None
-        return None, None
 
     def _dress_drag(self, drag, grab: QPoint) -> None:
-        """Suppress Qt's default drag box without drawing a duplicate title pill.
-
-        Leaving ``drag.pixmap()`` null makes Qt fall back to its opaque default
-        drag rectangle anchored at the cursor's top-left; drawing a miniature
-        title pill here leaves a redundant "HSV" sticker glued to the cursor on
-        top of the real FloatingPanelWindow preview. Passing a 1x1 transparent
-        pixmap keeps Qt's cursor hotspot valid while letting the real preview
-        window and dock drop indicators carry all visual feedback.
-        """
+        """Suppress Qt's opaque drag box; hosts show the drop indicators."""
         _ = grab
         try:
             pixmap = QPixmap(1, 1)
@@ -353,40 +470,24 @@ class PanelTitleBar(QWidget):
         self.menu_requested.emit(self.panel_id, event.globalPos())
 
     def mouseDoubleClickEvent(self, event):
-        """Double click: out of the window, or back into it.
-
-        Dragging a panel clear of every window is not a gesture anyone
-        guesses; this is the discoverable way to say the same thing.
-        """
-        parent = self.parentWidget()
-        if isinstance(parent, PanelHolder) and parent.panel() is None:
+        """Only an existing window's title can be double-clicked to dock."""
+        if not self.moves_window or event.button() != Qt.MouseButton.LeftButton:
             return
-        if event.button() == Qt.MouseButton.LeftButton:
-            point = event.position().toPoint()
-            if not (self.close_rect().contains(point)
-                    or self.pin_rect().contains(point)):
-                self.toggled.emit(self.panel_id)
+        parent = self.parentWidget()
+        if (isinstance(parent, PanelHolder) and parent.panel() is None
+                and not (self.moves_window and getattr(parent, '_draft_hint', None))):
+            return
+        point = event.position().toPoint()
+        if self.title_rect().contains(point) and not self._on_window_edge(point):
+            self.toggled.emit(self.panel_id)
 
     def _finish_reorder_drag(self, action) -> None:
-        """A drag that ended: nobody took it means "float it here"."""
-        try:
-            parent = self.parentWidget()
-            if isinstance(parent, PanelHolder) and parent.panel() is None:
-                return
-            if action == Qt.DropAction.IgnoreAction:
-                self.float_requested.emit(self.panel_id)
-        except RuntimeError:
-            # The drop moved the panel to another host (or merged the window),
-            # and this grip/frame was torn down before the 0ms deferred finish
-            # ran. There is nothing left to finish — re-emitting float here
-            # would also be wrong, since the drop was already accepted.
-            return
+        """Compatibility hook for old drag probes; no source-side fallback."""
 
     def paintEvent(self, event):
         painter = QPainter(self)
         chrome = self._chrome
-        ink = (QColor(chrome.bar_text) if chrome and chrome.bar_text
-               else self.palette().color(QPalette.ColorRole.WindowText))
+        ink = self.grip_ink()
         if chrome and chrome.bar_bg:
             bar = QColor(chrome.bar_bg)
             if chrome.opacity < 1.0:
@@ -424,13 +525,12 @@ class PanelTitleBar(QWidget):
         else:
             font.setPointSizeF(max(6.0, font.pointSizeF() - 1.5))
         painter.setFont(font)
-        used = (self._BUTTON_WIDTH * bool(self.closable)
-                + self._BUTTON_WIDTH * bool(self.pinnable))
-        left = 17 if self.moves_window else 14
-        painter.drawText(self.rect().adjusted(left, 0, -(used or 4), 0),
+        title = self.title_rect()
+        text = self._grip_label(painter.fontMetrics(), title.width())
+        painter.drawText(title,
                          int(Qt.AlignmentFlag.AlignVCenter
                              | Qt.AlignmentFlag.AlignLeft),
-                         self.title)
+                         text)
         pin = self.pin_rect()
         if not pin.isEmpty():
             # Filled when it stays on top, hollow when it may go behind.
@@ -687,7 +787,8 @@ class PanelFrame(PanelHolder, QWidget):
         if self._panel is None:
             return QSize(0, self.title_bar.height())
         hint = self._panel.minimumSizeHint()
-        return QSize(hint.width(), hint.height() + self.title_bar.height())
+        return QSize(hint.width(), hint.height() + self.title_bar.height()
+                     + self.layout().spacing())
 
 
 class DropIndicator(QWidget):

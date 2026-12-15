@@ -39,6 +39,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from core import i18n
+
 _ANIMATIONS_OVERRIDE: bool | None = None
 _ACTIVE_GHOSTS: list[QWidget] = []
 
@@ -49,6 +51,15 @@ ZONE_LABELS: dict[str, str] = {
     "bottom": "放在下方",
     "left": "放在左侧",
     "right": "放在右侧",
+}
+
+_ZONE_LABELS_EN: dict[str, str] = {
+    "center": "Stack",
+    "merge_page": "Merge tab",
+    "top": "Place above",
+    "bottom": "Place below",
+    "left": "Place left",
+    "right": "Place right",
 }
 
 
@@ -346,8 +357,9 @@ def spawn_tear_ghost(
 
 
 def zone_label(zone: str) -> str:
-    """Return a concise localized hint label for a drop zone."""
-    return ZONE_LABELS.get(str(zone), "")
+    """Return a concise label for a drop zone in the active language."""
+    labels = _ZONE_LABELS_EN if i18n.get_language() == i18n.LANG_EN else ZONE_LABELS
+    return labels.get(str(zone), "")
 
 
 def capture_widget_snapshot(widget: QWidget | None) -> tuple[QPixmap, QRect] | None:

@@ -22,6 +22,7 @@ from ui.color_conversions import (
     rgb_to_hsv,
     vhsv_to_rgb,
 )
+from ui.window.lab_pages import standalone_lab_drags
 
 
 def _show_without_stealing_focus(widget, *, raise_win: bool = True) -> None:
@@ -59,6 +60,7 @@ class SyncMixin:
         )
         self._sync_error = None
         self._ps_perm_prompted = False
+        self._udm_perm_prompted = False
         self._photocraft_bridge_prompted = False
         self._csp_companion_prompted = False
         self._companion_reconnect_prompted = False
@@ -363,15 +365,28 @@ class SyncMixin:
         # Colorink elevated. Prompt once per session to avoid nagging.
         if mode == 'ps' and permission_issue and not self._ps_perm_prompted:
             self._ps_perm_prompted = True
-            self._prompt_relaunch_as_admin()
+            self._prompt_relaunch_as_admin(mode='ps')
+        elif mode == 'udm' and permission_issue and not getattr(self, '_udm_perm_prompted', False):
+            self._udm_perm_prompted = True
+            self._prompt_relaunch_as_admin(mode='udm')
 
-    def _prompt_relaunch_as_admin(self):
+    def _prompt_relaunch_as_admin(self, mode: str = 'ps'):
         from PyQt6.QtWidgets import QMessageBox
+        if mode == 'udm':
+            body = (
+                "检测到优动漫 PAINT 可能以管理员身份运行，而 Colorink 权限不足，"
+                "无法读取 / 写入画笔颜色。\n\n"
+                "是否以管理员身份重启 Colorink？"
+            )
+        else:
+            body = (
+                "检测到 Photoshop 可能以管理员身份运行，而 Colorink 权限不足，"
+                "无法读取 / 写入同步桥文件。\n\n"
+                "是否以管理员身份重启 Colorink？"
+            )
         ret = QMessageBox.question(
             self, "需要管理员权限",
-            "检测到 Photoshop 可能以管理员身份运行，而 Colorink 权限不足，"
-            "无法读取 / 写入同步桥文件。\n\n"
-            "是否以管理员身份重启 Colorink？",
+            body,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -998,23 +1013,8 @@ class SyncMixin:
             lab_s = getattr(self, "lab_slider", None)
             if lab_s is not None and getattr(lab_s, "dragging", False):
                 is_dragging = True
-            if not is_dragging:
-                flab_fn = getattr(self, "_floating_lab_squares", None)
-                if callable(flab_fn):
-                    for sq in flab_fn():
-                        if getattr(sq, "dragging", False):
-                            is_dragging = True
-                            break
-                lab_page = getattr(self, "_floating_lab_page", None)
-                if lab_page is not None and (
-                    getattr(getattr(lab_page, "lab_square", None), "dragging", False)
-                    or getattr(getattr(lab_page, "lab_slider", None), "dragging", False)
-                ):
-                    is_dragging = True
-                for wpage in (getattr(self, "_floating_wheel_pages", None) or {}).values():
-                    if getattr(getattr(wpage, "lab_slider", None), "dragging", False):
-                        is_dragging = True
-                        break
+            if not is_dragging and standalone_lab_drags(self):
+                is_dragging = True
         if is_dragging:
             return
         hsv_ov = None

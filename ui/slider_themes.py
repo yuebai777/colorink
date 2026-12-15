@@ -71,12 +71,12 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         # Row: 字母 / 滑条 / 数值 三者之间的间距（px * scale）
         "row_spacing": 1,
         # Channel letter label (e.g. "R:")
-        "channel_label_width_factor": 1.0,  # 16px * scale * factor
+        "channel_label_width_factor": 1.0,  # scaled letter column
         "channel_label_weight": "bold",
         # Value readout label (right side)
-        "value_label_width_factor": 1.0,    # 34px * factor (does NOT scale with uiScale, by design)
+        "value_label_width_factor": 1.0,    # measured text width multiplier
         "value_label_radius_factor": 1.0,    # 3px * scale * factor
-        "value_label_padding": "1px 0px",
+        "value_label_padding": (1, 1),      # vertical, horizontal at 100%
         "value_label_align": "left",        # left / right / center
         # 配套边框主题（borderStyle = "auto" 时按这个匹配）
         "pairs_with": "default",
@@ -113,7 +113,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "channel_label_weight": "bold",
         "value_label_width_factor": 1.0,
         "value_label_radius_factor": 0.67,
-        "value_label_padding": "0px 2px",
+        "value_label_padding": (0, 2),
         "value_label_align": "right",      # 截图里数值靠右
         "pairs_with": "csp",
     },
@@ -151,7 +151,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "channel_label_weight": "normal",
         "value_label_width_factor": 1.1,
         "value_label_radius_factor": 1.0,
-        "value_label_padding": "1px 2px",
+        "value_label_padding": (1, 2),
         "value_label_align": "right",      # 截图里数值是右对齐纯文本
         "pairs_with": "sai",
     },
@@ -187,7 +187,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "channel_label_weight": "bold",
         "value_label_width_factor": 1.25,  # 截图里数值框比另外两家宽
         "value_label_radius_factor": 0.0,
-        "value_label_padding": "0px 4px",
+        "value_label_padding": (0, 4),
         "value_label_align": "left",
         "pairs_with": "ps",
     },

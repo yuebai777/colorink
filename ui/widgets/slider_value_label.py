@@ -8,9 +8,13 @@ from PyQt6.QtWidgets import QLabel
 class SliderValueLabel(QLabel):
     """Compact slider readout with clear hover-only +/-1 controls."""
 
+    ARROW_WIDTH = 12  # centre at 6px, triangle half-width 4.5px
+
     def __init__(self, slider, parent=None):
         super().__init__("0", parent)
         self.slider = slider
+        # QSS owns padding; don't let QLabel add a font-dependent frame indent.
+        self.setIndent(0)
         self._hovered = False
         self._hover_half = 1
         self._arrow_color: QColor | None = None
@@ -71,7 +75,8 @@ class SliderValueLabel(QLabel):
         # Place the +/-1 overlay arrows on the edge opposite the numeric text
         # so right-aligned themes (CSP / SAI) keep every digit unobstructed.
         right_aligned = bool(self.alignment() & Qt.AlignmentFlag.AlignRight)
-        x = 6 if right_aligned else (self.width() - 6)
+        offset = self.ARROW_WIDTH / 2
+        x = offset if right_aligned else self.width() - offset
 
         base_color = (
             QColor(self._arrow_color)

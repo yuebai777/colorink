@@ -21,6 +21,10 @@ from ui.transparent_swatch import apply_preview_mouse_mask
 # Circle = (centre_x, centre_y, radius) in the preview box's PARENT coords.
 Circle = tuple[float, float, float]
 
+# Floor for the trim applied when a corner is too shallow to swallow the
+# cluster's nominal, wheel-proportional size.
+PREVIEW_FIT_MIN = 0.68
+
 
 class fit_scope:
     """Suspend the mouse-input mask while a caller probes placements.
@@ -138,6 +142,94 @@ def avoid_circles(box, circles, bounds=None) -> float:
     if (box.x(), box.y()) != start:
         apply_preview_mouse_mask(box)
     return max(0.0, deepest)
+
+
+def anchor_preview_to_circle(preview, circle, bounds) -> None:
+    """Pin the cluster's vertical edge to the wheel's own circle.
+
+    resize_and_position anchors it to the picker area instead, so a window
+    taller than its square picker dragged the cluster down with the bottom
+    edge while the wheel stayed put. Riding the circle keeps the pair locked
+    together at any window height — the same contract its size already
+    follows.
+    """
+    _cx, cy, radius = circle
+    y0, y1 = bounds[1], bounds[3]
+    if preview.position_mode == "top-left":
+        y = cy - radius
+    else:
+        y = cy + radius - preview.height()
+    y = max(float(y0), min(y, float(y1) - preview.height()))
+    preview.move(preview.x(), int(round(y)))
+
+
+def preview_trim_factor(preview, circles, bounds, *,
+                        min_factor: float = PREVIEW_FIT_MIN) -> float:
+    """How much smaller the cluster must be to clear the picker circles.
+
+    Everything in the cluster scales from its corner anchor, so an obstacle
+    sitting *depth* away from that corner loses depth * (1 - f) of reach when
+    the cluster is scaled by f. Solving that against the shortfall gives the
+    factor directly — no search, and the result moves continuously with the
+    window size.
+    """
+    clearance = cluster_clearance(preview)
+    corner_x = float(bounds[0])
+    corner_y = (float(bounds[1]) if preview.position_mode == "top-left"
+                else float(bounds[3]))
+    obstacles = cluster_obstacles(preview)
+    factor = 1.0
+    for cx, cy, radius in circles:
+        for px, py, pr in obstacles:
+            shortfall = (radius + pr + clearance) - math.hypot(px - cx, py - cy)
+            if shortfall <= 0.0:
+                continue
+            depth = math.hypot(px - corner_x, py - corner_y) + pr + clearance
+            if depth <= 1e-6:
+                continue
+            factor = min(factor, 1.0 - shortfall / depth)
+    return max(float(min_factor), min(1.0, factor))
+
+
+def fit_preview_cluster(
+    preview,
+    *,
+    picker_size: float,
+    title_offset: int,
+    window_h: int,
+    sliders_h: int,
+    active_slot: str,
+    circles=(),
+    bounds=None,
+    left_offset: int = 0,
+    min_factor: float = PREVIEW_FIT_MIN,
+) -> float:
+    """Size, anchor and clear the swatch cluster in one deterministic pass.
+
+    Shared by the primary picker and every docked/floating picker page so
+    their swatch clusters are the exact same function of the picker geometry.
+    """
+    def _try(factor):
+        preview.resize_and_position(
+            max(16, int(round(picker_size) * factor)),
+            title_offset, window_h, sliders_h, active_slot,
+        )
+        if left_offset > 0:
+            preview.move(preview.x() + left_offset, preview.y())
+        if not circles:
+            return 0.0
+        anchor_preview_to_circle(preview, circles[0], bounds)
+        return avoid_circles(preview, circles, bounds)
+
+    with fit_scope(preview):
+        pen = _try(1.0)
+        if pen > 0.25:
+            factor = preview_trim_factor(
+                preview, circles, bounds, min_factor=min_factor,
+            )
+            if factor < 0.999:
+                pen = _try(factor)
+    return pen
 
 
 def place_sv_lock_beside_preview(

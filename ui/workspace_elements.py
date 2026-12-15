@@ -1,0 +1,466 @@
+"""Edit picker chrome in situ. The host owns the settings and all persistence."""
+
+from PyQt6.QtCore import QPoint, QRectF, QSize, Qt
+from PyQt6.QtGui import QColor, QPainter, QPen
+from PyQt6.QtWidgets import QLabel, QSizePolicy, QWidget
+
+from ui.border_themes import get_border_theme, resolve_border_theme
+from ui.color_compare import paint_circle_compare, paint_rect_compare
+from ui.color_model import Color
+from ui.color_wheel import ColorWheel
+from ui.lab_harmony import HARMONY_MODE_NAMES
+from ui.lab_visualizer import LabSlider, LabSquare
+from ui.panels import registry, wheel_elements
+from ui.panels.edit_controls import on_language_change
+from ui.picker_panes import LabPane
+from ui.ringless_mode import RinglessConfig, resolve_ringless_layout
+from ui.theme_contrast import blend_colors
+from ui.widgets.color_value_readout import ColorValueReadout
+from ui.widgets.picker_icon_button import PickerIconButton
+from ui.window.module_defs import (
+    _LAB_VIZ_NAMES,
+    _MODULE_DEFS,
+    _MODULE_NAMES,
+    normalize_lab_visualizer_tabs,
+    normalize_wheel_module_tabs,
+)
+from ui.window.picker_elements import docked_planes, docked_wheels, lab_switch_ungrouped
+from ui.workspace_float_picker import floating_picker
+from ui.workspace_theme import tr_bi as _tr, workspace_theme
+
+_COLORS = {
+    'showPickerSwatches': ('前景 / 背景双色槽', 'Foreground / background'),
+    'showColorCompare': ('颜色对比 · 上一色', 'Color comparison'),
+    'showColorValueReadout': ('颜色数值', 'Color values'),
+}
+_WHEEL = _COLORS | {
+    'showSvLockButton': ('太阳 · 饱和度 / 明度锁定', 'Sun · Saturation / value lock'),
+}
+_PICKER = {
+    'showModuleSwitchButton': ('主取色器 · 模块标签栏', 'Main picker · Module tabs'),
+    'showLabToggleButton': ('主取色器 · 色轮 / {lab} 切换按钮', 'Main picker · Wheel / {lab} switch'),
+}
+_LAB = _COLORS | {
+    'showLabShapeButton': ('{lab} 形状按钮', '{lab} shape button'),
+    'showLabHarmonyButton': ('调和模式按钮', 'Harmony button'),
+    'showLabLightnessSlider': ('{lab} 明度条', '{lab} lightness slider'),
+    'showLabCheckerboard': ('网格背景', 'Checkerboard background'),
+}
+_NAMES = _WHEEL | _PICKER | _LAB
+_CENTER = Qt.AlignmentFlag.AlignCenter
+_BUTTON = 22
+_GAP = 3
+_PITCH = _BUTTON + _GAP
+_SWATCH_WIDTH = 42
+
+
+class _PreviewPlane(LabSquare):
+    """A still preview only needs the current L, not 101 startup gamut scans."""
+
+    def _precompute_bboxes(self):
+        pass
+
+    def _get_display_range(self):
+        key = self.render_mode, int(self.L)
+        if key not in self._bbox_table:
+            self._bbox_table[key] = self._compute_gamut_bbox(key[1])
+        return self._bbox_table[key]
+
+
+class _Hotspot(PickerIconButton):
+    """Retain a hit target even where the live pane packs a control away."""
+
+    def __init__(self, editor, key):
+        super().__init__(parent=editor)
+        self.editor = editor
+        self.key = key
+        self.setObjectName(key)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAutoDefault(False)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clicked.connect(self._activate)
+
+    def nextCheckState(self):
+        # Never change state ahead of the host (which may reject the edit).
+        pass
+
+    def _activate(self):
+        self.editor.set_option(self.key, not self.isChecked())
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.editor.describe(self)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.editor.describe(None)
+        self.update()
+
+    def paintEvent(self, event):
+        page = self.editor
+        box = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        hover = page.hovered_key == self.key and self.isEnabled()
+        shown = self.isChecked() and self.isEnabled()
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(page.accent if hover else page.edge, 2 if hover else 1)
+            if not shown:
+                pen.setStyle(Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            highlighted = hover or self.isDown()
+            p.setBrush(page.tint if highlighted else page.surface)
+            p.drawRoundedRect(box, 2, 2)
+            if not shown and not hover:
+                p.setOpacity(.48)
+            ink = page.tint_ink if highlighted else page.ink
+            p.setPen(ink)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if self.icon_kind:
+                self._draw_vector_icon(p, box, ink)
+            else:
+                page.paint_element(p, self.key, box)
+
+
+class ElementsEditor(QWidget):
+    """Preview a specific wheel in its owning session, or the main picker/LAB."""
+
+    def __init__(self, session, parent=None, *, pid=registry.PICKER):
+        super().__init__(parent)
+        self.session = session
+        self._floating = hasattr(session, '_workspace_window')
+        self.main = session.owner if self._floating else session
+        self.hovered_key = None
+        self._theme = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(350)
+        self._wheel = ColorWheel(self)
+        self._grid = LabPane(self)
+        self._plane = _PreviewPlane(self._grid)
+        self._readout = ColorValueReadout(self)
+        self._slider = LabSlider(self)
+        for widget in (self._wheel, self._grid, self._plane, self._readout, self._slider):
+            widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._spots = {key: _Hotspot(self, key) for key in _NAMES}
+        self._spots['showSvLockButton'].set_icon_kind('lock:sv')
+        self._readout.hide()
+        self._slider.hide()
+        self._help = QLabel(self)
+        self._help.setAlignment(_CENTER)
+        self._help.setWordWrap(True)
+        on_language_change(self.refresh)
+        self.set_panel(pid)
+
+    def sizeHint(self):
+        return QSize(310, 400)
+
+    def set_panel(self, pid):
+        self._pid = pid
+        self._lab = registry.is_lab_panel(pid)
+        self.refresh()
+
+    def set_option(self, key, value):
+        if registry.is_wheel_panel(self._pid):
+            self.session.workspace_set_wheel_option(self._pid, key, value)
+        else:
+            self.main.workspace_set_option(key, value)
+
+    def _apply_theme(self):
+        palette = workspace_theme(self.main)
+        if self._theme == palette:
+            return
+        self._theme = palette
+        bg, fg = palette['bg'], palette['text']
+        self.ink, self.accent = QColor(fg), QColor(palette['accent'])
+        self.surface = QColor(bg)
+        self.edge = QColor(blend_colors(bg, fg, .40))
+        self.tint = QColor(palette['selected'])
+        self.tint_ink = QColor(palette['selected_text'])
+        # Match the live picker, including the clamped control fill used by
+        # its readout when the title and body have opposite lightness.
+        border = resolve_border_theme(
+            get_border_theme(palette['border_style']), chrome_border=palette['border'],
+            bg=bg, bar_bg=palette['bar_bg'], text=fg, input_bg=palette['input_bg'],
+            input_border=palette['input_border'])
+        self._wheel.set_visual_theme(
+            wheel_style=border['wheel_style'], ring_border_color=border['wheel_ring_border_color'],
+            slice_border_color=border['wheel_slice_border_color'])
+        self._slider.set_border_theme(
+            border_w=border['groove_border_width'], border_color=border['groove_border_color'],
+            inner_w=border['groove_inner_border_width'], inner_color=border['groove_inner_border_color'])
+        self._readout.set_theme(bg=bg, bar_bg=palette['mode_btn_bg'], text=fg,
+                                border=palette['input_border'], scale=1.0)
+        self.setStyleSheet(f'''
+            QLabel {{ background: transparent; border: none; color: {palette['channel_text']};
+                     font-size: 10px; padding: 0; }}
+            QPushButton {{ font-size: 11px; }}
+        ''')
+
+    def _options(self, cfg):
+        if registry.is_wheel_panel(self._pid):
+            return wheel_elements.resolve(cfg, self._pid, floating=self._floating)
+        # A fixed-mode canvas has no main tab strip or picker-only buttons.
+        if self._pid in self._docked_planes:
+            keys = (*_COLORS, 'showLabLightnessSlider')
+        else:
+            keys = _PICKER.keys() | (_LAB if self._lab else _WHEEL).keys()
+            if not lab_switch_ungrouped(cfg):
+                keys.discard('showLabToggleButton')
+        return {key: bool(cfg.get(key, key != 'showLabLightnessSlider')) for key in keys}
+
+    def _available(self):
+        if self._floating:
+            page = floating_picker(self.session, self._pid)
+            return bool(getattr(page, 'is_floating_wheel_page', False))
+        locked = getattr(self.main, 'module_locked', None)
+        return not (registry.is_wheel_panel(self._pid) and locked and locked(self._pid))
+
+    def refresh(self):
+        cfg = self.session.cfg
+        self._apply_theme()
+        self.setEnabled(self._available())
+        self._docked_planes = docked_planes(self.main) if self._lab and not self._floating else ()
+        separate = (self._floating or self._pid in self._docked_planes
+                    or any(page.panel_id == self._pid for page in docked_wheels(self.main)))
+        self._ring = RinglessConfig.from_values(
+            bool(cfg.get('hideHueRing')) and not separate,
+            cfg.get('ringlessControlsSide'), cfg.get('ringlessControlBarPosition'))
+        self._bottom = cfg.get('previewBoxPosition') == 'bottom-left'
+        self._color = getattr(getattr(self.main, 'color_state', None), 'current', None)
+        if self._color is None:
+            self._color = Color.from_rgb(78, 139, 231)
+        self._readout.set_mode(cfg.get('colorValueReadoutMode', 'rgb'))
+        self._readout.set_color(self._color)
+        self._sync_graphic(cfg)
+        lab_name = _LAB_VIZ_NAMES[self._active] if self._lab else 'LAB'
+        self._spots['showLabToggleButton'].set_icon_kind('mode:wheel' if self._lab else 'mode:lab')
+        self._spots['showLabShapeButton'].set_icon_kind('lab:' + self._plane.shape)
+        options = self._options(cfg)
+        for key, spot in self._spots.items():
+            visible = key in options
+            spot.setVisible(visible)
+            if not visible:
+                spot.setEnabled(False)
+                continue
+            available = key != 'showLabToggleButton' or (
+                cfg.get('showColorWheel', True) and cfg.get('showLabVisualizer', True))
+            spot.setEnabled(available)
+            spot.setChecked(options[key])
+            name = _tr(*_NAMES[key]).format(lab=lab_name)
+            action = (_tr('点击隐藏', 'Click to hide') if spot.isChecked()
+                      else _tr('点击显示', 'Click to show'))
+            if not available:
+                action = _tr(f'需同时开启色轮和 {lab_name}', 'Enable both views first')
+            spot.setAccessibleName(name)
+            spot.setAccessibleDescription(action)
+            tip = f'{name}  ·  {action}'
+            if key == 'showModuleSwitchButton':
+                names = _LAB_VIZ_NAMES if self._lab else _MODULE_NAMES
+                tip += '\n' + '   '.join(names[k] for k in self._tabs)
+            elif key == 'showColorValueReadout':
+                tip += '\n' + self._readout.spec.copy_text
+            elif key == 'showColorCompare' and not options.get('showPickerSwatches', True):
+                tip += _tr('\n在双色槽中显示上一色', '\nPrevious color appears in the swatches')
+            spot.setToolTip(tip)
+            spot.update()
+        self._place()
+        self.describe(next((b for b in self._spots.values() if b.underMouse() and not b.isHidden()), None))
+        self.update()
+
+    def _sync_graphic(self, cfg):
+        self._grid.setVisible(self._lab)
+        self._wheel.setVisible(not self._lab)
+        if self._lab:
+            self._active = registry.lab_panel_mode(self._pid)
+            if self._pid in self._docked_planes:
+                self._tabs = []
+            else:
+                tabs = normalize_lab_visualizer_tabs(
+                    cfg.get('labVisualizerTabs'), cfg.get('labVisualizerOrder'),
+                    cfg.get('visualizerMode'))
+                self._tabs = [k for k in tabs
+                              if registry.lab_panel_id(k) not in self._docked_planes]
+                if self._active not in self._tabs:
+                    self._tabs = [self._active]
+            self._grid.set_show_checkerboard(self._pid not in self._docked_planes
+                                             and cfg.get('showLabCheckerboard', True))
+            self._plane.set_render_mode(self._active)
+            self._plane.set_shape(cfg.get('labViewShape', 'square'))
+            self._plane.set_harmony_mode(cfg.get('labHarmonyMode', 'analogous'))
+            self._plane.set_color(*self._color.rgb_float, block_signals=True)
+            self._slider.set_lightness(self._plane.L)
+        else:
+            key = registry.wheel_panel_key(self._pid)
+            if key:
+                self._active = key
+            else:
+                active = getattr(self.main, '_current_module', None) or cfg.get('colorSpaceModule', 'hsv')
+                visible = getattr(self.main, '_wheel_visible_keys', None)
+                self._tabs = (visible() if visible else None) or normalize_wheel_module_tabs(
+                    cfg.get('wheelModuleTabs'), cfg.get('wheelModuleOrder'), active)
+                self._active = active if active in self._tabs else self._tabs[0]
+            self._wheel.cfg = cfg
+            self._wheel.set_wheel_mode(_MODULE_DEFS[self._active]['wheel'])
+            self._wheel.set_ringless_layout(resolve_ringless_layout(self._ring, True, 1.0))
+            self._wheel.set_hsv(*self._color.hsv)
+            if self._active == 'lch':
+                self._wheel.set_oklch(*self._color.oklch)
+
+    def describe(self, spot):
+        self.hovered_key = spot.key if spot else None
+        if not self.isEnabled():
+            text = _tr('当前模块不可用。', 'This module is unavailable.')
+        elif spot is not None:
+            text = spot.toolTip()
+        else:
+            text = _tr('点击带边框的元素，切换显示或隐藏',
+                       'Click an outlined element to show or hide it')
+        self._help.setText(text)
+
+    def resizeEvent(self, event):
+        self._place()
+
+    def _place(self):
+        w = self.width()
+        # Let a short sidebar scroll, but use extra space for a larger plane.
+        base = min(self.height() - 42, w + 80)
+        self._help.setGeometry(4, base + 4, w - 8, 38)
+        spots = self._spots
+        start, end = 4, w - 4
+        spots['showModuleSwitchButton'].setGeometry(start, 28, end - start, _BUTTON)
+        top = 28 if spots['showModuleSwitchButton'].isHidden() else 28 + _PITCH
+        bottom = base - _BUTTON
+        row = top if self._ring.control_bar_position == 'top' else bottom
+        swatch_y = row if self._ring.enabled else (bottom if self._bottom else top)
+        self._place_controls(start, end, swatch_y, row if self._ring.enabled else bottom)
+
+        if self._lab:
+            self._grid.setGeometry(start, top, end - start, base - top)
+            y = 0 if self._ring.enabled and row == bottom else _PITCH
+            height = base - top - (_PITCH if self._ring.enabled else 2 * _PITCH)
+            self._plane.setGeometry(_PITCH, y, end - start - 2 * _PITCH, height)
+            spots['showLabCheckerboard'].setGeometry(start, top + y, _BUTTON, _BUTTON)
+            spots['showLabLightnessSlider'].setGeometry(end - _BUTTON, top + y, _BUTTON, height)
+            self._slider.setGeometry(end - _BUTTON + 5, top + y + 5, 12, height - 10)
+        elif self._ring.enabled:
+            # The wheel itself reserves the ringless bar.
+            self._wheel.setGeometry(start, top, end - start, base - top)
+        else:
+            # Keep the hue indicator unobscured even for a lower-left swatch pair.
+            y = top if self._bottom else top + _PITCH
+            self._wheel.setGeometry(start, y, end - start, bottom - y)
+
+    def _place_controls(self, start, end, swatch_y, y):
+        spots = self._spots
+        right = self._ring.enabled and self._ring.controls_side == 'right'
+        swatch_x = end - _SWATCH_WIDTH if right else start
+        spots['showPickerSwatches'].setGeometry(swatch_x, swatch_y, _SWATCH_WIDTH, _BUTTON)
+        compare_x = swatch_x - _PITCH if right else swatch_x + _SWATCH_WIDTH + _GAP
+        spots['showColorCompare'].setGeometry(compare_x, swatch_y, _BUTTON, _BUTTON)
+        if swatch_y == y:
+            if right:
+                end = compare_x - _GAP
+            else:
+                start = compare_x + _PITCH
+
+        # Match the button order on each edge of PaneWithModeButton.
+        toggle, lock = 'showLabToggleButton', 'showSvLockButton'
+        if self._lab:
+            shape, harmony = 'showLabShapeButton', 'showLabHarmonyButton'
+            controls = (shape, toggle, harmony) if right else (harmony, shape, toggle)
+        elif self._ring.enabled:
+            controls = (toggle, lock) if right else (lock, toggle)
+        else:
+            controls = (toggle,)
+            spots[lock].setGeometry(compare_x + _PITCH, swatch_y, _BUTTON, _BUTTON)
+            if swatch_y == y:
+                start += _PITCH
+        controls = [key for key in controls if not spots[key].isHidden()]
+        if right:
+            x = start
+            start += len(controls) * _PITCH
+        else:
+            end -= len(controls) * _PITCH
+            x = end + _GAP
+        for i, key in enumerate(controls):
+            spots[key].setGeometry(x + i * _PITCH, y, _BUTTON, _BUTTON)
+        width = min(132, max(24, end - start))
+        spots['showColorValueReadout'].setGeometry(start if right else end - width, y, width, _BUTTON)
+        self._readout.resize(self._readout.fit_width(width - 8) or self._readout.minimumSizeHint())
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.fillRect(self.rect(), self.surface)  # QScrollArea enables palette auto-fill.
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(self.edge)
+            p.drawLine(4, 24, self.width() - 5, 24)
+            font = self.font()
+            font.setPixelSize(10)
+            p.setFont(font)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for i, label in enumerate((_tr('显示', 'On'), _tr('隐藏', 'Off'))):
+                x = self.width() - 92 + i * 46
+                pen = QPen(self.ink, 1)
+                if i:
+                    pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.drawRoundedRect(QRectF(x + .5, 5.5, 13, 9), 2, 2)
+                p.drawText(QRectF(x + 16, 0, 26, 20), _CENTER, label)
+
+    def paint_element(self, p, key, box):
+        if key == 'showModuleSwitchButton':
+            if not self._tabs:
+                return
+            ink = p.pen().color()
+            names = _LAB_VIZ_NAMES if self._lab else _MODULE_NAMES
+            width = box.width() / len(self._tabs)
+            for i, tab in enumerate(self._tabs):
+                rect = QRectF(box.left() + i * width, box.top(), width, box.height())
+                if tab == self._active:
+                    p.fillRect(rect.adjusted(4, box.height() - 3, -4, -1), self.accent)
+                p.setPen(self.accent if tab == self._active else ink)
+                p.drawText(rect, _CENTER, names[tab])
+        elif key == 'showColorValueReadout':
+            # Paint the real numeric badges without forwarding clicks or changing format.
+            readout = self._readout
+            scale = min(1., (box.width() - 6) / readout.width())
+            p.translate(box.center())
+            p.scale(scale, 1.)
+            p.translate(-readout.width() / 2, -readout.height() / 2)
+            readout.render(p, QPoint(), flags=QWidget.RenderFlag.DrawChildren)
+        elif key in ('showPickerSwatches', 'showColorCompare'):
+            self._paint_swatches(p, key)
+        elif key == 'showLabHarmonyButton':
+            char = HARMONY_MODE_NAMES[self._plane.harmony_mode][0]
+            p.drawText(box, _CENTER, _tr(char, 'H'))
+        elif key == 'showLabCheckerboard':
+            p.fillRect(5, 5, 12, 12, self.edge)
+            for i in range(3):
+                for j in range(3):
+                    if (i + j) % 2 == 0:
+                        p.fillRect(5 + i * 4, 5 + j * 4, 4, 4, self.ink)
+        elif key == 'showLabLightnessSlider':
+            # Translate the painter: a nonzero render offset gets clipped when
+            # Qt renders the entire sidebar to a pixmap at full opacity.
+            p.translate(5, 5)
+            self._slider.render(p, QPoint(), flags=QWidget.RenderFlag.DrawChildren)
+
+    def _paint_swatches(self, p, key):
+        preview = getattr(self.main, 'preview_box', None)
+        current = QColor(*self._color.rgb)
+        square = self._ring.enabled or getattr(preview, '_swatch_shape', '') == 'square'
+        if key == 'showColorCompare':
+            old = getattr(getattr(preview, '_compare', None), 'color', None) or QColor('#ffb565')
+            if square:
+                paint_rect_compare(p, QRectF(3, 3, 16, 16), 2, current, old, 1.)
+            else:
+                paint_circle_compare(p, 11, 11, 8, current, old, 1.)
+            return
+        fg = getattr(preview, 'fg_color', current)
+        bg = getattr(preview, 'bg_color', QColor('#fafafa'))
+        p.setPen(QPen(self.edge, 1))
+        for x, color in ((3, fg), (23, bg)):
+            p.setBrush(color)
+            p.drawRoundedRect(QRectF(x, 3, 16, 16), 2 if square else 8, 2 if square else 8)

@@ -8,11 +8,14 @@ back lands it where it came from instead of at the end of the column.
 
 from __future__ import annotations
 
+from functools import cached_property
+
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication, QSizePolicy
 
-from ui.panels import registry, store
+from ui.lab_float import FloatingLabPage
+from ui.panels import flip, registry, store
 from ui.panels.drag import PanelTitleBar
 from ui.panels.floating import BORDER, MIN_FLOATING_SIZE, FloatingPanelWindow
 from ui.panels.transitions import (
@@ -22,15 +25,21 @@ from ui.panels.transitions import (
     capture_window_snapshot,
     consume_tear_handoff,
     finish_tear_reveal,
-    has_pending_drag_handoff,
-    register_tear_snapshot,
     spawn_dock_ghost,
 )
+from ui.window.float_workspace import _keep_members, local_options, sync_face_buttons
+from ui.window.floating_handoff import FloatingHandoffMixin, _FloatingDrop  # noqa: F401
+from ui.window.floating_menus import FloatingMenusMixin
+from ui.window.placements import off_main_panels
 
 __all__ = ["FloatingPanelsMixin", "MIN_FLOATING_SIZE"]
 
 
-class FloatingPanelsMixin:
+class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
+
+    @cached_property
+    def _floating_lab_pages(self) -> dict[str, FloatingLabPage]:
+        return {}
 
     def floating_windows(self) -> dict:
         windows = getattr(self, "_floating_windows_map", None)
@@ -50,11 +59,14 @@ class FloatingPanelsMixin:
         and never shown again; they are a small bounded set (one per panel
         group) and only keep the C++ side alive.
         """
+        self._cancel_floating_drops(window)
         active = getattr(self, "_active_popup", None)
         if active is not None and active.window is window:
             dismiss = getattr(self, "dismiss_active_popup", None)
             if callable(dismiss):
                 dismiss(restore_pos=False)
+        if window in getattr(self, "_float_editors", {}):
+            self.finish_workspace(window)
         cancel_window_animations(window, restore_opacity=1.0)
         window.hide()
         retired = getattr(self, "_retired_floating_windows", None)
@@ -173,8 +185,13 @@ class FloatingPanelsMixin:
             return False
         return self._advance_host_tabs(getattr(window, "panel_host", None))
 
-    def _refresh_floating_hotkeys_state(self) -> None:
+    def _refresh_floating_hotkeys_state(self, *, settled=False) -> None:
         """Re-sync global floating hotkey bindings and open Settings UI card."""
+        if (getattr(self, "_workspace_restoring", False) or getattr(self, "_float_mutating", False)
+                or (not settled and getattr(self, "_workspace_active", False))):
+            # Ignore intermediate remounts. A completed edit must still refresh
+            # its bindings when a different window's editor remains open.
+            return
         if getattr(self, "_hotkeys_ready", False):
             rebind = getattr(self, "update_hotkey_bindings", None)
             if callable(rebind):
@@ -228,11 +245,15 @@ class FloatingPanelsMixin:
         default is immediate: a single tear-off must be fully mounted by the
         time this returns, or the caller sees a window that is still empty.
         """
+        if registry.is_lab_panel(panel_id):
+            return self.float_lab_view(pid=panel_id, position=position, persist=persist)
         wheel_key = registry.wheel_panel_key(panel_id)
         if wheel_key is not None:
             return self.float_wheel_module(
                 wheel_key, position=position, persist=persist, refresh=refresh,
                 fallback_size=fallback_size)
+        if self._floating_panel_busy(panel_id):
+            return False
         windows = self.floating_windows()
         if panel_id in windows:
             old_win = windows[panel_id]
@@ -298,7 +319,7 @@ class FloatingPanelsMixin:
         # re-mounts, and it would pull this one straight back out of the
         # window we are about to put it in. No re-mount here — the refresh at
         # the end of this method is the pass that mounts the column.
-        host.set_floating_panels(set(windows), remount=False)
+        host.set_floating_panels(off_main_panels(self, windows), remount=False)
         pdrop = getattr(self, "picker_drop", None)
         if pdrop is not None and pdrop.owns_panel(panel_id):
             pdrop.remove_panel(panel_id)
@@ -311,7 +332,10 @@ class FloatingPanelsMixin:
                 window._user_resized = True
             window.set_panel(widget)
             window.setGeometry(*rect)
-            window.adjust_size_for_content(min_content_h=original.height())
+            # Only a live tear-off has meaningful source dimensions. At
+            # startup a parked slider can still report Qt's 640x480 default.
+            # Respect its real content minimum, not that temporary height.
+            window.adjust_size_for_content(min_content_h=0 if panel_id in saved else original.height())
             if panel_id in saved:
                 state = saved[panel_id]
                 window.setGeometry(*rect)
@@ -391,9 +415,20 @@ class FloatingPanelsMixin:
 
     def _wire_floating_window(self, window) -> None:
         """One place for every signal/setting a torn-off window needs."""
-        window.dock_requested.connect(self.dock_panel)
-        window.dropped_at.connect(self._floating_dropped)
-        window.moving_at.connect(self._floating_moving)
+        def from_member(handler):
+            # Retired windows stay alive for Qt. Their last button release
+            # must not move a replacement that happens to have the same id.
+            def forward(pid, *args):
+                if self.floating_windows().get(pid) is window and pid in window.panel_host.layout_ids():
+                    handler(pid, *args)
+            return forward
+
+        window.dock_requested.connect(from_member(self.dock_panel))
+        follow = getattr(self, '_float_order_changed', None)
+        if callable(follow):
+            window.panel_host.rearranged.connect(lambda node: follow(window, node))
+        window.dropped_at.connect(from_member(self._floating_dropped))
+        window.moving_at.connect(from_member(self._floating_moving))
         window.menu_requested.connect(self.show_panel_menu)
         window.panel_float_requested.connect(
             self._on_floating_panel_float_requested)
@@ -408,144 +443,6 @@ class FloatingPanelsMixin:
         chrome = getattr(self, "_floating_chrome", None)
         if chrome is not None:
             window.apply_chrome(chrome)
-
-    def _show_floating_options(self, window, global_pos) -> None:
-        """The floating title-bar dropdown: per-window view/decorations."""
-        from PyQt6.QtWidgets import QMenu
-        from core import config as _config, i18n
-
-        if self._floating_window_dead(window):
-            return
-        pages, lab_pages, slider_pids = self._classify_floating_window(window)
-        menu = QMenu(self)
-        if not pages and not slider_pids:
-            if lab_pages:
-                swatches = menu.addAction(i18n.tr("显示前景/背景色"))
-                swatches.setCheckable(True)
-                swatches.setChecked(bool(lab_pages[0].show_swatches))
-                open_settings = getattr(self, "_show_settings_window", None)
-                open_hotkeys = None
-                if callable(open_settings):
-                    menu.addSeparator()
-                    open_hotkeys = menu.addAction(i18n.tr("本浮窗快捷键设置..."))
-                menu.addSeparator()
-                close = menu.addAction(i18n.tr("关闭 LAB 浮窗"))
-                picked = menu.exec(global_pos)
-                if picked is swatches:
-                    visible = not lab_pages[0].show_swatches
-                    for page in lab_pages:
-                        page.set_show_swatches(visible)
-                elif picked is open_hotkeys and callable(open_settings):
-                    open_settings(0)
-                elif picked is close:
-                    self._close_lab_float()
-                return
-            action = menu.addAction(i18n.tr("此浮窗没有色图页"))
-            action.setEnabled(False)
-            menu.exec(global_pos)
-            return
-
-        win_id = getattr(window, "panel_id", "") or ""
-        hk = _config.get_floating_window_hotkeys(getattr(self, "cfg", {}), win_id)
-
-        swatches = buttons = hide_lab = follow = view = None
-        follow_wheel_tab = follow_slider_tab = next_tab = open_hotkeys = None
-        active = None
-        to_lab = False
-
-        if pages:
-            active_id = window.current_panel_id()
-            active = next(
-                (p for p in pages if p.panel_id == active_id), pages[0])
-            swatches = menu.addAction(i18n.tr("显示前景/背景色"))
-            swatches.setCheckable(True)
-            swatches.setChecked(bool(active.show_swatches))
-            buttons = menu.addAction(i18n.tr("显示模式按钮"))
-            buttons.setCheckable(True)
-            buttons.setChecked(bool(active.show_buttons))
-            menu.addSeparator()
-            hide_lab = menu.addAction(i18n.tr("隐藏 LAB 图（本浮窗）"))
-            hide_lab.setCheckable(True)
-            hide_lab.setChecked(not active.lab_enabled)
-            follow = menu.addAction(i18n.tr("跟随全局 LAB 切换快捷键"))
-            follow.setCheckable(True)
-            follow.setChecked(bool(active.follow_global_lab))
-            follow_wheel_tab = menu.addAction(i18n.tr("跟随全局色轮标签快捷键"))
-            follow_wheel_tab.setCheckable(True)
-            follow_wheel_tab.setChecked(bool(hk["follow_global_wheel_tab"]))
-
-        if slider_pids:
-            if pages:
-                menu.addSeparator()
-            follow_slider_tab = menu.addAction(i18n.tr("跟随全局滑条标签快捷键"))
-            follow_slider_tab.setCheckable(True)
-            follow_slider_tab.setChecked(bool(hk["follow_global_slider_tab"]))
-
-        if self._floating_window_has_tabs(window):
-            next_tab = menu.addAction(i18n.tr("切换到下一个标签页"))
-
-        if pages and active is not None:
-            menu.addSeparator()
-            to_lab = active.view_mode != "lab"
-            view = menu.addAction(
-                i18n.tr("切换为 LAB 图（本浮窗）") if to_lab
-                else i18n.tr("切换为色环视图（本浮窗）"))
-            view.setEnabled(bool(active.lab_enabled))
-
-        open_settings = getattr(self, "_show_settings_window", None)
-        if callable(open_settings):
-            menu.addSeparator()
-            open_hotkeys = menu.addAction(i18n.tr("本浮窗快捷键设置..."))
-
-        picked = menu.exec(global_pos)
-        if picked is None:
-            return
-        if picked is swatches and active is not None:
-            visible = not active.show_swatches
-            for page in pages:
-                page.set_show_swatches(visible, remember=True)
-        elif picked is buttons and active is not None:
-            visible = not active.show_buttons
-            for page in pages:
-                page.set_show_buttons(visible, remember=True)
-        elif picked is hide_lab and active is not None:
-            enabled = not active.lab_enabled
-            for page in pages:
-                page.set_lab_enabled(enabled, remember=True)
-            try:
-                window.adjust_size_for_content()
-                window.geometry_changed.emit(window.panel_id)
-            except RuntimeError:
-                pass
-            self._refresh_floating_hotkeys_state()
-        elif picked is follow and active is not None:
-            enabled = not active.follow_global_lab
-            for page in pages:
-                page.set_follow_global_lab(enabled, remember=True)
-            self._refresh_floating_hotkeys_state()
-        elif picked is follow_wheel_tab:
-            self._set_floating_follow_flag(
-                win_id, "follow_global_wheel_tab",
-                not hk["follow_global_wheel_tab"],
-            )
-        elif picked is follow_slider_tab:
-            self._set_floating_follow_flag(
-                win_id, "follow_global_slider_tab",
-                not hk["follow_global_slider_tab"],
-            )
-        elif picked is next_tab:
-            self._advance_floating_window_tabs(window)
-        elif picked is view and active is not None and active.lab_enabled:
-            target = "lab" if to_lab else "wheel"
-            for page in pages:
-                page.set_view_mode(target, remember=True)
-            try:
-                window.adjust_size_for_content()
-                window.geometry_changed.emit(window.panel_id)
-            except RuntimeError:
-                pass
-        elif picked is open_hotkeys and callable(open_settings):
-            open_settings(0)
 
     def _refresh_after_wheel_float(self) -> None:
         """The wheel tab strip changed shape: re-sync tabs/height."""
@@ -572,7 +469,7 @@ class FloatingPanelsMixin:
         from core import config as _config
         windows = self.floating_windows()
         panel_id = registry.wheel_panel_id(key)
-        if panel_id in windows:
+        if panel_id in windows or self._floating_panel_busy(panel_id):
             return False
         panels = getattr(self, "wheel_panels", None) or {}
         panel = panels.get(str(key).lower())
@@ -624,7 +521,7 @@ class FloatingPanelsMixin:
         if origin == "host":
             # Keep the slot in the slider tree: unmount only, exactly like a
             # slider panel. Docking it back lands it where it was.
-            host.set_floating_panels(set(windows), remount=True)
+            host.set_floating_panels(off_main_panels(self, windows), remount=True)
         else:
             if pdrop is not None and pdrop.owns_panel(panel_id):
                 pdrop.remove_panel(panel_id)
@@ -676,21 +573,38 @@ class FloatingPanelsMixin:
         self._refresh_floating_hotkeys_state()
         return True
 
-    def float_lab_view(self, persist: bool = True, state=None,
-                        position=None) -> bool:
-        """Tear off a copy of the main LAB visualizer.
+    def _new_floating_lab_page(self, pid=registry.LAB_FLOAT_ID, *, follow_main=False):
+        """One canvas per physical ID; the original tear-off may follow the main view."""
+        pages = self._floating_lab_pages
+        if pid in pages:
+            return pages[pid]
+        page = FloatingLabPage(self, pid=None if follow_main else pid)
+        pages[pid] = page
+        self._floating_lab_page = pages.get(registry.LAB_FLOAT_ID, page)
+        previews = getattr(self, "_floating_preview_boxes", None)
+        if previews is None:
+            previews = self._floating_preview_boxes = []
+        previews.append(page.preview)
+        return page
 
-        The docked LAB view stays where it is; the floating copy has its own
-        plane and follows the same central colour. It is deliberately a
-        single standalone window (no panel-provider plumbing): closing it
-        returns to the docked view.
-        """
+    def _release_floating_lab_page(self, pid):
+        pages = self._floating_lab_pages
+        page = pages.pop(pid, None)
+        self._floating_lab_page = next(iter(pages.values()), None)
+        if page is not None:
+            self._floating_preview_boxes.remove(page.preview)
+            page.deleteLater()
+
+    def float_lab_view(self, persist: bool = True, state=None,
+                        position=None, *, pid=registry.LAB_FLOAT_ID) -> bool:
+        """Tear off a copy of LAB without moving the docked visualizer."""
         from core import config as _config
-        from ui.lab_float import FloatingLabPage, LAB_FLOAT_ID
+        if not registry.is_lab_panel(pid):
+            return False
         windows = self.floating_windows()
-        existing = windows.get(LAB_FLOAT_ID)
+        existing = windows.get(pid)
         if existing is not None:
-            handoff = consume_tear_handoff(LAB_FLOAT_ID) if state is None else None
+            handoff = consume_tear_handoff(pid) if state is None else None
             no_focus = bool(getattr(self, "cfg", {}).get("noFocusMode", False))
             if existing.isMinimized():
                 existing.showNormal()
@@ -700,6 +614,13 @@ class FloatingPanelsMixin:
                 existing.activateWindow()
             if handoff is not None:
                 finish_tear_reveal(existing, handoff=handoff, no_focus=no_focus)
+            return False
+        if self._floating_panel_busy(pid):
+            return False
+        # Only the shared picker can coexist with a same-id LAB float. On
+        # restore, the saved window already takes priority in store.dock_claims.
+        owning = getattr(getattr(self, 'picker_drop', None), 'host_owning', None)
+        if state is None and owning and owning(pid) is not None:
             return False
         no_focus = bool(getattr(self, "cfg", {}).get("noFocusMode", False))
         fallback_snap = None
@@ -718,35 +639,14 @@ class FloatingPanelsMixin:
                 and src_widget.height() > 1
             ):
                 src_size = QSize(src_widget.size())
-            handoff = consume_tear_handoff(LAB_FLOAT_ID)
+            handoff = consume_tear_handoff(pid)
             if handoff is not None:
                 tear_origin = handoff.drag_origin()
-        page = FloatingLabPage(self)
-        lab_mode = str(getattr(self, "cfg", {}).get("visualizerMode", "lab")).lower()
-        lab_title = "OKLab" if lab_mode == "oklab" else "LAB"
-        window = FloatingPanelWindow(
-            LAB_FLOAT_ID, lab_title, self,
-            no_focus=no_focus)
-        window._title_override = lab_title
-        window.dock_requested.connect(self.dock_panel)
-        window.dropped_at.connect(self._floating_dropped)
-        window.moving_at.connect(self._floating_moving)
-        window.menu_requested.connect(self.show_panel_menu)
-        window.options_requested.connect(
-            lambda pos, w=window: self._show_floating_options(w, pos))
-        window.set_allow_tab_drops(False)
-        window.set_drag_enabled(
-            bool(getattr(self, "cfg", {}).get("panelDrag", False)))
-        chrome = getattr(self, "_floating_chrome", None)
-        if chrome is not None:
-            window.apply_chrome(chrome)
-        windows[LAB_FLOAT_ID] = window
-        self._floating_lab_page = page
-        previews = getattr(self, "_floating_preview_boxes", None)
-        if previews is None:
-            previews = self._floating_preview_boxes = []
-        if page.preview not in previews:
-            previews.append(page.preview)
+        window = FloatingPanelWindow(pid, registry.panel(pid).title, self, no_focus=no_focus)
+        follow_main = pid == registry.LAB_FLOAT_ID and not local_options(getattr(self, 'cfg', {}), window)
+        page = self._new_floating_lab_page(pid, follow_main=follow_main)
+        self._wire_floating_window(window)
+        windows[pid] = window
 
         min_w = 300
         min_h = 300
@@ -763,8 +663,8 @@ class FloatingPanelsMixin:
             on_top = bool(state.on_top)
         else:
             saved = store.load_floating_from(
-                getattr(self, "cfg", None)).get(LAB_FLOAT_ID)
-            rect = self._floating_geometry(LAB_FLOAT_ID, hint, position, origin=tear_origin)
+                getattr(self, "cfg", None)).get(pid)
+            rect = self._floating_geometry(pid, hint, position, origin=tear_origin)
             if saved is not None and getattr(saved, "user_resized", False):
                 window._user_resized = True
         with window.batch_setup():
@@ -797,20 +697,23 @@ class FloatingPanelsMixin:
         self._refresh_floating_hotkeys_state()
         return True
 
-    def _close_lab_float(self) -> bool:
-        from ui.lab_float import LAB_FLOAT_ID
+    def _close_lab_float(self, pid=registry.LAB_FLOAT_ID) -> bool:
+        if not registry.is_lab_panel(pid):
+            return False
         windows = self.floating_windows()
-        window = windows.pop(LAB_FLOAT_ID, None)
+        window = windows.pop(pid, None)
         if window is None:
             return False
-        old_page = getattr(self, "_floating_lab_page", None)
-        self._floating_lab_page = None
-        if old_page is not None:
-            previews = getattr(self, "_floating_preview_boxes", None)
-            if previews is not None and old_page.preview in previews:
-                previews.remove(old_page.preview)
-        self._retire_floating_window(window)
+        window._title_override = None
+        window.take_panel(pid)
+        self._release_floating_lab_page(pid)
+        if window in windows.values():
+            self._refresh_floating_hotkeys_state()
+        else:
+            self._retire_floating_window(window)
         self._save_floating_state()
+        if window in windows.values() and getattr(window, '_workspace_options', None):
+            self.sync_floating_picker_visibility()
         return True
 
     def _dock_wheel_module(self, key: str, refresh: bool = True,
@@ -872,7 +775,7 @@ class FloatingPanelsMixin:
                 if in_tree:
                     # Same route as a slider panel: unmount while floating, leave
                     # the tree slot alone, remount here.
-                    host.set_floating_panels(set(windows), remount=True)
+                    host.set_floating_panels(off_main_panels(self, windows), remount=True)
                     self._save_floating_state()
                     if refresh:
                         self._refresh_after_wheel_float()
@@ -888,14 +791,10 @@ class FloatingPanelsMixin:
                     return True
         # A tab hidden while its page was floating must come back when the
         # page docks, otherwise the widget would be left parentless.
-        from ui.window.module_defs import normalize_wheel_module_tabs
+        from core.color_modules import enable_wheel_tab
         cfg = getattr(self, "cfg", None)
         if cfg is not None:
-            enabled = list(cfg.get("wheelModuleTabs") or [])
-            if str(key).lower() not in enabled:
-                enabled.append(str(key).lower())
-                cfg["wheelModuleTabs"] = normalize_wheel_module_tabs(
-                    enabled, cfg.get("wheelModuleOrder"), key)
+            enable_wheel_tab(cfg, key)
         apply_module = getattr(self, "_apply_module", None)
         if callable(apply_module):
             apply_module(str(key).lower())
@@ -985,14 +884,20 @@ class FloatingPanelsMixin:
     def dock_panel(self, panel_id: str, refresh: bool = True,
                    reveal: bool = False) -> bool:
         """Put a torn-off panel back into the arrangement. True when it moved."""
-        from ui.lab_float import LAB_FLOAT_ID
-        if panel_id == LAB_FLOAT_ID:
-            return self._close_lab_float()
+        windows = self.floating_windows()
+        window = windows.get(panel_id)
+        if window is not None:
+            # A provisional library entry is not a remaining window member.
+            # Release it before the last real member decides whether to retire.
+            self._cancel_floating_drops(window)
+            if panel_id not in windows:
+                return True
+        if registry.is_lab_panel(panel_id):
+            return self._close_lab_float(panel_id)
         wheel_key = registry.wheel_panel_key(panel_id)
         if wheel_key is not None:
             return self._dock_wheel_module(
                 wheel_key, refresh=refresh, reveal=reveal)
-        windows = self.floating_windows()
         window = windows.pop(panel_id, None)
         if window is None:
             return False
@@ -1009,7 +914,7 @@ class FloatingPanelsMixin:
             # that was the second full column rebuild every dock cost. A host
             # whose owner has no refresh routine still needs the re-mount.
             host.set_floating_panels(
-                set(windows), remount=not (refresh and callable(fn)))
+                off_main_panels(self, windows), remount=not (refresh and callable(fn)))
         pdrop = getattr(self, "picker_drop", None)
         dock_host = host
         if pdrop is not None and pdrop.owns_panel(panel_id):
@@ -1048,16 +953,8 @@ class FloatingPanelsMixin:
         if not saved:
             return
 
-        from ui.lab_float import LAB_FLOAT_ID
-        lab_state = saved.pop(LAB_FLOAT_ID, None)
-        if lab_state is not None:
-            self.float_lab_view(persist=False, state=lab_state)
-        if not saved:
-            self._refresh_after_wheel_float()
-            self.sync_floating_picker_visibility()
-            return
-
-        restored_wheel = any(registry.is_wheel_panel(pid) for pid in saved)
+        # LAB can be the leader carrying the tree or a member of another group.
+        restored_picker = any(registry.is_lab_panel(pid) or registry.is_wheel_panel(pid) for pid in saved)
         groups: list[list[str]] = []
         assigned = set()
 
@@ -1101,13 +998,17 @@ class FloatingPanelsMixin:
         # floating window then showed empty grips and every drag around it
         # walked corrupted bookkeeping.
         if host is not None and saved:
-            host.set_floating_panels(set(saved))
+            host.set_floating_panels(off_main_panels(self, saved))
 
         for pids in groups:
             if not pids:
                 continue
             if len(pids) == 1:
-                self.float_panel(pids[0], persist=False)
+                pid = pids[0]
+                if registry.is_lab_panel(pid):
+                    self.float_lab_view(pid=pid, persist=False, state=saved[pid])
+                else:
+                    self.float_panel(pid, persist=False, refresh=False)
                 continue
 
             leader_id = pids[0]
@@ -1117,7 +1018,8 @@ class FloatingPanelsMixin:
 
             widgets = {}
             for pid in pids:
-                w = self.panel_widget(pid)
+                w = (self._new_floating_lab_page(pid) if registry.is_lab_panel(pid)
+                     else self.panel_widget(pid))
                 if w is not None:
                     widgets[pid] = w
 
@@ -1167,8 +1069,15 @@ class FloatingPanelsMixin:
             window.reveal_animated()
             window.geometry_changed.connect(lambda _pid: self._save_floating_state())
 
+        for window in set(windows.values()):
+            if local_options(getattr(self, 'cfg', {}) or {}, window):
+                self._sync_float_options(window)
+            elif registry.LAB_FLOAT_ID in window.panel_ids and registry.OKLAB_FLOAT_ID not in window.panel_ids:
+                # A legacy tear-off may have picked up other panels before saving.
+                window.panel(registry.LAB_FLOAT_ID).set_mode_locked(False)
+                window._update_window_title()
         if host is not None:
-            host.set_floating_panels(set(windows))
+            host.set_floating_panels(off_main_panels(self, windows))
         # The host just re-mounted everything it still holds, which forces
         # every panel visible; re-apply the showSliders policy (and the
         # content height that follows from it) or disabled groups appear
@@ -1176,7 +1085,7 @@ class FloatingPanelsMixin:
         fn = getattr(self, "refresh_slider_visibility_and_order", None)
         if callable(fn):
             fn()
-        if restored_wheel:
+        if restored_picker:
             self._refresh_after_wheel_float()
         self._refresh_floating_hotkeys_state()
         # Startup must immediately honor hideWheelAffectsFloating instead of
@@ -1184,267 +1093,6 @@ class FloatingPanelsMixin:
         self.sync_floating_picker_visibility()
 
     # ── bookkeeping ──────────────────────────────────────────────────────
-
-    def _is_over_main_window(self, global_pos) -> bool:
-        """True when global_pos falls inside the visible main window."""
-        if not hasattr(self, "mapToGlobal") or not hasattr(self, "size"):
-            return False
-        if not self.isVisible() or self.isHidden():
-            return False
-        rect = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
-        return rect.contains(global_pos)
-
-    def _point_over_picker(self, global_pos) -> bool:
-        """True when the point is over the main picker view or its strip."""
-        for name in ("stack", "picker_tab_container"):
-            widget = getattr(self, name, None)
-            if widget is None or not widget.isVisible():
-                continue
-            try:
-                rect = QRect(widget.mapToGlobal(QPoint(0, 0)),
-                             widget.size())
-            except RuntimeError:
-                continue
-            if rect.contains(global_pos):
-                return True
-        return False
-
-    def _host_point(self, global_pos):
-        """Where a global point falls inside the panel host, or None."""
-        host = getattr(self, "panel_host", None)
-        # isHidden(), not isVisible(): the latter is False for a window that
-        # simply has not been shown yet, and this runs during startup too.
-        if host is None or host.isHidden():
-            return None
-        rect = QRect(host.mapToGlobal(QPoint(0, 0)), host.size())
-        if not rect.contains(global_pos):
-            return None
-        return host.mapFromGlobal(global_pos)
-
-    def _floating_moving(self, panel_id: str, global_pos) -> None:
-        """Dragging a floating window over the column, Color Map, or another floating window previews the landing."""
-        from ui.lab_float import LAB_FLOAT_ID
-        windows = self.floating_windows()
-        source_window = windows.get(panel_id)
-        host = getattr(self, "panel_host", None)
-        pdrop = getattr(self, "picker_drop", None)
-
-        if panel_id == LAB_FLOAT_ID:
-            for win in set(windows.values()):
-                if not self._floating_window_dead(win):
-                    win.clear_drop_hint()
-            if host is not None:
-                host.clear_drop_hint()
-            if pdrop is not None:
-                pdrop.hide_drop_hint(immediate=True)
-                for edge_host in pdrop.edge_hosts():
-                    edge_host.clear_drop_hint()
-            return
-
-        target_win = None
-        target_pos = None
-        for win in set(windows.values()):
-            if self._floating_window_dead(win):
-                continue
-            if win is source_window or not win.isVisible() or win.isHidden():
-                continue
-            hp = win.host_point_from_global(global_pos)
-            if hp is not None:
-                target_win = win
-                target_pos = win.mapFromGlobal(global_pos)
-                break
-
-        source_pids = (
-            tuple(source_window.panel_ids)
-            if source_window is not None and not self._floating_window_dead(source_window)
-            else (panel_id,)
-        )
-
-        edge_hit = None
-        picker_hit = None
-        if target_win is None and pdrop is not None:
-            edge_hit = pdrop.edge_host_point_at(global_pos, source_pids, from_floating=True)
-            if edge_hit is None:
-                picker_hit = pdrop.show_drop_hint(global_pos, source_pids, from_floating=True)
-            else:
-                pdrop.hide_drop_hint(immediate=True)
-        elif pdrop is not None:
-            pdrop.hide_drop_hint(immediate=True)
-
-        main_point = (
-            self._host_point(global_pos)
-            if (target_win is None and edge_hit is None and picker_hit is None)
-            else None
-        )
-        if (main_point is not None
-                and registry.is_wheel_panel(panel_id)
-                and not bool(getattr(self, "cfg", {}).get("panelDrag", False))):
-            origins = getattr(self, "_wheel_float_origin", None) or {}
-            if origins.get(panel_id, "picker") != "host":
-                main_point = None
-
-        for win in set(windows.values()):
-            if self._floating_window_dead(win):
-                continue
-            if win is target_win and target_pos is not None:
-                win.show_drop_hint(target_pos)
-            else:
-                win.clear_drop_hint()
-
-        if pdrop is not None:
-            for edge_host in pdrop.edge_hosts():
-                if edge_hit is not None and edge_host is edge_hit[0]:
-                    edge_host.show_drop_hint(edge_hit[1])
-                else:
-                    edge_host.clear_drop_hint()
-
-        if host is not None:
-            if target_win is None and main_point is not None:
-                host.show_drop_hint(main_point)
-            else:
-                host.clear_drop_hint()
-
-        if source_window is not None and not self._floating_window_dead(source_window):
-            hover_dock = bool(target_win is not None or edge_hit is not None or picker_hit is not None or main_point is not None)
-            source_window.set_drag_dimmed(hover_dock)
-
-    def _floating_dropped(self, panel_id: str, global_pos) -> None:
-        """A floating window was dragged and released."""
-        from ui.lab_float import LAB_FLOAT_ID
-        if panel_id == LAB_FLOAT_ID:
-            # Moving the LAB window is not a close gesture. It closes only
-            # from its title × / menu, so dragging it around the screen can
-            # never make it vanish.
-            self._save_floating_state()
-            return
-        from ui.panels import rearrange
-
-        windows = self.floating_windows()
-        source_window = windows.get(panel_id)
-        if source_window is None:
-            return
-
-        source_window.set_drag_dimmed(False)
-        for win in set(windows.values()):
-            if self._floating_window_dead(win):
-                continue
-            win.clear_drop_hint()
-        host = getattr(self, "panel_host", None)
-        if host is not None:
-            host.clear_drop_hint()
-        pdrop = getattr(self, "picker_drop", None)
-        if pdrop is not None:
-            pdrop.hide_drop_hint(immediate=True)
-            for edge_host in pdrop.edge_hosts():
-                edge_host.clear_drop_hint()
-
-        snapshot = capture_window_snapshot(source_window)
-        no_focus = bool(getattr(self, "cfg", {}).get("noFocusMode", True))
-
-        # 1. Dropped on another floating window?
-        for target_win in set(windows.values()):
-            if (self._floating_window_dead(target_win)
-                    or target_win is source_window
-                    or not target_win.isVisible() or target_win.isHidden()):
-                continue
-            hp = target_win.host_point_from_global(global_pos)
-            if hp is not None:
-                drop_target = target_win.drop_target_at(target_win.mapFromGlobal(global_pos))
-                if drop_target is not None:
-                    target_pid, zone = drop_target
-                    source_pids = list(source_window.panel_ids)
-                    for i, pid in enumerate(source_pids):
-                        widget = source_window.take_panel(pid)
-                        if registry.is_wheel_panel(pid):
-                            widget = self._wrap_floating_wheel(pid, widget)
-                        curr_zone = zone if i == 0 else (rearrange.MERGE_PAGE if zone == rearrange.CENTER else rearrange.BOTTOM)
-                        target_win.add_panel(pid, widget, target_panel_id=target_pid, zone=curr_zone)
-                        windows[pid] = target_win
-                        target_pid = pid
-                    source_window.hide()
-                    self._retire_floating_window(source_window)
-                    try:
-                        target_win.show()
-                        target_win.raise_()
-                    except RuntimeError:
-                        pass
-                    self._save_floating_state()
-                    if snapshot is not None and target_win.isVisible():
-                        dest = QRect(target_win.mapToGlobal(QPoint(0, 0)), target_win.size())
-                        spawn_dock_ghost(snapshot, dest, no_focus=no_focus)
-                    target_win.panel_host.trigger_landing_animation(source_pids[-1])
-                    return
-
-        # 2. Dropped on Main Color Map (top/bottom/left/right/center stack) or edge docks?
-        if pdrop is not None:
-            edge_hit = pdrop.edge_host_point_at(global_pos, tuple(source_window.panel_ids), from_floating=True)
-            if edge_hit is not None:
-                if pdrop.apply_floating_drop_to_edge_host(source_window, edge_hit[0], edge_hit[1], global_pos):
-                    return
-            if pdrop.apply_floating_drop(source_window, global_pos):
-                return
-
-        # 3. Dropped on main window (primary slider column or collapsed picker fallback)?
-        point = self._host_point(global_pos)
-        over_picker = self._point_over_picker(global_pos)
-        wheel_panel = registry.is_wheel_panel(panel_id)
-        if (wheel_panel and point is None and not over_picker
-                and self._is_over_main_window(global_pos)):
-            stack = getattr(self, "stack", None)
-            if stack is not None and stack.isHidden():
-                over_picker = True
-        if wheel_panel and point is None and not over_picker:
-            # A colour page only docks when released over a real dock area.
-            # Merely passing the main window while repositioning the float
-            # must not make it vanish into the picker.
-            self._save_floating_state()
-            return
-        is_over_main = (point is not None) or over_picker
-        if not wheel_panel and self._is_over_main_window(global_pos):
-            is_over_main = True
-        if is_over_main:
-            target = host.drop_target_at(point) if (host is not None and point is not None) else None
-            source_pids = list(source_window.panel_ids)
-            origins = dict(getattr(self, "_wheel_float_origin", None) or {})
-            drag_mode = bool(getattr(self, "cfg", {}).get("panelDrag", False))
-            # Dock every panel first, then re-arrange, then refresh once: the
-            # refresh re-mounts the whole column, so doing it per panel made a
-            # single drop re-mount the column eight times.
-            for pid in source_pids:
-                self.dock_panel(
-                    pid, refresh=False,
-                    reveal=(over_picker or point is not None))
-            docked_wheel_in_host = False
-            if target is not None:
-                curr_target = target
-                for pid in source_pids:
-                    if registry.is_wheel_panel(pid):
-                        if over_picker or (not drag_mode and origins.get(pid, "picker") != "host"):
-                            continue
-                        docked_wheel_in_host = True
-                    if curr_target[0] != pid:
-                        self._dock_at(pid, curr_target, refresh=False)
-                        curr_target = (pid, rearrange.BOTTOM if target[1] != rearrange.MERGE_PAGE else rearrange.MERGE_PAGE)
-            fn = getattr(self, "refresh_slider_visibility_and_order", None)
-            if callable(fn):
-                fn()
-            if docked_wheel_in_host or any(registry.is_wheel_panel(p) for p in source_pids):
-                self._refresh_after_wheel_float()
-            if snapshot is not None:
-                dest_widget = host if (point is not None and host is not None and host.isVisible()) else getattr(self, "stack", None)
-                if dest_widget is not None and dest_widget.isVisible():
-                    dest = QRect(dest_widget.mapToGlobal(QPoint(0, 0)), dest_widget.size())
-                    spawn_dock_ghost(snapshot, dest, no_focus=no_focus)
-            if point is not None and host is not None:
-                host.trigger_landing_animation(source_pids[-1])
-            elif over_picker and getattr(self, "stack", None) is not None:
-                QTimer.singleShot(
-                    0, lambda s=getattr(self, "stack", None): animate_panel_landing(s)
-                )
-            return
-
-        # 4. Dropped in empty space
-        self._save_floating_state()
 
     def refresh_floating_panels_settings(self) -> None:
         """Sync drag_enabled, allow_tab_drops, and theme chrome across all floating windows."""
@@ -1454,8 +1102,13 @@ class FloatingPanelsMixin:
         chrome = getattr(self, "_floating_chrome", None)
         for window in set(self.floating_windows().values()):
             try:
-                window.set_drag_enabled(drag_enabled)
-                window.set_allow_tab_drops(allow_tab_drops)
+                editing = window in getattr(self, '_float_editors', {})
+                local = local_options(cfg, window)
+                window.set_drag_enabled(editing or (drag_enabled and not local))
+                if editing or local:
+                    self._sync_float_options(window)
+                else:
+                    window.set_allow_tab_drops(allow_tab_drops)
                 if chrome is not None:
                     window.apply_chrome(chrome)
                 # Settings can change what is on screen (tabs on/off, grips on/off):
@@ -1470,209 +1123,16 @@ class FloatingPanelsMixin:
         if getattr(self, "_hotkeys_ready", False):
             self._refresh_floating_hotkeys_state()
 
-    def _dock_at(self, panel_id: str, target, refresh: bool = True) -> None:
-        """Move a just-docked panel to where it was dropped.
-
-        With *refresh* off the caller owns the re-assembly: a gesture that
-        lands several panels runs one pass at the end instead of one per
-        panel.
-        """
-        from ui.panels import rearrange
-
-        host = getattr(self, "panel_host", None)
-        if host is None:
-            return
-        if target[1] == getattr(rearrange, "MERGE_PAGE", None):
-            # Dropped on a page's tab header: join that page rather than
-            # creating a new one (the same rule as dragging inside the host).
-            moved = rearrange.merge_panel_into_page(
-                host.tree(), panel_id, target[0])
-        else:
-            moved = rearrange.move_panel(
-                host.tree(), panel_id, target[0], target[1])
-        if moved == host.tree():
-            return
-        host.set_tree(moved)
-        record = getattr(self, "save_panel_layout", None)
-        if callable(record):
-            record(moved)
-        self._save_floating_state()
-        if not refresh:
-            return
-        # set_tree mounts every panel it holds with setVisible(True) — the
-        # showSliders visibility policy must run again or groups the user
-        # turned off in settings pop back on the screen.
-        fn = getattr(self, "refresh_slider_visibility_and_order", None)
-        if callable(fn):
-            fn()
-
-    def _on_floating_panel_float_requested(self, panel_id: str, source_window: FloatingPanelWindow) -> None:
-        """A panel inside a multi-panel floating window was dragged out or double-clicked."""
-        if len(source_window.panel_ids) <= 1:
-            return
-        # Measure the *window's* content box before the panel leaves: the
-        # widget itself can still be reporting an unlaid-out default width
-        # (it was just mounted into this window), and the width the user sees
-        # is the one the window gave it.
-        source_size = None
-        body = getattr(source_window, "body", None)
-        layout = body.layout() if body is not None else None
-        if layout is not None:
-            margins = layout.contentsMargins()
-            source_size = (max(1, source_window.width() - margins.left()
-                               - margins.right()), 0)
-        snap_src = None
-        src_host = getattr(source_window, "panel_host", None)
-        if src_host is not None:
-            snap_src = src_host.frame_for(panel_id) or src_host.widget_for(panel_id)
-        if registry.is_wheel_panel(panel_id):
-            wheel_key = registry.wheel_panel_key(panel_id)
-            live_panel = (
-                (getattr(self, "wheel_panels", None) or {}).get(str(wheel_key).lower())
-                if wheel_key is not None
-                else None
-            )
-            if (
-                live_panel is not None
-                and live_panel.isVisible()
-                and live_panel.width() > 1
-                and live_panel.height() > 1
-            ):
-                source_size = (live_panel.width(), live_panel.height())
-        register_tear_snapshot(
-            panel_id, capture_widget_snapshot(snap_src or source_window)
-        )
-        widget = source_window.take_panel(panel_id)
-        if widget is None:
-            return
-        if registry.is_wheel_panel(panel_id):
-            # The wrapper belongs to the old window. Pull the raw wheel out
-            # and let float_wheel_module wrap it in a fresh page with its
-            # current view/controls; reusing the old wrapper loses a page
-            # that was hidden behind another tab.
-            old_page = getattr(self, "_floating_wheel_pages", {}).pop(
-                panel_id, None)
-            if old_page is not None:
-                previews = getattr(self, "_floating_preview_boxes", None)
-                if previews is not None and old_page.preview in previews:
-                    previews.remove(old_page.preview)
-                try:
-                    old_page.take_panel()
-                except RuntimeError:
-                    pass
-                old_page.deleteLater()
-        windows = self.floating_windows()
-        windows.pop(panel_id, None)
-        pos = None if has_pending_drag_handoff(panel_id) else QCursor.pos()
-        self.float_panel(panel_id, position=pos, fallback_size=source_size)
-
-    def _on_panel_dropped_into_floating(self, panel_id: str, target: tuple,
-                                        target_window: FloatingPanelWindow) -> None:
-        """A panel from main window or another floating window was dropped via QDrag into target_window.
-
-        The widget surgery is deferred until after the QDrag loop returns:
-        dropping the third panel into one floating window used to delete /
-        re-parent the *source* frame synchronously inside ``dropEvent``,
-        while QDrag still considered it the drag source — the process then
-        died with a native access violation ("拖 3 个就闪退").
-        """
-        from PyQt6.QtCore import QTimer
-
-        windows = self.floating_windows()
-        old_win = windows.get(panel_id)
-        if old_win is target_window:
-            return
-        # Bookkeeping first so a second drop of the same panel cannot pass
-        # through; all destructive widget work runs after the drag finishes.
-        windows[panel_id] = target_window
-        QTimer.singleShot(
-            0, lambda: self._finish_panel_drop_into_floating(
-                panel_id, target, target_window, old_win))
-
-    def _finish_panel_drop_into_floating(self, panel_id: str, target: tuple,
-                                         target_window: FloatingPanelWindow,
-                                         old_win: FloatingPanelWindow | None) -> None:
-        windows = self.floating_windows()
-        try:
-            if old_win is not None:
-                widget = old_win.take_panel(panel_id)
-                # Retire only when NO other panel still maps to this window.
-                # The old `if w is not old_win` filter excluded the very
-                # window the any() was searching for, so it was always
-                # False — a window that still held other panels got hidden
-                # underneath them.
-                if not any(w is old_win for w in windows.values()):
-                    self._retire_floating_window(old_win)
-            else:
-                widget = self.panel_widget(panel_id)
-        except RuntimeError:
-            # old_win was torn down before the deferred finish ran; the panel
-            # is already remapped, so fall through to the main-host remount.
-            widget = None
-
-        if widget is None:
-            # Nothing to move (panel vanished meanwhile): undo the remap.
-            if windows.get(panel_id) is target_window:
-                windows.pop(panel_id, None)
-            return
-
-        fn = getattr(self, "refresh_slider_visibility_and_order", None)
-        pdrop = getattr(self, "picker_drop", None)
-        was_in_pdrop = False
-        if old_win is None and pdrop is not None:
-            was_in_pdrop = bool(pdrop.remove_panel(panel_id))
-
-        source_snapshot = (
-            capture_window_snapshot(old_win)
-            if old_win is not None
-            else capture_widget_snapshot(widget)
-        )
-        host = getattr(self, "panel_host", None)
-        if host is not None:
-            host.set_floating_panels(set(windows), remount=not callable(fn))
-
-        if registry.is_wheel_panel(panel_id):
-            origins = getattr(self, "_wheel_float_origin", None)
-            if origins is None:
-                origins = self._wheel_float_origin = {}
-            if old_win is None and panel_id not in origins:
-                origin = "picker"
-                try:
-                    in_host = was_in_pdrop or (
-                        (panel_id in set(host.tree().panels())
-                         or host.widget_for(panel_id) is not None) if host else False
-                    )
-                except RuntimeError:
-                    in_host = was_in_pdrop
-                if in_host:
-                    origin = "host"
-                origins[panel_id] = origin
-            widget = self._wrap_floating_wheel(panel_id, widget)
-
-        target_window.add_panel(panel_id, widget, target_panel_id=target[0], zone=target[1])
-        # The main host may have just re-mounted its remaining panels; re-apply
-        # visibility so a hidden group cannot reappear after a drop.
-        if callable(fn):
-            fn()
-        self._save_floating_state()
-        if source_snapshot is not None and target_window.isVisible():
-            dest = QRect(target_window.mapToGlobal(QPoint(0, 0)), target_window.size())
-            spawn_dock_ghost(
-                source_snapshot,
-                dest,
-                no_focus=bool(getattr(self, "cfg", {}).get("noFocusMode", True)),
-            )
-        if getattr(target_window, "panel_host", None) is not None:
-            target_window.panel_host.trigger_landing_animation(panel_id)
-        self._refresh_floating_hotkeys_state()
-
     def _save_floating_state(self) -> None:
         from core import config
 
         cfg = getattr(self, "cfg", None)
         windows = self.floating_windows()
         seen_windows = set()
+        if getattr(self, '_float_mutating', False):
+            return
         floating_records = {}
+        workspaces = {}
 
         for pid, win in windows.items():
             if win in seen_windows:
@@ -1682,6 +1142,10 @@ class FloatingPanelsMixin:
                 pids = list(win.panel_ids)
                 if not pids:
                     pids = [pid]
+                opts = local_options(cfg or {}, win)
+                if opts:
+                    opts['groups'] = _keep_members(opts['groups'], pids)
+                    workspaces[pids[0]] = dict(opts)
                 hand_sized = bool(getattr(win, "_user_resized", False))
                 rect_rec = win.geometry_record()
                 home_pos_fn = getattr(self, "_popup_home_pos_for", None)
@@ -1710,87 +1174,11 @@ class FloatingPanelsMixin:
 
         store.save_floating_into(cfg, floating_records)
         if cfg is not None:
+            if workspaces:
+                cfg[flip.FLOATS] = workspaces
+            else:
+                cfg.pop(flip.FLOATS, None)
             config.save_hotkey_config(cfg)
-
-    # ── the right-click menu ─────────────────────────────────────────────
-
-    def panel_menu_for(self, panel_id: str):
-        """The (action, label) pairs to offer for this panel right now."""
-        from ui.panels import menu
-
-        return menu.panel_menu_actions(
-            panel_id, panel_id in self.floating_windows())
-
-    def run_panel_action(self, panel_id: str, action: str) -> bool:
-        """Carry out a menu choice. False when the action means nothing."""
-        from core import config
-        from ui.panels import menu
-
-        if action == menu.FLOAT:
-            return self.float_panel(panel_id)
-        if action == menu.DOCK:
-            return self.dock_panel(panel_id)
-        if action == menu.HIDE:
-            key = menu.visibility_key(panel_id)
-            if not key:
-                return False
-            # Put it away first: hiding a panel that is out would leave its
-            # window on screen with nothing in it.
-            self.dock_panel(panel_id)
-            self.cfg[key] = False
-            config.save_hotkey_config(self.cfg)
-            self.refresh_slider_visibility_and_order()
-            return True
-        if action == menu.RESET:
-            if registry.is_wheel_panel(panel_id):
-                from ui.panels import rearrange
-                from ui.window.module_defs import _MODULE_ORDER
-                self.cfg["wheelModuleOrder"] = list(_MODULE_ORDER)
-                self.cfg["wheelModuleTabs"] = list(_MODULE_ORDER)
-                host = getattr(self, "panel_host", None)
-                if host is not None:
-                    tree = host.tree()
-                    wheel_in_host = [p for p in tree.panels() if registry.is_wheel_panel(p)]
-                    if wheel_in_host:
-                        for wp in wheel_in_host:
-                            pruned = rearrange.remove_panel(tree, wp)
-                            if pruned is not None:
-                                tree = pruned
-                        host.set_tree(tree)
-                        save = getattr(self, "save_panel_layout", None)
-                        if callable(save):
-                            save(tree)
-                config.save_hotkey_config(self.cfg)
-                sync = getattr(self, "_sync_picker_tab_bar", None)
-                if callable(sync):
-                    sync()
-                fn = getattr(self, "refresh_slider_visibility_and_order", None)
-                if callable(fn):
-                    fn()
-                return True
-            self.reset_panel_layout()
-            config.save_hotkey_config(self.cfg)
-            self.refresh_slider_visibility_and_order()
-            sync = getattr(self, "_sync_picker_tab_bar", None)
-            if callable(sync):
-                sync()
-            return True
-        return False
-
-    def show_panel_menu(self, panel_id: str, global_pos) -> None:
-        """Pop the panel menu where the user right-clicked."""
-        from PyQt6.QtWidgets import QMenu
-
-        entries = self.panel_menu_for(panel_id)
-        if not entries:
-            return
-        popup = QMenu(self)
-        choices = {}
-        for action, label in entries:
-            choices[popup.addAction(label)] = action
-        picked = popup.exec(global_pos)
-        if picked is not None:
-            self.run_panel_action(panel_id, choices[picked])
 
     @staticmethod
     def _window_panel_ids(window) -> tuple[str, ...]:
@@ -1805,38 +1193,6 @@ class FloatingPanelsMixin:
             return tuple(raw or ())
         except TypeError:
             return ()
-
-    @staticmethod
-    def _apply_floating_wheel_scope(page, wheel_enabled: bool, lab_enabled: bool,
-                                    affects_floating: bool) -> None:
-        """Force a floating wheel page out of a scope the user switched off.
-
-        When LAB is disabled but the wheel is still enabled, the page keeps
-        existing (the wheel scope is enabled) but must not offer or show a LAB
-        view.  The page's own preference is remembered so re-enabling the LAB
-        visualizer restores it, rather than permanently disabling the toggle.
-        """
-        if not getattr(page, "is_floating_wheel_page", False):
-            return
-        if not affects_floating:
-            if hasattr(page, "_scope_lab_previous"):
-                was_enabled = bool(page._scope_lab_previous)
-                del page._scope_lab_previous
-                if was_enabled:
-                    page.set_lab_enabled(True)
-            return
-        if not lab_enabled and wheel_enabled:
-            if not hasattr(page, "_scope_lab_previous"):
-                page._scope_lab_previous = bool(getattr(page, "lab_enabled", True))
-            if page._scope_lab_previous:
-                if getattr(page, "view_mode", "") == "lab":
-                    page.set_view_mode("wheel")
-                page.set_lab_enabled(False)
-        elif lab_enabled and hasattr(page, "_scope_lab_previous"):
-            was_enabled = bool(page._scope_lab_previous)
-            del page._scope_lab_previous
-            if was_enabled:
-                page.set_lab_enabled(True)
 
     def _main_window_allows_floating_restore(self, window) -> bool:
         """Whether a soft-hidden floating window may come back right now."""
@@ -1862,12 +1218,17 @@ class FloatingPanelsMixin:
                 continue
             if page is None:
                 continue
-            wheel = getattr(getattr(page, "panel", None), "wheel", None)
-            if wheel is not None:
-                try:
-                    wheel.set_color(*rgb, block_signals=True)
-                except (RuntimeError, AttributeError, TypeError):
-                    pass
+            if not getattr(page, "is_floating_lab_page", False):
+                wheel = getattr(getattr(page, "panel", None), "wheel", None)
+                if wheel is not None:
+                    try:
+                        wheel.set_color(*rgb, block_signals=True)
+                    except (RuntimeError, AttributeError, TypeError):
+                        pass
+                continue
+            if color is not None:
+                page._sync_lab_from_owner()
+                continue
             square = getattr(page, "lab_square", None)
             if square is not None:
                 try:
@@ -1891,12 +1252,7 @@ class FloatingPanelsMixin:
         ``floatingWindowHotkeys``.  Mixed windows keep their sliders visible
         and only soft-hide the suppressed wheel/LAB pages inside them.
         """
-        from ui.lab_float import LAB_FLOAT_ID
-
         cfg = getattr(self, "cfg", None) or {}
-        affects_floating = bool(cfg.get("hideWheelAffectsFloating", False))
-        wheel_enabled = bool(cfg.get("showColorWheel", True))
-        lab_enabled = bool(cfg.get("showLabVisualizer", True))
         disabled_fn = getattr(self, "_disabled_slider_panel_ids", None)
         disabled_ids = set(disabled_fn()) if callable(disabled_fn) else set()
 
@@ -1910,22 +1266,10 @@ class FloatingPanelsMixin:
             if not panel_ids:
                 continue
 
-            suppressed: set[str] = set()
-            if affects_floating:
-                for panel_id in panel_ids:
-                    if registry.is_wheel_panel(panel_id) and not wheel_enabled:
-                        suppressed.add(panel_id)
-                    elif panel_id == LAB_FLOAT_ID and not lab_enabled:
-                        suppressed.add(panel_id)
-
-            for panel_id in panel_ids:
-                try:
-                    page = window.panel(panel_id)
-                except (RuntimeError, AttributeError):
-                    continue
-                if page is not None:
-                    self._apply_floating_wheel_scope(
-                        page, wheel_enabled, lab_enabled, affects_floating)
+            opts = local_options(cfg, window)
+            suppressed = flip.suppressed(cfg, panel_ids, local_groups=opts['groups'] if opts else None)
+            if opts:
+                sync_face_buttons(cfg, window, opts)
 
             if suppressed and suppressed.issuperset(panel_ids):
                 # Every panel in this window belongs to a disabled scope.
@@ -1947,7 +1291,16 @@ class FloatingPanelsMixin:
             host = getattr(window, "panel_host", None)
             if host is not None and hasattr(host, "set_hidden_panels"):
                 try:
-                    host.set_hidden_panels(disabled_ids | suppressed)
+                    if opts:
+                        window._updating_visibility = True
+                        try:
+                            host.set_hidden_panels(suppressed)
+                            host.set_stack_spacing(opts['spacing'])
+                            window._update_window_title()
+                        finally:
+                            window._updating_visibility = False
+                    else:
+                        host.set_hidden_panels(disabled_ids | suppressed)
                 except (RuntimeError, AttributeError):
                     pass
 

@@ -21,6 +21,9 @@ from ui.hotkey_button import MOUSE_BUTTON_NAME_BY_QT, capture_active, parse_key_
 from ui.picker_panes import visible_picker_chrome_height
 from ui.ringless_mode import RinglessConfig, RinglessLayout, resolve_ringless_layout
 from ui.widgets import _title_bar_content_offset, _visible_title_bar_height
+from ui.window.lab_pages import standalone_lab_drags
+from ui.window.picker_elements import docked_wheels, offers_lab_switch, primary_elements
+from ui.window.placements import applied_side_width, undocked_width
 
 
 def _pen_debug(*parts):
@@ -572,6 +575,8 @@ class LayoutMixin:
         ptc_visible = ptc is not None and ptc.isHidden() is not True
         sl = getattr(self, "sliders_layout", None)
         sliders_top_margin = sl.contentsMargins().top() if sl is not None else 0
+        if getattr(self, "_picker_tab_source", None) == "docked" and ptc_visible:
+            return 0, 0
         if title_visible or ptc_visible or sliders_top_margin <= 0:
             return base, 0
         return 0, 0
@@ -801,23 +806,22 @@ class LayoutMixin:
             swatches_enabled = bool(swatches_enabled_fn())
         else:
             swatches_enabled = bool(cfg_dict.get("showPickerSwatches", True))
-        wheel_enabled = bool(cfg_dict.get("showColorWheel", True))
-        lab_enabled = bool(cfg_dict.get("showLabVisualizer", True))
-        can_switch_mode = wheel_enabled and lab_enabled
+        elements = primary_elements(self)
+        can_switch_mode = offers_lab_switch(cfg_dict, self)
         if wheel_page_active:
             bar_has_controls = bool(
-                (cfg_dict.get("showLabToggleButton", True) and can_switch_mode)
-                or cfg_dict.get("showSvLockButton", True)
-                or cfg_dict.get("showColorValueReadout", True)
+                can_switch_mode
+                or elements["showSvLockButton"]
+                or elements["showColorValueReadout"]
                 or (getattr(self, "btn_module", None) is not None
                     and cfg_dict.get("showModuleSwitchButton", True))
             )
         else:
             bar_has_controls = bool(
-                (cfg_dict.get("showLabToggleButton", True) and can_switch_mode)
+                can_switch_mode
                 or cfg_dict.get("showLabShapeButton", True)
                 or cfg_dict.get("showLabHarmonyButton", True)
-                or cfg_dict.get("showColorValueReadout", True)
+                or elements["showColorValueReadout"]
             )
         scale = self.cfg.get("uiScale", 100) / 100.0
         layout = resolve_ringless_layout(
@@ -830,7 +834,8 @@ class LayoutMixin:
 
         # ── Push layout to every ringless-aware component ──
         _wheel_panels = getattr(self, "wheel_panels", None)
-        _floating_pages = getattr(self, "_floating_wheel_pages", None) or {}
+        separate = set(getattr(self, "_floating_wheel_pages", None) or {})
+        separate.update(p.panel_id for p in docked_wheels(self))
         if _wheel_panels:
             disabled_layout = resolve_ringless_layout(
                 RinglessConfig(enabled=False, controls_side=config.controls_side),
@@ -838,7 +843,7 @@ class LayoutMixin:
             )
             for _key, _wheel_panel in _wheel_panels.items():
                 pid = f"wheel.{_key}"
-                if pid in _floating_pages:
+                if pid in separate:
                     _wheel_panel.wheel.set_ringless_layout(disabled_layout)
                 else:
                     _wheel_panel.wheel.set_ringless_layout(layout)
@@ -1007,24 +1012,7 @@ class LayoutMixin:
     # cluster's nominal, wheel-proportional size. Deep enough to still clear
     # the disc in a very narrow window, where the picker circle eats most of
     # the corner.
-    _PREVIEW_FIT_MIN = 0.68
-
-    def _try_preview_fit(self, preview, factor, metrics, circles, bounds):
-        """Place the cluster at *factor* and report the penetration left."""
-        layout, title_offset, window_h, sliders_h = metrics
-        wheel_size = int(round(layout.picker_size))
-        preview.resize_and_position(
-            max(16, int(wheel_size * factor)), title_offset, window_h,
-            sliders_h, self.active_slot,
-        )
-        pdrop = getattr(self, "picker_drop", None)
-        left_off = pdrop.left_side_offset() if pdrop is not None else 0
-        if left_off > 0:
-            preview.move(preview.x() + left_off, preview.y())
-        if not circles:
-            return 0.0
-        self._anchor_preview_to_circle(preview, circles[0], bounds)
-        return preview_clearance.avoid_circles(preview, circles, bounds)
+    _PREVIEW_FIT_MIN = preview_clearance.PREVIEW_FIT_MIN
 
     def _place_preview_box(self, layout, title_offset, window_h, sliders_h):
         """Size and position the floating fg/bg + transparent cluster.
@@ -1064,22 +1052,21 @@ class LayoutMixin:
                 and signature == getattr(self, "_preview_fit_signature", None)):
             return
         self._preview_fit_signature = signature
-        metrics = (layout, title_offset, window_h, sliders_h)
-        with preview_clearance.fit_scope(preview):
-            # One probe at full size, then the trim in closed form. Probing
-            # repeatedly (ladder or convergence loop) re-measures rounded
-            # intermediate placements, and the answer then wobbles a few px
-            # between neighbouring window widths — the cluster twitches
-            # while the frame is dragged. The closed form only reads
-            # geometry that varies smoothly with the window, so the size
-            # does too.
-            if self._try_preview_fit(preview, 1.0, metrics, circles, bounds) <= 0.25:
-                self._clamp_preview_box(preview)
-            else:
-                factor = self._preview_trim_factor(preview, circles, bounds)
-                if factor < 0.999:
-                    self._try_preview_fit(preview, factor, metrics, circles, bounds)
-                self._clamp_preview_box(preview)
+        pdrop = getattr(self, "picker_drop", None)
+        left_offset = pdrop.left_side_offset() if pdrop is not None else 0
+        preview_clearance.fit_preview_cluster(
+            preview,
+            picker_size=layout.picker_size,
+            title_offset=title_offset,
+            window_h=window_h,
+            sliders_h=sliders_h,
+            active_slot=self.active_slot,
+            circles=circles,
+            bounds=bounds,
+            left_offset=left_offset,
+            min_factor=self._PREVIEW_FIT_MIN,
+        )
+        self._clamp_preview_box(preview)
         self._place_sv_lock_button(layout=layout, circles=circles, bounds=bounds)
 
     def _clamp_preview_box(self, preview) -> None:
@@ -1161,22 +1148,9 @@ class LayoutMixin:
         shortfall gives the factor directly — no search, and the result
         moves continuously with the window size.
         """
-        clearance = preview_clearance.cluster_clearance(preview)
-        corner_x = float(bounds[0])
-        corner_y = (float(bounds[1]) if preview.position_mode == "top-left"
-                    else float(bounds[3]))
-        obstacles = preview_clearance.cluster_obstacles(preview)
-        factor = 1.0
-        for cx, cy, radius in circles:
-            for px, py, pr in obstacles:
-                shortfall = (radius + pr + clearance) - math.hypot(px - cx, py - cy)
-                if shortfall <= 0.0:
-                    continue
-                depth = math.hypot(px - corner_x, py - corner_y) + pr + clearance
-                if depth <= 1e-6:
-                    continue
-                factor = min(factor, 1.0 - shortfall / depth)
-        return max(self._PREVIEW_FIT_MIN, min(1.0, factor))
+        return preview_clearance.preview_trim_factor(
+            preview, circles, bounds, min_factor=self._PREVIEW_FIT_MIN,
+        )
 
     @staticmethod
     def _anchor_preview_to_circle(preview, circle, bounds):
@@ -1188,14 +1162,7 @@ class LayoutMixin:
         the pair locked together at any window height — the same contract its
         size already follows.
         """
-        _cx, cy, radius = circle
-        y0, y1 = bounds[1], bounds[3]
-        if preview.position_mode == "top-left":
-            y = cy - radius
-        else:
-            y = cy + radius - preview.height()
-        y = max(float(y0), min(y, float(y1) - preview.height()))
-        preview.move(preview.x(), int(round(y)))
+        preview_clearance.anchor_preview_to_circle(preview, circle, bounds)
 
     def _refit_preview_box(self):
         """Re-fit the swatch cluster after a page or LAB-shape switch.
@@ -1244,23 +1211,11 @@ class LayoutMixin:
             if (lab_col is not None and lab_col.isVisible())
             else 0
         )
+        # Keep readout inside the picker box (overhang_y=0) so primary wheel/LAB
+        # panes and docked/floating picker pages share the exact same Y coordinate.
         overhang_y = 0
-        if (not cfg.get("hideHueRing", False)
-                and stack is not None and stack.height() > 0):
-            gap_w = getattr(self, "_stack_sliders_gap", None)
-            sliders_c = getattr(self, "sliders_container", None)
-            if sliders_c is not None and sliders_c.isVisible():
-                avail_below = (
-                    gap_w.height()
-                    if (gap_w is not None and gap_w.isVisible())
-                    else 0
-                )
-            else:
-                stack_bottom = stack.mapTo(self, QPoint(0, 0)).y() + stack.height()
-                avail_below = max(0, self.height() - stack_bottom)
-            overhang_y = min(max(2, int(round(2.6 * scale))), max(0, avail_below - 1))
 
-        show_ro = bool(cfg.get("showColorValueReadout", True))
+        show_ro = primary_elements(self)["showColorValueReadout"]
         pdrop = getattr(self, "picker_drop", None)
         center_ok = pdrop is None or pdrop.center_shows_picker()
         stack_hidden = stack.isHidden() if stack is not None else False
@@ -1315,9 +1270,9 @@ class LayoutMixin:
 
         # Reserve bottom clearance when any of the floating LAB buttons
         # (harmony / shape / mode toggle) are shown at the bottom-right.
-        has_lab_buttons = any(
+        has_lab_buttons = offers_lab_switch(self.cfg, self) or any(
             bool(self.cfg.get(k, True))
-            for k in ("showLabToggleButton", "showLabShapeButton", "showLabHarmonyButton")
+            for k in ("showLabShapeButton", "showLabHarmonyButton")
         )
         new_avoid_bottom = 0
         if has_lab_buttons:
@@ -1542,9 +1497,10 @@ class LayoutMixin:
                 return
             delta = event.angleDelta().y()
             factor = 1.1 if delta > 0 else 0.9
-            new_w = int(self.width() * factor)
+            sides = applied_side_width(self)
+            new_w = int((self.width() - sides) * factor)
             new_h = int(self.height() * factor)
-            new_w = max(180, min(1200, new_w))
+            new_w = max(180, min(1200, new_w)) + sides
             new_h = max(240, min(1600, new_h))
             self._user_logical_width = new_w
             self._user_manual_height = new_h
@@ -1575,12 +1531,8 @@ class LayoutMixin:
                 if getattr(getattr(_wp, 'wheel', None), 'dragging', None):
                     wheel_dragging = True
             lab_dragging = hasattr(self, 'lab_square') and bool(self.lab_square.dragging)
-            flab_fn = getattr(self, '_floating_lab_squares', None)
-            for _sq in (flab_fn() if callable(flab_fn) else ()):
-                if getattr(_sq, 'dragging', False):
-                    lab_dragging = True
-            _flab_page = getattr(self, '_floating_lab_page', None)
-            if _flab_page is not None and getattr(getattr(_flab_page, 'lab_square', None), 'dragging', False):
+            lab_drags = standalone_lab_drags(self)
+            if lab_drags:
                 lab_dragging = True
             
             if is_slider_down or wheel_dragging or lab_dragging:
@@ -1597,13 +1549,13 @@ class LayoutMixin:
                     try:
                         if hasattr(self, 'lab_square') and self.lab_square.dragging:
                             self.lab_square.mouseReleaseEvent(None)
-                        for _sq in (flab_fn() if callable(flab_fn) else ()):
-                            if getattr(_sq, 'dragging', False):
-                                _sq.mouseReleaseEvent(None)
-                        if _flab_page is not None and getattr(getattr(_flab_page, 'lab_square', None), 'dragging', False):
-                            _flab_page.lab_square.mouseReleaseEvent(None)
                     except Exception:
                         pass
+                    for control in lab_drags:
+                        try:
+                            control.mouseReleaseEvent(None)
+                        except (RuntimeError, AttributeError):
+                            continue
                 self.on_interaction_finished()
 
     def mousePressEvent(self, event):
@@ -1675,7 +1627,7 @@ class LayoutMixin:
         # (prevents saving DPI-corrupted sizes from cross-screen drags)
         if was_resizing:
             cfg = config.load_window_config()
-            cfg["width"] = self.width()
+            cfg["width"] = undocked_width(self, self.width())
             cfg["height"] = self.height()
             config.save_window_config(cfg)
             self._user_logical_width = self.width()
@@ -1719,56 +1671,18 @@ class LayoutMixin:
             pass
         return False
 
-    def _floating_wheel_page_at(self, global_pos: QPoint | None = None,
-                                require_lab: bool = True):
-        """The floating wheel page under the cursor, if its LAB view is on."""
-        try:
-            if global_pos is None:
-                global_pos = QCursor.pos()
-            seen = set()
-            windows_of = getattr(self, "floating_windows", None)
-            windows = windows_of() if callable(windows_of) else {}
-            under = QApplication.widgetAt(global_pos)
-            top = under.window() if under is not None else None
-            ordered = sorted(
-                (windows or {}).values(),
-                key=lambda w: 0 if w is top else 1)
-            for window in ordered:
-                if id(window) in seen or not window.isVisible():
-                    continue
-                if under is not None and under.window() is not window:
-                    continue
-                seen.add(id(window))
-                try:
-                    page = window.panel(window.current_panel_id())
-                except RuntimeError:
-                    continue
-                if (page is None
-                        or not getattr(page, "is_floating_wheel_page", False)):
-                    continue
-                if require_lab and not getattr(page, "lab_enabled", True):
-                    continue
-                pos = page.mapFromGlobal(global_pos)
-                if page.rect().contains(pos):
-                    return page
-        except Exception:
-            pass
-        return None
-
     def _tab_toggle_hosts(self) -> list:
-        """Every panel host whose tab stacks the local shortcut may switch.
-
-        The main window's host plus each floating panel window's own host:
-        tab stacks live wherever the stacked panels were parked, and a
-        floating window carries the host owning its pages.
-        """
+        """Main column, side docks and distinct floating hosts; center uses its outer bar."""
         hosts = []
         main_host = getattr(self, "panel_host", None)
         if main_host is not None:
             hosts.append(main_host)
+        docks = getattr(self, "picker_drop", None)
+        if docks is not None:
+            hosts.extend(docks.side_tab_hosts())
         windows_of = getattr(self, "floating_windows", None)
         windows = windows_of() if callable(windows_of) else {}
-        seen = {id(main_host)}
+        seen = {id(host) for host in hosts}
         for window in (windows or {}).values():
             host = getattr(window, "panel_host", None)
             if host is None or id(host) in seen:
@@ -1819,6 +1733,11 @@ class LayoutMixin:
                 return self, picker_bar
             under = QApplication.widgetAt(global_pos)
             top = under.window() if under is not None else None
+            docks = getattr(self, "picker_drop", None)
+            if docks is not None and (top is None or top is self._own_top_window()):
+                center = docks.center_tab_at(global_pos)
+                if center is not None:
+                    return docks, center
             hosts = self._tab_toggle_hosts()
             hosts.sort(key=lambda host: 0 if host.window() is top else 1)
             for host in hosts:
@@ -1835,11 +1754,10 @@ class LayoutMixin:
 
     def _is_lab_view_shortcut_zone(self, global_pos: QPoint | None = None) -> bool:
         """True when *global_pos* is over a wheel/LAB picker view that supports LAB toggle."""
-        if (self._floating_wheel_page_at(global_pos, require_lab=False) is not None
-                and self._floating_wheel_page_at(global_pos) is None):
-            return False
-        return (self._floating_wheel_page_at(global_pos) is not None
-                or self._is_lab_toggle_zone(global_pos))
+        face_at = getattr(self, 'workspace_face_at', None)
+        if callable(face_at) and face_at(global_pos) is not None:
+            return True
+        return self._is_lab_toggle_zone(global_pos)
 
     def _run_tab_shortcut(self, global_pos: QPoint | None = None) -> bool:
         """Advance the tab stack under *global_pos* (picker tabs or slider tabs)."""
@@ -1854,14 +1772,11 @@ class LayoutMixin:
         return True
 
     def _run_lab_view_shortcut(self, global_pos: QPoint | None = None) -> bool:
-        """Toggle wheel ⇄ LAB on the floating or main picker pane under *global_pos*."""
-        page = self._floating_wheel_page_at(global_pos)
-        if page is not None:
-            page.toggle_view()
-            print("[Hotkeys] Local LAB shortcut: floating wheel/LAB")
+        """Flip the group under the pointer, or switch the main picker only."""
+        face_at = getattr(self, 'workspace_face_at', None)
+        if callable(face_at) and (hit := face_at(global_pos)) is not None:
+            self.workspace_flip_at(*hit)
             return True
-        if self._floating_wheel_page_at(global_pos, require_lab=False) is not None:
-            return False
         if self._is_lab_toggle_zone(global_pos):
             self.toggle_picker_mode()
             print("[Hotkeys] Local LAB shortcut: picker wheel/LAB")
@@ -2134,16 +2049,7 @@ class LayoutMixin:
                 lab_sq = getattr(self, "lab_square", None)
                 if lab_sq is not None and getattr(lab_sq, "dragging", False):
                     slider_down = True
-                flab_fn = getattr(self, "_floating_lab_squares", None)
-                for _sq in (flab_fn() if callable(flab_fn) else ()):
-                    if getattr(_sq, "dragging", False):
-                        slider_down = True
-                        break
-                _flab_page = getattr(self, "_floating_lab_page", None)
-                if _flab_page is not None and (
-                    getattr(getattr(_flab_page, "lab_square", None), "dragging", False)
-                    or getattr(getattr(_flab_page, "lab_slider", None), "dragging", False)
-                ):
+                if standalone_lab_drags(self):
                     slider_down = True
             if wheel_dragging or slider_down:
                 _pen_debug("  dragging, blank")

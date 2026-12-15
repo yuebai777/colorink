@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -50,6 +51,14 @@ _CSP_VERSION_TIPS: dict[str, str] = {
 # NOTE: SAI UI refresh has no options any more — it is a single always-on
 # full mode (swatch repaint + verified stroke-preview click), so there is no
 # item table here. Keep the SAI2 version row above user-visible.
+
+
+def _step_value_label(text=""):
+    label = QLabel(text)
+    label.setObjectName("StepValueLabel")
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+    return label
 
 
 class NonScrollComboBox(QComboBox):
@@ -104,29 +113,20 @@ class SettingsHelpersMixin:
 
     def _make_hotkey_row(self, hotkey_type, initial_val, changed,
                          allow_mouse=False):
-        """One hotkey row: capture button + an explicit「无」unbind button.
-
-        ``changed`` receives the new value ("" after unbinding). The「无」button
-        is the visible, always-labelled way to clear a binding; it hides while
-        the row is already unbound (nothing left to clear) and the freed width
-        goes to the capture button. The caller stores the returned widgets as
-        ``btn_<name>`` / ``btn_<name>_none`` so ``refresh_ui`` and the tooltip
-        catalog can reach them.
-
-        Returns ``(row_widget, button, none_button)``; the caller adds the row
-        to its grid (instead of the bare button) so the two sit side by side.
-        """
+        """Keep capture and clear columns aligned even for unbound keys."""
         from ui.hotkey_button import HotkeyButton
 
         button = HotkeyButton(hotkey_type, initial_val, allow_mouse=allow_mouse)
+        button.setObjectName("HotkeyCapture")
         button.hotkeyChanged.connect(changed)
 
-        none_btn = QPushButton("无")
+        none_btn = QPushButton(i18n.tr("清除"))
         none_btn.setObjectName("HotkeyNoneButton")
-        none_btn.setFixedSize(22, 24)
+        policy = none_btn.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        none_btn.setSizePolicy(policy)
         none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         none_btn.setEnabled(bool(initial_val))
-        none_btn.setToolTip(i18n.tr("解绑此快捷键（设为「无」）"))
         none_btn.clicked.connect(button.unbind)
 
         row = QWidget()
@@ -135,6 +135,7 @@ class SettingsHelpersMixin:
         row_layout.setSpacing(4)
         row_layout.addWidget(button, 1)
         row_layout.addWidget(none_btn, 0)
+        none_btn.setVisible(bool(initial_val))
         return row, button, none_btn
 
     @staticmethod

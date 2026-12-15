@@ -511,7 +511,7 @@ class TestIdentifyDrawingApp:
         assert identify_drawing_app("", "Adobe Photoshop 2024") == "ps"
         assert identify_drawing_app("", "SAI Ver.2") == "sai"
         assert identify_drawing_app("", "CLIP STUDIO PAINT") == "csp"
-        assert identify_drawing_app("", "优动漫 PAINT EX") == "csp"
+        assert identify_drawing_app("", "优动漫 PAINT EX") == "udm"
 
 
 class TestFindRunningDrawingSoftware:

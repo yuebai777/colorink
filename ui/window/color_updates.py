@@ -6,6 +6,7 @@ in sync.
 """
 
 import colorsys
+from functools import lru_cache
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
@@ -32,10 +33,12 @@ from ui.color_conversions import (
 from ui.color_history import ColorHistoryWidget
 from ui.color_mixer import ColorMixerWidget
 from ui.color_model import Color
-from ui.swatch_bar import SwatchBarPanel
 from ui.color_wheel import hsv_to_rgb, rgb_to_hsv
+from ui.swatch_bar import SwatchBarPanel
 from ui.widgets import GradientSlider, SliderValueLabel
+from ui.window.lab_pages import standalone_lab_pages, sync_lab_color
 from ui.window.module_defs import _C_SCALE, _C_SLIDER_MAX
+from ui.window.picker_elements import decorated_wheels
 
 
 def apply_slider_bleed(owner, bleed) -> int:
@@ -75,6 +78,44 @@ def apply_slider_bleed(owner, bleed) -> int:
                         and callable(getattr(container, "updateGeometry", None))):
                     container.updateGeometry()
     return amount
+
+
+def _chroma_text(value):
+    return f"{value / _C_SCALE:.3f}"
+
+
+def slider_value_formatter(channel):
+    """Use the same formatting for range measurement and live readouts."""
+    return _chroma_text if channel == "C_oklch" else str
+
+
+def display_hsv(owner, color: Color) -> tuple[float, float, float]:
+    """Resolve the same HSV for live projections and pages shown later."""
+    # A companion hint belongs to one snapshot only. RGB can't recover its
+    # hue on grey or saturation at black.
+    hint = getattr(owner, "_display_hsv_override", None)
+    if hint is not None and hint[0] is color:
+        return hint[1]
+    if color.source_space == "rgb" and color.hsv[1] < 0.5:
+        # Slots/history can supply a Color built outside ColorState.
+        hue = getattr(getattr(owner, "color_state", None), "_hue_hsv", None)
+        if hue is not None:
+            return hue, color.hsv[1], color.hsv[2]
+    return color.hsv
+
+
+@lru_cache(maxsize=8)
+def lab_lightness_range(mode, a, b, lightness, include_current=False):
+    """Vertical L-bar mask, shared only for identical native coordinates."""
+    def in_gamut(L):
+        if mode == "oklab":
+            r, g, bv = oklab_to_rgb(L / 100.0, a, b)
+        else:
+            r, g, bv = lab_to_rgb(L, a, b)
+        return 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= bv <= 255.0
+
+    return ColorUpdatesMixin._compute_L_gamut_range(
+        in_gamut, current_L=lightness, as_int=False, include_current=include_current)
 
 
 class ColorUpdatesMixin:
@@ -252,7 +293,6 @@ class ColorUpdatesMixin:
             # Label
             label_text = chan.split("_")[0].upper()
             label = QLabel(label_text)
-            label.setFixedWidth(12)
             label.setObjectName("ChannelLabel")
             self.slider_labels[chan] = label
             
@@ -275,7 +315,6 @@ class ColorUpdatesMixin:
                 slider.setRange(0, 255)
                 
             val_label = SliderValueLabel(slider)
-            val_label.setFixedWidth(27)
             val_label.setObjectName("ValueLabel")
             val_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             
@@ -352,7 +391,15 @@ class ColorUpdatesMixin:
                 self._wheel_event_source = None
             return
         space, values = wheel.native_color_values()
-        color = self.color_state.set_from(space, values)
+        # set_color(rgb) updates HSV but leaves the previous OKLCh intact.
+        # Trust RGB only for that idle edit, never over a fresh native value.
+        previous = self.color_state.current
+        if (space == "oklch" and not wheel.dragging and previous is not None
+                and values == previous.oklch and (r, g, b) != previous.rgb):
+            color = self.color_state.set_from("rgb", (r, g, b))
+            self._sync_wheel_page(wheel, color)
+        else:
+            color = self.color_state.set_from(space, values)
         self._wheel_event_source = wheel
         try:
             self._project_color(color, source="wheel")
@@ -438,21 +485,32 @@ class ColorUpdatesMixin:
 
     def _sync_wheel_page(self, wheel, color=None) -> None:
         """Bring a page's wheel up to date without a round-trip loss."""
-        if wheel is None:
+        if (wheel is None or getattr(wheel, "dragging", None)
+                or wheel is getattr(self, "_wheel_event_source", None)):
             return
         if color is None:
             color = self.color_state.current
         if color is None:
             return
-        mode = getattr(wheel, "wheel_mode", "")
-        # Always refresh the HSV triplet first: the indicator, get_color()
-        # and the RGB-family slices read it, while OKLCh/VHSV add their exact
-        # native coordinates on top.
-        wheel.set_color(*color.rgb, block_signals=True)
-        if mode == "oklch-slice":
+        mode = wheel.wheel_mode
+        # The setters reuse the wheel's own last hue for neutrals. A hidden
+        # module may not have seen the last chromatic edit, so seed it from
+        # the shared colour, not the page's initial red or rounded RGB.
+        hsv = display_hsv(self, color)
+        values = color.vhsv if mode == "vhsv-square" else hsv
+        if values[1] <= 0.5:
+            wheel._last_hue = hsv[0]
+            values = (hsv[0], values[1], values[2])
+        # Setters clear the exact release anchor, even on a no-op refresh.
+        if mode == "vhsv-square":
+            if wheel.native_color_values()[1] != values:
+                wheel.set_vhsv(*values)
+            return
+        if (wheel.h, wheel.s, wheel.v) != hsv:
+            wheel.set_hsv(*hsv)
+        if (mode == "oklch-slice"
+                and wheel.native_color_values() != ("oklch", color.oklch)):
             wheel.set_oklch(*color.oklch)
-        elif mode == "vhsv-square":
-            wheel.set_vhsv(*color.vhsv)
 
     def _sync_other_wheels(self, source=None) -> None:
         """Keep the other visible wheel pages / floating wheels in sync."""
@@ -473,6 +531,7 @@ class ColorUpdatesMixin:
             self._sync_wheel_page(wheel, color)
 
     def on_lab_square_color_changed(self, r, g, b):
+        self.lab_slider.set_lightness(self.lab_square.L)
         self._on_lab_square_color_changed(self.lab_square, r, g, b)
 
     def on_floating_lab_color_changed(self, square, r, g, b):
@@ -510,24 +569,6 @@ class ColorUpdatesMixin:
             self._project_color(color, source="lab")
         finally:
             self._lab_square_source = None
-
-    def _floating_lab_squares(self):
-        pages = getattr(self, "_floating_wheel_pages", None) or {}
-        for page in list(pages.values()):
-            try:
-                square = getattr(page, "lab_square", None)
-            except RuntimeError:
-                continue
-            if square is not None:
-                yield square
-
-    @staticmethod
-    def _sync_lab_square(square, rf, gf, bf, oklab) -> None:
-        if oklab is not None and square.render_mode == "oklab":
-            L_ok, a_ok, b_ok = oklab
-            square.set_oklab(L_ok, a_ok, b_ok, block_signals=True)
-        else:
-            square.set_color(rf, gf, bf, block_signals=True)
 
     def _sender_channel_for(self, channels: tuple[str, ...]) -> str | None:
         sender = self.sender()
@@ -818,21 +859,13 @@ class ColorUpdatesMixin:
                         _wheel.update()
                 except RuntimeError:
                     continue
-        flab_fn = getattr(self, "_floating_lab_squares", None)
-        for _sq in (flab_fn() if callable(flab_fn) else ()):
+        for page in standalone_lab_pages(self):
             try:
-                _sq.schedule_full_prewarm(50)
-                _sq.update()
-            except RuntimeError:
+                square = page.lab_square
+                square.schedule_full_prewarm(50)
+                square.update()
+            except (RuntimeError, AttributeError):
                 continue
-        _flab_page = getattr(self, "_floating_lab_page", None)
-        _flab_sq = getattr(_flab_page, "lab_square", None) if _flab_page is not None else None
-        if _flab_sq is not None:
-            try:
-                _flab_sq.schedule_full_prewarm(50)
-                _flab_sq.update()
-            except RuntimeError:
-                pass
         r, g, b = self.current_rgb
         # On drag release, cancel any pending deferred render and run the
         # heavy visual work synchronously so the settled color's groove
@@ -916,8 +949,7 @@ class ColorUpdatesMixin:
         """Background pre-render of the LAB visualizer."""
         if not self.lab_square.isVisible() and hasattr(self, "stack"):
             self.lab_square.resize(self.stack.size())
-            r, g, b = self.current_rgb
-            self.lab_square.set_color(r, g, b, block_signals=True)
+            sync_lab_color(self)
             self.lab_square.prerender()
 
     def _schedule_deferred_color_updates(self, r, g, b, rgb_float=None):
@@ -1259,31 +1291,16 @@ class ColorUpdatesMixin:
             a_val = getattr(self, "_gamut_lab_a", self.lab_square.a)
             b_val = getattr(self, "_gamut_lab_b", self.lab_square.b)
 
-        def in_gamut(L):
-            if mode == "oklab":
-                r, g, bv = oklab_to_rgb(L / 100.0, a_val, b_val)
-            else:
-                r, g, bv = lab_to_rgb(L, a_val, b_val)
-            return 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= bv <= 255.0
-
         current_L = getattr(self.lab_slider, "L", getattr(self.lab_square, "L", None))
-        min_L, max_L = self._compute_L_gamut_range(
-            in_gamut, current_L=current_L, as_int=False,
-            include_current=include_current)
-        self.lab_slider.set_in_gamut_range(min_L, max_L)
-        lab_page = getattr(self, "_floating_lab_page", None)
-        if lab_page is not None and getattr(lab_page, "lab_slider", None) is not None:
+        self.lab_slider.set_in_gamut_range(*lab_lightness_range(
+            mode, a_val, b_val, current_L, include_current))
+        for page in standalone_lab_pages(self):
             try:
-                lab_page.lab_slider.set_in_gamut_range(min_L, max_L)
-            except RuntimeError:
-                pass
-        for wpage in (getattr(self, "_floating_wheel_pages", None) or {}).values():
-            wslider = getattr(wpage, "lab_slider", None)
-            if wslider is not None:
-                try:
-                    wslider.set_in_gamut_range(min_L, max_L)
-                except RuntimeError:
-                    continue
+                square, slider = page.lab_square, page.lab_slider
+                slider.set_in_gamut_range(*lab_lightness_range(
+                    square.render_mode, square.a, square.b, slider.L, include_current))
+            except (RuntimeError, AttributeError):
+                continue
 
     def _update_all_L_gamut_ranges(self):
         """Update out-of-gamut visual marking on all L sliders."""
@@ -1310,7 +1327,7 @@ class ColorUpdatesMixin:
             include_current=(source in ("sliders_lab_L", "sliders_oklab_L")))
 
     def _iter_readouts(self):
-        """Yield all live inline color readouts (main panes + floating wheels)."""
+        """Yield all live inline readouts, including inactive tabs and floats."""
         for _ro_attr in ("readout_wheel", "readout_lab"):
             _ro = getattr(self, _ro_attr, None)
             if _ro is not None:
@@ -1318,9 +1335,8 @@ class ColorUpdatesMixin:
         _swatch_ro = getattr(getattr(self, "swatch_bar", None), "readout", None)
         if _swatch_ro is not None:
             yield _swatch_ro
-        pages = getattr(self, "_floating_wheel_pages", None) or {}
-        for _wpage in pages.values():
-            _ro = getattr(_wpage, "readout", None)
+        for page in (*decorated_wheels(self), *standalone_lab_pages(self)):
+            _ro = getattr(page, "readout", None)
             if _ro is not None:
                 yield _ro
 
@@ -1356,7 +1372,8 @@ class ColorUpdatesMixin:
         self._source_space = color.source_space
         self._source_values = self._color_source_dict(color)
         self._current_rgb_float = color.rgb_float
-        resolved_hsv = color.hsv if hsv is None else hsv
+        self._display_hsv_override = (color, hsv) if hsv is not None else None
+        resolved_hsv = display_hsv(self, color)
         iter_ro = getattr(self, "_iter_readouts", None)
         if callable(iter_ro):
             for _ro in iter_ro():
@@ -1370,7 +1387,7 @@ class ColorUpdatesMixin:
                                   vhsv=color.vhsv)
         except TypeError:
             self.update_ui_colors(color.r, color.g, color.b, source=source,
-                                  hsv=color.hsv if hsv is None else hsv,
+                                  hsv=resolved_hsv,
                                   oklch=color.oklch, oklab=color.oklab)
         sync_wheels = getattr(self, "_sync_other_wheels", None)
         if callable(sync_wheels):
@@ -1481,60 +1498,33 @@ class ColorUpdatesMixin:
         if source != "mixer" and hasattr(self, "color_mixer"):
             self.color_mixer.sync_external_color(r_i, g_i, b_i)
 
-        # 2) Sync Color Wheel (Only if visible or during init)
-        if source == "init" or (source != "wheel" and self.color_wheel.isVisible()):
-            if self.color_wheel.wheel_mode == "vhsv-square":
-                if vhsv is not None:
-                    self.color_wheel.set_vhsv(vhsv[0], vhsv[1], vhsv[2])
-                elif hsv is not None:
-                    self.color_wheel.set_hsv(hsv[0], hsv[1], hsv[2])
-                else:
-                    self.color_wheel.set_color(r_i, g_i, b_i, block_signals=True)
-            elif hsv is not None:
-                self.color_wheel.set_hsv(hsv[0], hsv[1], hsv[2])
-            else:
-                self.color_wheel.set_color(r_i, g_i, b_i, block_signals=True)
-            # Push direct OKLCh state so the indicator avoids HSV→RGB→OKLCh drift
-            if self.color_wheel.wheel_mode == "oklch-slice":
-                if oklch is not None:
-                    L_ok, C_ok, h_ok = oklch
-                else:
-                    L_ok, C_ok, h_ok = rgb_to_oklch(rf, gf, bf)
-                self.color_wheel.set_oklch(L_ok, C_ok, h_ok)
+        # 2) Seed the picker before first show. _project_color already syncs
+        # every visible wheel, including color_wheel if it has been docked.
+        # A separate write here would bypass the drag and no-op guards.
+        if source == "init":
+            self._sync_wheel_page(self.color_wheel)
 
         # 3) Sync LAB Square / Slider (Only if visible or during init)
         lab_source = getattr(self, "_lab_square_source", None)
         if (source == "init"
                 or (source != "lab" or lab_source is not self.lab_square)
                 and self.lab_square.isVisible()):
-            self._sync_lab_square(self.lab_square, rf, gf, bf, oklab)
-            self.lab_slider.set_lightness(
-                self.lab_square.L
-            )
-        # Every floating LAB page follows the same central colour; the page
+            sync_lab_color(self, rgb_float=rgb_float, oklab=oklab)
+        # Every standalone LAB page follows the same central colour; the page
         # that produced this event already has it and is skipped.
-        try:
-            for square in self._floating_lab_squares():
-                if square is lab_source or getattr(square, "dragging", False):
-                    continue
-                self._sync_lab_square(square, rf, gf, bf, oklab)
-            for wpage in (getattr(self, "_floating_wheel_pages", None) or {}).values():
-                wsq = getattr(wpage, "lab_square", None)
-                wsl = getattr(wpage, "lab_slider", None)
-                if (wsq is not None and wsl is not None
-                        and wsq is not lab_source
-                        and not getattr(wsl, "dragging", False)):
-                    wsl.set_lightness(wsq.L)
-            lab_page = getattr(self, "_floating_lab_page", None)
-            if lab_page is not None:
+        for lab_page in standalone_lab_pages(self):
+            try:
                 lsq = getattr(lab_page, "lab_square", None)
                 lsl = getattr(lab_page, "lab_slider", None)
-                if (lsq is not lab_source
-                        and not getattr(lsq, "dragging", False)
-                        and not getattr(lsl, "dragging", False)):
+                if getattr(lsq, "dragging", False) or getattr(lsl, "dragging", False):
+                    # Keep the handle under the pointer. Reconcile a newer
+                    # external colour or an SV-locked projection on release.
+                    lab_page._sync_after_drag = (lsq is not lab_source
+                                                 or getattr(self, "_sv_lock_projection", False))
+                elif lsq is not lab_source:
                     lab_page._sync_lab_from_owner()
-        except RuntimeError:
-            pass
+            except (RuntimeError, AttributeError):
+                continue
 
         # 4) Sync Sliders
         # Block signals for all sliders during sync
@@ -1549,8 +1539,11 @@ class ColorUpdatesMixin:
             self.slider_widgets["G"][0].setValue(g_i)
             self.slider_widgets["B"][0].setValue(b_i)
         
+        # A floating wheel projects before the docked wheel catches up.
+        # In that case use the event's colour, not the docked wheel's cache.
         use_wheel_cache = (
             source == "wheel" and not getattr(self, "_sv_lock_projection", False)
+            and getattr(self, "_wheel_event_source", None) is self.color_wheel
         )
 
         # HSV Values
@@ -1654,12 +1647,9 @@ class ColorUpdatesMixin:
         # Update labels and gradient stylesheets
         for chan in all_chans:
             if chan in self.slider_widgets:
-                val = self.slider_widgets[chan][0].value()
-                if chan == "C_oklch":
-                    # Absolute chroma label (0.001 resolution).
-                    self.slider_widgets[chan][1].setText(f"{val / _C_SCALE:.3f}")
-                else:
-                    self.slider_widgets[chan][1].setText(str(val))
+                slider, label = self.slider_widgets[chan]
+                formatter = slider_value_formatter(chan)
+                label.setText(formatter(slider.value()))
             
         # ── Gamut-range chromaticity snapshots ─────
         # Direct high-precision floats: inside gamut, coordinates are constant (zero jitter).

@@ -6,8 +6,9 @@ import os
 from types import SimpleNamespace
 
 import pytest
-from PyQt6.QtCore import QPoint, QRect
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PyQt6.QtGui import QCursor, QMouseEvent, QPointingDevice, QTabletEvent
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from core import config, global_hotkeys, i18n
@@ -17,7 +18,7 @@ from ui.settings_sidebar import SettingsSidebar
 from ui.window.floating_mixin import FloatingPanelsMixin
 from ui.window.hotkey_mixin import FLOAT_POPUP_HOTKEY_PREFIX, HotkeyMixin
 from ui.window.picker_actions import PickerActionsMixin
-from ui.window.popup_mixin import PopupPanelMixin
+from ui.window.popup_mixin import MAIN_POPUP_TARGET, PopupPanelMixin
 from ui.window.tray_mixin import TrayMixin
 
 
@@ -273,6 +274,126 @@ def test_popup_saves_home_geometry_and_skips_during_capture(qapp, tmp_path, monk
     assert host._active_popup is None
 
 
+@pytest.mark.parametrize("target", [MAIN_POPUP_TARGET, "wheel.hsv"])
+@pytest.mark.parametrize("pen", [False, True])
+def test_popup_blocks_only_the_dismissing_gesture(qapp, monkeypatch, target, pen):
+    watch = []
+    monkeypatch.setattr(global_hotkeys, "set_outside_click_watch_enabled", watch.append)
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    home = QPoint(40, 50)
+    host.move(home)
+    host.show()
+    win = host if target == MAIN_POPUP_TARGET else _make_floating(
+        host, target, QLabel("Wheel"), home)
+    win.show()
+    qapp.processEvents()
+    screen = qapp.primaryScreen()
+    center = screen.availableGeometry().center()
+    assert host.toggle_popup_target(target, center)
+    # The asynchronous watcher must not dismiss before Qt receives the press.
+    assert True not in watch
+    shield = next(s for s in host._active_popup.shield.windows if s.screen() == screen)
+    assert shield.isVisible()
+    assert not shield.mask().contains(shield.mapFromGlobal(center))
+    outside = QPoint(10, 10)
+    assert shield.mask().contains(outside)
+    left = Qt.MouseButton.LeftButton
+
+    def tablet(kind, pos):
+        down = kind != QEvent.Type.TabletRelease
+        event = QTabletEvent(kind, QPointingDevice.primaryPointingDevice(),
+                             QPointF(pos), QPointF(shield.mapToGlobal(pos)),
+                             0.5 if down else 0, 0, 0, 0, 0, 0,
+                             Qt.KeyboardModifier.NoModifier, left,
+                             left if down else Qt.MouseButton.NoButton)
+        event.ignore()
+        qapp.sendEvent(shield, event)
+        assert event.isAccepted()
+
+    if pen:
+        tablet(QEvent.Type.TabletPress, outside)
+    else:
+        QTest.mousePress(shield, left, pos=outside)
+    qapp.processEvents()
+    assert host._active_popup is None
+    assert win.pos() == home
+    assert shield.isVisible()
+    # Drag back through the former panel area before lifting.
+    end = shield.mapFromGlobal(center)
+    if pen:
+        tablet(QEvent.Type.TabletMove, end)
+        # A compatibility mouse release must not end a live pen stroke.
+        QTest.mouseRelease(shield, left, pos=end)
+        assert shield.isVisible()
+        tablet(QEvent.Type.TabletRelease, end)
+    else:
+        QTest.mouseMove(shield, end)
+        QTest.mouseRelease(shield, left, pos=end)
+    assert not shield.isVisible()
+    host.hide()
+
+
+def test_popup_shield_follows_panel_and_leaves_shortcuts_alone(qapp, monkeypatch):
+    monkeypatch.setattr(global_hotkeys, "set_outside_click_watch_enabled", lambda _: None)
+    monkeypatch.setattr(global_hotkeys, "_bound_mouse_names", {"popupMainWindowKey": "RightButton"})
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    center = qapp.primaryScreen().availableGeometry().center()
+    host.toggle_popup_target(MAIN_POPUP_TARGET, center)
+    shield = next(s for s in host._active_popup.shield.windows if s.screen() == qapp.primaryScreen())
+    host.move(center + QPoint(20, 0))
+    assert shield.mask().contains(shield.mapFromGlobal(center))
+    assert not shield.mask().contains(shield.mapFromGlobal(host.frameGeometry().center()))
+    QTest.mouseClick(shield, Qt.MouseButton.RightButton, pos=QPoint(10, 10))
+    assert host._active_popup is not None
+    host.picker_overlay.is_active = True
+    QTest.mouseClick(shield, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    host.picker_overlay.is_active = False
+    assert host._active_popup is not None
+    host.toggle_popup_target(MAIN_POPUP_TARGET)
+    assert host._active_popup is None
+    assert not shield.isVisible()
+    host.toggle_popup_target(MAIN_POPUP_TARGET, center)
+    shields = host._active_popup.shield.windows
+    host.hide()
+    assert not any(s.isVisible() for s in shields)
+
+
+def test_popup_drag_across_screens_waits_for_matching_release(qapp, monkeypatch):
+    # Model two hit targets even on a single-screen / offscreen platform.
+    screen = qapp.primaryScreen()
+    monkeypatch.setattr(QApplication, "screens", staticmethod(lambda: [screen, screen]))
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    host.toggle_popup_target(MAIN_POPUP_TARGET, screen.availableGeometry().center())
+    first, second = host._active_popup.shield.windows
+    outside = QPoint(10, 10)
+    QTest.mousePress(first, Qt.MouseButton.LeftButton, pos=outside)
+    assert host._active_popup is None
+    assert first.isVisible() and second.isVisible()
+    QTest.mouseRelease(second, Qt.MouseButton.MiddleButton, pos=outside)
+    assert first.isVisible() and second.isVisible()
+    QTest.mouseRelease(second, Qt.MouseButton.LeftButton, pos=outside)
+    assert not first.isVisible() and not second.isVisible()
+    host.hide()
+
+
+def test_popup_suspends_shield_before_picker_snapshot(qapp):
+    host = _PopupHarness({"popupBlockOutsideClick": True, "mouseHotkeyZoneFilter": False})
+    host.toggle_popup_target(MAIN_POPUP_TARGET)
+    shields = host._active_popup.shield.windows
+
+    def start():
+        assert not any(s.isVisible() for s in shields)
+        host.picker_overlay.is_active = True
+
+    host.picker_overlay.start = start
+    host.on_hotkey_triggered("pickKey")
+    host.picker_overlay.is_active = False
+    host._on_picker_deactivated()
+    assert any(s.isVisible() for s in shields)
+    host.dismiss_active_popup()
+    host.hide()
+
+
 def test_outside_click_hook_ignores_bound_mouse_hotkeys(monkeypatch):
     import mouse as _mouse
 
@@ -331,6 +452,20 @@ def test_settings_sidebar_popup_hotkeys_binding_and_persistence(qapp, tmp_path, 
     sidebar.refresh_floating_hotkeys_ui()
     assert not sidebar._lbl_popup_empty_hint.isHidden()
     assert sidebar._popup_hotkey_entries == {}
+
+    assert cfg["popupBlockOutsideClick"] is False
+    sidebar.cb_popup_block_click.click()
+    assert host.cfg["popupBlockOutsideClick"] is True
+    i18n.set_language(i18n.LANG_EN)
+    try:
+        sidebar.retranslate()
+        assert sidebar.cb_popup_block_click.text().isascii()
+        assert "stroke" in sidebar.cb_popup_block_click.toolTip()
+        assert sidebar.cb_popup_block_click.isChecked()
+    finally:
+        i18n.set_language(i18n.LANG_ZH)
+    sidebar.cb_popup_block_click.click()
+    assert config.load_hotkey_config()["popupBlockOutsideClick"] is False
 
     # Bind main window popup hotkey
     sidebar.btn_popup_main._finish_capture("F5")
@@ -466,6 +601,9 @@ def test_settings_sidebar_prompts_and_replaces_conflict_when_visible(qapp, tmp_p
         def setWindowTitle(self, title):
             replaced_calls.append(title)
 
+        def setTextFormat(self, *_args):
+            pass
+
         def setText(self, text):
             replaced_calls.append(text)
 
@@ -494,3 +632,68 @@ def test_settings_sidebar_prompts_and_replaces_conflict_when_visible(qapp, tmp_p
     host.hide()
 
 
+def test_picker_activation_hides_popup_shield_and_deactivation_restores_it(qapp):
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    host.toggle_popup_target(MAIN_POPUP_TARGET)
+    shields = host._active_popup.shield.windows
+    assert any(shield.isVisible() for shield in shields)
+
+    host._on_picker_activated()
+    assert not any(shield.isVisible() for shield in shields)
+
+    host.picker_overlay.is_active = False
+    host._on_picker_deactivated()
+    assert any(shield.isVisible() for shield in shields)
+    host.dismiss_active_popup()
+    host.hide()
+
+
+def test_popup_shield_disarm_handles_a_destroyed_target(qapp):
+    from PyQt6 import sip
+    from ui.window.popup_shield import PopupClickShield
+
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    target = QWidget()
+    target.resize(80, 80)
+    shield = PopupClickShield(host, target)
+    sip.delete(target)
+
+    shield.disarm()
+
+    assert shield._target is None
+    qapp.processEvents()
+    host.hide()
+
+
+def test_popup_shield_does_not_swallow_clicks_on_an_active_menu(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QMenu
+
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    host.toggle_popup_target(MAIN_POPUP_TARGET)
+    shield = next(
+        window for window in host._active_popup.shield.windows
+        if window.screen() == qapp.primaryScreen()
+    )
+    outside = QPoint(10, 10)
+    global_pos = shield.mapToGlobal(outside)
+    menu = QMenu()
+    menu.addAction("Item")
+    menu.setGeometry(QRect(global_pos.x() - 100, global_pos.y() - 100, 200, 200))
+    menu.show()
+    monkeypatch.setattr(QApplication, "activePopupWidget", staticmethod(lambda: menu))
+
+    host._active_popup.shield.refresh()
+    assert not shield.mask().contains(outside)
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonPress, QPointF(outside), QPointF(global_pos),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(shield, event)
+
+    assert not event.isAccepted()
+    assert host._active_popup is not None
+    menu.hide()
+    menu.deleteLater()
+    host.dismiss_active_popup()
+    host.hide()

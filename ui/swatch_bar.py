@@ -381,7 +381,8 @@ class SwatchBarPanel(QWidget):
     def set_compare_state(
         self, color: QColor | None, active: bool, *, animate: bool = True,
     ) -> None:
-        self._strip.set_compare_state(color, active, animate=animate)
+        cfg = getattr(self.owner, "cfg", None) or {}
+        self._strip.set_compare_state(color, active and cfg.get("showColorCompare", True), animate=animate)
 
     def set_theme_colors(
         self, active_border, inactive_border, swatch_shape: str | None = None,

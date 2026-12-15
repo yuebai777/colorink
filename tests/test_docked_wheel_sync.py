@@ -1,0 +1,379 @@
+"""Raw wheel panels in the main window share colour, not picker selection."""
+
+from unittest.mock import patch
+
+import pytest
+from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt6.QtTest import QSignalSpy, QTest
+from PyQt6.QtWidgets import QApplication
+
+from core import config
+from ui.color_preview_box import ColorPreviewBox
+from ui.main_window import MainWindow
+from ui.panels import rearrange, tree
+from ui.widgets.color_value_readout import ColorValueReadout
+from ui.widgets.picker_icon_button import PickerIconButton
+
+
+@pytest.fixture(scope='module')
+def app():
+    return QApplication.instance() or QApplication(['test', '-platform', 'offscreen'])
+
+
+@pytest.fixture
+def w(app, tmp_path, monkeypatch):
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    cfg = config.default_hotkey_config()
+    cfg.update(onlyShowInCsp=False, hideOnPopupMenu=False, colorSpaceModule='hsv')
+    config.save_hotkey_config(cfg)
+    for service in ('init_hotkeys', 'init_memory_sync', 'init_foreground_tracker', 'init_tray'):
+        monkeypatch.setattr(MainWindow, service, lambda self: None)
+    window = MainWindow()
+    window.show()
+    app.processEvents()
+    try:
+        yield window
+    finally:
+        app.removeEventFilter(window)
+        window.hide()
+        for timer in window.findChildren(QTimer):
+            timer.stop()
+        window.deleteLater()
+        app.processEvents()
+
+
+@pytest.mark.parametrize('key, zone', [('hls', rearrange.RIGHT), ('lch', rearrange.BOTTOM)])
+def test_drop_reveals_current_colour_immediately(w, key, zone):
+    panel = w.wheel_panels[key]
+    wheel = panel.wheel
+    changes = QSignalSpy(wheel.colorChanged)
+    colour = w.color_state.set_from('hsv', (213.125, 71.25, 66.5))
+    w._project_color(colour, source='picker')
+    assert not wheel.isVisible()
+    pid = f'wheel.{key}'
+    assert w.picker_drop.apply_panel_drop((pid,), zone)
+    host = w.picker_drop.host_owning(pid)
+    assert (host is w.panel_host) == (zone == rearrange.BOTTOM)
+    assert host.widget_for(pid) is panel and wheel.isVisible()
+    assert (wheel.h, wheel.s, wheel.v) == colour.hsv
+    if key == 'lch':
+        assert wheel.native_color_values() == ('oklch', colour.oklch)
+    assert not changes
+
+
+@pytest.mark.parametrize('zone', [rearrange.RIGHT, rearrange.BOTTOM])
+def test_dock_tab_catches_up_without_replaying_hidden_edits(w, zone):
+    ids = ('wheel.hls', 'wheel.vhsv')
+    assert w.picker_drop.apply_panel_drop(ids, zone)
+    host = w.picker_drop.host_owning(ids[0])
+    host.set_tree(tree.Tabs(ids))
+    hls = w.wheel_panels['hls'].wheel
+    vhsv = w.wheel_panels['vhsv'].wheel
+    assert hls.isVisible() and not vhsv.isVisible()
+    before = vhsv.native_color_values()
+    colour = w.color_state.set_from('vhsv', (137.75, 47.125, 81.5))
+    w._project_color(colour, source='picker')
+    assert vhsv.native_color_values() == before
+    host.select_drop_page('wheel.vhsv')
+    assert vhsv.isVisible() and vhsv.native_color_values() == ('vhsv', colour.vhsv)
+    # Black cannot encode the companion's hue and saturation in 8-bit RGB.
+    hint = (194.5, 81.25, 0.0)
+    w._project_color(w.color_state.set_from('rgb', (0, 0, 0)), source='sync', hsv=hint)
+    host.select_drop_page('wheel.hls')
+    assert (hls.h, hls.s, hls.v) == hint
+
+
+def test_drag_projects_once_to_other_visible_wheels_only(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.hls',), rearrange.RIGHT)
+    assert w.picker_drop.apply_panel_drop(('wheel.lch', 'wheel.vhsv', 'wheel.rgb'), rearrange.BOTTOM)
+    wheels = {key: panel.wheel for key, panel in w.wheel_panels.items()}
+    assert all(wheel.isVisible() for wheel in wheels.values())
+    w._project_color(w.color_state.set_from('rgb', (150, 167, 181)), source='picker')
+    with patch.object(w, '_project_color', wraps=w._project_color) as project:
+        for i, (key, source) in enumerate(wheels.items()):
+            source.dragging = 'hue'
+            source.handle_hue_drag(2 + i, 0, 10, 10)
+            colour = w.color_state.current
+            assert colour.source_space == ('oklch' if key == 'lch' else key)
+            for name, other in wheels.items():
+                if other is source:
+                    continue
+                if name == 'vhsv':
+                    assert other.native_color_values() == ('vhsv', colour.vhsv)
+                else:
+                    assert (other.h, other.s, other.v) == colour.hsv
+                if name == 'lch':
+                    assert other.native_color_values() == ('oklch', colour.oklch)
+            assert w._current_module == 'hsv' and w.color_wheel is wheels['hsv']
+            source.end_drag()
+            assert project.call_count == i + 1
+
+
+@pytest.mark.parametrize('refloat', [False, True], ids=['docked', 'redocked-then-floated'])
+def test_lch_rgb_edit_does_not_replay_previous_native_colour(w, refloat):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    wheel = w.wheel_panels['lch'].wheel
+    if refloat:
+        # Explicitly select LCH on return; the usual grip return may keep RGB active.
+        assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.CENTER)
+        assert w.color_wheel is wheel and w._float_active_wheel_page()
+        assert wheel.window() is w.floating_windows()['wheel.lch']
+    assert wheel.isVisible() and w.color_wheel is not wheel
+    changes = QSignalSpy(wheel.colorChanged)
+    wheel.set_color(10, 20, 30)
+    QApplication.processEvents()
+    assert w.current_rgb == (10, 20, 30)
+    assert w.color_wheel.get_color() == (10, 20, 30)
+    assert wheel.native_color_values() == ('oklch', w.color_state.current.oklch)
+    assert len(changes) == 1
+
+    # Conversely the exact native edit wins if the RGB cache hasn't moved.
+    native = (0.62, 0.11, 138.75)
+    wheel.set_oklch(*native)
+    wheel.colorChanged.emit(*wheel.get_color())
+    assert w.color_state.current.oklch == native
+    assert w.color_wheel.get_color() == w.current_rgb
+    if refloat:
+        assert w.dock_panel('wheel.lch')
+
+
+def test_dock_show_preserves_a_live_drag(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    # Another wheel's edit or a re-show must not reset a live slice drag.
+    lch = w.wheel_panels['lch'].wheel
+    lch.dragging = 'oklch-slice'
+    lch._drag_C = 0.123
+    w.color_wheel.set_color(40, 90, 120)
+    w.wheel_panels['lch'].hide()
+    w.wheel_panels['lch'].show()
+    assert lch._drag_C == 0.123
+    lch.end_drag()
+
+
+def test_last_picker_wheel_docked_does_not_get_a_second_unguarded_write(w):
+    w.cfg['wheelModuleTabs'] = ['lch']
+    w._apply_module('lch')
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.BOTTOM)
+    wheel = w.wheel_panels['lch'].wheel
+    assert w.color_wheel is wheel and wheel.isVisible()
+    colour = w.color_state.set_from('oklch', (0.62, 0.11, 138.75))
+    w._project_color(colour, source='picker')
+    assert wheel.native_color_values() == ('oklch', colour.oklch)
+    wheel._drag_C = 0.123
+    w._project_color(colour, source='sync')
+    assert wheel._drag_C == 0.123  # unchanged colour keeps the release anchor
+    wheel.dragging = 'oklch-slice'
+    w._project_color(w.color_state.set_from('rgb', (10, 30, 40)), source='sync')
+    assert wheel.native_color_values() == ('oklch', colour.oklch)
+    wheel.end_drag()
+
+
+def _visible_elements(panel):
+    previews = [box for box in panel.findChildren(ColorPreviewBox) if box.isVisible()]
+    locks = [btn for btn in panel.findChildren(PickerIconButton)
+             if btn.isVisible() and btn.icon_kind == 'lock:sv']
+    readouts = [ro for ro in panel.findChildren(ColorValueReadout) if ro.isVisible()]
+    return previews, locks, readouts
+
+
+@pytest.mark.parametrize('zone', [rearrange.RIGHT, rearrange.BOTTOM])
+def test_docked_wheel_uses_its_own_elements_without_replacing_the_page(w, zone):
+    panel = w.wheel_panels['rgb']
+    wheel = panel.wheel
+    w.cfg['floatingWheelShowButtons'] = w.cfg['floatingWheelShowSwatches'] = False
+    w._project_color(w.color_state.set_from('rgb', (35, 166, 204)), source='picker')
+    assert w.picker_drop.apply_panel_drop(('wheel.rgb',), zone)
+    QApplication.processEvents()
+    host = w.picker_drop.host_owning('wheel.rgb')
+    assert host.widget_for('wheel.rgb') is panel and wheel.parentWidget() is panel
+    assert _visible_elements(w.wheel_panels['hsv']) == ([], [], [])
+    elements = _visible_elements(host)
+    assert tuple(map(len, elements)) == (1, 1, 1)
+    (preview,), (lock,), (readout,) = elements
+    assert preview.fg_color.getRgb()[:3] == (35, 166, 204)
+    assert readout.spec.copy_text == 'rgb(35, 166, 204)'
+    assert preview is not w.preview_box and lock is not w.btn_sv_lock
+    lock.click()
+    assert w.sv_lock.enabled and w.btn_sv_lock.isChecked()
+    w.cfg['wheelElements'] = {'wheel.rgb': {'showPickerSwatches': False,
+                                            'showColorValueReadout': False}}
+    w._sync_docked_wheel_elements()
+    assert _visible_elements(host) == ([], [lock], [])
+    w.cfg['wheelElements']['wheel.rgb'] = {'showSvLockButton': False}
+    w._sync_docked_wheel_elements()
+    assert _visible_elements(host) == ([preview], [], [readout])
+    assert w.wheel_stack.currentWidget() is w.wheel_panels['hsv']
+
+
+def test_dock_refresh_restores_only_this_wheels_compare_from_the_shared_colour(w):
+    w.cfg['wheelElements'] = {'wheel.rgb': {'showColorCompare': False}}
+    assert w.picker_drop.apply_panel_drop(('wheel.rgb',), rearrange.RIGHT)
+    assert w.picker_drop.apply_panel_drop(('wheel.hls',), rearrange.BOTTOM)
+    w._project_color(w.color_state.set_from('rgb', (35, 166, 204)), source='picker')
+    w._project_color(w.color_state.set_from('rgb', (83, 27, 160)), source='history')
+    assert w.color_compare.get_slot_compare('fg')[1]
+    pages = {page.panel_id: page for page in w._iter_docked_wheel_elements()}
+    assert set(pages) == {'wheel.rgb', 'wheel.hls'}
+    rgb, hls = pages['wheel.rgb'], pages['wheel.hls']
+    # Broadcasts must honour the individual setting before any manual refresh.
+    assert not rgb.preview._compare.active and hls.preview._compare.active
+    assert hls.preview._compare.color.getRgb()[:3] == (35, 166, 204)
+    assert rgb.preview.fg_color.getRgb()[:3] == (83, 27, 160)
+    assert rgb.readout.spec.copy_text == 'rgb(83, 27, 160)'
+    # The main preview is not the comparison model; it can be disabled too.
+    w.preview_box.set_compare_enabled(False)
+    w.cfg['wheelElements'] = {'wheel.hls': {'showColorCompare': False}}
+    w._sync_docked_wheel_elements()
+    assert rgb.preview._compare.visible and not hls.preview._compare.visible
+    assert not w.preview_box._compare.visible
+
+
+@pytest.mark.parametrize('zone', [rearrange.RIGHT, rearrange.BOTTOM])
+def test_dock_reuses_controls_and_releases_only_its_own_wrapper(w, zone):
+    pid = 'wheel.rgb'
+    panel = w.wheel_panels['rgb']
+    assert w.panel_provider()(pid) is panel and panel.parentWidget() is w.wheel_stack
+    assert w.picker_drop.apply_panel_drop((pid,), zone)
+    host = w.picker_drop.host_owning(pid)
+    page, = w._iter_docked_wheel_elements()
+    assert page.panel is panel and not page.is_floating_wheel_page
+    assert page.preview not in w._floating_preview_boxes
+    for drag in (True, False, True):
+        host.set_drag_enabled(drag)
+        host.set_tree(host.tree())
+        assert list(w._iter_docked_wheel_elements()) == [page]
+        assert host.widget_for(pid) is panel
+        assert _visible_elements(host) == ([page.preview], [page.sv_lock_btn], [page.readout])
+    assert w.picker_drop.apply_panel_drop((pid,), rearrange.CENTER)
+    assert not list(w._iter_docked_wheel_elements())
+    assert w.wheel_stack.currentWidget() is panel and panel.wheel.isVisible()
+    assert w._float_active_wheel_page()
+    floating = w.floating_windows()[pid].panel(pid)
+    assert floating.panel is panel and floating.is_floating_wheel_page
+    w._sync_docked_wheel_elements()
+    assert not list(w._iter_docked_wheel_elements())
+    assert panel.window() is w.floating_windows()[pid]
+    assert _visible_elements(floating) == ([floating.preview], [floating.sv_lock_btn], [floating.readout])
+    assert w.dock_panel(pid)
+
+
+@pytest.mark.parametrize('exclude', ['set_hidden_panels', 'set_floating_panels'])
+def test_deferred_remount_of_a_single_wheel_does_not_keep_a_deleted_root(w, exclude):
+    pid = 'wheel.rgb'
+    assert w.picker_drop.apply_panel_drop((pid,), rearrange.RIGHT)
+    host = w.picker_drop.host_owning(pid)
+    host.set_drag_enabled(False)
+    host.set_tree(tree.Leaf(pid))
+    panel = w.wheel_panels['rgb']
+    # Undo and handoff can yield to Qt before the next layout pass.
+    change = getattr(host, exclude)
+    change({pid}, remount=False)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not list(w._iter_docked_wheel_elements())
+    assert panel.parentWidget() is None
+    change(set())
+    assert host.widget_for(pid) is panel and panel.wheel.isVisible()
+    page, = w._iter_docked_wheel_elements()
+    assert page.panel is panel and page.preview.isVisible()
+
+
+@pytest.mark.parametrize('side', ['left', 'right'])
+def test_side_grip_returns_the_same_wheel_to_the_ringless_picker(tmp_path, side):
+    from tests.test_workspace_drop import _run
+    from tests.test_workspace_wheel_tabs import _GRIP
+
+    _run(tmp_path, _GRIP + f'    side = {side!r}\n' + r'''
+    from PyQt6.QtTest import QTest
+
+    w.workspace_set_option('hideHueRing', True)
+    w.workspace_set_option('wheelModuleTabs', ['hsv', 'rgb'])
+    settle()
+    pid = 'wheel.rgb'
+    panel = w.wheel_panels['rgb']
+    wheel = panel.wheel
+    assert w.color_wheel._is_ringless()
+    edge = w.picker_drop.left_host if side == 'left' else w.picker_drop.right_host
+    x = 1 if side == 'left' else w.stack.width() - 2
+    editor.changed()
+    drag(pid, w.stack, QPoint(x, w.stack.height() // 2))
+    page, = w._iter_docked_wheel_elements()
+    assert edge.widget_for(pid) is panel and w.wheel_stack.indexOf(panel) == -1
+    assert w.color_wheel._is_ringless() and not wheel._is_ringless()
+    assert page.preview.isVisible() and page.preview._ringless_layout is None
+    assert page.childAt(page.rect().center()) is wheel
+    for button in (page.sv_lock_btn, page.readout):
+        assert button.isVisible() and page.rect().contains(button.geometry())
+        assert page.childAt(button.geometry().center()) is button
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert w.btn_sv_lock.isChecked() and w.sv_lock.enabled
+    assert page.readout.mode == w.readout_wheel.mode != 'rgb'
+    w.toggle_sv_lock()
+    assert not page.sv_lock_btn.isChecked()
+    assert w.workspace_set_wheel_option(pid, 'showPickerSwatches', False)
+    assert page.preview.isHidden() and w.preview_box.isVisible()
+    editor.changed()
+    drop_grip(edge.frame_for(pid).title_bar, bar, bar.tabRect(0).center())
+    assert w.wheel_stack.currentWidget() is panel and panel.parentWidget() is w.wheel_stack
+    assert w.color_wheel is wheel and wheel._is_ringless()
+    assert w.preview_box.isHidden() and not list(w._iter_docked_wheel_elements())
+    assert edge.widget_for(pid) is None
+    editor.undo.click()
+    settle()
+    restored, = w._iter_docked_wheel_elements()
+    assert restored.panel is panel and not wheel._is_ringless()
+    assert restored.preview.isHidden() and w.preview_box.isVisible()
+''')
+
+
+def test_docked_preview_uses_the_shared_slot_and_transparency_session(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.rgb',), rearrange.RIGHT)
+    page, = w._iter_docked_wheel_elements()
+    preview = page.preview
+    *_, x, y, _ = preview.legacy_circle_geometry()
+    bg = QPoint(round(x), round(y))
+    assert page.childAt(preview.mapTo(page, bg)) is preview
+    QTest.mouseClick(preview, Qt.MouseButton.LeftButton, pos=bg)
+    assert preview.active_slot == w.preview_box.active_slot == w.active_slot == 'bg'
+    QTest.mouseClick(preview._trans_tile, Qt.MouseButton.LeftButton)
+    assert preview.bg_transparent and w.preview_box.bg_transparent
+    assert w.wheel_stack.currentWidget() is w.wheel_panels['hsv']
+
+
+def test_direct_float_and_return_keep_one_wheel_and_follow_the_new_host_defaults(w):
+    pid = 'wheel.rgb'
+    w.cfg.update(hideHueRing=True, floatingWheelShowButtons=False, floatingWheelShowSwatches=False)
+    w.cfg['wheelElements'] = {pid: {'showColorValueReadout': False}}
+    w._sync_ringless_mode()
+    assert w.picker_drop.apply_panel_drop((pid,), rearrange.BOTTOM)
+    panel = w.wheel_panels['rgb']
+    page, = w._iter_docked_wheel_elements()
+    assert _visible_elements(page) == ([page.preview], [page.sv_lock_btn], [])
+    assert w.float_wheel_module('rgb')
+    floating = w.floating_windows()[pid].panel(pid)
+    assert not list(w._iter_docked_wheel_elements())
+    assert floating.panel is panel and panel.parentWidget() is floating
+    assert _visible_elements(floating) == ([], [], [])
+    assert w.dock_panel(pid)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    restored, = w._iter_docked_wheel_elements()
+    assert w.panel_host.widget_for(pid) is restored.panel is panel
+    assert panel.parentWidget() is restored and panel.wheel.isVisible()
+    assert _visible_elements(restored) == ([restored.preview], [restored.sv_lock_btn], [])
+    assert w.color_wheel._is_ringless() and not panel.wheel._is_ringless()
+
+
+def test_cross_host_handoff_only_broadcasts_to_the_view_that_owns_the_wheel(w):
+    pid = 'wheel.rgb'
+    assert w.picker_drop.apply_panel_drop((pid,), rearrange.RIGHT)
+    panel = w.wheel_panels['rgb']
+    source = w.picker_drop.right_host
+    target = w.picker_drop.left_host
+    # The destination mounts before the queued deduplication of the source.
+    target.set_tree(tree.Leaf(pid))
+    assert pid in source.layout_ids() and target.widget_for(pid) is panel
+    page, = w._iter_docked_wheel_elements()
+    assert target.isAncestorOf(page) and panel.parentWidget() is page
+    w.picker_drop.deduplicate_hosts(target)
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert source.widget_for(pid) is None and panel.parentWidget() is page
+    assert page.preview.isVisible() and panel.wheel.isVisible()

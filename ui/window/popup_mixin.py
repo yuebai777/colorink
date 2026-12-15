@@ -9,6 +9,7 @@ from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from core import global_hotkeys
+from ui.window.popup_shield import PopupClickShield
 
 MAIN_POPUP_TARGET = "__main__"
 
@@ -18,6 +19,7 @@ class _PopupState:
     target_id: str
     window: QWidget
     orig_pos: QPoint
+    shield: PopupClickShield | None = None
 
 
 class PopupPanelMixin:
@@ -121,7 +123,11 @@ class PopupPanelMixin:
             win.show()
         if callable(getattr(win, "raise_", None)):
             win.raise_()
-        global_hotkeys.set_outside_click_watch_enabled(True)
+        if self.cfg.get("popupBlockOutsideClick", False):
+            # Don't race the native press with an asynchronous mouse-hook signal.
+            self._active_popup.shield = PopupClickShield(self, win)
+        else:
+            global_hotkeys.set_outside_click_watch_enabled(True)
         return True
 
     def dismiss_active_popup(self, *, restore_pos: bool = True) -> bool:
@@ -131,6 +137,8 @@ class PopupPanelMixin:
         global_hotkeys.set_outside_click_watch_enabled(False)
         if active is None:
             return False
+        if active.shield is not None:
+            active.shield.disarm()
         win = active.window
         if restore_pos and not self._is_popup_window_dead(win):
             win.move(active.orig_pos)
@@ -142,14 +150,17 @@ class PopupPanelMixin:
         if active is None:
             global_hotkeys.set_outside_click_watch_enabled(False)
             return
-        win = active.window
+        if active.shield is None:
+            self._dismiss_on_outside_press(cursor_pos if cursor_pos is not None else QCursor.pos())
+
+    def _dismiss_on_outside_press(self, pos: QPoint) -> None:
+        win = self._active_popup.window
         if self._is_popup_window_dead(win) or not win.isVisible():
             self.dismiss_active_popup(restore_pos=False)
             return
         picker = getattr(self, "picker_overlay", None)
         if picker is not None and getattr(picker, "is_active", False):
             return
-        pos = cursor_pos if cursor_pos is not None else QCursor.pos()
         if self._window_contains_global_pos(win, pos):
             return
         popup_w = QApplication.activePopupWidget()

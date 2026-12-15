@@ -147,13 +147,13 @@ def identify_drawing_app(
                     or " — photocraft" in title_lower
                     or " – photocraft" in title_lower):
                 return "photocraft"
-        if "clip studio paint" in title_lower or "优动漫" in title_lower or "clip studio" in title_lower:
+        if "clip studio paint" in title_lower or "clip studio" in title_lower:
             return "csp"
         if re.search(r"(?<![a-z0-9])sai", title_lower):
             if (title_lower.startswith("sai") or "sai ver" in title_lower
                     or "paint tool sai" in title_lower or "- sai" in title_lower):
                 return "sai"
-        if "udm paint" in title_lower or re.search(r"(?<![a-z0-9])udm", title_lower):
+        if "优动漫" in title_lower or "udm paint" in title_lower or re.search(r"(?<![a-z0-9])udm", title_lower):
             return "udm"
 
     return None

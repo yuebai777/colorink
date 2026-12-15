@@ -1,13 +1,11 @@
-"""The panels Colorink is made of, as data.
-
-Registering a panel here does NOT move any widget yet — the host still
-assembles the classic single column. It gives the layout tree, the settings
-UI and (later) the dock host one place to ask what exists, how small it may
-get, and what has to ride along with what.
-"""
+"""Panel contracts and the workspace catalogue, independent of live hosts."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import cache
+
+from core.color_modules import SLIDER_SPACES, WHEEL_ORDER
 from ui.panels.spec import PanelSpec
 
 PICKER = "picker"
@@ -19,7 +17,7 @@ MIXER = "mixer"
 SLIDER_PREFIX = "sliders."
 
 # Slider groups keep the config casing used by core.config.SLIDER_GROUPS.
-SLIDER_GROUPS = ("RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh")
+SLIDER_GROUPS = SLIDER_SPACES
 
 
 def slider_panel_id(group: str) -> str:
@@ -39,37 +37,48 @@ def _slider_panels() -> dict[str, PanelSpec]:
 
 
 LAB_FLOAT_ID = "lab.visualizer"
+OKLAB_FLOAT_ID = "oklab.visualizer"
+LAB_PANELS = {LAB_FLOAT_ID: "lab", OKLAB_FLOAT_ID: "oklab"}
+_LAB_IDS = {mode: pid for pid, mode in LAB_PANELS.items()}
+_LAB_SPECS = {
+    pid: PanelSpec(id=pid, title="OKLab" if mode == "oklab" else "LAB", min_size=(200, 200), aspect=1.0)
+    for pid, mode in LAB_PANELS.items()
+}
+LAB_FLOAT_PANEL = _LAB_SPECS[LAB_FLOAT_ID]
 
-#: The detached LAB visualizer is a real floatable window, but it is not a
-#: dock-tree panel and must not appear in the slider settings list.
-LAB_FLOAT_PANEL = PanelSpec(
-    id=LAB_FLOAT_ID,
-    title="LAB",
-    min_size=(200, 200),
-    aspect=1.0,
-)
+
+def lab_panel_id(mode: str) -> str:
+    return _LAB_IDS.get(str(mode).lower(), LAB_FLOAT_ID)
+
+
+def lab_panel_mode(panel_id: str) -> str | None:
+    return LAB_PANELS.get(panel_id)
+
+
+def is_lab_panel(panel_id: str) -> bool:
+    return panel_id in LAB_PANELS
+
 
 WHEEL_PREFIX = "wheel."
-
-#: One picker page per wheel module. These are real panel pages (the picker
-#: tab strip floats, reorders and tears them off), but they are not part of
-#: the slider column, so they stay out of panel_ids() and the settings page.
-WHEEL_MODULES = ("hsv", "vhsv", "hls", "rgb", "lch")
-_WHEEL_TITLES = {"hsv": "HSV", "vhsv": "VHSV", "hls": "HLS",
-                 "rgb": "RGB", "lch": "LCH"}
-WHEEL_PANELS: dict[str, PanelSpec] = {
-    f"{WHEEL_PREFIX}{key}": PanelSpec(
-        id=f"{WHEEL_PREFIX}{key}",
-        title=title,
-        min_size=(120, 120),
-        aspect=1.0,
-    )
-    for key, title in _WHEEL_TITLES.items()
-}
 
 
 def wheel_panel_id(key: str) -> str:
     return f"{WHEEL_PREFIX}{str(key).lower()}"
+
+
+#: One picker page per wheel module. These are real panel pages (the picker
+#: tab strip floats, reorders and tears them off), but they are not part of
+#: the slider column, so they stay out of panel_ids() and the settings page.
+WHEEL_MODULES = WHEEL_ORDER
+WHEEL_PANELS: dict[str, PanelSpec] = {
+    wheel_panel_id(key): PanelSpec(
+        id=wheel_panel_id(key),
+        title=key.upper(),
+        min_size=(120, 120),
+        aspect=1.0,
+    )
+    for key in WHEEL_MODULES
+}
 
 
 def wheel_panel_key(panel_id: str) -> str | None:
@@ -130,9 +139,7 @@ def panel(panel_id: str) -> PanelSpec | None:
     A saved layout may name a panel that a later build dropped — the host
     prunes it rather than refusing to open.
     """
-    if panel_id == LAB_FLOAT_ID:
-        return LAB_FLOAT_PANEL
-    return PANELS.get(panel_id) or WHEEL_PANELS.get(panel_id)
+    return _LAB_SPECS.get(panel_id) or PANELS.get(panel_id) or WHEEL_PANELS.get(panel_id)
 
 
 def panel_ids() -> tuple[str, ...]:
@@ -144,16 +151,90 @@ def satellites_of(panel_id: str) -> tuple[str, ...]:
     return spec.satellites if spec else ()
 
 
-_GROUP_TO_PANEL = {
-    "SwatchBar": SWATCH_BAR,
-    "History": HISTORY,
-    "Mixer": MIXER,
+def is_satellite(panel_id: str) -> bool:
+    """True when this panel rides inside another one by default."""
+    return any(panel_id in spec.satellites for spec in PANELS.values())
+
+
+# Workspace order is independent of dock-tree order. The picker is a shared
+# main face, not a card; its individual wheels are cards in both libraries.
+PICKER_CATEGORY = "pickers"
+SLIDER_CATEGORY = "sliders"
+TOOL_CATEGORY = "tools"
+MODULE_CATEGORIES = {
+    PICKER_CATEGORY: ("取色", "Pickers"),
+    SLIDER_CATEGORY: ("滑块", "Sliders"),
+    TOOL_CATEGORY: ("工具", "Tools"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceModule:
+    category: str
+    zh: str
+    en: str
+    group: str | None = None  # Config group name, preserving its casing.
+    picker_key: str | None = None  # Visibility switch for a main picker page.
+
+
+def _tool(pid: str, group: str, *, zh: str = "", en: str = "") -> WorkspaceModule:
+    return WorkspaceModule(TOOL_CATEGORY, zh or PANELS[pid].title, en or group, group=group)
+
+
+WORKSPACE_MODULES = {
+    PICKER: WorkspaceModule(PICKER_CATEGORY, "色轮", "Color wheel", picker_key="showColorWheel"),
+    **{
+        pid: WorkspaceModule(PICKER_CATEGORY, f"{spec.title} 色轮", f"{spec.title} wheel")
+        for pid, spec in WHEEL_PANELS.items()
+    },
+    LAB_FLOAT_ID: WorkspaceModule(PICKER_CATEGORY, "LAB 视图", "LAB view", picker_key="showLabVisualizer"),
+    OKLAB_FLOAT_ID: WorkspaceModule(PICKER_CATEGORY, "OKLab 视图", "OKLab view"),
+    **{
+        slider_panel_id(group): WorkspaceModule(SLIDER_CATEGORY, group, group, group=group)
+        for group in SLIDER_GROUPS
+    },
+    HISTORY: _tool(HISTORY, "History"),
+    MIXER: _tool(MIXER, "Mixer"),
+    SWATCH_BAR: _tool(SWATCH_BAR, "SwatchBar", zh="双色条", en="Swatch bar"),
+}
+PICKER_KEYS = {pid: m.picker_key for pid, m in WORKSPACE_MODULES.items() if m.picker_key}
+_GROUP_TO_PANEL = {m.group: pid for pid, m in WORKSPACE_MODULES.items() if m.group}
+
+
+def module_title(pid: str, *, english: bool = False, qualified: bool = False) -> str:
+    """Include the slider type in menus that mix multiple kinds of modules."""
+    if pid not in WORKSPACE_MODULES and (key := wheel_panel_key(pid)):
+        pid = wheel_panel_id(key)
+    module = WORKSPACE_MODULES[pid]
+    title = module.en if english else module.zh
+    if qualified and module.category == SLIDER_CATEGORY:
+        title += " sliders" if english else " 滑块"
+    return title
+
+
+def face_id(pid: str, *, floating: bool = False) -> str:
+    """Legacy shared face ID. New faces use the specific library ID."""
+    return PICKER if not floating and is_wheel_panel(pid) else pid
+
+
+_LIBRARY_IDS = tuple(pid for pid in WORKSPACE_MODULES if pid != PICKER)
+
+
+def library_ids() -> tuple[str, ...]:
+    """Physical modules in card order, before any host-specific filtering."""
+    return _LIBRARY_IDS
+
+
+@cache
+def face_ids(*, floating: bool = False) -> tuple[str, ...]:
+    """Ordered, unique IDs allowed in this scope's saved face groups."""
+    # Only old main-window layouts can refer to the shared picker.
+    return _LIBRARY_IDS if floating else (PICKER, *_LIBRARY_IDS)
 
 
 def panel_id_for_group(group: str) -> str:
     """Return the canonical panel id for a config group name."""
-    return _GROUP_TO_PANEL.get(group, slider_panel_id(group))
+    return _GROUP_TO_PANEL.get(group) or slider_panel_id(group)
 
 
 def group_of(panel_id: str) -> str | None:
@@ -162,21 +243,5 @@ def group_of(panel_id: str) -> str | None:
     The config keys predate the panel model, so this is the one place that
     knows how the two name the same thing.
     """
-    if panel_id == SWATCH_BAR:
-        return "SwatchBar"
-    if panel_id == HISTORY:
-        return "History"
-    if panel_id == MIXER:
-        return "Mixer"
-    if not panel_id.startswith(SLIDER_PREFIX):
-        return None
-    wanted = panel_id[len(SLIDER_PREFIX):]
-    for group in SLIDER_GROUPS:
-        if group.lower() == wanted:
-            return group
-    return None
-
-
-def is_satellite(panel_id: str) -> bool:
-    """True when this panel rides inside another one by default."""
-    return any(panel_id in spec.satellites for spec in PANELS.values())
+    module = WORKSPACE_MODULES.get(panel_id)
+    return module.group if module else None

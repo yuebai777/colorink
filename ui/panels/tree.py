@@ -13,7 +13,8 @@ is left instead of refusing to open the window.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from math import isfinite
 
 from ui.panels import registry
 
@@ -76,7 +77,7 @@ class Split:
     """
 
     orientation: str
-    children: tuple["Node", ...]
+    children: tuple[Node, ...]
     sizes: tuple[float, ...] = ()
     resizable: bool = True
     spacing: float = 0.0
@@ -109,6 +110,50 @@ class Split:
 Node = Leaf | Tabs | Split
 
 
+def compact_tabs(pages, current: int = 0) -> Node | None:
+    """Discard empty pages, keeping *current* in the original index space.
+
+    If the active page disappeared, prefer the next one, then the last one.
+    A single remaining page is a content-sized column, not a tab strip.
+    """
+    kept = [(i, page) for i, page in enumerate(pages) if page]
+    if not kept:
+        return None
+    if len(kept) == 1:
+        page = kept[0][1]
+        if len(page) == 1:
+            return Leaf(page[0])
+        return Split(VERTICAL, tuple(Leaf(pid) for pid in page), resizable=False)
+    selected = next((i for i, (old, _) in enumerate(kept) if old >= current),
+                    len(kept) - 1)
+    return Tabs((), selected, tuple(page for _, page in kept))
+
+
+def split_sizes(children, sizes, *, normalize=False) -> tuple[float, ...]:
+    """Match shares to original slots before dropping any None children."""
+    if not isinstance(sizes, (tuple, list)) or len(sizes) != len(children):
+        return ()
+    if not all(isinstance(s, (int, float)) and isfinite(s) and s >= 0 for s in sizes):
+        return ()
+    shares = tuple(float(s) for s, child in zip(sizes, children) if child is not None)
+    total = sum(shares)
+    if not total or not isfinite(total):
+        return ()
+    if normalize or len(shares) != len(children):
+        return tuple(s / total for s in shares)
+    return shares
+
+
+def compact_split(orientation, children, sizes, resizable, spacing, margins) -> Node | None:
+    """Rebuild a split with None placeholders for removed children."""
+    kept = tuple(child for child in children if child is not None)
+    if not kept:
+        return None
+    if len(kept) == 1:
+        return kept[0]
+    return Split(orientation, kept, split_sizes(children, sizes), resizable, spacing, margins)
+
+
 def two_column_tree(panel_ids, spacing=0.0, margins=(0.0, 0.0, 0.0, 0.0),
                     first_count=None):
     """Split *panel_ids* into two draggable columns, packed left first.
@@ -119,7 +164,7 @@ def two_column_tree(panel_ids, spacing=0.0, margins=(0.0, 0.0, 0.0, 0.0),
     handle the user can drag. *first_count* overrides how many panels go
     left (default: ceil of half).
     """
-    ids = tuple(panel_ids)
+    ids = tuple(dict.fromkeys(panel_ids))
     if first_count is None:
         first_count = (len(ids) + 1) // 2
     left = ids[:first_count]
@@ -134,8 +179,8 @@ def two_column_tree(panel_ids, spacing=0.0, margins=(0.0, 0.0, 0.0, 0.0),
     if not children:
         return Split(VERTICAL, ())
     resizable = len(children) > 1
-    return Split(HORIZONTAL, tuple(children), (0.5, 0.5), resizable,
-                 spacing, margins)
+    sizes = (0.5, 0.5) if resizable else ()
+    return Split(HORIZONTAL, tuple(children), sizes, resizable, spacing, margins)
 
 
 def tabbed_tree(panel_ids, tab_size=2):
@@ -144,9 +189,8 @@ def tabbed_tree(panel_ids, tab_size=2):
     A single page collapses back to a plain column — a QTabWidget with one
     tab is noise, not navigation.
     """
-    ids = tuple(panel_ids)
-    if tab_size < 1:
-        tab_size = 1
+    ids = tuple(dict.fromkeys(panel_ids))
+    tab_size = max(tab_size, 1)
     pages = [tuple(ids[i:i + tab_size]) for i in range(0, len(ids), tab_size)]
     pages = tuple(page for page in pages if page)
     if len(pages) <= 1:
@@ -183,51 +227,26 @@ def from_json(data) -> Node | None:
         return Leaf(panel_id) if isinstance(panel_id, str) and _known(panel_id) else None
     if kind == "tabs":
         pages = data.get("pages")
-        if isinstance(pages, list) and pages:
-            cleaned = []
-            for page in pages:
-                if not isinstance(page, list):
-                    continue
-                ids = tuple(p for p in page if isinstance(p, str) and _known(p))
-                if ids:
-                    cleaned.append(ids)
-            if not cleaned:
+        if not isinstance(pages, list) or not pages:
+            items = data.get("items")
+            if not isinstance(items, (list, tuple)):
                 return None
-            if len(cleaned) == 1:
-                page = cleaned[0]
-                if len(page) == 1:
-                    return Leaf(page[0])
-                return Split(VERTICAL, tuple(Leaf(pid) for pid in page),
-                             (), False)
-            current = data.get("current", 0)
-            if not isinstance(current, int) or not 0 <= current < len(cleaned):
-                current = 0
-            return Tabs((), current, tuple(cleaned))
-        items = tuple(p for p in data.get("items", [])
-                      if isinstance(p, str) and _known(p))
-        if not items:
-            return None
-        if len(items) == 1:
-            return Leaf(items[0])
+            pages = [[pid] for pid in items]
         current = data.get("current", 0)
-        if not isinstance(current, int) or not 0 <= current < len(items):
+        if not isinstance(current, int) or not 0 <= current < len(pages):
             current = 0
-        return Tabs(items, current)
+        cleaned = tuple(
+            tuple(pid for pid in page if isinstance(pid, str) and _known(pid))
+            if isinstance(page, list) else () for page in pages)
+        return compact_tabs(cleaned, current)
     if kind == "split":
-        children = tuple(node for node in
-                         (from_json(child) for child in data.get("children", []))
-                         if node is not None)
-        if not children:
+        raw = data.get("children")
+        if not isinstance(raw, (list, tuple)):
             return None
-        if len(children) == 1:
-            return children[0]
+        children = tuple(from_json(child) for child in raw)
         orientation = data.get("orientation")
         if orientation not in (HORIZONTAL, VERTICAL):
             orientation = VERTICAL
-        sizes = tuple(float(s) for s in data.get("sizes", [])
-                      if isinstance(s, (int, float)))
-        if len(sizes) != len(children):
-            sizes = ()
         margins = data.get("margins", [])
         if not (isinstance(margins, list) and len(margins) == 4
                 and all(isinstance(m, (int, float)) for m in margins)):
@@ -235,9 +254,9 @@ def from_json(data) -> Node | None:
         spacing = data.get("spacing", 0.0)
         if not isinstance(spacing, (int, float)):
             spacing = 0.0
-        return Split(orientation, children, sizes,
-                     bool(data.get("resizable", True)),
-                     float(spacing), tuple(float(m) for m in margins))
+        return compact_split(orientation, children, data.get("sizes", ()),
+                             bool(data.get("resizable", True)),
+                             float(spacing), tuple(float(m) for m in margins))
     return None
 
 

@@ -5,7 +5,7 @@ import os
 import tempfile
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QEvent, Qt, QThreadPool, QTimer
 from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
@@ -33,6 +33,20 @@ def qapp():
     if app is None:
         app = QApplication([])
     return app
+
+
+def _dispose_main_window(app, win):
+    """Finish pending renders and delete UI while Qt and service patches are live."""
+    app.removeEventFilter(win)
+    for timer in win.findChildren(QTimer):
+        timer.stop()
+    win.hide()
+    app.processEvents()
+    for top in app.topLevelWidgets():
+        for pool in top.findChildren(QThreadPool):
+            assert pool.waitForDone(10000)
+    win.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 # ── CIE LCh conversions & gamut mapping ───────────────────────────────────
@@ -292,8 +306,9 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             assert win.sv_lock.anchor[1] == pytest.approx(after_square.oklch[0], abs=1e-4)
 
             # 3) Switch lock space to HSV, adjust H_hsv slider -> S and V stay locked
-            win.settings_sidebar.combo_sv_lock_space.setCurrentIndex(
-                win.settings_sidebar.combo_sv_lock_space.findData("hsv")
+            props = win.settings_sidebar.workspace_properties("picker", win.settings_sidebar)
+            props.combo_sv_lock_space.setCurrentIndex(
+                props.combo_sv_lock_space.findData("hsv")
             )
             assert win.sv_lock.space == "hsv"
             s_before, v_before = win.color_state.current.hsv[1], win.color_state.current.hsv[2]
@@ -302,18 +317,18 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             assert win.color_state.current.hsv[1] == pytest.approx(s_before, abs=0.5)
             assert win.color_state.current.hsv[2] == pytest.approx(v_before, abs=0.5)
 
-            # 4) Toggle visibility in Settings -> btn_sv_lock hides and re-shows
-            win.settings_sidebar.cb_show_sv_lock_btn.setChecked(False)
+            # 4) Toggle visibility in the workspace -> btn_sv_lock hides and re-shows
+            win.workspace_set_option("showSvLockButton", False)
             assert win.cfg["showSvLockButton"] is False
             assert win.btn_sv_lock.isHidden() is True
 
-            win.settings_sidebar.cb_show_sv_lock_btn.setChecked(True)
+            win.workspace_set_option("showSvLockButton", True)
             assert win.cfg["showSvLockButton"] is True
             assert win.btn_sv_lock.isHidden() is False
 
             # 5) Bottom-left legacy layout: sun button sits beside transparent tile and clears readout
-            idx_bl = win.settings_sidebar.combo_pos.findData("bottom-left")
-            win.settings_sidebar.combo_pos.setCurrentIndex(idx_bl)
+            idx_bl = props.combo_pos.findData("bottom-left")
+            props.combo_pos.setCurrentIndex(idx_bl)
             qapp.processEvents()
             assert win.preview_box.position_mode == "bottom-left"
             tile = win.preview_box._trans_tile.geometry()
@@ -339,11 +354,10 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             fpage.sv_lock_btn.click()
             assert win.sv_lock.enabled is (not before_enabled)
             assert win.btn_sv_lock.isChecked() is win.sv_lock.enabled
-            win.settings_sidebar.cb_show_sv_lock_btn.setChecked(False)
+            win.workspace_set_option("showSvLockButton", False)
             assert fpage.sv_lock_btn.isHidden() is True
         finally:
-            win.hide()
-            qapp.processEvents()
+            _dispose_main_window(qapp, win)
 
 
 def test_new_i18n_strings_have_english_translations():
@@ -544,5 +558,4 @@ def test_mainwindow_full_slider_matrix_and_sync_anchor_protection(qapp, monkeypa
             assert win.slider_widgets["H_vhsv"][0].value() == pytest.approx(215, abs=1)
             assert win.slider_widgets["H_hsl"][0].value() == pytest.approx(215, abs=1)
         finally:
-            win.hide()
-            qapp.processEvents()
+            _dispose_main_window(qapp, win)

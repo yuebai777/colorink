@@ -612,6 +612,33 @@ def test_tab_bar_is_movable_and_reorder_commits_on_release(host):
     assert host.tree().pages == ((HSV,), (HSL,), (RGB,))
 
 
+def test_reordering_across_several_tabs_keeps_neighbouring_wheels_and_hidden_pages(host):
+    host.set_drag_enabled(True)
+    host.set_hidden_panels({LAB})
+    strip = dock.Tabs(pages=((RGB,), (LAB,), (HSV,), (HSL,)))
+    side = dock.Leaf('wheel.lch')
+    host.set_tree(dock.Split(dock.HORIZONTAL, (side, strip), (0.4, 0.6)))
+    _lay_out(host)
+    initial = host.tree()
+    committed = []
+    host.rearranged.connect(committed.append)
+    bar = host.findChildren(QTabWidget)[0].tabBar()
+    bar.moveTab(0, 1)
+    bar.moveTab(1, 2)
+    assert not committed, 'crossing a tab should not rebuild the host'
+    release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(0, 0),
+                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+                          Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(bar, release)
+    assert len(committed) == 1
+    moved = committed[0]
+    assert isinstance(moved, dock.Split) and moved.children[0] == side
+    assert moved.sizes == initial.sizes
+    assert moved.children[1] == dock.Tabs((), 3, ((HSV,), (LAB,), (HSL,), (RGB,)))
+    assert host.tree().children == moved.children
+    assert host.mounted_panels() == ('wheel.lch', HSV, HSL, RGB)
+
+
 def test_drop_on_a_tab_header_merges_into_that_page(host):
     """拖面板到某页签头上 = 并入那一页（而不是新建一页）。"""
     host.set_drag_enabled(True)
@@ -626,6 +653,18 @@ def test_drop_on_a_tab_header_merges_into_that_page(host):
     assert host.drop_hint_rect() is not None
     assert host.apply_drop(HSV, header) is True
     assert host.tree() == dock.Tabs((), 0, ((RGB, HSV), (HSL,)))
+
+
+def test_external_grip_joins_the_target_tab_instead_of_creating_a_new_one(host):
+    host.set_drag_enabled(True)
+    host.set_allow_external_drops(True)
+    host.set_tree(dock.Tabs((), 0, ((RGB,), (HSV,))))
+    _lay_out(host)
+    bar = host.findChildren(QTabWidget)[0].tabBar()
+    header = bar.mapTo(host, bar.tabRect(1).center())
+    assert host.drop_target_at(header) == (HSV, rearrange.MERGE_PAGE)
+    assert host.apply_drop('wheel.lch', header)
+    assert host.tree() == dock.Tabs((), 1, ((RGB,), (HSV, 'wheel.lch')))
 
 
 def test_drop_target_skips_a_floated_panel_page(host):

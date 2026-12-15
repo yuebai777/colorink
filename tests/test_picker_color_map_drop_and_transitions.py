@@ -7,10 +7,12 @@ import subprocess
 import sys
 
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QMimeData, QObject, QPoint, QPointF, QRect, Qt
 from PyQt6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent, QDropEvent, QWindow
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
+from core import i18n
 from ui.panels import rearrange, registry
 from ui.panels.drag import PANEL_MIME, DropIndicator, PanelFrame, PanelTitleBar
 from ui.panels.floating import FloatingPanelWindow
@@ -36,7 +38,27 @@ def qapp():
     yield app
 
 
-def test_drop_indicator_zone_labels_and_smooth_interpolation(qapp):
+def _dispose(window):
+    # processEvents() alone leaves DeferredDelete pending in these tests. Only
+    # drain our own windows, never unrelated widgets in the shared QApplication.
+    window.close()
+    window.deleteLater()
+    QApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(window)
+
+
+def _finish_ghost(ghost):
+    # Drive the real finished callback without relying on elapsed wall time.
+    window = ghost if isinstance(ghost, QWidget) else ghost.window
+    animation = ghost._anim
+    animation.setCurrentTime(animation.duration())
+    assert ghost not in _ACTIVE_GHOSTS
+    QApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(window)
+
+
+def test_drop_indicator_zone_labels_and_smooth_interpolation(qapp, monkeypatch):
+    monkeypatch.setattr(i18n, "_current_language", i18n.LANG_ZH)
     parent = QWidget()
     parent.resize(320, 320)
     parent.show()
@@ -72,12 +94,37 @@ def test_drop_indicator_zone_labels_and_smooth_interpolation(qapp):
         assert ind.isHidden()
     finally:
         set_animations_enabled_for_test(None)
+        _dispose(parent)
+
+
+def test_drop_indicator_zone_labels_follow_interface_language(qapp, monkeypatch):
+    parent = QWidget()
+    parent.resize(320, 320)
+    parent.show()
+    ind = DropIndicator(parent)
+    rect = QRect(10, 10, 120, 80)
+    expected = {
+        rearrange.CENTER: ("堆叠", "Stack"),
+        rearrange.MERGE_PAGE: ("合并标签页", "Merge tab"),
+        rearrange.TOP: ("放在上方", "Place above"),
+        rearrange.BOTTOM: ("放在下方", "Place below"),
+        rearrange.LEFT: ("放在左侧", "Place left"),
+        rearrange.RIGHT: ("放在右侧", "Place right"),
+    }
+    try:
+        for language, index in ((i18n.LANG_ZH, 0), (i18n.LANG_EN, 1)):
+            monkeypatch.setattr(i18n, "_current_language", language)
+            for zone, labels in expected.items():
+                ind.show_drop(rect, zone=zone)
+                assert ind._label == labels[index], (language, zone)
+    finally:
+        _dispose(parent)
 
 
 def test_transitions_reveal_and_dock_ghost_cleanup(qapp):
+    win = FloatingPanelWindow("sliders.oklab", title="OKLab")
     set_animations_enabled_for_test(True)
     try:
-        win = FloatingPanelWindow("sliders.oklab", title="OKLab")
         panel = QLabel("OKLab content")
         panel.setFixedSize(220, 90)
         panel.setProperty("panelId", "sliders.oklab")
@@ -111,15 +158,13 @@ def test_transitions_reveal_and_dock_ghost_cleanup(qapp):
         pixmap, snap_rect = snap
         assert not pixmap.isNull() and snap_rect.isValid()
 
+        before = len(_ACTIVE_GHOSTS)
         spawn_dock_ghost(snap, QRect(220, 260, 180, 90), duration_ms=40)
-        from ui.panels import transitions as _tr
-        assert len(_tr._ACTIVE_GHOSTS) >= 1
-        for _ in range(15):
-            qapp.processEvents()
-        win.close()
-        win.deleteLater()
+        assert len(_ACTIVE_GHOSTS) == before + 1
+        _finish_ghost(_ACTIVE_GHOSTS[-1])
     finally:
         set_animations_enabled_for_test(None)
+        _dispose(win)
 
 
 _SUBPROCESS_SCRIPT = r"""
@@ -594,7 +639,7 @@ def test_panel_landing_overlay_and_glide_no_top_level_window(qapp):
     finally:
         set_animations_enabled_for_test(None)
         qapp.removeEventFilter(spy)
-        win.close()
+        _dispose(win)
 
 
 def test_panel_host_zero_top_level_frame_shows_and_landing_animation(qapp):
@@ -664,7 +709,7 @@ def test_panel_host_zero_top_level_frame_shows_and_landing_animation(qapp):
     finally:
         set_animations_enabled_for_test(None)
         qapp.removeEventFilter(spy)
-        host_win.close()
+        _dispose(host_win)
 
 
 def test_color_map_drops_anti_flicker_and_persistence():
@@ -781,30 +826,29 @@ def test_drag_tear_preview_session_and_handoff(qapp):
         qapp.processEvents()
         assert finish_tear_reveal(target_win, handoff=popped, no_focus=True) is True
         assert preview._handed_off is True
-        target_win.close()
+        _finish_ghost(preview)
+        _dispose(target_win)
 
         # Accepted drop discards preview immediately without registering handoff.
         sess2 = start_drag_tear_preview("sliders.hsv", "HSV", body, QPoint(24, 8), chrome=chrome, no_focus=True)
         sess2.update_state(None, outside_pt, now=2.0)
+        discarded = sess2.preview.window
         assert sess2.finish(accepted=True) is None
+        qapp.sendPostedEvents(discarded, QEvent.Type.DeferredDelete)
+        assert sip.isdeleted(discarded)
         assert consume_tear_handoff("sliders.hsv") is None
 
         # Outward ghost helper (used for double-click/menu tear-off) spawns safely.
         snap = capture_widget_snapshot(body)
         before_ghosts = len(_ACTIVE_GHOSTS)
         spawn_tear_ghost(snap, QRect(480, 240, 260, 180), no_focus=True, duration_ms=110)
-        assert len(_ACTIVE_GHOSTS) >= before_ghosts + 1
-        for g in list(_ACTIVE_GHOSTS):
-            try:
-                g.stop()
-            except RuntimeError:
-                pass
-        _ACTIVE_GHOSTS.clear()
+        assert len(_ACTIVE_GHOSTS) == before_ghosts + 1
+        _finish_ghost(_ACTIVE_GHOSTS[-1])
         qapp.processEvents()
     finally:
         set_animations_enabled_for_test(None)
         qapp.removeEventFilter(spy)
-        src_win.close()
+        _dispose(src_win)
 
 
 def test_drop_indicator_show_drop_preserves_running_animation(qapp):
@@ -830,4 +874,4 @@ def test_drop_indicator_show_drop_preserves_running_animation(qapp):
     finally:
         ind.hide()
         set_animations_enabled_for_test(None)
-        parent.close()
+        _dispose(parent)
