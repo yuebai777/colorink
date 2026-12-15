@@ -13,10 +13,14 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -38,6 +42,7 @@ GITHUB_OWNER = "yuebai777"
 GITHUB_REPO = "colorink"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 GITHUB_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
+RELEASE_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
 
 
 def _normalize_version(v: str) -> list[int]:
@@ -250,6 +255,49 @@ def find_installer_asset(assets: list[dict], name_hint: str = "colorink", flavor
     return exes[0]
 
 
+def _ranked_sources(url: str, size: int, timeout: float):
+    """Yield sources as they finish the same bounded sample, including connection time."""
+    sources = [url, *(prefix + url for prefix in RELEASE_MIRRORS)]
+    sample = min(size, 128 * 1024)
+    probe_timeout = min(timeout, 8.0)
+    deadline = time.monotonic() + probe_timeout
+    results = queue.Queue()
+
+    def probe(source):
+        valid = False
+        try:
+            req = urllib.request.Request(source, headers={
+                "User-Agent": "Colorink-Updater", "Range": f"bytes=0-{sample - 1}",
+            })
+            with urllib.request.urlopen(req, timeout=probe_timeout) as resp:
+                valid = (
+                    resp.status == 206
+                    and resp.headers.get("Content-Range") == f"bytes 0-{sample - 1}/{size}"
+                    and len(resp.read(sample)) == sample
+                    and time.monotonic() <= deadline
+                )
+        except Exception:
+            # A failed probe must not prevent a regular GitHub download.
+            pass
+        results.put(source if valid else None)
+
+    # Slow DNS or a stalled socket must not delay the winner or hold the app open.
+    for source in sources:
+        threading.Thread(target=probe, args=(source,), daemon=True).start()
+    tried_direct = False
+    for _ in sources:
+        try:
+            source = results.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            break
+        if source:
+            if source == url:
+                tried_direct = True
+            yield source
+    if not tried_direct:
+        yield url
+
+
 def download_release(
     url: str,
     dest_path: str,
@@ -257,6 +305,7 @@ def download_release(
     progress_cb=None,
     timeout: float = 60.0,
     sha256: str | None = None,
+    status_cb=None,
 ) -> dict:
     """Download a release asset from *url* to *dest_path* in chunks.
 
@@ -268,33 +317,70 @@ def download_release(
     called after each chunk when provided; ``total`` is *total_size* or the
     Content-Length header when available, else 0.
     """
+    # Only share public, versioned Colorink asset paths with mirrors. Never
+    # forward signed URLs, API headers or assets without a trusted checksum.
+    use_mirrors = (
+        isinstance(total_size, int) and total_size > 0
+        and isinstance(sha256, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha256)
+        and re.fullmatch(re.escape(GITHUB_URL) + r"/releases/download/v[0-9.]+/[\w.-]+", url)
+    )
+    sources = _ranked_sources(url, total_size, timeout) if use_mirrors else (url,)
+    if use_mirrors and status_cb:
+        status_cb("测速中...")
+
     part_path = dest_path + ".part"
+    try:
+        for attempt, source in enumerate(sources):
+            if status_cb:
+                status_cb("切换线路..." if attempt else "下载中")
+            read_timeout = min(timeout, 15.0) if source != url else timeout
+            result = _download_once(source, part_path, total_size, progress_cb, read_timeout)
+            if "error" in result:
+                continue
+            if sha256 is not None and _sha256_file(part_path) != sha256.lower():
+                result = {"error": "校验失败：下载文件与发布校验和不一致"}
+                continue
+            os.replace(part_path, dest_path)
+            return {"path": dest_path, "bytes": result["bytes"]}
+        return result
+    except OSError as e:
+        # A different host cannot fix a local write, hash-read or rename failure.
+        return {"error": "保存失败：{detail}", "error_detail": str(e)}
+    finally:
+        _remove_file(part_path)
+
+
+def _download_once(url, part_path, total_size, progress_cb, timeout):
+    """Return network errors for retry, letting file errors propagate to the caller."""
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Colorink-Updater"},
     )
     downloaded = 0
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            total = total_size if total_size is not None else _content_length(resp)
-            with open(part_path, "wb") as f:
-                while True:
-                    chunk = resp.read(1 << 16)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb is not None:
-                        progress_cb(downloaded, total)
+        response = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        _remove_file(part_path)
         return {"error": "下载失败：{detail}", "error_detail": f"HTTP {e.code}"}
     except urllib.error.URLError as e:
-        _remove_file(part_path)
         return {"error": "网络异常：{detail}", "error_detail": str(e.reason)}
     except Exception as e:  # pragma: no cover - defensive
-        _remove_file(part_path)
         return {"error": "下载失败：{detail}", "error_detail": str(e)}
+
+    with response as resp, open(part_path, "wb") as f:
+        total = total_size if total_size is not None else _content_length(resp)
+        while True:
+            try:
+                chunk = resp.read(1 << 16)
+            except Exception as e:
+                return {"error": "下载失败：{detail}", "error_detail": str(e)}
+            if not chunk:
+                break
+            downloaded += len(chunk)
+            if total and downloaded > total:
+                break
+            f.write(chunk)
+            if progress_cb is not None:
+                progress_cb(downloaded, total)
 
     # A partial download must never reach the self-replace/install step.
     # Check against the RESOLVED total: when the release asset carries no
@@ -302,22 +388,12 @@ def download_release(
     # testing total_size alone silently skipped the check for exactly the
     # responses most likely to truncate.
     if total and downloaded != total:
-        _remove_file(part_path)
         return {
             "error": "下载不完整：{detail}",
             "error_detail": f"收到 {downloaded} 字节，应为 {total} 字节",
         }
 
-    if sha256 is not None and _sha256_file(part_path) != sha256.lower():
-        _remove_file(part_path)
-        return {"error": "校验失败：下载文件与发布校验和不一致"}
-
-    try:
-        os.replace(part_path, dest_path)
-    except OSError as e:  # pragma: no cover - defensive
-        _remove_file(part_path)
-        return {"error": "保存失败：{detail}", "error_detail": str(e)}
-    return {"path": dest_path, "bytes": downloaded}
+    return {"bytes": downloaded}
 
 
 def _content_length(resp) -> int:

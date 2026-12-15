@@ -181,12 +181,16 @@ class UpdatePanelMixin:
         self._download_worker = _DownloadWorker(
             asset["url"], dest, asset.get("size"), self, sha256=sha256
         )
+        self._download_worker.status.connect(self._on_download_status)
         self._download_worker.progress.connect(self._on_download_progress)
         self._download_worker.done.connect(self._on_download_done)
         self._download_worker.finished.connect(self._download_worker.deleteLater)
         self.btn_check_update.setText(i18n.tr("下载中"))
         self.btn_check_update.setEnabled(False)
         self._download_worker.start()
+
+    def _on_download_status(self, status: str):
+        self.btn_check_update.setText(i18n.tr(status))
 
     def _on_download_progress(self, downloaded: int, total: int):
         label = i18n.tr("下载中")
@@ -499,6 +503,7 @@ class _UpdateWorker(QThread):
 class _DownloadWorker(QThread):
     """Background worker that downloads a release asset to disk."""
 
+    status = pyqtSignal(str)
     progress = pyqtSignal(int, int)
     done = pyqtSignal(dict)
 
@@ -517,4 +522,5 @@ class _DownloadWorker(QThread):
             total_size=self._total_size,
             progress_cb=lambda downloaded, total: self.progress.emit(downloaded, total),
             sha256=self._sha256,
+            status_cb=self.status.emit,
         ))

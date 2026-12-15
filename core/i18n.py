@@ -353,6 +353,8 @@ _EN: dict[str, str] = {
     "前往下载": "Open download page",
     "稍后": "Later",
     "下载中": "Downloading",
+    "测速中...": "Testing speed...",
+    "切换线路...": "Switching...",
     "下载失败": "Download failed",
     "下载完成": "Download complete",
     "打开所在文件夹": "Open folder",
