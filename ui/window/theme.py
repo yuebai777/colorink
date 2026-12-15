@@ -500,6 +500,9 @@ class ThemeMixin:
         if callable(sync_spacers):
             sync_spacers(scale)
 
+        docks = getattr(self, "picker_drop", None)
+        if docks is not None:
+            docks.update_side_geometry()
         self._place_floating_chrome(scale)
 
         # A DPI change arrives as a plain resize, and the chrome carries

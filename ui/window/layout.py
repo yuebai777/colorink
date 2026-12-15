@@ -23,7 +23,7 @@ from ui.ringless_mode import RinglessConfig, RinglessLayout, resolve_ringless_la
 from ui.widgets import _title_bar_content_offset, _visible_title_bar_height
 from ui.window.lab_pages import standalone_lab_drags
 from ui.window.picker_elements import docked_wheels, offers_lab_switch, primary_elements
-from ui.window.placements import applied_side_width, undocked_width
+from ui.window.placements import docked_width, undocked_width
 
 
 def _pen_debug(*parts):
@@ -850,7 +850,9 @@ class LayoutMixin:
         else:
             self.color_wheel.set_ringless_layout(layout)
 
-        _ws = wheel_size if wheel_size is not None else self.width() - int(16 * scale)
+        docks = getattr(self, "picker_drop", None)
+        centre_width = undocked_width(self, self.width())
+        _ws = wheel_size if wheel_size is not None else centre_width - int(16 * scale)
         _tbh = title_bar_height if title_bar_height is not None else (
             _title_bar_content_offset(
                 self.title_bar, getattr(self, "main_layout", None)
@@ -866,8 +868,9 @@ class LayoutMixin:
             # legacy fit cache whenever entering or leaving ringless mode.
             self._preview_fit_signature = None
         self.preview_box.set_ringless_layout(
-            layout, self.width(), _tbh,
+            layout, centre_width, _tbh,
             stack.height() if stack is not None else 0,
+            left_offset=docks.left_side_offset() if layout.controls_enabled and docks else 0,
         )
         swatches_enabled_fn = getattr(self, "_is_picker_swatches_enabled", None)
         if callable(swatches_enabled_fn):
@@ -1497,10 +1500,9 @@ class LayoutMixin:
                 return
             delta = event.angleDelta().y()
             factor = 1.1 if delta > 0 else 0.9
-            sides = applied_side_width(self)
-            new_w = int((self.width() - sides) * factor)
+            new_w = int(undocked_width(self, self.width()) * factor)
             new_h = int(self.height() * factor)
-            new_w = max(180, min(1200, new_w)) + sides
+            new_w = docked_width(self, max(180, min(1200, new_w)))
             new_h = max(240, min(1600, new_h))
             self._user_logical_width = new_w
             self._user_manual_height = new_h
@@ -1598,10 +1600,13 @@ class LayoutMixin:
                 new_h = max(min_h, geom.height() + delta.y())
                 new_geom.setHeight(new_h)
             elif "right" in resize_dir or "left" in resize_dir:
-                # Color wheel is square and bound to width: when dragging width,
-                # automatically adjust height by the same delta so the wheel
-                # expands/shrinks without squeezing sliders or needing manual height drag.
-                delta_w = new_geom.width() - geom.width()
+                # The square tracks one column's change, even with several wheels.
+                docks = getattr(self, "picker_drop", None)
+                if docks is None:
+                    delta_w = new_geom.width() - geom.width()
+                else:
+                    delta_w = (docks.centre_width_for_window(new_geom.width())
+                               - docks.centre_width_for_window(geom.width()))
                 new_h = max(min_h, geom.height() + delta_w)
                 new_geom.setHeight(new_h)
 
@@ -1626,8 +1631,14 @@ class LayoutMixin:
         # Only save window geometry on actual manual resize, not on every mouse-up
         # (prevents saving DPI-corrupted sizes from cross-screen drags)
         if was_resizing:
+            # Persist a whole number of equal columns. Resolve the one-pixel
+            # remainder here, never by recursively resizing during a drag.
+            centre = undocked_width(self, self.width())
+            width = docked_width(self, centre)
+            if width != self.width():
+                self.resize(width, self.height())
             cfg = config.load_window_config()
-            cfg["width"] = undocked_width(self, self.width())
+            cfg["width"] = centre
             cfg["height"] = self.height()
             config.save_window_config(cfg)
             self._user_logical_width = self.width()

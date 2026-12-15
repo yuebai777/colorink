@@ -42,6 +42,39 @@ def w(app, tmp_path, monkeypatch):
         app.processEvents()
 
 
+def test_side_wheels_match_the_main_ring_through_resize(w, app):
+    wheels = [w.color_wheel]
+
+    def check_row():
+        app.processEvents()
+        w._adjust_content_height()
+        # The history grid also changes height when the window narrows.
+        for _ in range(4):
+            app.processEvents()
+        radii, centres = [], []
+        for wheel in wheels:
+            assert wheel.isVisible()
+            _, cy, _, radius, *_ = wheel.get_wheel_geometry()
+            radii.append(radius)
+            centres.append(wheel.mapTo(w, QPoint()).y() + cy)
+        # Qt can assign one extra pixel to a column during a drag.
+        assert max(radii) - min(radii) <= .5
+        assert max(centres) - min(centres) <= 1
+        assert w.sliders_container.height() >= w.sliders_container.sizeHint().height()
+        return radii[0]
+
+    original = check_row()
+    for key, zone in [('rgb', rearrange.RIGHT), ('hls', rearrange.LEFT)]:
+        assert w.picker_drop.apply_panel_drop(('wheel.' + key,), zone)
+        wheels.append(w.wheel_panels[key].wheel)
+        assert check_row() == original
+    # Above 600px per column, a wheel's startup size hint is no longer reliable.
+    w.resize(w.width() * 2 + 1, w.height())
+    assert check_row() > original
+    w.resize(w.minimumWidth(), w.height())
+    assert check_row() < original
+
+
 @pytest.mark.parametrize('key, zone', [('hls', rearrange.RIGHT), ('lch', rearrange.BOTTOM)])
 def test_drop_reveals_current_colour_immediately(w, key, zone):
     panel = w.wheel_panels[key]
@@ -286,6 +319,7 @@ def test_side_grip_returns_the_same_wheel_to_the_ringless_picker(tmp_path, side)
     from PyQt6.QtTest import QTest
 
     w.workspace_set_option('hideHueRing', True)
+    w.workspace_set_option('ringlessControlsSide', side)
     w.workspace_set_option('wheelModuleTabs', ['hsv', 'rgb'])
     settle()
     pid = 'wheel.rgb'
@@ -299,6 +333,9 @@ def test_side_grip_returns_the_same_wheel_to_the_ringless_picker(tmp_path, side)
     page, = w._iter_docked_wheel_elements()
     assert edge.widget_for(pid) is panel and w.wheel_stack.indexOf(panel) == -1
     assert w.color_wheel._is_ringless() and not wheel._is_ringless()
+    stack_x = w.stack.mapTo(w, QPoint()).x()
+    preview_x = w.preview_box.mapTo(w, QPoint()).x()
+    assert stack_x <= preview_x <= stack_x + w.stack.width() - w.preview_box.width()
     assert page.preview.isVisible() and page.preview._ringless_layout is None
     assert page.childAt(page.rect().center()) is wheel
     for button in (page.sv_lock_btn, page.readout):

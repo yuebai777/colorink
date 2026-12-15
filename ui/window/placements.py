@@ -24,6 +24,12 @@ def undocked_width(owner, total_width: int) -> int:
     return total_width - applied_side_width(owner)
 
 
+def docked_width(owner, centre_width: int) -> int:
+    """Zoom the centre and any matching side wheels together."""
+    docks = getattr(owner, 'picker_drop', None)
+    return docks.window_width_for_centre(centre_width) if docks is not None else centre_width
+
+
 def can_accept_grip(owner, pid, *, from_column=False):
     """Check the source of a main-host drop, never a floating return."""
     layout = workspace_layout(owner)

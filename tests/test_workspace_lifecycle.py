@@ -232,18 +232,29 @@ def test_five_wheels_keep_their_width_on_restart(tmp_path, manual):
 
 def test_ui_scale_resizes_the_centre_without_subtracting_the_sides_twice(tmp_path):
     _run(tmp_path, r'''
-    for pid in ('wheel.rgb', 'wheel.hls'):
-        editor.library._cards[pid].click()
-        settle()
+    from PyQt6.QtGui import QWheelEvent
+    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    drag('wheel.hls', w.stack, QPoint(1, w.stack.height() // 2))
     editor.done.click()
     settle()
-    for scale in (1.25, 1.0):
-        w.zoom_ui(scale)
+
+    def check_width(centre):
         settle()
         w.save_window_geometry()
-        centre = int(320 * scale)
         assert config.load_window_config()['width'] == centre
         assert w.width() == w._user_logical_width == centre + w.picker_drop.extra_side_width()
+        for key in ('rgb', 'hls'):
+            assert w.wheel_panels[key].width() == w.stack.width()
+
+    for scale in (1.25, 1.0):
+        w.zoom_ui(scale)
+        check_width(int(320 * scale))
+
+    event = QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(0, 120),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                        Qt.ScrollPhase.ScrollUpdate, False)
+    app.sendEvent(w, event)
+    check_width(352)
 ''')
 
 

@@ -42,7 +42,7 @@ from ui.window.module_defs import (
 )
 from ui.window.panels_mixin import column_plan
 from ui.window.picker_elements import compare_in_use, decorated_wheels, docked_planes, offers_lab_switch, primary_elements
-from ui.window.placements import applied_side_width, workspace_layout
+from ui.window.placements import docked_width, workspace_layout
 
 # Kept as module-level names so tests can monkeypatch either these or the
 # sys.modules entries. foreground_mixin reads them through this module first.
@@ -1364,7 +1364,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         return ordered
 
     def zoom_ui(self, factor):
-        w = int(320 * factor) + applied_side_width(self)
+        w = docked_width(self, int(320 * factor))
         h = int(710 * factor)
         self._user_logical_width = w
         self._user_manual_height = h

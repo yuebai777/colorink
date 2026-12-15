@@ -19,6 +19,7 @@ from __future__ import annotations
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt6.QtWidgets import (
     QHBoxLayout,
+    QSizePolicy,
     QStackedWidget,
     QTabBar,
     QVBoxLayout,
@@ -39,6 +40,7 @@ from ui.panels.transitions import (
     snap_widget_update,
     spawn_dock_ghost,
 )
+from ui.picker_panes import visible_picker_chrome_height
 from ui.window.placements import (
     can_accept_grip,
     off_main_panels,
@@ -48,8 +50,6 @@ from ui.window.placements import (
 
 DOCK_SLOTS = store.DOCK_SLOTS
 SLOT_TOP, SLOT_LEFT, SLOT_RIGHT, SLOT_CENTER = DOCK_SLOTS
-
-DEFAULT_SIDE_WIDTH = 220
 
 
 def load_picker_docks_config(cfg: dict | None) -> dict[str, dock.Node]:
@@ -140,7 +140,7 @@ class PickerDropController(QObject):
         self.left_host = self._build_host(SLOT_LEFT)
         left_layout.addWidget(self.left_host)
         self.left_container.hide()
-        mid_layout.addWidget(self.left_container)
+        mid_layout.addWidget(self.left_container, 1)
 
         self.picker_column = QWidget(self.middle_row)
         col_layout = QVBoxLayout(self.picker_column)
@@ -184,7 +184,7 @@ class PickerDropController(QObject):
         self.right_host = self._build_host(SLOT_RIGHT)
         right_layout.addWidget(self.right_host)
         self.right_container.hide()
-        mid_layout.addWidget(self.right_container)
+        mid_layout.addWidget(self.right_container, 1)
 
         self.middle_row.hide()
         after_stack = main_layout.indexOf(stack) + 1
@@ -300,23 +300,63 @@ class PickerDropController(QObject):
             extra += self.center_tab_bar.sizeHint().height() + 2
         return extra
 
+    def _column_metrics(self) -> tuple[int, int, int]:
+        """Count restored columns even before the main window is shown."""
+        sides = int(not self.left_container.isHidden()) + int(not self.right_container.isHidden())
+        margins = self.owner.main_layout.contentsMargins()
+        return sides, margins.left() + margins.right(), self.middle_row.layout().spacing()
+
+    def window_width_for_centre(self, centre_width: int) -> int:
+        """The saved centre includes the frame. Each new column adds only a gap and content."""
+        sides, frame, gap = self._column_metrics()
+        return centre_width + sides * (centre_width - frame + gap)
+
+    def centre_width_for_window(self, total_width: int) -> int:
+        sides, frame, gap = self._column_metrics()
+        return frame + round((total_width - frame - sides * gap) / (sides + 1))
+
     def extra_side_width(self) -> int:
-        extra = 0
-        sp = max(0, self.middle_row.layout().spacing())
-        # A restored dock is already part of the layout before the main
-        # window is shown. isVisible() would defer the columns until Qt had
-        # widened the window to its minimum, then charge for them again.
-        for side in (self.left_container, self.right_container):
-            if not side.isHidden():
-                extra += max(side.width(), side.minimumWidth(), 160) + sp
-        return extra
+        return self._side_width_extra
 
     def left_side_offset(self) -> int:
-        if not self.left_container.isVisible():
+        if self.left_container.isHidden():
             return 0
-        sp = max(0, self.middle_row.layout().spacing())
-        w = max(self.left_container.width(), self.left_container.minimumWidth(), 160)
-        return w + sp
+        _, frame, gap = self._column_metrics()
+        return undocked_width(self.owner, self.owner.width()) - frame + gap
+
+    def update_side_geometry(self) -> None:
+        """Align the side canvases below the centre tabs, accounting for edit grips."""
+        width = self.owner.width()
+        self._side_width_extra = width - self.centre_width_for_window(width)
+        if not self._side_width_extra:
+            return
+        header = visible_picker_chrome_height(self.owner) if self.center_shows_picker() else 0
+        if not self.center_tab_bar.isHidden():
+            header += self.center_tab_bar.sizeHint().height() + self.picker_column.layout().spacing()
+        for container, host in ((self.left_container, self.left_host),
+                                (self.right_container, self.right_host)):
+            if container.isHidden():
+                continue
+            ids = host.visible_panels()
+            inset = 0
+            if len(ids) == 1 and registry.is_wheel_panel(ids[0]):
+                frame = host.frame_for(ids[0])
+                grip = frame.title_bar.height() + frame.layout().spacing() if frame else 0
+                inset = max(0, header - grip)
+            box = container.layout()
+            if box.contentsMargins().top() != inset:
+                box.setContentsMargins(0, inset, 0, 0)
+
+    def _sync_row_minimum(self) -> None:
+        # Equal stretch alone lets a long tab strip or slider squeeze its
+        # neighbours below their share at the narrow end of a resize.
+        sides, frame, _ = self._column_metrics()
+        minimum = 0
+        if sides:
+            columns = (self.left_container, self.picker_column, self.right_container)
+            widest = max(c.minimumSizeHint().width() for c in columns if not c.isHidden())
+            minimum = self.window_width_for_centre(max(160, widest + frame)) - frame
+        self.middle_row.setMinimumWidth(minimum)
 
     def center_shows_picker(self) -> bool:
         return (not self._picker_attached_home) or self.picker_inner_stack.currentIndex() == 0
@@ -1079,12 +1119,16 @@ class PickerDropController(QObject):
                     self.top_dock_gap.setFixedHeight(self._band_spacing())
                     self.top_dock_gap.setVisible(bool(vis))
                 if slot in (SLOT_LEFT, SLOT_RIGHT):
-                    scale = float(getattr(chrome, "scale", 1.0) or 1.0) if chrome is not None else 1.0
-                    min_w = max(160, int(DEFAULT_SIDE_WIDTH * scale)) if vis else 0
-                    cont.setMinimumWidth(min_w)
+                    # A wheel's size hint can fall back to its startup size
+                    # on wide displays. Let the row determine its height.
+                    single_wheel = len(vis) == 1 and registry.is_wheel_panel(vis[0])
+                    host.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                       QSizePolicy.Policy.Expanding if single_wheel
+                                       else QSizePolicy.Policy.Maximum)
 
         self._sync_picker_parent()
         self._sync_center_tabs()
+        self._sync_row_minimum()
         self._sync_side_window_width(centre_width)
         self.save_into_config()
 
@@ -1263,13 +1307,14 @@ class PickerDropController(QObject):
             sync_ro()
 
     def _sync_side_window_width(self, centre_width: int) -> None:
-        extra = self.extra_side_width()
+        target = self.window_width_for_centre(centre_width)
+        extra = target - centre_width
         if extra == self._side_width_extra:
             return
         self._side_width_extra = extra
         if self.owner.width() > 0:
             # DPI changes preserve the whole window, not just its centre.
-            self.owner._user_logical_width = max(240, centre_width + extra)
+            self.owner._user_logical_width = max(240, target)
             self.owner.resize(self.owner._user_logical_width, self.owner.height())
 
     def apply_chrome(self, chrome) -> None:

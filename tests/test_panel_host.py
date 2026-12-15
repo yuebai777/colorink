@@ -46,6 +46,22 @@ def test_split_builds_a_splitter(panels):
     assert splitters[0].count() == 2
 
 
+@pytest.mark.parametrize('resizable, shares', [(False, ()), (True, ()), (True, (.3, .7))])
+def test_slider_row_uses_equal_widths_unless_resized(panels, resizable, shares):
+    provider, made = panels
+    provider('sliders.hsv').setText('H')
+    provider('sliders.oklch').setText('OKLCH 0.123')
+    host = PanelHost(provider)
+    host.resize(600, 100)
+    host.set_tree(dock.Split(dock.HORIZONTAL, tuple(map(dock.Leaf, made)), shares, resizable))
+    host.show()
+    QApplication.processEvents()
+    first, second = (panel.width() for panel in made.values())
+    assert first + second >= host.width() - 12
+    assert first == pytest.approx((first + second) * (shares[0] if shares else .5), abs=1)
+    host.close()
+
+
 def test_tabs_build_a_tab_widget_with_titles(panels):
     provider, _ = panels
     host = PanelHost(provider)

@@ -743,6 +743,15 @@ class PanelHost(QWidget):
             return
         box.addStretch(1)
 
+    @staticmethod
+    def _equal_width_row(node: Split) -> bool:
+        """Ignore past wheel sizes and differing readout widths in unweighted rows."""
+        if node.orientation != HORIZONTAL or node.sizes:
+            return False
+        ids = node.panels()
+        return (all(PanelHost._is_picker_panel_id(pid) for pid in ids)
+                or all(pid.startswith(registry.SLIDER_PREFIX) for pid in ids))
+
     def _build_split(self, node: Split, *,
                      apply_side_margin: bool = True) -> QWidget | None:
         children = [self._build(child, apply_side_margin=apply_side_margin)
@@ -765,6 +774,8 @@ class PanelHost(QWidget):
         if node.sizes and len(node.sizes) == len(children):
             total = sum(node.sizes) or 1.0
             splitter.setSizes([max(1, int(1000 * size / total)) for size in node.sizes])
+        elif self._equal_width_row(node):
+            splitter.setSizes([1000] * len(children))
         else:
             horizontal = node.orientation == HORIZONTAL
             hints = []
@@ -814,6 +825,7 @@ class PanelHost(QWidget):
         gap = int(node.spacing) if node.spacing > 0 else (self._stack_spacing or 0)
         box.setSpacing(gap)
         any_fills = any(self._widget_fills_holder(c) for c in children)
+        equal_row = self._equal_width_row(node)
         for child in children:
             # addWidget adopts the child and shows it only if it is not
             # explicitly hidden — which is exactly the rule a panel needs:
@@ -822,7 +834,7 @@ class PanelHost(QWidget):
             # instead re-showed the grip of every hidden group (a strip of
             # dead handles) and, because the container was already hidden,
             # nothing later hid it again.
-            stretch = 1 if self._widget_fills_holder(child) else 0
+            stretch = 1 if equal_row or self._widget_fills_holder(child) else 0
             box.addWidget(child, stretch)
         if any_fills:
             container.setSizePolicy(QSizePolicy.Policy.Preferred,
@@ -832,7 +844,8 @@ class PanelHost(QWidget):
             # *between* the blocks, so every gap in the column shifts whenever
             # any one block changes height — which is what "touch one thing and
             # everything moves" looked like.
-            box.addStretch(1)
+            if not equal_row:
+                box.addStretch(1)
             container.setSizePolicy(QSizePolicy.Policy.Preferred,
                                     QSizePolicy.Policy.Maximum)
         container.setProperty("_panel_gap", float(node.spacing))

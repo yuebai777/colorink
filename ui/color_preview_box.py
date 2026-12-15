@@ -87,6 +87,7 @@ class ColorPreviewBox(QWidget):
     def set_ringless_layout(
         self, layout: RinglessLayout, window_width: int, title_bar_height: int,
         visualizer_height: int | None = None,
+        *, left_offset: int = 0,
     ) -> None:
         """Apply ringless presentation and compute shared rectangle geometry.
 
@@ -119,12 +120,10 @@ class ColorPreviewBox(QWidget):
         self.setFixedSize(int(widget_w), int(widget_h))
         self._trans_tile.place_ringless(float(tile_x), float(pad), float(sw), float(sh))
 
-        # Position based on controls_side and window width
-        margin = layout.margin
+        # Position relative to the main picker column, excluding side docks.
+        x = layout.margin
         if layout.controls_side == "right":
-            x = window_width - int(widget_w) - margin
-        else:
-            x = margin
+            x = window_width - int(widget_w) - layout.margin
         # Vertically center the swatches inside the selected control bar band
         # (the widget floats and is raised above page content).
         bar_y = 0
@@ -133,7 +132,7 @@ class ColorPreviewBox(QWidget):
         y = title_bar_height + bar_y + centered_control_offset(
             layout.control_bar_height, int(widget_h)
         ) + layout.swatch_offset_y
-        self.move(x, y)
+        self.move(left_offset + x, y)
         apply_preview_mouse_mask(self)
         self.update()
 
