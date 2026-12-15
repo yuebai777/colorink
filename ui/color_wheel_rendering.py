@@ -90,6 +90,11 @@ class ColorWheelRenderingMixin:
 
             # 1) Draw Hue Ring with Caching (skip in oklch-slice mode — it has no ring)
             dpr = max(1.0, float(self.devicePixelRatioF()))
+            ring_width = outer_radius - inner_radius
+            # SAI leaves a narrow panel-coloured gap inside both outlines.
+            if wheel_style == "sai":
+                ring_width -= min(3.0, ring_width * 0.2)
+            r_mid = (outer_radius + inner_radius) / 2.0
             if self.wheel_mode != "oklch-slice":
                 flip_h = self.cfg.get("flipColorWheelHorizontally", False)
                 ring_key = (int(cx), int(cy), int(outer_radius), int(inner_radius), flip_h, round(dpr, 2), ring_outline_key)
@@ -115,10 +120,6 @@ class ColorWheelRenderingMixin:
                         gradient = QConicalGradient(QPointF(cx, cy), 30.0)
                         for i in range(361):
                             gradient.setColorAt(i / 360.0, QColor.fromHsvF(i / 360.0, 1.0, 1.0))
-
-                    # Calculate geometry
-                    ring_width = outer_radius - inner_radius
-                    r_mid = (outer_radius + inner_radius) / 2.0
 
                     # Draw ring using a thick pen with the conical gradient
                     pen = QPen(QBrush(gradient), ring_width)
@@ -178,8 +179,6 @@ class ColorWheelRenderingMixin:
                                 max(0, min(255, int(rr))),
                                 max(0, min(255, int(gg))),
                                 max(0, min(255, int(bb)))))
-                    ring_width = outer_radius - inner_radius
-                    r_mid = (outer_radius + inner_radius) / 2.0
                     pen = QPen(QBrush(gradient), ring_width)
                     pen.setCapStyle(Qt.PenCapStyle.FlatCap)
                     p.setPen(pen)
@@ -191,22 +190,6 @@ class ColorWheelRenderingMixin:
                     p.end()
                     self._cached_oklch_ring_key = ring_key
                 painter.drawImage(0, 0, self._cached_oklch_ring_img)
-
-            # SAI's signature thin inscribed circle around the SV square / triangle
-            if wheel_style == "sai" and self.wheel_mode in (
-                "hsv-square", "hsl-square", "vhsv-square", "triangle", "hls-triangle"
-            ):
-                if self.wheel_mode in ("triangle", "hls-triangle"):
-                    inscribed_r = slice_r
-                else:
-                    half_sq = max(1, int(slice_r / 1.414) - 2)
-                    inscribed_r = math.hypot(half_sq, half_sq)
-                if inscribed_r > 4.0:
-                    painter.save()
-                    painter.setPen(QPen(ring_outline_color, 1.0))
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawEllipse(QPointF(slice_cx, slice_cy), inscribed_r, inscribed_r)
-                    painter.restore()
 
             # 3) Draw Hue Indicator on Ring
             self.draw_hue_indicator(painter, cx, cy, inner_radius, outer_radius)
@@ -425,7 +408,7 @@ class ColorWheelRenderingMixin:
 
         if wheel_style == "csp":
             # CSP signature: crisp radial rectangular tick spanning the hue ring.
-            hw = max(2.2, min(4.0, ring_width * 0.16))
+            hw = max(2.5, min(4.3, ring_width * 0.20))
             rect = QRectF(inner_r + 0.5, -hw, max(2.0, outer_radius_diff - 1.0), 2.0 * hw)
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -449,11 +432,11 @@ class ColorWheelRenderingMixin:
 
         if wheel_style == "sai":
             # SAI signature: compact centered ring with royal-blue core & light halo.
-            indicator_r = max(3.2, min(5.5, ring_width * 0.25))
+            indicator_r = max(2.3, min(3.2, ring_width * 0.15))
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, 200), 2.6))
+            painter.setPen(QPen(QColor(255, 255, 255, 155), 2.1))
             painter.drawEllipse(pos, indicator_r, indicator_r)
             painter.setPen(QPen(QColor(24, 92, 224), 1.6))
             painter.drawEllipse(pos, indicator_r, indicator_r)
@@ -481,11 +464,11 @@ class ColorWheelRenderingMixin:
             painter.setPen(QPen(QColor(20, 20, 20, 225), 1.1))
             painter.drawEllipse(pos, 3.6, 3.6)
         elif wheel_style == "sai":
-            # SAI dot: compact royal-blue circle with crisp light contrast halo
-            painter.setPen(QPen(QColor(255, 255, 255, 205), 2.2))
-            painter.drawEllipse(pos, 4.3, 4.3)
-            painter.setPen(QPen(QColor(24, 92, 224), 1.4))
-            painter.drawEllipse(pos, 4.3, 4.3)
+            # SAI's inner marker is smaller and more muted than its hue marker.
+            painter.setPen(QPen(QColor(255, 255, 255, 125), 2.2))
+            painter.drawEllipse(pos, 2.6, 2.6)
+            painter.setPen(QPen(QColor(62, 79, 122), 1.6))
+            painter.drawEllipse(pos, 2.6, 2.6)
         else:
             # Default / PS: outer black border + inner white indicator ring
             painter.setPen(QPen(QColor(0, 0, 0, 180), 2))

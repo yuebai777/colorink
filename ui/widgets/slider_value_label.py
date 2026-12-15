@@ -1,108 +1,247 @@
-"""Compact slider readout with hover-only +/-1 step controls."""
+"""Compact numeric slider labels with an expanding, non-activating stepper."""
 
-from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QColor, QCursor, QMouseEvent, QPainter, QPalette, QPolygonF
-from PyQt6.QtWidgets import QLabel
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 
 class SliderValueLabel(QLabel):
-    """Compact slider readout with clear hover-only +/-1 controls."""
-
-    ARROW_WIDTH = 12  # centre at 6px, triangle half-width 4.5px
+    """Keep the row fixed while the hovered readout grows past the panel edge."""
 
     def __init__(self, slider, parent=None):
         super().__init__("0", parent)
         self.slider = slider
-        # QSS owns padding; don't let QLabel add a font-dependent frame indent.
         self.setIndent(0)
-        self._hovered = False
-        self._hover_half = 1
-        self._arrow_color: QColor | None = None
-        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Upper half: +1; lower half: -1")
+        self._stepper = None
+        self._ink = self.palette().windowText().color()
+        self._fill = self.palette().window().color()
+        self._border = self.palette().mid().color()
+        self._radius = 3
+        self._stepper_style = "default"
 
-    def set_arrow_color(self, color) -> None:
-        """Pin the hover arrow ink to match the stylesheet's resolved text colour."""
-        qc = QColor(color) if color is not None else QColor()
-        self._arrow_color = qc if qc.isValid() else None
-        self.update()
+    def set_stepper_style(self, ink, fill, border, radius, style="default"):
+        self._ink = QColor(ink)
+        self._fill = QColor(fill)
+        self._border = QColor(border)
+        self._radius = radius
+        self._stepper_style = style
+        if self._stepper is not None:
+            self._stepper.hide()
 
     def enterEvent(self, event):
-        self._hovered = True
-        local_pos = self.mapFromGlobal(QCursor.pos())
-        self._hover_half = 1 if local_pos.y() < self.height() / 2 else -1
-        self.update()
         super().enterEvent(event)
+        if not self.isVisible() or QApplication.activePopupWidget() is not None:
+            return
+        if self._stepper is None:
+            self._stepper = _ValueStepper(self)
+        self._stepper.expand(event.position().y())
 
-    def leaveEvent(self, a0):
-        self._hovered = False
-        self._hover_half = 0
+    def setText(self, text):
+        super().setText(text)
+        # Colour synchronisation can update the label with slider signals blocked.
+        if self._stepper is not None and self._stepper.isVisible():
+            self._stepper.update()
+
+    def hideEvent(self, event):
+        if self._stepper is not None:
+            self._stepper.hide()
+        super().hideEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        if self._stepper is not None and self._stepper.isVisible():
+            y = self._stepper.mapFromGlobal(event.globalPosition()).y()
+            self._step(y < self._stepper.height() / 2)
+        else:
+            self._step(event.position().y() < self.height() / 2)
+        event.accept()
+
+    def _step(self, upper):
+        value = self.slider.value()
+        self.slider.setValue(value + (1 if upper else -1))
+        if self.slider.value() != value:
+            self.slider.sliderReleased.emit()
+
+
+class _ValueStepper(QWidget):
+    """One continuous hover target for both the original number and its arrows."""
+
+    def __init__(self, label):
+        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                 | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
+        super().__init__(label, flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Some platforms skip Leave when crossing back to the owner window.
+        # Only check the cursor while this small tool is actually on screen.
+        self._hover_timer = QTimer(self)
+        self._hover_timer.timeout.connect(self._hide_if_outside)
+
+    def expand(self, y):
+        from ui.panels.floating import apply_no_activate
+
+        label = self.parentWidget()
+        origin = label.mapToGlobal(QPoint())
+        bounds = QRect(origin, label.size())
+        unit = getattr(label, "unit_label", None)
+        if unit is not None and unit.isVisible() and unit.text():
+            bounds = bounds.united(QRect(unit.mapToGlobal(QPoint()), unit.size()))
+        screen = QApplication.screenAt(bounds.center()) or label.screen()
+        available = screen.availableGeometry()
+        if label._stepper_style in ("csp", "sai"):
+            # Centre the popup on the digits, excluding the idle label's
+            # extra bottom padding for the slider pointer.
+            margins = label.contentsMargins()
+            offset = (margins.bottom() - margins.top()) // 2
+            bounds.moveTop(max(available.top(), bounds.top() - offset))
+        width_factor = 1.0 if label._stepper_style == "csp" else .8
+        self._arrow_width = max(14, round(bounds.height() * width_factor))
+        self._left = bounds.right() + self._arrow_width > available.right()
+        if self._left:
+            bounds.adjust(-self._arrow_width, 0, 0, 0)
+        else:
+            bounds.adjust(0, 0, self._arrow_width, 0)
+        self._upper = origin.y() + y - bounds.y() < bounds.height() / 2
+        self.setGeometry(bounds)
+        label.window().installEventFilter(self)
+        self.show()
+        apply_no_activate(self, True)
+        self._hover_timer.start(60)
         self.update()
-        super().leaveEvent(a0)
 
-    def mouseMoveEvent(self, ev: QMouseEvent):
-        next_half = 1 if ev.position().y() < self.height() / 2 else -1
-        if next_half != self._hover_half:
-            self._hover_half = next_half
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.Move, QEvent.Type.Resize):
+            self.hide()
+        return False
+
+    def hideEvent(self, event):
+        self._hover_timer.stop()
+        self.parentWidget().window().removeEventFilter(self)
+        super().hideEvent(event)
+
+    def _hide_if_outside(self):
+        pos = QCursor.pos()
+        if not self.geometry().contains(pos) and not self._over_label(pos):
+            self.hide()
+
+    def _over_label(self, pos):
+        label = self.parentWidget()
+        return label.rect().contains(label.mapFromGlobal(pos))
+
+    def enterEvent(self, event):
+        self._upper = event.position().y() < self.height() / 2
+        self.update()
+
+    def leaveEvent(self, event):
+        # Moving over the bottom padding must not close and reopen the tool.
+        if not self._over_label(QCursor.pos()):
+            self.hide()
+
+    def mouseMoveEvent(self, event):
+        upper = event.position().y() < self.height() / 2
+        if upper != self._upper:
+            self._upper = upper
             self.update()
-        super().mouseMoveEvent(ev)
 
-    def mousePressEvent(self, ev: QMouseEvent):
-        if ev.button() == Qt.MouseButton.LeftButton:
-            delta = 1 if ev.position().y() < self.height() / 2 else -1
-            new_value = max(
-                self.slider.minimum(),
-                min(self.slider.maximum(), self.slider.value() + delta),
-            )
-            if new_value != self.slider.value():
-                self.slider.setValue(new_value)
-                self.slider.sliderReleased.emit()
-            ev.accept()
-            return
-        super().mousePressEvent(ev)
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.parentWidget()._step(event.position().y() < self.height() / 2)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
 
-    def paintEvent(self, a0):
-        super().paintEvent(a0)
-        if not self._hovered:
-            return
+    def paintEvent(self, event):
+        label = self.parentWidget()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        style = label._stepper_style
+        w, h = self._arrow_width, self.height()
+        x = 0 if self._left else self.width() - w
+        dx = w if self._left else 0
+        themed = style in ("csp", "sai")
+        stroke = 1 / self.devicePixelRatioF() if themed else 1
+        radius = 0 if style == "csp" else label._radius
+        box = QPainterPath()
+        inset = stroke / 2
+        box.addRoundedRect(QRectF(self.rect()).adjusted(inset, inset, -inset, -inset),
+                           radius, radius)
+        p.fillPath(box, label._fill)
+        p.setPen(QPen(label._border, stroke))
+        p.drawPath(box)
 
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        half_height = self.height() / 2
-        painter.setPen(Qt.PenStyle.NoPen)
+        p.setPen(label._ink)
+        p.setFont(label.font())
+        if themed:
+            p.drawText(QRect(dx, 0, label.width(), h), Qt.AlignmentFlag.AlignCenter, label.text())
+        else:
+            p.drawText(label.contentsRect().translated(dx, 0), label.alignment(), label.text())
+        unit = getattr(label, "unit_label", None)
+        if unit is not None and unit.isVisible() and unit.text():
+            p.setFont(unit.font())
+            p.drawText(QRect(self.mapFromGlobal(unit.mapToGlobal(QPoint())), unit.size()),
+                       Qt.AlignmentFlag.AlignCenter, unit.text())
 
-        # Place the +/-1 overlay arrows on the edge opposite the numeric text
-        # so right-aligned themes (CSP / SAI) keep every digit unobstructed.
-        right_aligned = bool(self.alignment() & Qt.AlignmentFlag.AlignRight)
-        offset = self.ARROW_WIDTH / 2
-        x = offset if right_aligned else self.width() - offset
+        p.setClipPath(box)
+        if style == "sai":
+            self._paint_sai_buttons(p, label, x, w, h, stroke)
+        else:
+            self._paint_chevrons(p, label, x, w, h, style == "csp")
+        p.end()
 
-        base_color = (
-            QColor(self._arrow_color)
-            if self._arrow_color is not None and self._arrow_color.isValid()
-            else self.palette().color(QPalette.ColorRole.WindowText)
-        )
+    def _paint_chevrons(self, p, label, x, w, h, csp):
+        tint = QColor(label._ink)
+        tint.setAlpha(16 if csp else 22)
+        p.fillRect(QRectF(x, 0 if self._upper else h / 2, w, h / 2), tint)
+        if not csp:
+            p.setPen(QPen(label._border, 1))
+            divider = w if self._left else x
+            p.drawLine(divider, 0, divider, h)
+        size = min(w * .25, h * .24) if csp else min(w * .23, h * .17)
+        cx = x + w / 2
+        active_alpha, idle_alpha = (225, 155) if csp else (200, 110)
+        weight = .26 if csp else .4
+        for upper in (True, False):
+            ink = QColor(label._ink)
+            ink.setAlpha(active_alpha if upper == self._upper else idle_alpha)
+            pen = QPen(ink, max(1.0, size * weight))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            cy = h * (.26 if upper else .74)
+            dy = size * (.45 if upper else -.45)
+            p.drawPolyline(QPolygonF([
+                QPointF(cx - size, cy + dy),
+                QPointF(cx, cy - dy),
+                QPointF(cx + size, cy + dy),
+            ]))
 
-        # Draw only the +/-1 arrow glyphs as a translucent overlay on the
-        # outer edge. There is no background tint, so the value text stays
-        # fully readable and nothing covers the number.
-        for half, center_y in ((1, half_height * 0.5), (-1, half_height * 1.5)):
-            is_active = half == self._hover_half
-            arrow_color = QColor(base_color)
-            arrow_color.setAlpha(175 if is_active else 85)
-            painter.setBrush(arrow_color)
-            if half == 1:
-                points = [
-                    QPointF(x, center_y - 4.5),
-                    QPointF(x - 4.5, center_y + 2.5),
-                    QPointF(x + 4.5, center_y + 2.5),
-                ]
-            else:
-                points = [
-                    QPointF(x, center_y + 4.5),
-                    QPointF(x - 4.5, center_y - 2.5),
-                    QPointF(x + 4.5, center_y - 2.5),
-                ]
-            painter.drawPolygon(QPolygonF(points))
-        painter.end()
+    def _paint_sai_buttons(self, p, label, x, w, h, stroke):
+        # SAI uses two separate keys with filled triangle glyphs.
+        pad = max(stroke, h * .06)
+        radius = h * .075
+        for upper in (True, False):
+            active = upper == self._upper
+            y = 0 if upper else h / 2
+            key = QRectF(x + pad, y + pad / 2, w - 2 * pad, h / 2 - pad)
+            key.adjust(0, pad / 2 if upper else 0, 0, 0 if upper else -pad / 2)
+            fill = QColor(label._ink)
+            fill.setAlpha(125 if active else 88)
+            rim = QColor(label._ink)
+            rim.setAlpha(100)
+            p.setPen(QPen(rim, stroke))
+            p.setBrush(fill)
+            p.drawRoundedRect(key, radius, radius)
+            cx, cy = key.center().x(), key.center().y()
+            size = min(key.width() * .19, key.height() * .34)
+            dy = size * (.62 if upper else -.62)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(label._fill)
+            p.drawPolygon(QPolygonF([
+                QPointF(cx - size, cy + dy), QPointF(cx, cy - dy),
+                QPointF(cx + size, cy + dy),
+            ]))

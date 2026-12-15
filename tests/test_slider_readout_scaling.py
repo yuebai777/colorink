@@ -2,10 +2,13 @@
 
 # ruff: noqa: F811  -- parameters request shared pytest fixtures by name.
 import pytest
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QCursor, QEnterEvent
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QSlider, QVBoxLayout, QWidget
 
 from ui.slider_themes import SLIDER_THEMES
+from ui.widgets import SliderValueLabel
 from ui.window.color_updates import ColorUpdatesMixin
 
 from .test_border_themes import _make_theme_host
@@ -42,22 +45,22 @@ def test_readouts_fit_across_live_scale_changes(qapp, style):
         host.resize(round(320 * zoom / 100), 1500)
         host.apply_theme(is_resize_event=True)
         qapp.processEvents()
+        column = set()
         for channels in groups.values():
-            column = set()
             for key, text in channels.items():
                 slider, label = host.slider_widgets[key]
                 column.add(label.width())
                 assert slider.width() > 0
-                assert label.font().pixelSize() == int(10 * (font / 100) * (zoom / 100))
+                base_font = {"sai": 12, "ps": 11, "csp": 11}.get(style, 10)
+                assert label.font().pixelSize() == int(base_font * ((font / 100) * (zoom / 100)))
                 needed = label.fontMetrics().horizontalAdvance(text)
                 assert label.contentsRect().width() >= needed, (key, zoom, font, text)
-                # Hover triangles extend 10.5px in from the opposite edge.
-                right = label.alignment() & Qt.AlignmentFlag.AlignRight
-                inset = label.contentsMargins().right() if right else label.contentsMargins().left()
-                assert label.width() - inset - needed >= 11
+                # The floating arrows need no gutter in the resting label.
+                margins = label.contentsMargins()
+                assert margins.left() == margins.right()
                 letter = host.slider_labels[key]
                 assert letter.width() >= letter.fontMetrics().horizontalAdvance(letter.text())
-            assert len(column) == 1
+        assert len(column) == 1
         chroma = host.slider_widgets["C_oklch"][1]
         widths.append(chroma.width())
         chroma.setText("0.087")
@@ -67,6 +70,163 @@ def test_readouts_fit_across_live_scale_changes(qapp, style):
         chroma.setText("0")
     assert widths[1] > widths[0] > widths[-1] > widths[3]
     host.close()
+
+
+def test_live_slider_style_changes_refresh_units_without_changing_values(qapp):
+    host = _make_theme_host(qapp, {})
+    host.on_interaction_finished = lambda: None
+    host._on_channel_slider_changed = lambda *_: None
+    container = QWidget()
+    host.slider_containers["HSV"] = container
+    host.sliders_layout.addWidget(container)
+    channels = ("H_hsv", "S_hsv", "V_hsv")
+    ColorUpdatesMixin.create_group_sliders(host, "HSV", channels, QVBoxLayout(container))
+    for key, value in zip(channels, (45, 32, 73)):
+        host.slider_widgets[key][0].setValue(value)
+    for style, expected in (
+        ("sai", ["045", "032", "073"]),
+        ("ps", ["45", "32", "73"]),
+        ("csp", ["45", "32%", "73%"]),
+        ("default", ["45", "32", "73"]),
+    ):
+        host.cfg["sliderStyle"] = style
+        host.apply_theme(is_resize_event=True)
+        qapp.processEvents()
+        labels = [host.slider_widgets[key][1] for key in channels]
+        assert [label.text() for label in labels] == expected
+        assert [label.slider.value() for label in labels] == [45, 32, 73]
+        label = labels[0]
+        pos = QPointF(label.rect().center())
+        qapp.sendEvent(label, QEvent(QEvent.Type.Leave))
+        idle = label.grab().toImage()
+        qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
+        stepper = label._stepper
+        assert stepper.isVisible() and stepper.isWindow()
+        assert stepper.width() > label.width()
+        assert stepper.height() == label.height()
+        assert stepper.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+        assert stepper.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        assert label.grab().toImage() == idle
+        qapp.sendEvent(stepper, QEvent(QEvent.Type.Leave))
+        assert not stepper.isVisible()
+        assert label.grab().toImage() == idle
+        assert all(label.unit_label.isHidden() == (style != "ps") for label in labels)
+        assert [label.unit_label.text() for label in labels] == ["°", "%", "%"]
+        assert host.slider_labels["V_hsv"].text() == ("B" if style == "ps" else "V")
+    host.close()
+
+
+@pytest.mark.parametrize("style", ["csp", "sai"])
+def test_expanded_readout_centres_digits_above_the_slider_pointer(qapp, style):
+    host = _make_theme_host(qapp, {"sliderStyle": style, "ui-theme": "white"})
+    host.on_interaction_finished = lambda: None
+    host._on_channel_slider_changed = lambda *_: None
+    container = QWidget()
+    host.slider_containers["HSV"] = container
+    host.sliders_layout.addWidget(container)
+    ColorUpdatesMixin.create_group_sliders(host, "HSV", ("H_hsv",), QVBoxLayout(container))
+    slider, label = host.slider_widgets["H_hsv"]
+    slider.setValue(40)
+    host.apply_theme(is_resize_event=True)
+    qapp.processEvents()
+    pos = QPointF(label.rect().center())
+    qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
+    popup = label._stepper
+    assert popup.isVisible()
+    assert label._stepper_style == style
+    centre = label.mapToGlobal(label.contentsRect().toRectF().center())
+    assert popup.y() + popup.height() / 2 == pytest.approx(centre.y(), abs=1)
+    dx = popup._arrow_width if popup._left else 0
+    assert popup.x() + dx + label.width() / 2 == pytest.approx(centre.x(), abs=1)
+    assert label.alignment() & Qt.AlignmentFlag.AlignHCenter
+
+    # Check the actual digit ink, outside the arrow column and the frame.
+    image = popup.grab().toImage()
+    ratio = image.devicePixelRatio()
+    pixels = [
+        (x, y)
+        for x in range(round(dx * ratio) + 2, round((dx + label.width()) * ratio) - 2)
+        for y in range(2, image.height() - 2)
+        if image.pixelColor(x, y).lightness() < 150
+    ]
+    assert pixels
+    xs, ys = zip(*pixels)
+    # The fontless Qt offscreen backend paints asymmetric missing-glyph boxes.
+    if label.fontMetrics().inFont("4"):
+        assert (max(xs) + min(xs) + 1) / 2 == pytest.approx(
+            (dx + label.width() / 2) * ratio, abs=1.5 * ratio)
+        assert (max(ys) + min(ys) + 1) / 2 == pytest.approx(image.height() / 2, abs=1.5 * ratio)
+    host.close()
+
+
+@pytest.mark.parametrize("style", ["default", "csp", "sai"])
+@pytest.mark.parametrize("right_edge", [False, True])
+def test_expanded_stepper_reaches_outside_panel_and_tracks_clicks(qapp, right_edge, style, monkeypatch):
+    panel = QWidget()
+    slider = QSlider(panel)
+    slider.setRange(0, 500)
+    slider.setValue(163)
+    label = SliderValueLabel(slider, panel)
+    label.set_stepper_style("#222222", "#eeeeee", "#999999", 3, style)
+    if style != "default":
+        label.setContentsMargins(1, 0, 1, 6)
+    label.setGeometry(60, 0, 40, 24)
+    label.setText("0.163")
+    slider.valueChanged.connect(lambda value: label.setText(f"{value / 1000:.3f}"))
+    panel.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+    panel.resize(100, 24)
+    screen = panel.screen().availableGeometry()
+    panel.move(screen.right() - 99 if right_edge else screen.center().x(), screen.center().y())
+    panel.show()
+    qapp.processEvents()
+    before = label.geometry()
+    pos = QPointF(label.rect().center())
+    qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
+    stepper = label._stepper
+    assert stepper.isVisible()
+    assert screen.contains(stepper.geometry())
+    if right_edge:
+        assert stepper.x() < label.mapToGlobal(QPoint()).x()
+    else:
+        assert stepper.geometry().right() > panel.geometry().right()
+    x = 6 if right_edge else stepper.width() - 6
+    target = QPointF(x, 5)
+    cursor = stepper.mapToGlobal(target.toPoint())
+    monkeypatch.setattr(QCursor, "pos", lambda: cursor)
+    qapp.sendEvent(label, QEvent(QEvent.Type.Leave))
+    qapp.sendEvent(stepper, QEnterEvent(target, target, stepper.mapToGlobal(target)))
+    QTest.qWait(80)
+    assert stepper.isVisible()
+    for y, value in [(5, 164), (5, 165), (18, 164)]:
+        QTest.mouseClick(stepper, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+        assert slider.value() == value
+        assert label.geometry() == before
+        assert stepper.isVisible()
+    cursor = panel.mapToGlobal(QPoint(1, 2))
+    QTest.qWait(90)
+    assert not stepper.isVisible()
+    qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
+    assert stepper.isVisible()
+    panel.hide()
+    assert not stepper.isVisible()
+
+
+def test_readout_steps_over_digits_without_reflow(qapp):
+    slider = QSlider()
+    slider.setValue(87)
+    label = SliderValueLabel(slider)
+    label.setText("0.087")
+    label.adjustSize()
+    label.show()
+    qapp.processEvents()
+    before = label.contentsRect()
+    for y, expected in [(label.height() // 4, 88), (3 * label.height() // 4, 87)]:
+        pos = QPoint(label.width() // 2, y)
+        QTest.mouseMove(label, pos)
+        QTest.mouseClick(label, Qt.MouseButton.LeftButton, pos=pos)
+        assert slider.value() == expected
+        assert label.contentsRect() == before
+    label.close()
 
 
 def test_settings_percentages_fit_without_scaling_the_window_font(qapp, settings_window, sidebar):

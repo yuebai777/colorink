@@ -84,8 +84,22 @@ def _chroma_text(value):
     return f"{value / _C_SCALE:.3f}"
 
 
-def slider_value_formatter(channel):
+def slider_unit(channel):
+    if channel in ("H_hsv", "H_vhsv", "H_hsl", "h_oklch"):
+        return "°"
+    if channel in ("S_hsv", "V_hsv", "S_vhsv", "V_vhsv", "S_hsl", "L_hsl",
+                   "L_lab", "L_oklab", "L_oklch"):
+        return "%"
+    return ""
+
+
+@lru_cache(maxsize=128)
+def slider_value_formatter(channel, style="default"):
     """Use the same formatting for range measurement and live readouts."""
+    if style == "sai" and (channel in ("R", "G", "B") or channel.endswith(("_hsv", "_vhsv", "_hsl"))):
+        return "{:03d}".format
+    if style == "csp" and slider_unit(channel) == "%":
+        return "{}%".format
     return _chroma_text if channel == "C_oklch" else str
 
 
@@ -334,6 +348,11 @@ class ColorUpdatesMixin:
             right_bleed = row.itemAt(row.count() - 1).spacerItem()
             row.addSpacing(4)
             row.addWidget(val_label)
+            # PS displays the unit on the panel, outside the numeric box.
+            val_label.unit_label = QLabel()
+            val_label.unit_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            val_label.unit_label.hide()
+            row.addWidget(val_label.unit_label)
             layout.addLayout(row)
 
             bleed_spacers = getattr(self, "slider_bleed_spacers", None)
@@ -1645,10 +1664,11 @@ class ColorUpdatesMixin:
                 self.slider_widgets[chan][0].blockSignals(False)
 
         # Update labels and gradient stylesheets
+        readout_style = getattr(self, "_slider_readout_style", "default")
         for chan in all_chans:
             if chan in self.slider_widgets:
                 slider, label = self.slider_widgets[chan]
-                formatter = slider_value_formatter(chan)
+                formatter = slider_value_formatter(chan, readout_style)
                 label.setText(formatter(slider.value()))
             
         # ── Gamut-range chromaticity snapshots ─────

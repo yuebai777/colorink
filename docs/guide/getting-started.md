@@ -8,7 +8,7 @@
 
 ## 1. 下载与版本选择
 
-前往官方下载页或 GitHub Releases 获取最新版（**v1.9.0**）：
+前往官方下载页或 GitHub Releases 获取最新版（**v1.9.1**）：
 - 👉 **[前往官方下载页](/download/)**（含三形态安装包对比与国内镜像）
 - 👉 **[GitHub Releases 最新发布](https://github.com/yuebai777/colorink/releases/latest)**
 

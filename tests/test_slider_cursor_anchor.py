@@ -588,7 +588,7 @@ def test_apply_slider_bleed_is_the_only_thing_that_sizes_them(qapp, style):
 
 
 def test_bleed_spacers_are_plain_spacer_items(qapp):
-    """行的结构必须还是 [字母][spacer][滑条][spacer][间隔][数值]。"""
+    """单位在数值框外，不能占用滑条两侧的游标空间。"""
     host = _RowHost({"sliderSameSpace": 6, "uiScale": 100})
     layout = QVBoxLayout(host)
     host.create_group_sliders("RGB", ["R", "G", "B"], layout)
@@ -609,4 +609,5 @@ def test_bleed_spacers_are_plain_spacer_items(qapp):
                 kinds.append("value")
             else:
                 kinds.append("label")
-        assert kinds == ["label", "spacer", "slider", "spacer", "spacer", "value"]
+        assert kinds == ["label", "spacer", "slider", "spacer", "spacer", "value", "label"]
+        assert row.itemAt(6).widget().isHidden()

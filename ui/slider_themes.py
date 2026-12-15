@@ -70,6 +70,9 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "handle_tri_border_width": 1,      # px * scale（0 = 不描边）
         # Row: 字母 / 滑条 / 数值 三者之间的间距（px * scale）
         "row_spacing": 1,
+        "label_bottom_padding": 0,
+        "value_font_size": 10,
+        "indicator_padding": 2,
         # Channel letter label (e.g. "R:")
         "channel_label_width_factor": 1.0,  # scaled letter column
         "channel_label_weight": "bold",
@@ -77,7 +80,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "value_label_width_factor": 1.0,    # measured text width multiplier
         "value_label_radius_factor": 1.0,    # 3px * scale * factor
         "value_label_padding": (1, 1),      # vertical, horizontal at 100%
-        "value_label_align": "left",        # left / right / center
+        "value_label_align": "center",      # left / right / center
         # 配套边框主题（borderStyle = "auto" 时按这个匹配）
         "pairs_with": "default",
     },
@@ -86,7 +89,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
     "csp": {
         "display_name": "类 CSP",
         "handle_shape": "triangle-below",
-        "groove_h_factor": 0.75,           # 截图实测：槽高约 12px
+        "groove_h_factor": 9 / 16,         # 150% 显示缩放下约 14px
         "groove_radius_factor": 0.0,       # 截图实测：直角
         "handle_w_factor": 1.2,
         "handle_h_factor": 1.0,
@@ -102,28 +105,31 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "handle_tri_base_overhang": 0,
         "handle_tri_base_color": "#000000",
         "handle_tri_inner_line_color": "none",
-        "handle_tri_size_w": 7,            # 截图实测：指示总宽约 14px
-        "handle_tri_size_h": 7,            # 截图实测：指示高约 7px
-        "handle_tri_offset_y": 2,          # 截图实测：与槽的间距约 2px
+        "handle_tri_size_w": 4.5,
+        "handle_tri_size_h": 4.5,
+        "handle_tri_offset_y": 0,
         "handle_tri_color": "#717171",     # 截图实测线条灰（运行时会随背景自适应）
         "handle_tri_border": "#717171",
         "handle_tri_border_width": 1,
         "row_spacing": 2,
+        "label_bottom_padding": 5,        # 色带下方的游标不计入文字居中高度
+        "value_font_size": 11,
+        "indicator_padding": 0,
         "channel_label_width_factor": 1.0,
-        "channel_label_weight": "bold",
+        "channel_label_weight": "normal",
         "value_label_width_factor": 1.0,
         "value_label_radius_factor": 0.67,
-        "value_label_padding": (0, 2),
-        "value_label_align": "right",      # 截图里数值靠右
+        "value_label_padding": (0, 1),
+        "value_label_align": "center",
         "pairs_with": "csp",
     },
     # ── 类 SAI ───────────────────────────────────────────────
-    # 厚实的渐变槽 + 双层凹槽边框 + 槽下方空心黑边三角 + 常规字重字母 + 右对齐纯文本。
+    # 厚实的渐变槽 + 双层凹槽边框 + 槽下方空心黑边三角 + 常规字重字母 + 居中三位数值。
     "sai": {
         "display_name": "类 SAI",
         "handle_shape": "triangle-below",
-        "groove_h_factor": 0.8125,         # 截图实测：槽高约 13px
-        "groove_radius_factor": 0.25,      # 极小圆角 / 近直角
+        "groove_h_factor": 13 / 16,        # 150% 显示缩放下含双层描边约 19px
+        "groove_radius_factor": 0.45,
         "handle_w_factor": 0.8,
         "handle_h_factor": 1.25,
         "handle_margin_y_factor": 1.0,
@@ -132,27 +138,29 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "handle_border": "#7a7a7a",
         "handle_hover_bg": "#f0f0f0",
         "handle_hover_border": "#5a94e2",
-        # 放大截图数出来的形状：8 行高、总宽 13px、内部中空，
-        # 底下是 2px 实心黑条（比三角每侧宽 1px），黑条顶行压一道浅灰线。
+        # 150% 显示缩放下约 13 × 8px，空心三角紧贴渐变槽。
         "handle_tri_style": "outline",     # 空心三角 + 1px 黑描边
         "handle_tri_pentagon": False,
-        "handle_tri_base_width": 2,        # 底边那条粗黑条
-        "handle_tri_base_overhang": 1,     # 黑条每侧比三角多出 1px（5.5+1 → 总宽 13）
+        "handle_tri_base_width": 1,
+        "handle_tri_base_overhang": 0.5,
         "handle_tri_base_color": "#000000",
-        "handle_tri_inner_line_color": "#b0b0b0",
-        "handle_tri_size_w": 5.5,          # 三角自身半宽（加 overhang 后总宽 13px）
-        "handle_tri_size_h": 8,            # 截图实测：指示高约 8px（含底边黑条）
-        "handle_tri_offset_y": 4,          # 截图实测：与槽的间距约 4px
+        "handle_tri_inner_line_color": "none",
+        "handle_tri_size_w": 4,
+        "handle_tri_size_h": 5.5,
+        "handle_tri_offset_y": 1,
         "handle_tri_color": "#ffffff",
         "handle_tri_border": "#000000",
         "handle_tri_border_width": 1,
         "row_spacing": 3,
+        "label_bottom_padding": 6,
+        "value_font_size": 12,
+        "indicator_padding": 0,
         "channel_label_width_factor": 1.125,
         "channel_label_weight": "normal",
-        "value_label_width_factor": 1.1,
+        "value_label_width_factor": 1.0,
         "value_label_radius_factor": 1.0,
-        "value_label_padding": (1, 2),
-        "value_label_align": "right",      # 截图里数值是右对齐纯文本
+        "value_label_padding": (0, 1),
+        "value_label_align": "center",
         "pairs_with": "sai",
     },
     # ── 类 PHOTOSHOP ─────────────────────────────────────────
@@ -160,7 +168,7 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
     "ps": {
         "display_name": "类 PS",
         "handle_shape": "triangle-below",
-        "groove_h_factor": 0.5625,         # 截图实测：槽高约 9px
+        "groove_h_factor": 6 / 16,         # 150% 显示缩放下 9px
         "groove_radius_factor": 0.0,       # 截图实测：直角
         "handle_w_factor": 1.4,
         "handle_h_factor": 1.0,
@@ -176,18 +184,21 @@ SLIDER_THEMES: dict[str, SliderTheme] = {
         "handle_tri_base_overhang": 0,
         "handle_tri_base_color": "#000000",
         "handle_tri_inner_line_color": "none",
-        "handle_tri_size_w": 7,            # 截图实测：指示总宽约 15px
-        "handle_tri_size_h": 9,
-        "handle_tri_offset_y": 0,          # 截图里三角顶点直接贴着槽底，没有留缝
+        "handle_tri_size_w": 5.5,
+        "handle_tri_size_h": 10,
+        "handle_tri_offset_y": 1,
         "handle_tri_color": "#ffffff",
         "handle_tri_border": "#ffffff",
         "handle_tri_border_width": 0,
         "row_spacing": 4,                  # 截图里字母与槽之间留了明显空隙
+        "label_bottom_padding": 0,
+        "indicator_padding": 2,
         "channel_label_width_factor": 1.0,
-        "channel_label_weight": "bold",
-        "value_label_width_factor": 1.25,  # 截图里数值框比另外两家宽
+        "channel_label_weight": "normal",
+        "value_font_size": 11,
+        "value_label_width_factor": 1.15,
         "value_label_radius_factor": 0.0,
-        "value_label_padding": (0, 4),
+        "value_label_padding": (0, 3),
         "value_label_align": "left",
         "pairs_with": "ps",
     },
@@ -217,7 +228,7 @@ def resolve_slider_theme(theme: SliderTheme, *, bg: str | None = None) -> Slider
     pairs = str(resolved.get("pairs_with", ""))
 
     if pairs == "csp":
-        caret = "#606060" if luma >= 200.0 else ("#2d2d2d" if is_light else "#d0d0d0")
+        caret = "#808080" if luma >= 230.0 else ("#2d2d2d" if is_light else "#d0d0d0")
         resolved["handle_tri_color"] = caret
         resolved["handle_tri_border"] = caret
     elif pairs == "sai":
@@ -225,7 +236,6 @@ def resolve_slider_theme(theme: SliderTheme, *, bg: str | None = None) -> Slider
             resolved["handle_tri_color"] = "#2c2c2c"
             resolved["handle_tri_border"] = "#e2e2e2"
             resolved["handle_tri_base_color"] = "#e2e2e2"
-            resolved["handle_tri_inner_line_color"] = "#7a7a7a"
     elif pairs == "ps":
         if luma >= 215.0:
             # White/very-light panel: crisp border keeps the white thumb readable.
@@ -234,7 +244,7 @@ def resolve_slider_theme(theme: SliderTheme, *, bg: str | None = None) -> Slider
             resolved["handle_tri_border_width"] = 1
         elif is_light:
             resolved["handle_tri_color"] = "#ffffff"
-            resolved["handle_tri_border"] = "#727272"
+            resolved["handle_tri_border"] = "#9a9a9a"
             resolved["handle_tri_border_width"] = 1
         else:
             resolved["handle_tri_color"] = "#eaeaea"

@@ -8,7 +8,7 @@ Welcome to **Colorink** — a lightweight desktop color picking and mixing studi
 
 ## 1. Download & Build Options
 
-Grab the latest release (**v1.9.0**) from the official download page or GitHub Releases:
+Grab the latest release (**v1.9.1**) from the official download page or GitHub Releases:
 - 👉 **[Official Download Page](/en/download/)** (3 build flavors + mirror links)
 - 👉 **[GitHub Releases](https://github.com/yuebai777/colorink/releases/latest)**
 

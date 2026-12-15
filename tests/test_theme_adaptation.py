@@ -269,10 +269,11 @@ def test_ps_slider_renders_wider_pentagon_shoulders_than_apex(qapp):
         if xs:
             row_widths.append(max(xs) - min(xs) + 1)
     assert len(row_widths) >= 5
-    # Pentagon: apex row is narrowest; vertical shoulders maintain max width.
+    # The straight shoulders stay wide before the rounded bottom corners.
     assert max(row_widths) >= 11
     assert row_widths[0] <= 5 < max(row_widths)
-    assert row_widths[-1] == max(row_widths)
+    assert row_widths.count(max(row_widths)) >= 2
+    assert 0 < max(row_widths) - row_widths[-1] <= 4
 
 
 @pytest.mark.parametrize("style", ["default", "csp", "sai", "ps"])
@@ -290,18 +291,16 @@ def test_color_wheel_paints_for_each_visual_style(qapp, style):
     wheel.render(painter)
     painter.end()
 
-    # For SAI square mode, check the thin inscribed circle just outside SV top edge.
+    # SAI has a neutral inset inside the rim, then clear space to the SV square.
     if style == "sai":
-        cx, cy, _sz, _outer_r, inner_r, tri_r = wheel.get_wheel_geometry()
+        cx, cy, _sz, outer_r, inner_r, tri_r = wheel.get_wheel_geometry()
         cxi = int(round(cx))
-        top_inner = int(round(cy - inner_r)) + 1
+        top_inner = round(cy - inner_r)
         sv_top = int(round(cy - tri_r * 0.707)) - 1
-        inscribed_hits = sum(
-            1
-            for y in range(top_inner, sv_top)
-            if img.pixelColor(cxi, y) != QColor("#b2b2b2")
-        )
-        assert inscribed_hits >= 1
+        assert img.pixelColor(cxi, round(cy - (inner_r + outer_r) / 2)).saturation() > 200
+        assert img.pixelColor(cxi, top_inner - 1).saturation() < 30
+        panel = img.pixelColor(0, 0)
+        assert all(img.pixelColor(cxi, y) == panel for y in range(top_inner + 2, sv_top))
 
 
 def test_preview_box_supports_square_ps_swatches_and_clicks(qapp):

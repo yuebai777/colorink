@@ -84,6 +84,7 @@ class GradientSlider(QSlider):
         # Border theme fields (already resolved to concrete colours by
         # ThemeMixin.apply_theme); None = no groove outline.
         self._groove_border_w = 0
+        self._groove_hairline = False
         self._groove_border_color = "#000000"
         self._groove_inner_border_w = 0
         self._groove_inner_border_color = "#ffffff"
@@ -278,6 +279,7 @@ class GradientSlider(QSlider):
             if border is None
             else (
                 int(border.get("groove_border_width", 0) or 0),
+                bool(border.get("groove_hairline", False)),
                 str(border.get("groove_border_color", "#000000")),
                 int(border.get("groove_inner_border_width", 0) or 0),
                 str(border.get("groove_inner_border_color", "#ffffff")),
@@ -292,7 +294,8 @@ class GradientSlider(QSlider):
             self._theme = theme
         if border is not None:
             raw_w = int(border.get("groove_border_width", 0) or 0)
-            self._groove_border_w = max(0, int(raw_w * scale)) if raw_w > 0 else 0
+            self._groove_hairline = bool(border.get("groove_hairline", False))
+            self._groove_border_w = raw_w if self._groove_hairline else int(raw_w * scale)
             self._groove_border_color = str(border.get("groove_border_color", "#000000"))
             raw_in_w = int(border.get("groove_inner_border_width", 0) or 0)
             self._groove_inner_border_w = max(0, int(raw_in_w * scale)) if raw_in_w > 0 else 0
@@ -333,7 +336,7 @@ class GradientSlider(QSlider):
             # Reserve the groove plus everything the triangle needs below it.
             # paintEvent centres that same assembly, so the indicator can never
             # be clipped by the bottom edge.
-            pad = max(2, int(2 * scale))
+            pad = round(cast(int, t.get("indicator_padding", 2)) * scale)
             self.setMinimumHeight(self.groove_h + self._triangle_extent(scale) + pad)
         else:
             # Native handle is invisible (transparent fill, no border).
@@ -394,7 +397,10 @@ class GradientSlider(QSlider):
         # off the bottom edge.
         if handle_shape == "triangle-below":
             assembly_h = self.groove_h + self._triangle_extent()
-            groove_y = max(0, (rect.height() - assembly_h) // 2)
+            # Put an odd spare pixel above the CSP band to match the
+            # vertically centred letter and value on either side.
+            extra = rect.height() - assembly_h
+            groove_y = max(0, (extra + int(t.get("handle_tri_style") == "caret")) // 2)
         else:
             groove_y = (rect.height() - self.groove_h) // 2
         # The *value axis* is not the widget: both ends are inset by half a
@@ -407,6 +413,14 @@ class GradientSlider(QSlider):
         axis_x0, axis_x1 = self.track_span()
         axis_w = max(0.0, axis_x1 - axis_x0)
         groove_rect = QRectF(axis_x0, groove_y, axis_w, self.groove_h)
+        if self._groove_hairline and self.groove_radius < 0.5:
+            # Snap the fill and its outline together. A half-pixel of fill
+            # protruding above the outline otherwise looks like a second line.
+            dpr = self.devicePixelRatioF()
+            groove_rect.setTop(math.floor(groove_y * dpr) / dpr)
+            groove_rect.setBottom(math.ceil((groove_y + self.groove_h) * dpr) / dpr)
+            groove_rect.setLeft(round(axis_x0 * dpr) / dpr)
+            groove_rect.setRight(round(axis_x1 * dpr) / dpr)
 
         def axis_x(frac):
             """Widget x of `frac` through the value range."""
@@ -453,9 +467,15 @@ class GradientSlider(QSlider):
         # immediately inside the outer outline.
         if self._groove_border_w > 0 and axis_w > 0:
             bw_g = self._groove_border_w
+            edge_color = QColor(self._groove_border_color)
+            if self._groove_hairline:
+                # Keep the translucent CSP edge one device pixel wide.
+                bw_g /= self.devicePixelRatioF()
+                edge_color.setAlphaF(0.75)
             painter.save()
             if self.groove_radius < 0.5:
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            if self.groove_radius < 0.5 and not self._groove_hairline:
                 outer_rect = QRectF(
                     math.floor(axis_x0) + bw_g / 2.0,
                     groove_y + bw_g / 2.0,
@@ -465,7 +485,7 @@ class GradientSlider(QSlider):
             else:
                 outer_rect = groove_rect.adjusted(bw_g / 2, bw_g / 2, -bw_g / 2, -bw_g / 2)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(self._groove_border_color), bw_g))
+            painter.setPen(QPen(edge_color, bw_g))
             if self.groove_radius < 0.5:
                 painter.drawRect(outer_rect)
             else:
@@ -599,19 +619,23 @@ class GradientSlider(QSlider):
                                 bx0 + inset, bar_top, inner_w, line_h
                             ))
                 elif bool(t.get("handle_tri_pentagon", False)) and tri_style == "filled":
-                    shoulder_y = round((tri_base_y + tri_size_h * 0.48) * dpr) / dpr
-                    poly = QPolygonF([
-                        apex,
-                        QPointF(handle_x - tri_size_w, shoulder_y),
-                        QPointF(handle_x - tri_size_w, tri_bottom),
-                        QPointF(handle_x + tri_size_w, tri_bottom),
-                        QPointF(handle_x + tri_size_w, shoulder_y),
-                    ])
+                    # PS pointer: steep roof, short sides and soft bottom corners.
+                    shoulder_y = round((tri_base_y + tri_size_h * 0.6) * dpr) / dpr
+                    x0, x1 = left.x(), right.x()
+                    radius = tri_size_w * 0.32
+                    path = QPainterPath(apex)
+                    path.lineTo(x0, shoulder_y)
+                    path.lineTo(x0, tri_bottom - radius)
+                    path.quadTo(x0, tri_bottom, x0 + radius, tri_bottom)
+                    path.lineTo(x1 - radius, tri_bottom)
+                    path.quadTo(x1, tri_bottom, x1, tri_bottom - radius)
+                    path.lineTo(x1, shoulder_y)
+                    path.closeSubpath()
                     pen = QPen(tri_pen)
                     if tri_bw > 0:
-                        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+                        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                     painter.setPen(pen)
-                    painter.drawPolygon(poly)
+                    painter.drawPath(path)
                 else:
                     painter.setPen(tri_pen)
                     painter.drawPolygon(QPolygonF([apex, left, right]))

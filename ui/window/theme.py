@@ -17,7 +17,7 @@ from ui.border_themes import (
     get_border_theme,
     resolve_border_theme,
 )
-from ui.window.color_updates import apply_slider_bleed, slider_value_formatter
+from ui.window.color_updates import apply_slider_bleed, slider_unit, slider_value_formatter
 from ui.window.lab_pages import standalone_lab_pages
 from ui.chrome_opacity import (
     CHROME_OPACITY_MAX,
@@ -40,7 +40,6 @@ from ui.theme_resolver import (
 from ui.window_layout import snap_border_width
 from ui.widgets import (
     GradientSlider,
-    SliderValueLabel,
     _title_bar_content_offset,
     _visible_title_bar_height,
 )
@@ -106,19 +105,21 @@ def _fit_slider_columns(owner, scale, theme):
     for label in letters:
         label.setFixedWidth(letter_width)
 
-    # Each group has its own container. Keep its three tracks aligned even
-    # when only one channel needs a minus sign or a decimal point.
-    widths = {}
+    # Share a compact column across groups. Only grow it if the styled
+    # numbers themselves (including signs and decimals) need more.
+    style = owner._slider_readout_style
+    column_width = 0
     for channel, (slider, label) in owner.slider_widgets.items():
         label.ensurePolished()
+        formatter = slider_value_formatter(channel, style)
+        label.setText(formatter(slider.value()))
         text_width = _readout_text_width(
-            label.font(), slider.minimum(), slider.maximum(), slider_value_formatter(channel))
+            label.font(), slider.minimum(), slider.maximum(), formatter)
         margins = label.contentsMargins()
         width = ceil(text_width * theme["value_label_width_factor"]) + margins.left() + margins.right()
-        group = label.parentWidget()
-        widths[group] = max(widths.get(group, 0), width)
+        column_width = max(column_width, width)
     for _, label in owner.slider_widgets.values():
-        label.setFixedWidth(widths[label.parentWidget()])
+        label.setFixedWidth(column_width)
 
 
 def _title_bar_visible_in_window(owner, title_bar) -> bool:
@@ -477,12 +478,15 @@ class ThemeMixin:
                 lay = container.layout()
                 if lay is not None:
                     lay.setSpacing(int(same_space * scale))
-                    # Park spare height at the bottom of the block. Without
-                    # this, a block given more room than it needs — which is
-                    # exactly what happens when its window is resized —
-                    # spreads that room *between* the sliders, so dragging a
-                    # floating window taller silently changes the spacing the
-                    # user set in the settings.
+                    # Keep surplus height outside the rows, preserving the
+                    # configured spacing. Centre rows inside a closed frame.
+                    first = lay.itemAt(0) if lay.count() else None
+                    has_top = first is not None and first.spacerItem() is not None
+                    if border_theme["group_frame"] == "box":
+                        if not has_top:
+                            lay.insertStretch(0, 1)
+                    elif has_top:
+                        lay.takeAt(0)
                     last = lay.itemAt(lay.count() - 1) if lay.count() else None
                     if last is None or last.spacerItem() is None:
                         lay.addStretch(1)
@@ -597,7 +601,16 @@ class ThemeMixin:
 
         font_factor = (self.cfg.get("fontSize", 100) / 100.0) * scale
         lbl_font_size = int(11 * font_factor)
-        val_font_size = int(10 * font_factor)
+        val_font_size = int(cast(int, slider_theme["value_font_size"]) * font_factor)
+        slider_font = '"Segoe UI", "PingFang SC", "Microsoft YaHei"'
+        if eff.slider_style == "csp":
+            slider_font = '"SimSun", "Times New Roman", ' + slider_font
+            if not border["value_box"]:
+                value_text_css = channel_text_color
+        elif eff.slider_style == "sai":
+            slider_font = '"Arial", ' + slider_font
+        # On boxless rows align the text with the colour band above the pointer.
+        label_bottom = round(cast(int, slider_theme["label_bottom_padding"]) * scale)
         title_font_size = int(8 * font_factor)
         
         # Calculate scaled font sizes using device pixel ratio
@@ -718,8 +731,10 @@ class ThemeMixin:
             }}
             QLabel#ChannelLabel {{
                 color: {channel_text_color};
+                font-family: {slider_font};
                 font-weight: {slider_theme["channel_label_weight"]};
                 font-size: {lbl_font_size}px;
+                padding-bottom: {label_bottom}px;
             }}
             QSlider::groove:horizontal {{
                 height: {int(6 * scale)}px;
@@ -750,22 +765,31 @@ class ThemeMixin:
             "center": Qt.AlignmentFlag.AlignHCenter,
         }.get(str(slider_theme.get("value_label_align", "left")), Qt.AlignmentFlag.AlignLeft)
         val_align |= Qt.AlignmentFlag.AlignVCenter
-        # Reserve the hover strip on the side opposite the text. Qt includes
-        # this padding and the active theme's border in contentsMargins().
-        left = pad_x if val_align & Qt.AlignmentFlag.AlignLeft else SliderValueLabel.ARROW_WIDTH
-        right = pad_x if val_align & Qt.AlignmentFlag.AlignRight else SliderValueLabel.ARROW_WIDTH
-        for _, val_label in self.slider_widgets.values():
+        self._slider_readout_style = eff.slider_style
+        brightness_label = getattr(self, "slider_labels", {}).get("V_hsv")
+        if brightness_label is not None:
+            brightness_label.setText("B" if eff.slider_style == "ps" else "V")
+        for chan, (_, val_label) in self.slider_widgets.items():
             val_label.setAlignment(val_align)
-            if hasattr(val_label, "set_arrow_color"):
-                val_label.set_arrow_color(value_text_css)
+            if hasattr(val_label, "set_stepper_style"):
+                val_label.set_stepper_style(
+                    value_text_css, value_bg_css if border["value_box"] else bg,
+                    border["value_box_border"] if border["value_box"] else borderColor,
+                    val_radius, eff.slider_style,
+                )
+            unit = getattr(val_label, "unit_label", None)
+            if unit is not None:
+                unit.setText(slider_unit(chan))
+                unit.setFixedWidth(ceil(10 * font_factor))
+                unit.setVisible(eff.slider_style == "ps")
             _set_css(val_label, f"""
                 background-color: {value_bg_css};
                 border: {value_border_css};
                 border-radius: {val_radius}px;
                 color: {value_text_css};
-                font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
+                font-family: {slider_font};
                 font-size: {val_font_size}px;
-                padding: {pad_y}px {right}px {pad_y}px {left}px;
+                padding: {pad_y}px {pad_x}px {pad_y + label_bottom}px;
             """)
             
         _fit_slider_columns(self, scale, slider_theme)
@@ -782,9 +806,12 @@ class ThemeMixin:
         # — which paintEvent insets by the same amount — exactly where it
         # has always been, while the cursor gets the room to overhang it.
         spend = 0
+        caret_height = 0
         for _chan, (slider, _val_label) in self.slider_widgets.items():
             if isinstance(slider, GradientSlider):
                 spend = max(spend, int(round(slider._cursor_pad())))
+                if resolved_slider["handle_tri_style"] == "caret":
+                    caret_height = max(caret_height, slider._triangle_extent())
         apply_slider_bleed(self, spend)
 
         # Per-group frames from the border theme:
@@ -798,6 +825,7 @@ class ThemeMixin:
         gf_color = border["group_frame_color"]
         gf_radius = int(border["group_frame_radius"])
         gf_pad = max(0, int(border["group_frame_padding"] * scale))
+        gf_pad_y = int(border["group_frame_padding_y"] * scale)
         # A divider belongs *between* groups, so the last shown one is skipped
         # (display order and module filtering come from the same config helper
         # the layout uses, and isVisibleTo() answers correctly before the
@@ -834,8 +862,10 @@ class ThemeMixin:
                     f" border-radius: {gf_radius}px; }}"
                 )
                 if lay is not None:
-                    inset = gf_w + gf_pad
-                    lay.setContentsMargins(inset, inset, inset, inset)
+                    inset_x, inset_y = gf_w + gf_pad, gf_w + gf_pad_y
+                    # The CSP caret sits below the band inside each row.
+                    # Balance that space above the first band only once.
+                    lay.setContentsMargins(inset_x, inset_y + caret_height, inset_x, inset_y)
             elif frame_mode == "line" and gf_w > 0 and group != last_line_group:
                 container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
                 _set_css(container,
@@ -843,7 +873,7 @@ class ThemeMixin:
                     f" border: none; border-bottom: {gf_w}px solid {gf_color}; }}"
                 )
                 if lay is not None:
-                    lay.setContentsMargins(0, 0, 0, gf_w + gf_pad)
+                    lay.setContentsMargins(0, 0, 0, gf_w + gf_pad_y)
             else:
                 container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
                 _set_css(container, "")

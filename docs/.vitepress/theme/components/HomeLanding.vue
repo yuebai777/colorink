@@ -20,7 +20,7 @@ const copy = computed(() => {
       heroTitlePrefix: 'The desktop color studio',
       heroTitleAccent: 'built for painters',
       heroSubtitle:
-        'Compose 17 modules in a visual workspace — pixel-accurate magnifier, 6 perceptual color spaces, SAI-style color mixer, and hardware OKLCh grayscale, synced with CSP, Photoshop, SAI2, and UDM in milliseconds.',
+        'Compose 17 modules in a visual workspace — pixel-accurate magnifier, 6 perceptual color spaces, SAI-style color mixer, and hardware OKLCh grayscale, synced with CSP, Photoshop, PhotoCraft, SAI2, and UDM in milliseconds.',
       ctaDownload: 'Download for Windows',
       ctaDownloadLink: '/en/download/',
       ctaStart: 'Quick Start',
@@ -44,7 +44,7 @@ const copy = computed(() => {
       syncEyebrow: 'App Sync',
       syncTitle: 'Works natively with your painting software',
       syncSub: 'Automatically tracks your active canvas and syncs colors without stealing stylus focus.',
-      syncMore: 'Also supports PhotoCraft — view all sync setup guides',
+      syncMore: 'View all sync setup guides & troubleshooting',
       syncMoreLink: '/en/sync/overview',
       ecoEyebrow: 'Open Source & Community',
       ecoTitle: 'Free forever, shaped by working artists',
@@ -76,7 +76,7 @@ const copy = computed(() => {
     heroTitlePrefix: '专为画师打造的',
     heroTitleAccent: '桌面色彩工作台',
     heroSubtitle:
-      '用可视化工作区自由组合 17 种模块，集像素放大镜、六大色空间、中间色混色与硬件灰度于一体，与 CSP、Photoshop、SAI2 毫秒级同步，开箱即画。',
+      '用可视化工作区自由组合 17 种模块，集像素放大镜、六大色空间、中间色混色与硬件灰度于一体，与 CSP、Photoshop、PhotoCraft、SAI2、优动漫毫秒级同步，开箱即画。',
     ctaDownload: '下载 Windows 版',
     ctaDownloadLink: '/download/',
     ctaStart: '3 分钟上手',
@@ -100,7 +100,7 @@ const copy = computed(() => {
     syncEyebrow: '软件同步',
     syncTitle: '与常用绘画软件无缝协作',
     syncSub: '自动识别前台画布，实时同步前景色、背景色与透明色，同时守护数位板压感。',
-    syncMore: '同时支持 PhotoCraft 等工作流 · 查看完整同步指南',
+    syncMore: '查看完整同步指南与排错说明',
     syncMoreLink: '/sync/overview',
     ecoEyebrow: '开源与社区',
     ecoTitle: '完全免费开源，由画师共同塑造',
@@ -468,6 +468,16 @@ const syncApps = computed(() => {
         link: '/en/sync/photoshop'
       },
       {
+        name: 'PhotoCraft',
+        short: 'PC',
+        color: '#ec4899',
+        protocol: 'Loopback · HMAC-SHA256',
+        versions: 'v0.20+ · Installed / Portable',
+        desc: 'Speaks the ArtCraft suite official local loopback protocol with no plugin or admin rights — float-precision FG / BG slots sync atomically with zero undo pollution, and the skin follows PhotoCraft light or dark themes.',
+        caps: ['FG & BG Two-Way', 'Zero Undo Pollution', 'Auto Theme Match'],
+        link: '/en/sync/photocraft'
+      },
+      {
         name: 'PaintTool SAI 2',
         short: 'SAI',
         color: '#10b981',
@@ -509,6 +519,16 @@ const syncApps = computed(() => {
       desc: '单一用户级 CEP 扩展通吃正版与便携版，通过内置取色事件彻底守护 WinTab 压感与画笔动态。',
       caps: ['前景/背景双向', 'WinTab 首笔无损', '多实例 PID 路由'],
       link: '/sync/photoshop'
+    },
+    {
+      name: 'PhotoCraft',
+      short: 'PC',
+      color: '#ec4899',
+      protocol: '本机回环 · HMAC-SHA256',
+      versions: 'v0.20+ · 安装版 / 便携版',
+      desc: '接入 ArtCraft 套件的官方本机回环控制协议，免插件、免提权；浮点前景 / 背景双槽原子同步，零撤销污染，并自动跟随 PhotoCraft 明暗主题。',
+      caps: ['前景/背景双向', '零撤销污染', '自动主题联动'],
+      link: '/sync/photocraft'
     },
     {
       name: 'PaintTool SAI 2',

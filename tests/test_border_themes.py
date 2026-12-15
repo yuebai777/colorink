@@ -383,9 +383,55 @@ def test_csp_border_theme_boxes_each_group_and_no_value_box(qapp):
     group_margins = container.layout().contentsMargins()
 
     assert "border: 1px solid" in container.styleSheet()
-    assert "border-radius: 2px" in container.styleSheet()
+    assert "border-radius: 0px" in container.styleSheet()
     assert min(group_margins.left(), group_margins.top(), group_margins.bottom()) > 0
     assert "border: none" in host.slider_widgets["R"][1].styleSheet()
+
+
+@pytest.mark.parametrize("zoom", [80, 100, 125, 150, 200])
+def test_csp_frame_centres_colour_bands_and_text_tracks_the_band(qapp, zoom):
+    from math import ceil
+
+    from PyQt6.QtGui import QColor
+
+    host = _make_theme_host(qapp, {"sliderStyle": "csp", "uiScale": zoom, "sliderSameSpace": 8})
+    scale = zoom / 100
+    host.apply_theme(scale, is_resize_event=True)
+    group = host.slider_containers["HSV"]
+    layout = group.layout()
+    margins = layout.contentsMargins()
+    assert margins.bottom() >= 1 + int(6 * scale)
+    assert margins.left() == margins.right() < margins.top()
+    assert layout.spacing() == int(8 * scale)
+    for key in ("H_hsv", "S_hsv", "V_hsv"):
+        host.slider_widgets[key][0].set_gradient([(0, QColor("red")), (1, QColor("red"))])
+    for extra in (0, 100):
+        host.resize(600, host.minimumSizeHint().height() + extra)
+        qapp.processEvents()
+        rows = [layout.itemAt(i).geometry() for i in range(1, 4)]
+        # Measure the painted bands, excluding the caret below the last one.
+        image = group.grab().toImage()
+        centre = image.width() // 2
+        red_rows = []
+        for y in range(image.height()):
+            color = image.pixelColor(centre, y)
+            if color.red() - color.green() > 25:
+                red_rows.append(y)
+        top_gap = red_rows[0]
+        bottom_gap = image.height() - 1 - red_rows[-1]
+        # Splitting odd spare heights can leave one logical pixel on one side.
+        assert top_gap == pytest.approx(bottom_gap, abs=ceil(image.devicePixelRatio()))
+        assert rows[1].top() - rows[0].bottom() - 1 == layout.spacing()
+        for key in ("H_hsv", "S_hsv", "V_hsv"):
+            slider, value = host.slider_widgets[key]
+            band_y = slider.y() + (slider.height() - slider._triangle_extent()) / 2
+            for label in (host.slider_labels[key], value):
+                rect = label.contentsRect()
+                assert label.y() + rect.y() + rect.height() / 2 == pytest.approx(band_y, abs=1)
+    host.cfg["sliderStyle"] = "default"
+    host.apply_theme(scale, is_resize_event=True)
+    assert layout.itemAt(0).layout() is not None
+    host.close()
 
 
 def test_border_style_can_be_pinned_independently_of_the_slider_style(qapp):
@@ -510,20 +556,19 @@ def test_inset_title_bar_offsets_content_below_the_top_frame(qapp):
 
 
 def test_slider_geometry_matches_the_measured_screenshots():
-    # 槽高：PS 约 9px、SAI 约 13px、CSP 约 12px（基准 16px × factor）
-    assert SLIDER_THEMES["ps"]["groove_h_factor"] * 16 == pytest.approx(9, abs=0.5)
-    assert SLIDER_THEMES["sai"]["groove_h_factor"] * 16 == pytest.approx(13, abs=0.5)
-    assert SLIDER_THEMES["csp"]["groove_h_factor"] * 16 == pytest.approx(12, abs=0.5)
-    # 三角/指示总宽：PS 约 15px、SAI 约 13px、CSP 约 14px
-    assert SLIDER_THEMES["ps"]["handle_tri_size_w"] * 2 == pytest.approx(15, abs=1)
+    # 参考图为 150% 显示缩放。槽高包含 SAI 的双层描边。
+    dpr = 1.5
+    for style, height in (("ps", 9), ("sai", 19), ("csp", 14)):
+        assert SLIDER_THEMES[style]["groove_h_factor"] * 16 * dpr == pytest.approx(height, abs=0.5)
+    assert SLIDER_THEMES["ps"]["handle_tri_size_w"] * 2 * dpr == pytest.approx(16, abs=1)
     sai_total = (
         SLIDER_THEMES["sai"]["handle_tri_size_w"]
         + SLIDER_THEMES["sai"]["handle_tri_base_overhang"]
     ) * 2
-    assert sai_total == pytest.approx(13, abs=1)
-    assert SLIDER_THEMES["csp"]["handle_tri_size_w"] * 2 == pytest.approx(14, abs=1)
-    # PS 的三角顶点贴着槽底
-    assert SLIDER_THEMES["ps"]["handle_tri_offset_y"] == 0
+    assert sai_total * dpr == pytest.approx(13, abs=1)
+    assert SLIDER_THEMES["csp"]["handle_tri_size_w"] * 2 * dpr == pytest.approx(14, abs=1)
+    assert SLIDER_THEMES["ps"]["handle_tri_size_h"] * dpr == 15
+    assert SLIDER_THEMES["ps"]["handle_tri_offset_y"] == 1
     # 直角/极小圆角
     assert SLIDER_THEMES["ps"]["groove_radius_factor"] == 0.0
     assert SLIDER_THEMES["csp"]["groove_radius_factor"] == 0.0
@@ -540,7 +585,7 @@ def test_row_spacing_comes_from_the_slider_theme(qapp):
 
 @pytest.mark.parametrize(
     "slider_style,flag",
-    [("default", "AlignLeft"), ("ps", "AlignLeft"), ("sai", "AlignRight"), ("csp", "AlignRight")],
+    [("default", "AlignHCenter"), ("ps", "AlignLeft"), ("sai", "AlignHCenter"), ("csp", "AlignHCenter")],
 )
 def test_value_label_alignment_follows_the_screenshots(qapp, slider_style, flag):
     from PyQt6.QtCore import Qt
@@ -664,8 +709,8 @@ def test_indicator_is_left_right_symmetric(slider_style):
     assert not mismatches, f"{slider_style} 指示器左右不对称: {mismatches[:6]}"
 
 
-def test_sai_handle_has_a_heavy_overhanging_base_bar():
-    """SAI 把手：底下是一条比三角略宽的粗黑条，黑条顶行压一道浅灰线。"""
+def test_sai_handle_has_a_thin_overhanging_base_bar():
+    """SAI 把手：一条连续的黑色底边，上方中空。"""
     from PyQt6.QtGui import QColor
 
     _, image = _render_slider("sai")
@@ -675,20 +720,20 @@ def test_sai_handle_has_a_heavy_overhanging_base_bar():
     bottom, above = ys[-1], ys[-2]
     bottom_span = max(rows[bottom]) - min(rows[bottom]) + 1
     # 最底行是实心黑条，且比上一行（三角腰部）更宽
-    assert bottom_span == 13, f"底边黑条应为 13px 宽，实际 {bottom_span}"
+    assert bottom_span == 9
     assert bottom_span > max(rows[above]) - min(rows[above]) + 1 - 1
     assert len(rows[bottom]) == bottom_span, "底边应是连续实心，不能有空洞"
     for x in rows[bottom]:
         assert QColor(image.pixel(x, bottom)).lightness() < 60, "底边应是黑的"
 
-    # 黑条顶行：两端黑、中间浅灰
+    # 底边上一行的中心是空心三角的内侧。
     mid = (min(rows[above]) + max(rows[above])) // 2
     assert QColor(image.pixel(mid, above)).lightness() > 100, "黑条顶行中间应是浅灰线"
 
 
 def test_only_sai_draws_a_base_bar():
     for key, theme in SLIDER_THEMES.items():
-        expected = 2 if key == "sai" else 0
+        expected = 1 if key == "sai" else 0
         assert theme["handle_tri_base_width"] == expected, key
 
 

@@ -63,6 +63,7 @@ BORDER_THEMES: dict[str, BorderTheme] = {
         "group_frame_width": 1,
         "group_frame_radius": 0,
         "group_frame_padding": 0,
+        "group_frame_padding_y": 0,
         # 数值框（右侧读数）
         "value_box": True,                 # False = 纯文本，无底色无描边
         "value_box_bg": AUTO,
@@ -71,6 +72,7 @@ BORDER_THEMES: dict[str, BorderTheme] = {
         "value_box_text": AUTO,
         # 渐变槽描边（外框 + 可选内嵌高光/暗线）
         "groove_border_width": 0,          # 0 = 不描边
+        "groove_hairline": False,
         "groove_border_color": AUTO,
         "groove_inner_border_width": 0,
         "groove_inner_border_color": AUTO,
@@ -99,12 +101,14 @@ BORDER_THEMES: dict[str, BorderTheme] = {
         "group_frame_width": 1,
         "group_frame_radius": 0,
         "group_frame_padding": 0,
+        "group_frame_padding_y": 0,
         "value_box": True,
         "value_box_bg": "#d1d1d1",
         "value_box_border": "#949494",
         "value_box_border_width": 1,
         "value_box_text": AUTO,            # 按底色明暗自动取深/浅字色
-        "groove_border_width": 1,          # 1px 细腻槽边，防止浅/深端融进面板
+        "groove_border_width": 0,          # PS 的窄色带直接衔接面板
+        "groove_hairline": False,
         "groove_border_color": AUTO,
         "groove_inner_border_width": 0,
         "groove_inner_border_color": AUTO,
@@ -132,12 +136,14 @@ BORDER_THEMES: dict[str, BorderTheme] = {
         "group_frame_width": 1,
         "group_frame_radius": 0,
         "group_frame_padding": 3,
+        "group_frame_padding_y": 3,
         "value_box": False,
         "value_box_bg": "transparent",
         "value_box_border": "transparent",
         "value_box_border_width": 0,
         "value_box_text": AUTO,
         "groove_border_width": 1,          # SAI 经典外框 + 1px 内层亮/暗描边
+        "groove_hairline": False,
         "groove_border_color": AUTO,
         "groove_inner_border_width": 1,
         "groove_inner_border_color": AUTO,
@@ -163,14 +169,16 @@ BORDER_THEMES: dict[str, BorderTheme] = {
         "group_frame": "box",
         "group_frame_color": AUTO,
         "group_frame_width": 1,
-        "group_frame_radius": 2,
-        "group_frame_padding": 3,
+        "group_frame_radius": 0,
+        "group_frame_padding": 1,
+        "group_frame_padding_y": 6,        # 给上下框线留白，不缩短渐变槽
         "value_box": False,
         "value_box_bg": "transparent",
         "value_box_border": "transparent",
         "value_box_border_width": 0,
         "value_box_text": AUTO,
         "groove_border_width": 1,          # CSP 截图里的 1px 细腻槽边框
+        "groove_hairline": True,
         "groove_border_color": AUTO,
         "groove_inner_border_width": 0,
         "groove_inner_border_color": AUTO,
@@ -326,12 +334,14 @@ def resolve_border_theme(
         "group_frame_width": _int("group_frame_width", 1),
         "group_frame_radius": _int("group_frame_radius", 0),
         "group_frame_padding": _int("group_frame_padding", 0),
+        "group_frame_padding_y": _int("group_frame_padding_y", _int("group_frame_padding")),
         "value_box": value_box,
         "value_box_bg": value_bg if value_box else "transparent",
         "value_box_border": value_border if value_box else "transparent",
         "value_box_border_width": _int("value_box_border_width", 1) if value_box else 0,
         "value_box_text": value_text,
         "groove_border_width": _int("groove_border_width", 0),
+        "groove_hairline": bool(theme.get("groove_hairline", False)),
         "groove_border_color": _color(theme.get("groove_border_color", AUTO), groove_fallback),
         "groove_inner_border_width": _int("groove_inner_border_width", 0),
         "groove_inner_border_color": _color(
