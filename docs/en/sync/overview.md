@@ -14,8 +14,8 @@ Colorink features a sub-6ms color sync engine that pushes wheel adjustments and 
 | **CLIP STUDIO PAINT (CSP)** | 1.x / 2.x / 3.x / 4.x / 5.x | **Companion Mode (Recommended)**<br>Memory Sync (Legacy) | ✅ Full support | ✅ Native support | ❌ No Admin |
 | **Adobe Photoshop (PS)** | CC 2015 – 2026+ (Official / Portable) | **ActionManager CEP Bridge** | ✅ Full support | ❌ (No native slot) | ❌ User-dir only |
 | **PhotoCraft** | v0.20+ (Installed / Portable) | **Loopback Control Protocol (HMAC-SHA256)** | ✅ Full support | ❌ (No native slot) | ❌ No Admin |
-| **PaintTool SAI 2** | 2020 – 2026 64-bit | **Direct Memory Sync** | ❌ (Primary brush only) | ❌ | ❌ Standard user |
-| **UDM PAINT** | 4.0 Pro / EX | **Dual-Slot Memory Sync** | ✅ FG, BG & Active Slot | ✅ Native support | ❌ Standard user |
+| **PaintTool SAI 2** | 2020 – 2026 (32 / 64-bit) | **Direct Memory Sync** | ✅ FG & BG dual slots | ✅ Native support | ❌ Standard user |
+| **UDM PAINT** | 2.x / 3.x / 4.x Pro / EX | **Dual-Slot Memory Sync (dynamic PE resolver)** | ✅ FG, BG & Active Slot | ✅ Native support | ❌ Standard user |
 
 ---
 
@@ -28,10 +28,10 @@ Select **Auto Detect (Follow foreground app)** under **Settings → Sync → Syn
 
 ### 2. Two-Way Foreground & Background Sync
 - **Colorink → App**: Click Foreground or Background in Colorink and adjust color cleanly in that exact slot.
-- **App → Colorink**: Eyedrop on your canvas or press `X` to swap slots in your painting app; Colorink mirrors the update and logs colors to history (optionally only when you paint a stroke via **Record on Stroke**).
+- **App → Colorink**: Eyedrop on your canvas and Colorink mirrors the color and logs it to history (optionally only when you paint a stroke via **Record on Stroke**). Press `X` to swap slots in SAI2 / Photoshop / PhotoCraft and Colorink only moves the active-slot highlight; the two swatches keep their colors and positions.
 
 ### 3. Native Transparent Eraser Passthrough
-In CSP and UDM PAINT, click Colorink's **Transparent Capsule (checkerboard icon)** to switch your current brush into a textured transparent eraser; picking any color restores normal color painting instantly.
+In CSP, SAI2, and UDM PAINT, click Colorink's **Transparent Capsule (checkerboard icon)** to switch your current brush into a transparent eraser; picking any color restores normal color painting instantly.
 
 ### 4. Live Status & One-Click Diagnostics
 The top of **Settings → Sync** shows real-time connection status alongside **Copy Diagnostics**, bundling version, build flavor, appearance state, sync channel details, and recent logs for quick troubleshooting.

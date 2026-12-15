@@ -1,6 +1,6 @@
-# Floating Panels, Translucency & Per-App Skins
+# Workspace Editor, Floating Panels & Per-App Skins
 
-Colorink offers a modular desktop workspace that adapts to your screen and painting habits — from **drag-to-reorder panels**, **workspace presets**, **0%–100% translucent floating**, and **CSP-style pen-tip popups**, to **per-app automatic appearance overrides** and a **frozen full-screen magnifier theme point picker**.
+Colorink offers a modular desktop workspace that adapts to your screen and painting habits — from the **visual workspace editor** with its module library, faces, layout and presets, to **drag-to-reorder panels**, **0%–100% translucent floating**, **CSP-style pen-tip popups**, **per-app automatic appearance overrides**, and a **frozen full-screen magnifier theme point picker**.
 
 ![Colorink 0%–100% Translucent Floating & Independent Floating Panels](/shots/floating-translucent.webp)
 
@@ -44,6 +44,7 @@ To compare three wheels, start with HSV in the main window. Under **Modules → 
 - **Hide and restore tabs**: Click **−** on the current wheel in the main window or click its checked card again to hide that tab. If you assigned that specific wheel to a face, this also removes it from the group. Drag its card back onto the main tab strip to restore the tab. If the main wheel area is closed, click **＋** on a wheel card to reopen it.
 - **Added**: All wheel tabs and separately docked wheels in the main window are checked. Click **＋** to add a tab. Clicking a checked card removes the wheel. Drag the card to place it alongside another wheel.
 - **Global options**: A separately docked wheel or one borrowed by a floating window is unavailable in the main picker’s tab settings. Drag a docked wheel back onto the tab strip to restore it. A borrowed wheel keeps its original tab position. Remove it in the floating editor and click **Done** to release it.
+- **Equal-width scaling**: Wheels shown side by side share equal column widths — dragging the window edge or changing the UI scale grows the main column and both side wheels together. Side-by-side slider groups are also equal-width by default; drag a divider if you prefer your own proportions.
 
 **Customize one wheel.** Open **Edit workspace → Modules** and click the adjustment icon at the bottom right of the wheel’s card. Click an outlined element in the preview to show or hide the **foreground/background swatches**, **previous-color comparison**, **SV lock button**, or **color readout**. Choose the wheel, not a window type. For example, hiding the readout on RGB leaves HSV unchanged. RGB keeps that choice when you move it to a floating window, dock it again, or restart Colorink.
 

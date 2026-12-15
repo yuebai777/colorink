@@ -15,12 +15,12 @@ const copy = computed(() => {
   if (isEn.value) {
     return {
       versionTag: 'v1.9.0',
-      versionNote: 'New: Crescent Compare · SV Lock · Color Mixer',
-      versionLink: '/en/guide/palette-and-harmony',
+      versionNote: 'New: Visual Workspace Editor · Multi-Wheel Docking · Flip Groups',
+      versionLink: '/en/guide/floating-and-layout',
       heroTitlePrefix: 'The desktop color studio',
       heroTitleAccent: 'built for painters',
       heroSubtitle:
-        'Pixel-accurate magnifier, 6 perceptual color spaces, SAI-style color mixer, and hardware OKLCh grayscale — synced with CSP, Photoshop, and SAI2 in milliseconds.',
+        'Compose 17 modules in a visual workspace — pixel-accurate magnifier, 6 perceptual color spaces, SAI-style color mixer, and hardware OKLCh grayscale, synced with CSP, Photoshop, SAI2, and UDM in milliseconds.',
       ctaDownload: 'Download for Windows',
       ctaDownloadLink: '/en/download/',
       ctaStart: 'Quick Start',
@@ -29,7 +29,7 @@ const copy = computed(() => {
       heroCaption: 'Live Windows UI · Click preview to inspect in full resolution',
       metrics: [
         { value: '< 6 ms', label: 'Brush Sync Latency' },
-        { value: '6 Spaces', label: '64-bit Float Precision' },
+        { value: '17 Modules', label: 'Visual Workspace Editor' },
         { value: '64 Zones', label: 'Hardware OKLCh Grayscale' },
         { value: 'GPL-3.0', label: 'Installer & Portable' }
       ],
@@ -71,12 +71,12 @@ const copy = computed(() => {
   }
   return {
     versionTag: 'v1.9.0',
-    versionNote: '新增月牙对比 · SV Lock · 中间色混色',
-    versionLink: '/guide/palette-and-harmony',
+    versionNote: '新增可视化工作区编辑器 · 多色轮并排 · 翻面组',
+    versionLink: '/guide/floating-and-layout',
     heroTitlePrefix: '专为画师打造的',
     heroTitleAccent: '桌面色彩工作台',
     heroSubtitle:
-      '集像素放大镜、六大色空间、中间色混色与硬件灰度于一体，与 CSP、Photoshop、SAI2 毫秒级同步，开箱即画。',
+      '用可视化工作区自由组合 17 种模块，集像素放大镜、六大色空间、中间色混色与硬件灰度于一体，与 CSP、Photoshop、SAI2 毫秒级同步，开箱即画。',
     ctaDownload: '下载 Windows 版',
     ctaDownloadLink: '/download/',
     ctaStart: '3 分钟上手',
@@ -85,7 +85,7 @@ const copy = computed(() => {
     heroCaption: '实机界面展示 · 点击图片可放大查看高清细节',
     metrics: [
       { value: '< 6 ms', label: '画笔同步延迟' },
-      { value: '6 大色空间', label: '浮点无损色彩精度' },
+      { value: '17 种模块', label: '可视化工作区自由组合' },
       { value: '64 区域', label: '硬件 OKLCh 灰度' },
       { value: 'GPL-3.0', label: '免费开源 · 便携可用' }
     ],
@@ -130,14 +130,44 @@ const showcases = computed(() => {
   if (isEn.value) {
     return [
       {
+        id: 'workspace',
+        tab: 'Visual Workspace Editor',
+        summary: '17 modules freely arranged, multi-wheel docking & flip groups',
+        badge: '17 Modules · Undo / Redo',
+        title: 'Visual Workspace Editor: Build Your Own Color Studio',
+        desc: 'Click the workspace icon at the top left of the main window to start editing. Drag pickers, sliders, and tools into any window, then keep your favorite combinations behind one flip button.',
+        bullets: [
+          '17 modules: 5 color wheels, LAB / OKLab views, 7 slider groups, plus History, Mixer & Swatch bar',
+          'Several wheels side by side in one window · dock LAB and OKLab separately to compare them',
+          'Modules, Faces, Layout and Presets — with Undo / Redo, Cancel and Done'
+        ],
+        image: '/shots/workspace-wheels.png',
+        link: '/en/guide/floating-and-layout'
+      },
+      {
+        id: 'flips',
+        tab: 'Flip Groups & Floating Windows',
+        summary: 'One button flips a whole group; every floating window has its own editor',
+        badge: 'Flip Groups · Dual Preset Libraries',
+        title: 'Flip Groups: Switch a Whole Set of Modules with One Button',
+        desc: 'Put three wheels on the front face and three slider groups on the back, then click ⇄ at the top left to flip the whole group. Create as many groups as you like, and give every floating window its own modules, faces, layout, and presets.',
+        bullets: [
+          'Groups filled on both faces get a ⇄ button by default — hide it per group or bind a dedicated shortcut',
+          'Edit the main window and several floating windows in parallel, each with its own Undo / Redo history',
+          'All floating windows share a preset library separate from the main workspace'
+        ],
+        image: '/shots/workspace-flips.png',
+        link: '/en/guide/floating-and-layout'
+      },
+      {
         id: 'engine',
         tab: 'Color Engine & LAB',
-        summary: '5 wheels + smooth Circulant LAB harmony disc',
-        badge: '5 Modules · 5 Harmonies',
+        summary: '5 wheels, smooth Circulant LAB harmony & OKLab view',
+        badge: '5 Wheels · 5 Harmonies',
         title: 'Five Color Wheels & Circulant LAB Harmony',
-        desc: 'Switch cleanly between HSV, VHSV, HLS, RGB, OKLCh, and the Circulant LAB disc with five classic harmony skeletons.',
+        desc: 'Switch cleanly between HSV, VHSV, HLS, RGB, and OKLCh wheels, plus separately dockable LAB / OKLab views, with the Circulant LAB disc and five classic harmony skeletons.',
         bullets: [
-          'Draggable module tabs with scroll-wheel switching',
+          'New installs start with OKLab — add LAB view to switch tabs or compare both on screen',
           'Inverse-kinematic harmony anchors with 5px stylus anti-jitter',
           'Real-time sRGB gamut boundary snapping & lightness mask'
         ],
@@ -191,14 +221,14 @@ const showcases = computed(() => {
       },
       {
         id: 'floating',
-        tab: 'Translucent & Floating Panels',
-        summary: '0%–100% chrome opacity, tear-off panels & pen-tip popup',
+        tab: 'Translucent & Pen-Tip Popup',
+        summary: '0%–100% chrome opacity, pen-tip popup & menu auto-hide',
         badge: 'Flexible Workspace',
-        title: 'Translucent Floating, Tear-Off Panels & Pen Popup',
-        desc: 'Fade window chrome down to 0% so only the opaque wheel floats over your artwork, or summon any panel right under your pen.',
+        title: 'Translucent Floating & Pen-Tip Popup',
+        desc: 'Fade window chrome down to 0% so only the opaque wheel floats over your artwork, or summon the main window and any floating window right at your pen tip.',
         bullets: [
           'Chrome fades smoothly to 0% while color wheels stay 100% opaque',
-          'Double-click any module to float it independently with 4-edge docking',
+          'Bind a pen-tip popup hotkey to the main window or any floating window — click outside to dismiss',
           'Auto-hides temporarily whenever your painting app opens a menu'
         ],
         image: '/shots/floating-translucent.webp',
@@ -209,12 +239,12 @@ const showcases = computed(() => {
         tab: 'Per-App Skins & Settings',
         summary: 'Auto-switch skins per painting app & frozen magnifier point picker',
         badge: 'Per-App Appearance',
-        title: 'Per-App Automatic Skins & 10-Category Control Center',
+        title: 'Per-App Automatic Skins & Frozen Point Picker',
         desc: 'Configure independent themes, slider styles, and sampled screen colors for CSP, Photoshop, SAI2, UDM, and PhotoCraft — Colorink switches automatically as you change apps.',
         bullets: [
           'Per-app appearance overrides with instant live preview while editing',
           'Frozen full-screen magnifier point picker with arrow-key pixel nudging',
-          '4 slider & border themes (Default / CSP / SAI / PS) + 10 settings categories'
+          '4 slider & border themes (Default / CSP / SAI / PS) + 7 streamlined settings categories'
         ],
         image: '/shots/per-app-appearance.webp',
         link: '/en/guide/floating-and-layout'
@@ -223,14 +253,44 @@ const showcases = computed(() => {
   }
   return [
     {
+      id: 'workspace',
+      tab: '可视化工作区编辑器',
+      summary: '17 种模块自由组合，多色轮并排与翻面组',
+      badge: '17 种模块 · 可撤销',
+      title: '可视化工作区编辑器：把调色台搭成顺手的形状',
+      desc: '点击主窗口左上角的工作区图标即可编辑。像搭积木一样把取色、滑块与工具拖进任意窗口，再用翻面组把常用组合收进一个按钮。',
+      bullets: [
+        '5 种色轮 + LAB / OKLab 视图 + 7 组滑块 + 3 个工具，共 17 种模块',
+        '同窗并排多个色轮 · LAB / OKLab 独立停靠同显，任一色轮取色全局同步',
+        '模块库 / 翻面组 / 布局 / 预设四步编排，支持撤销、重做、取消与完成'
+      ],
+      image: '/shots/workspace-wheels.png',
+      link: '/guide/floating-and-layout'
+    },
+    {
+      id: 'flips',
+      tab: '翻面组与独立浮窗',
+      summary: '一个按钮整组翻面，主窗与浮窗各有专属编辑器',
+      badge: '一键翻面 · 双预设库',
+      title: '翻面组：一个按钮切换整组色轮与滑块',
+      desc: '把三个色轮放在正面、三组滑块放在背面，点击左上角 ⇄ 即可整组切换。可建多组、各自独立；每个独立浮窗也有自己的模块库、翻面组、布局与预设。',
+      bullets: [
+        '正反面都有模块的组默认显示 ⇄ 按钮，可逐组隐藏并单独绑定快捷键',
+        '主窗与多个浮窗并行编辑、互不影响，各自拥有独立的撤销 / 重做历史',
+        '所有浮窗共用一套独立于主窗口的预设库，可导入导出与按软件绑定'
+      ],
+      image: '/shots/workspace-flips.png',
+      link: '/guide/floating-and-layout'
+    },
+    {
       id: 'engine',
       tab: '色彩引擎与 LAB 色盘',
-      summary: '5 大色轮模块 + 平滑环状 LAB 和弦配色',
-      badge: '5 大模块 · 5 种调和',
+      summary: '5 大色轮、平滑环状 LAB 和弦与 OKLab 视图',
+      badge: '5 大色轮 · 5 种调和',
       title: '五大色彩空间与 LAB 环形和谐色盘',
-      desc: '内置 HSV、VHSV、HLS、RGB、OKLCh 五种色轮模块，一键切换环状 LAB 色盘与五大经典配色骨架。',
+      desc: '内置 HSV、VHSV、HLS、RGB、OKLCh 五种色轮，以及可独立停靠的 LAB / OKLab 视图；一键切换环状 LAB 色盘与五大经典配色骨架。',
       bullets: [
-        '顶部模块标签栏支持拖拽排序与滚轮即时切换',
+        '新安装默认启用 OKLab 视图，添加 LAB 视图后可用顶部标签切换或同屏对照',
         '副锚点逆向联动 + 5px 数位板防抖，笔尖点按不飘移',
         '实时有效色域吸附与纵向明度遮罩双向同步'
       ],
@@ -285,13 +345,13 @@ const showcases = computed(() => {
     {
       id: 'floating',
       tab: '半透明悬浮与笔尖弹出',
-      summary: '外框 0%–100% 透明，模块自由浮出与四边停靠',
+      summary: '外框 0%–100% 透明，笔尖临时弹出与菜单避让',
       badge: '轻量悬浮工作区',
-      title: '半透明画布悬浮、独立浮窗与笔尖弹出',
-      desc: '窗口底板可无级调至 0% 隐形，只留纯净不透明色盘浮在画布上；任意模块均可浮出或随笔尖呼出。',
+      title: '半透明画布悬浮与笔尖临时弹出',
+      desc: '窗口底板可无级调至 0% 隐形，只留纯净不透明色盘浮在画布上；主窗口与每个独立浮窗都能随笔尖弹出、点画布即自动收回。',
       bullets: [
         '仅底板与外框变透，色轮、色块与滑块始终 100% 实色不串色',
-        '双击拆出独立置顶浮窗，支持四向边缘停靠与光标居中弹出',
+        '主窗口与每个独立浮窗均可绑定笔尖弹出快捷键，光标处弹出、点外部自动收回',
         '检测到绘画软件展开菜单时自动暂时让路，绝不遮挡操作'
       ],
       image: '/shots/floating-translucent.webp',
@@ -307,7 +367,7 @@ const showcases = computed(() => {
       bullets: [
         '按绘画软件独立外观覆盖，编辑目标时主窗实时预览所见即所得',
         '全屏原生 DPI 定格放大镜取色点，支持滚轮缩放与方向键逐像素微调',
-        '默认 / CSP / SAI / PS 四套控件风格 + 10 大清晰分类设置中心'
+        '默认 / CSP / SAI / PS 四套控件风格 + 7 大精简分类设置中心'
       ],
       image: '/shots/per-app-appearance.webp',
       link: '/guide/floating-and-layout'
@@ -336,12 +396,12 @@ const craftItems = computed(() => {
       {
         icon: 'eye',
         title: 'Inline Readout & Focusless Copy',
-        desc: 'Cycle RGB, HSV, LAB, OKLCh, or HEX directly inside the wheel, and right-click to copy without stealing canvas focus.'
+        desc: 'Cycle RGB, HSV, HLS, LAB, OKLab, OKLCh, or HEX directly inside the wheel, and right-click to copy without stealing canvas focus.'
       },
       {
         icon: 'layers',
         title: 'Pen-Tip Popup & Menu Auto-Hide',
-        desc: 'Summon any panel right at your cursor and click outside to dismiss. Automatically yields when painting apps open menus.'
+        desc: 'Bind a popup key to the main window or any floating window, summon it at your cursor and click outside to dismiss. Automatically yields when painting apps open menus.'
       },
       {
         icon: 'shield',
@@ -369,7 +429,7 @@ const craftItems = computed(() => {
     {
       icon: 'eye',
       title: '色轮内实时读数与无焦点复制',
-      desc: '直接在色轮与浮窗中左键循环切换 RGB / HSV / LAB / OKLCh / HEX，右键一键复制且不打断当前画布焦点。'
+      desc: '直接在色轮与浮窗中左键循环切换 RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX，右键一键复制且不打断当前画布焦点。'
     },
     {
       icon: 'layers',
@@ -411,20 +471,20 @@ const syncApps = computed(() => {
         name: 'PaintTool SAI 2',
         short: 'SAI',
         color: '#10b981',
-        protocol: 'Memory Direct Sync',
-        versions: '64-bit / 2026',
-        desc: 'Direct brush-color sync with automatic HSV / VHSV / HSL panel detection and live gradient wheel refresh.',
-        caps: ['Live Wheel & Sliders', 'Auto Mode Detect', 'Zero Plugin Setup'],
+        protocol: 'Memory Direct · Dual-Slot',
+        versions: '32 / 64-bit · 2020–2026',
+        desc: 'Writes brush color directly and refreshes the wheel gradients — auto-detects HSV / VHSV / HSL panels, with two-way foreground / background slots and native transparent sync.',
+        caps: ['Dual-Slot & Transparent', 'Auto Mode Detect', 'Zero Plugin Setup'],
         link: '/en/sync/sai2'
       },
       {
         name: 'UDM PAINT',
         short: 'UDM',
         color: '#f59e0b',
-        protocol: 'Dual-Slot Sync',
-        versions: '4.0 Pro / EX',
-        desc: 'Out-of-the-box detection with primary & secondary color slots, active slot tracking, and transparent eraser sync.',
-        caps: ['FG & BG Two-Way', 'Transparent Swatch', 'Zero Plugin Setup'],
+        protocol: 'PE Layout Resolver · Dual-Slot',
+        versions: '2.x–4.x Pro / EX',
+        desc: 'Resolves the color-slot layout from the PE code section — two-way foreground and background slots, active-slot tracking, and native transparent eraser sync.',
+        caps: ['FG & BG Two-Way', 'Transparent Swatch', 'Dynamic PE Resolver'],
         link: '/en/sync/sai2'
       }
     ]
@@ -454,20 +514,20 @@ const syncApps = computed(() => {
       name: 'PaintTool SAI 2',
       short: 'SAI',
       color: '#10b981',
-      protocol: '内存直写同步',
-      versions: '64 位 / 2026 版',
-      desc: '直接写入画笔色槽，自动识别 HSV / VHSV / HSL 面板模式，色轮与滑条渐变实时跟随刷新。',
-      caps: ['色轮与滑条联动', '自动模式识别', '零插件开箱即用'],
+      protocol: '内存直写 · 双色槽',
+      versions: '32 / 64 位 · 2020–2026',
+      desc: '直接写入画笔色槽并刷新色轮渐变；自动识别 HSV / VHSV / HSL 面板，支持主副双色槽与原生透明色双向同步。',
+      caps: ['主副双色槽双向', '原生透明色', '零插件开箱即用'],
       link: '/sync/sai2'
     },
     {
       name: '优动漫 PAINT (UDM)',
       short: 'UDM',
       color: '#f59e0b',
-      protocol: '双色槽实时同步',
-      versions: '4.0 Pro / EX',
-      desc: '自动识别国行优动漫，完整支持主副双色槽、当前激活槽位以及透明色板双向同步。',
-      caps: ['前景/背景双向', '透明色板同步', '零插件开箱即用'],
+      protocol: 'PE 动态解析 · 双色槽同步',
+      versions: '2.x–4.x Pro / EX',
+      desc: '从 PE 代码段动态解析色槽布局，完整支持主副双色槽、当前激活槽位与透明色板双向同步。',
+      caps: ['前景/背景双向', '透明色板同步', 'PE 动态解析'],
       link: '/sync/sai2'
     }
   ]
@@ -682,7 +742,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="ck-tour">
-        <!-- Left: Scannable 6-Item Workflow Navigator -->
+        <!-- Left: Scannable Workflow Navigator -->
         <div class="ck-tour__list" role="tablist">
           <div
             v-for="(item, idx) in showcases"

@@ -8,7 +8,7 @@ Welcome to **Colorink** — a lightweight desktop color picking and mixing studi
 
 ## 1. Download & Build Options
 
-Grab the latest release (**v1.8.27**) from the official download page or GitHub Releases:
+Grab the latest release (**v1.9.0**) from the official download page or GitHub Releases:
 - 👉 **[Official Download Page](/en/download/)** (3 build flavors + mirror links)
 - 👉 **[GitHub Releases](https://github.com/yuebai777/colorink/releases/latest)**
 
@@ -34,7 +34,7 @@ Because Colorink is a 100% free, independent open-source project without a comme
 
 ## 3. Core Workspace Overview
 
-1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Click **Done** to finish editing. Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
+1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Combine any of the 17 modules and undo / redo as you go. Click **Done** to finish editing. Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
 2. **Module Tab Bar**: Click or scroll to switch between `HSV / VHSV / HLS / RGB / LCH` wheels. Drag tabs to reorder them. New installations start with `OKLab` in the LAB picker. Add **LAB view** under **Edit workspace → Modules → Pickers** to switch between the two views using the same tab strip.
 3. **Dual Swatches, Color Compare & Transparent Capsule**:
    - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
@@ -92,6 +92,6 @@ Colorink uses `Ctrl + Alt` defaults to stay out of the way of Photoshop, CSP, Ph
 
 - Learn every magnifier gesture and stroke-committed history? See [Global Color Picking](/en/guide/color-picking)
 - Explore LAB harmony, SAI Color Mixer, crescent compare & SV Lock? See [Palette & Color Harmony](/en/guide/palette-and-harmony)
-- Set up translucent floating & per-app automatic skins? See [Floating Panels & Layout](/en/guide/floating-and-layout)
+- Set up the visual workspace, translucent floating & per-app skins? See [Workspace, Panels & Layout](/en/guide/floating-and-layout)
 - Audit values with multi-region hardware OKLCh grayscale? See [Grayscale Filter](/en/guide/grayscale-filter)
 - Connect CSP, Photoshop, PhotoCraft, SAI2, or UDM? See [App Sync Overview](/en/sync/overview)

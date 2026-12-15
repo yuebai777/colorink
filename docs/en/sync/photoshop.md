@@ -12,7 +12,7 @@ Colorink ships a **privilege-free unified user-directory CEP bridge** for Adobe 
 - **No Admin Privileges Needed**: Automatically installs into `%APPDATA%\Adobe\CEP\extensions` and configures `PlayerDebugMode=1` across CSXS.9–CSXS.16 with zero manual registry edits.
 - **All Editions + Multi-Instance PID Routing**: Works across Creative Cloud, portable, and stripped builds; automatically follows the active foreground Photoshop window or lets you target a specific PID.
 - **25ms Fast Polling, Zero Plugin Conflict**: Disables background timer throttling (`--disable-background-timer-throttling`) while staying featherweight alongside **TourBox**, **Coolorus**, and other panels.
-- **Two-Way FG / BG Sync**: Updates Photoshop slots live from Colorink, and mirrors Photoshop eyedropper picks or `X` swaps back to Colorink (works cleanly with **Record on Stroke** history).
+- **Virtual active-slot FG / BG sync (consistent with SAI2 / PhotoCraft / CSP)**: clicking Colorink's Background swatch immediately promotes that color to the Photoshop foreground brush while the previous foreground parks in the Photoshop background slot; pressing `X` in Photoshop only moves Colorink's active-slot highlight — Colorink never swaps its two swatches, breaks the crescent compare, or pollutes history.
 
 ---
 

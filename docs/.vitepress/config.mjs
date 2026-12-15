@@ -7,7 +7,7 @@ const zhSidebarGuide = [
       { text: '快速上手', link: '/guide/getting-started' },
       { text: '全局取色与放大镜', link: '/guide/color-picking' },
       { text: '色盘与调和配色', link: '/guide/palette-and-harmony' },
-      { text: '自由面板与悬浮布局', link: '/guide/floating-and-layout' },
+      { text: '工作区、面板与悬浮布局', link: '/guide/floating-and-layout' },
       { text: '灰度滤镜与明度检查', link: '/guide/grayscale-filter' }
     ]
   },
@@ -70,7 +70,7 @@ const enSidebarGuide = [
       { text: 'Quick Start', link: '/en/guide/getting-started' },
       { text: 'Global Color Picking', link: '/en/guide/color-picking' },
       { text: 'Palette & Color Harmony', link: '/en/guide/palette-and-harmony' },
-      { text: 'Floating Panels & Layout', link: '/en/guide/floating-and-layout' },
+      { text: 'Workspace, Panels & Layout', link: '/en/guide/floating-and-layout' },
       { text: 'Grayscale Filter', link: '/en/guide/grayscale-filter' }
     ]
   },
@@ -157,7 +157,7 @@ export default defineConfig({
               { text: '3 分钟快速上手', link: '/guide/getting-started' },
               { text: '全局取色与放大镜', link: '/guide/color-picking' },
               { text: '色盘与调和配色', link: '/guide/palette-and-harmony' },
-              { text: '自由面板与悬浮布局', link: '/guide/floating-and-layout' },
+              { text: '工作区、面板与悬浮布局', link: '/guide/floating-and-layout' },
               { text: '灰度滤镜与明度检查', link: '/guide/grayscale-filter' },
               { text: '常见问题', link: '/faq/' }
             ]
@@ -204,7 +204,7 @@ export default defineConfig({
               { text: 'Quick Start', link: '/en/guide/getting-started' },
               { text: 'Global Color Picking', link: '/en/guide/color-picking' },
               { text: 'Palette & Harmony', link: '/en/guide/palette-and-harmony' },
-              { text: 'Floating Panels', link: '/en/guide/floating-and-layout' },
+              { text: 'Workspace, Panels & Layout', link: '/en/guide/floating-and-layout' },
               { text: 'Grayscale Filter', link: '/en/guide/grayscale-filter' },
               { text: 'FAQ', link: '/en/faq/' }
             ]

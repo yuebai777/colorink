@@ -1,69 +1,90 @@
 # PaintTool SAI 2 & UDM PAINT Sync Guide
 
-Colorink provides a zero-plugin direct memory color engine for **PaintTool SAI 2** and **UDM PAINT (4.0 Pro / EX)** with smart wheel & swatch UI refresh.
+Colorink provides a dedicated in-memory brush-color sync engine and smart UI refresh for **PaintTool SAI 2** and **UDM PAINT** (the Chinese-market UDM Paint Pro / EX) — zero plugins, ready out of the box. For UDM, Colorink also parses the target program's PE code section to resolve the color-slot layout automatically.
 
-![SAI2 Direct Memory Sync & UDM PAINT Dual-Slot Settings](/shots/sync-sai2-udm.webp)
+![SAI2 Memory Sync & UDM PAINT Dual-Slot Settings](/shots/sync-sai2-udm.webp)
 
 ---
 
-## 1. Overview
+## 1. How It Works
 
-- **Zero-Plugin Instant Brush Injection**: Writes directly to the active brush color data — works out of the box with no external extensions.
-- **SAI2 Live Color Wheel & Gradient Refresh**: Mirrors updates into SAI2's color panel state so the **color wheel, hue/square markers, and all 6 slider track gradients** update smoothly alongside full swatch & brush-preview repaint — with **zero simulated clicks** (no wedge-shaped stroke artifacts).
-- **UDM PAINT Full Dual-Slot & Transparent Sync**: Supports Foreground, Background, active slot tracking, and native Transparent Eraser two-way sync.
+- **Direct In-Memory Brush Color Injection**: locks onto the painting app's active brush color data; changes apply instantly with no plugin to install.
+- **SAI2 Two-Way Foreground / Background Slots (2020–2026)**: Colorink's active slot always maps to SAI2's physical main slot, while the other slot parks in sub. Clicking Colorink's Background swatch writes that color to SAI2's main slot immediately (ready to paint with right away); pressing `X` in SAI2 only moves Colorink's active-slot highlight to the other side — it **does not swap the two swatches' colors** — and never writes the swap back to SAI2 as a second swap.
+- **SAI2 Native Transparent Two-Way Sync**: transparent is written into SAI2's color-slot alpha byte (`+0x03`) and picker alpha float (`-0x14`), and read back from the slot alpha byte. Toggle the transparent capsule in Colorink and SAI2 switches to transparent mode; cancelling transparent or swapping slots in SAI2 also clears Colorink's stale transparent highlight instead of leaving a ghost transparent state.
+- **SAI2 Wheel & Slider Gradient Refresh**: writes also update SAI's own color panel state, so SAI's **color wheel (ring and inner square, ring marker, square picker dot) and slider track gradients** follow the color automatically, with a full swatch and brush-preview repaint. No simulated clicks are injected (no wedge-shaped stroke artifacts).
+- **UDM PAINT Full Dual-Slot & Transparent Support**: full two-way real-time sync for the main color slot, sub color slot, active slot, and native transparent swatch.
+- **UDM PAINT Dynamic PE Resolver**: parses the target process's PE code section when connecting to locate the `ColorManager` singleton pointer and color-slot stride — no hard-coded per-patch offsets. Covers 2.x / 3.x / 4.x Pro / EX builds and falls back to the built-in 4.0 Pro / EX static profile only when scanning is unavailable.
 
 ---
 
 ## 2. PaintTool SAI 2 Setup
 
 ### Step 1: Prepare SAI 2
-1. Launch **64-bit PaintTool SAI 2** (2020 – 2026 builds supported).
-2. **Open or create a canvas** (SAI 2 keeps its brush color engine asleep when no canvas is open).
-3. Select any painting brush tool.
+1. Launch PaintTool SAI 2 — both **64-bit and 32-bit** builds are supported (2020–2026 releases).
+2. **Open or create a canvas** (SAI 2's brush color engine sleeps when no canvas is open).
+3. Select the brush tool you want to paint with (pencil, watercolor, brush, etc.).
 
 ### Step 2: Connect Colorink
 1. Open Colorink → **Settings → Sync**.
-2. Select **SAI2** (or leave on **Auto Detect**).
-3. Colorink automatically scans known signatures for `sai2.exe` and turns green (**Connected**).
+2. Set the sync target to **SAI2** (or leave **Auto Detect**).
+3. Colorink scans the known version signatures in the background, finds the `sai2.exe` process, and the status turns green (**Connected**) quickly.
+4. Adjust any color in Colorink and the SAI 2 brush color and wheel update live.
+
+### Foreground / Background Slots and SAI2's `X` Swap
+
+SAI2 uses a swap model: the brush always uses the physical main slot, and pressing `X` swaps main and sub as a whole. Colorink keeps a virtual mapping on top:
+
+| Colorink | SAI2 physical slot | Meaning |
+| :--- | :--- | :--- |
+| Active slot (fg or bg) | main | The brush uses this color immediately |
+| The other slot | sub | Parked for later and restored as-is when you switch back |
+
+- **Click the other swatch in Colorink**: Colorink writes that swatch's color to SAI2's main slot and parks the previous color in sub, so the newly activated color can be painted with right away; SAI2 also leaves transparent mode (both slots become opaque).
+- **Press `X` in SAI2**: when Colorink detects the main / sub swap, it only moves the "active slot" border to the other side — **the two swatch colors do not swap** — matching the CSP / UDM / PhotoCraft interaction; the external swap is not written back as a second swap.
+- **Native transparent**: Colorink's transparent capsule and SAI2's transparent state stay in two-way sync (slot alpha byte + picker alpha float). Selecting transparent in Colorink, cancelling it in SAI2, or switching slots on either side all clear the stale transparent highlight.
 
 ### SAI2 Panel Mode (`Settings → Sync → SAI2 Panel Mode`)
 
-Colorink updates SAI2's color wheel, markers, and slider track gradients. *(Slider thumb triangles and numeric labels on the right edge remain controlled by SAI's own UI state because Colorink deliberately avoids injecting synthetic mouse clicks.)*
+When writing a color, Colorink syncs it into SAI's own color panel state. **What follows**: the color ring and inner square, ring marker, square picker dot, and all six slider track gradients. **What does not follow**: the slider thumb triangles and the numeric readouts at the right edge of each track (driven by SAI's internal widget state — Colorink deliberately injects no simulated clicks to avoid accidental input).
 
 | Option | Behavior |
 | :--- | :--- |
-| **auto (Default, Recommended)** | Automatically detects whether SAI is using **HSV**, **VHSV**, or **HSL** by reading SAI's slider labels (`V` / `L`), inverse-matching the active color slot, and inspecting numeric readouts (~2s adaptation on mode switch). |
-| **vhsv / hsv / hsl** | Manual override for edge cases where SAI's current color stays on pure grayscale with no hue signal. |
+| **auto (default, recommended)** | Detects which panel mode SAI is using (HSV / VHSV / HSL) from three signals: the slider labels SAI draws (`V` / `L`), inverse-matching each mode against the active color slot, and the numeric readouts on the right. Follows a mode switch within about 2 seconds. |
+| **vhsv / hsv / hsl** | Manual override for edge cases where auto detection cannot decide (for example, SAI's current color sits on a pure grayscale). |
 
-> [!TIP] Exact Wheel Alignment
-> Each SAI panel mode encodes its memory channels differently (HSL stores Lightness L; VHSV uses SAI's non-linear saturation curve). Matching the panel mode ensures pinpoint wheel marker accuracy immediately without restarting.
+> [!TIP] Wheel alignment
+> SAI's three panel modes encode channels differently in memory (HSL stores lightness first; HSV / VHSV store value; VHSV saturation uses SAI's own non-linear definition). As long as the selected mode matches SAI's displayed panel, the wheel marker is exact; changes apply immediately without a restart.
 
-### Full UI Refresh (Always On Since v1.8.7)
-- **Palette Swatch Repaint**: Sends a targeted Windows repaint to SAI2's color swatches so colors refresh immediately.
-- **Brush Preview Refresh**: Keeps the brush preview strip current during long sessions and auto-recovers if the preview handle changes.
+### SAI2 Full UI Refresh
+
+Since v1.8.7, Colorink always runs the click-free full refresh path:
+- **Palette swatch repaint**: sends a targeted repaint signal to SAI 2's palette swatches so colors refresh immediately;
+- **Brush preview refresh**: keeps the brush preview strip current during long sessions and rediscovers the target after it changes.
 
 ---
 
-## 3. UDM PAINT (4.0 Pro / EX) Dual-Slot & Transparent Sync
+## 3. UDM PAINT Dual-Slot & Transparent Sync
 
-For **UDM PAINT** (`UDMPaintPro.exe` / `UDMPaintEX.exe`):
+UDM PAINT (Chinese-market release; process names `UDMPaintPro.exe` or `UDMPaintEX.exe`; supports **2.x–4.x Pro / EX**):
+
 1. Launch UDM PAINT and open or create a canvas.
-2. Open **Settings → Sync** and select **UDM Paint** (or keep **Auto Detect**).
+2. Open Colorink **Settings → Sync** and set the sync target to **UDM Paint** (or keep **Auto Detect**).
 3. Once connected, you get full two-way sync:
-   - **Independent Foreground & Background Slots**: Reads and writes both slots and follows `X` active-slot swaps automatically;
-   - **Native Transparent Eraser**: Click Colorink's checkerboard capsule to toggle UDM's transparent swatch;
-   - **Source-Space Float Encoding**: Avoids RGB round-trip hue drift.
+   - **Dynamic PE layout resolution**: analyzes the target executable's PE `.text` code section to locate the `ColorManager` pointer and color-slot stride, covering 2.x / 3.x / 4.x Pro / EX builds; falls back to the built-in 4.0 Pro / EX profile only when signature scanning is unavailable;
+   - **Independent main / sub slots**: reads and writes foreground and background together, and follows `X` active-slot swaps in UDM by moving Colorink's active-slot highlight;
+   - **Native transparent sync**: click Colorink's transparent capsule (checkerboard icon) and UDM switches to its transparent eraser immediately;
+   - **Source-space float encoding**: encodes from the source color space to avoid hue drift from RGB round trips.
 
 ---
 
 ## 4. Troubleshooting
 
-### Stuck on "Not Connected"?
-- **Canvas required**: Make sure at least one canvas document is open.
-- **Matching privileges**: Run both SAI2 / UDM and Colorink at the same privilege level (standard user recommended for both).
-- **64-bit build required**: Confirm your SAI2 build is 64-bit.
-- **Check Diagnostics `reason`**: Click **Copy Diagnostics** in **Settings → Sync** to inspect the exact cause:
-  - `not_running`: App closed or no canvas open;
-  - `access_denied`: Privilege elevation mismatch;
-  - `no_signature`: Unrecognized SAI2 build — try selecting a manual version or submit diagnostics for support;
-  - `write_verify_failed`: Another utility interfered with the color write.
+### Status stays "Not Connected"?
+- **Is a canvas open?**: make sure a drawing document is open.
+- **Matching privileges**: if you ran SAI2 or UDM PAINT as administrator, Windows blocks a standard-privilege Colorink from reading its memory. Run both at the same privilege level (standard user recommended).
+- **Check the program architecture**: both 64-bit and 32-bit SAI 2 builds are supported (2020–2026).
+- **Read the diagnostic reason**: click **Copy Diagnostics** at the top right of the Sync page; the `reason` field points at the cause:
+  - `not_running`: target app not running or no canvas opened yet;
+  - `access_denied`: privilege mismatch;
+  - `no_signature`: this SAI build is not in the signature catalog — try selecting a manual SAI2 version or report it for support;
+  - `write_verify_failed`: another helper tool interfered with the write.
