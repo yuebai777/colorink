@@ -1,6 +1,6 @@
 {
   "name": "colorink-docs",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "Colorink official documentation and user guides",
   "type": "module",
   "scripts": {
