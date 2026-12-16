@@ -26,52 +26,37 @@ def test_closing_float_during_face_drag_releases_the_gesture(tmp_path):
 ''')
 
 
-def test_global_options_only_offer_pages_available_to_the_shared_picker(tmp_path):
+def test_picker_options_follow_docking_without_changing_module_membership(tmp_path):
     _run(tmp_path, r'''
     drag('wheel.rgb', w.stack, w.stack.rect().center())
-    editor.customize('wheel.hsv')
-    editor.switch.click()
-    page = editor.pages.currentWidget()
-    def check_option(combo, buttons, key, available):
-        assert combo.model().item(combo.findData(key)).isEnabled() == available, key
-        assert buttons[key].isEnabled() == available, key
-        if not available:
-            assert not buttons[key].isChecked() and buttons[key].toolTip()
-
-    check_option(page.combo_module, page.wheel_tab_checks, 'rgb', False)
+    editor.customize('wheel.rgb')
+    settle()
+    assert not editor._elements._spots['showLabToggleButton'].isVisible() and not editor._elements._spots['showModuleSwitchButton'].isVisible()
+    assert editor._elements._choices['flipColorWheelHorizontally'][True].isVisible()
     editor.undo.click()
     settle()
-    check_option(page.combo_module, page.wheel_tab_checks, 'rgb', True)
+    assert editor._elements._spots['showLabToggleButton'].isVisible() and editor._elements._spots['showModuleSwitchButton'].isVisible()
     editor.redo.click()
     settle()
-    check_option(page.combo_module, page.wheel_tab_checks, 'rgb', False)
+    assert not editor._elements._spots['showLabToggleButton'].isVisible()
     win = w.create_floating_workspace()
     local = w.editor_for(win)
     local.library._cards['wheel.hls'].click()
     settle()
-    check_option(page.combo_module, page.wheel_tab_checks, 'hls', False)
-    for key in ('vhsv', 'lch', 'hsv'):
-        page.wheel_tab_checks[key].click()
-        settle()
-    assert page.wheel_tab_checks['hsv'].isChecked()
-    assert w._wheel_visible_keys() == ['hsv']
+    editor.customize('wheel.hsv')
+    editor._elements._choices['flipColorWheelHorizontally'][True].click()
+    settle()
     assert 'hls' in w.cfg['wheelModuleTabs'], 'retain the return slot'
     local.library._cards['wheel.hls'].click()
-    settle()
-    check_option(page.combo_module, page.wheel_tab_checks, 'hls', False)
     local.done.click()
     settle()
-    check_option(page.combo_module, page.wheel_tab_checks, 'hls', True)
-    assert page.wheel_tab_checks['hls'].isChecked()
-
+    assert 'hls' in w._wheel_visible_keys()
     w.workspace_set_option('labVisualizerTabs', ['lab', 'oklab'])
     drag(registry.OKLAB_FLOAT_ID, host, above(host, history))
-    editor.customize(registry.LAB_FLOAT_ID)
-    editor.switch.click()
-    lab = editor.pages.currentWidget()
-    check_option(lab.combo_viz_mode, lab.lab_tab_checks, 'oklab', False)
-    lab.lab_tab_checks['lab'].click()
-    assert lab.lab_tab_checks['lab'].isChecked()
+    editor.customize(registry.OKLAB_FLOAT_ID)
+    settle()
+    assert not editor._elements._spots['showLabToggleButton'].isVisible() and not editor._elements._spots['showModuleSwitchButton'].isVisible()
+    assert editor._elements._choices['labViewShape']['disc'].isVisible()
 ''')
 
 
@@ -156,13 +141,11 @@ def test_switch_language_in_place_preserves_target_filter_and_history(tmp_path):
     editor.select(0)
     editor.library._filters['tools'].click()
     editor.customize('wheel.hls')
-    editor.switch.click()
     page = editor.pages.currentWidget()
     i18n.set_language('en')
     settle()
     assert editor.pages.currentWidget() is page
-    assert editor.caption.text() == 'Picker · Global' and editor.switch.text() == 'Elements'
-    editor.switch.click()
+    assert editor._elements._spots['showLabToggleButton'].isVisible() and editor._elements.isVisible()
     assert editor.caption.text() == 'HLS Wheel'
     editor.back.click()
     assert editor.library._filters['tools'].isChecked()

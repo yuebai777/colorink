@@ -22,7 +22,13 @@ from ui.picker_panes import visible_picker_chrome_height
 from ui.ringless_mode import RinglessConfig, RinglessLayout, resolve_ringless_layout
 from ui.widgets import _title_bar_content_offset, _visible_title_bar_height
 from ui.window.lab_pages import standalone_lab_drags
-from ui.window.picker_elements import docked_wheels, offers_lab_switch, primary_elements
+from ui.window.picker_elements import (
+    docked_wheels,
+    lab_config,
+    offers_lab_switch,
+    primary_config,
+    primary_elements,
+)
 from ui.window.placements import docked_width, undocked_width
 
 
@@ -321,8 +327,8 @@ def _compute_content_height_state(win):
         sync_spacers()
     _activate_slider_layouts(win)
     margins = win.main_layout.contentsMargins()
-    cfg = getattr(win, "cfg", None)
-    has_real_cfg = isinstance(cfg, dict)
+    has_real_cfg = isinstance(getattr(win, "cfg", None), dict)
+    cfg = primary_config(win)
     ringless = bool(cfg.get("hideHueRing", False)) if has_real_cfg else False
     scale = cfg.get("uiScale", 100) / 100.0 if has_real_cfg else 1.0
 
@@ -779,14 +785,14 @@ class LayoutMixin:
         near-square.  Otherwise the explicit ringless minimum is cleared
         (``setMinimumHeight(0)``) and the child hints apply.
         """
-        enabled = self.cfg.get("hideHueRing", False)
-        raw_side = self.cfg.get("ringlessControlsSide", "right")
+        cfg_dict = primary_config(self)
+        enabled = cfg_dict.get("hideHueRing", False)
+        raw_side = cfg_dict.get("ringlessControlsSide", "right")
         config = RinglessConfig.from_values(
-            enabled, raw_side, self.cfg.get("ringlessControlBarPosition", "top")
+            enabled, raw_side, cfg_dict.get("ringlessControlBarPosition", "top")
         )
 
         stack = getattr(self, "stack", None)
-        cfg_dict = self.cfg if isinstance(getattr(self, "cfg", None), dict) else {}
         views_disabled = (
             not bool(cfg_dict.get("showColorWheel", True))
             and not bool(cfg_dict.get("showLabVisualizer", True))
@@ -905,7 +911,7 @@ class LayoutMixin:
 
     def _lock_picker_stack_square(self, margins=None, extra_side: int | None = None) -> None:
         """Keep the non-ringless picker stack locked to its bounded square."""
-        if getattr(self, "cfg", {}).get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             return
         stack = getattr(self, "stack", None)
         if stack is None or stack.isHidden() is True:
@@ -1031,7 +1037,7 @@ class LayoutMixin:
         preview = getattr(self, "preview_box", None)
         if preview is None:
             return
-        if getattr(self, "cfg", {}).get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             self._preview_fit_signature = None
             wheel_size = int(round(layout.picker_size))
             self._sync_ringless_mode(wheel_size=wheel_size, title_bar_height=title_offset)
@@ -1086,7 +1092,7 @@ class LayoutMixin:
         bar (the transparent tile painted over the title text). Only a
         container the user can see is a floor to clamp against.
         """
-        if getattr(self, "cfg", {}).get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             return
         container = getattr(self, "sliders_container", None)
         if container is None or container.height() <= 0:
@@ -1109,7 +1115,7 @@ class LayoutMixin:
         preview = getattr(self, "preview_box", None)
         if btn is None or preview is None:
             return
-        cfg = getattr(self, "cfg", {}) or {}
+        cfg = primary_config(self)
         if cfg.get("hideHueRing", False) or btn.isHidden():
             return
         scale = float(cfg.get("uiScale", 100)) / 100.0
@@ -1174,7 +1180,7 @@ class LayoutMixin:
         the cluster has to clear just changed (ring ⇄ disc), so the fit has
         to be redone with the metrics the last pass computed.
         """
-        if getattr(self, "cfg", {}).get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             self._sync_ringless_mode()
             preview = getattr(self, "preview_box", None)
             if preview is not None:
@@ -1194,7 +1200,7 @@ class LayoutMixin:
         the vertical LAB column, and the post-stack gap provide."""
         preview = getattr(self, "preview_box", None)
         stack = getattr(self, "stack", None)
-        cfg = getattr(self, "cfg", {})
+        cfg = primary_config(self)
         scale = float(cfg.get("uiScale", 100)) / 100.0
         gap = max(4, int(round(6 * scale)))
         left_clear = 0
@@ -1264,7 +1270,7 @@ class LayoutMixin:
             ls.avoid_bottom = bottom_px
 
         # ── Ringless mode: layout margin owns the top/bottom spacing ──
-        if self.cfg.get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             _apply_avoid(0, 0)
             return
 
@@ -1273,8 +1279,9 @@ class LayoutMixin:
 
         # Reserve bottom clearance when any of the floating LAB buttons
         # (harmony / shape / mode toggle) are shown at the bottom-right.
-        has_lab_buttons = offers_lab_switch(self.cfg, self) or any(
-            bool(self.cfg.get(k, True))
+        lab = lab_config(self.cfg)
+        has_lab_buttons = offers_lab_switch(lab, self) or any(
+            bool(lab.get(k, True))
             for k in ("showLabShapeButton", "showLabHarmonyButton")
         )
         new_avoid_bottom = 0
@@ -1417,7 +1424,7 @@ class LayoutMixin:
         # wheel stops tracking the width, and the corner the swatches live in
         # collapses. Capping it keeps the picker square the whole way through
         # and parks the surplus below, where the settle removes it.
-        cfg = getattr(self, "cfg", {})
+        cfg = primary_config(self)
         ringless_enabled = bool(cfg.get("hideHueRing", False)) if isinstance(cfg, dict) else False
         eff_w = max(160, w - extra_side)
         stack_obj = getattr(self, "stack", None)

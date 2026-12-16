@@ -75,7 +75,6 @@ _SETTINGS_TOOLTIPS: dict[str, str] = {
 
 _WORKSPACE_TOOLTIPS: dict[str, str] = {
     "combo_pos": "选择前景/背景色块在窗口中的显示位置",
-    "combo_module": "切换色轮使用的色彩空间模块（HSV / VHSV / HLS / RGB / LCH）",
     "cb_history_record_on_stroke": "开启后像 SAI2 一样，调色、吸色或浏览历史色块不会立即写入历史，直到在画布上真正画下一笔才记录该颜色",
     "combo_history_cols": "颜色历史网格的列数",
     "combo_history_rows": "颜色历史网格的行数",
@@ -89,11 +88,10 @@ _WORKSPACE_TOOLTIPS: dict[str, str] = {
     "cb_mixer_stepped": "关闭时为连续平滑渐变；开启后按设定阶梯数分段显示",
     "slider_mixer_steps": "拖动或使用右侧数字框调整渐变阶梯数（2 ~ 32 阶）",
     "spin_mixer_steps": "输入或调整渐变阶梯数（2 ~ 32 阶）",
-    "combo_viz_mode": "切换 LAB 视图的色彩空间：LAB 或 OKLab（更接近人眼感知）",
     "combo_lab_shape": "LAB 色彩平面的显示形状：方形或圆形",
     "combo_lab_harmony": "选择 LAB 视图的调和模式（互补 / 近似 / 三等分等）",
     "cb_flip_wheel": "水平镜像色环（颜色排列左右翻转）",
-    "combo_sv_lock_space": "选择开启太阳锁定时保持明度与饱和度不变的色彩空间（OKLCh / CIE LCh / HSV / VHSV / HSL）",
+    "combo_sv_lock_space": "点亮太阳按钮后，换色相时尽量保持明暗和鲜艳程度不变。",
     "btn_scroll_dec": "减小滑块滚轮步长（每次滚动改变的值）",
     "btn_scroll_inc": "增大滑块滚轮步长（每次滚动改变的值）",
     "btn_same_dec": "减小同一色彩空间内滑块之间的间距",

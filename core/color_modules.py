@@ -17,11 +17,72 @@ WHEEL_DEFS = {
 WHEEL_ORDER = tuple(WHEEL_DEFS)
 WHEEL_ELEMENTS = 'wheelElements'
 WHEEL_ELEMENT_KEYS = ('showPickerSwatches', 'showColorCompare', 'showSvLockButton', 'showColorValueReadout')
+BAR_ELEMENTS = 'swatchBarElements'
+BAR_ELEMENT_KEYS = ('showBackground', 'showTransparent', 'showColorCompare', 'showSvLockButton', 'showColorValueReadout')
+
+
+def clean_bar_elements(raw):
+    if not isinstance(raw, dict):
+        return {}
+    return {key: raw[key] for key in BAR_ELEMENT_KEYS if type(raw.get(key)) is bool}
+
+
+def bar_elements(cfg):
+    """Legacy workspaces inherit the original readout, comparison and lock flags."""
+    stored = cfg.get(BAR_ELEMENTS, {})
+    return {key: stored.get(key, cfg.get(key, True) if key in WHEEL_ELEMENT_KEYS else True)
+            for key in BAR_ELEMENT_KEYS}
 
 # ── LAB / OKLab visualizer tabs ───────────────────────────────────────────
 # Both modes are pages of the primary LAB canvas when enabled in
 # ``labVisualizerTabs``; a mode docked independently is masked by ownership.
 LAB_MODES = ('lab', 'oklab')
+
+
+# Sparse overrides keep pre-existing workspaces and their defaults intact.
+PICKER_OPTIONS = "pickerOptions"
+_COMMON = {
+    "showLabToggleButton": bool, "showModuleSwitchButton": bool,
+    "previewBoxPosition": ("top-left", "bottom-left"),
+    "ringlessControlsSide": ("left", "right"), "ringlessControlBarPosition": ("top", "bottom"),
+}
+_WHEEL_OPTIONS = _COMMON | {
+    "flipColorWheelHorizontally": bool, "hideHueRing": bool,
+}
+_LAB_OPTIONS = _COMMON | {
+    "labViewShape": ("square", "disc"),
+    "labHarmonyMode": ("complementary", "split", "analogous", "triadic", "rectangle"),
+    "showPickerSwatches": bool, "showColorCompare": bool, "showColorValueReadout": bool,
+    "showLabShapeButton": bool, "showLabHarmonyButton": bool,
+    "showLabLightnessSlider": bool, "showLabCheckerboard": bool,
+}
+_PICKER_FIELDS = ({f"wheel.{key}": _WHEEL_OPTIONS for key in WHEEL_ORDER}
+                  | {f"{key}.visualizer": _LAB_OPTIONS for key in LAB_MODES})
+
+
+def clean_picker_options(raw):
+    result = {}
+    if isinstance(raw, dict):
+        for pid, fields in _PICKER_FIELDS.items():
+            page = raw.get(pid)
+            if not isinstance(page, dict):
+                continue
+            valid = {k: page[k] for k, choices in fields.items() if k in page
+                     and (type(page[k]) is bool if choices is bool else page[k] in choices)}
+            if valid:
+                result[pid] = valid
+    return result
+
+
+def picker_config(cfg, pid):
+    """Read a panel's effective settings without writing into shared defaults."""
+    overrides = cfg.get(PICKER_OPTIONS, {}).get(pid)
+    return cfg | overrides if overrides else cfg
+
+
+def picker_changes(cfg, pid, **changes):
+    pages = cfg.get(PICKER_OPTIONS, {})
+    return {PICKER_OPTIONS: pages | {pid: pages.get(pid, {}) | changes}}
 
 
 def clean_wheel_elements(raw):

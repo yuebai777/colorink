@@ -6,6 +6,7 @@ from PyQt6.QtCore import QSize
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QWidget
 
+from core.color_modules import PICKER_OPTIONS, picker_config
 from ui import preview_clearance
 from ui.color_preview_box import ColorPreviewBox
 from ui.lab_visualizer import LabSlider, LabSquare
@@ -228,10 +229,15 @@ class FloatingLabPage(QWidget):
         cfg = getattr(self.owner, "cfg", {}) or {}
         main_mode = getattr(main, "render_mode", None) or cfg.get("visualizerMode", "lab")
         self.lab_square.set_render_mode(self._locked_mode or main_mode)
-        self.lab_square.set_shape(
-            getattr(main, "shape", None) or cfg.get("labViewShape", "square"))
-        self.lab_square.set_harmony_mode(
-            getattr(main, "harmony_mode", None) or cfg.get("labHarmonyMode", "analogous"))
+        pid = registry.lab_panel_id(self.lab_square.render_mode)
+        if not registry.LAB_PANELS.keys().isdisjoint(cfg.get(PICKER_OPTIONS, {})):
+            cfg = picker_config(cfg, pid)
+            self.lab_square.set_shape(cfg.get("labViewShape", "square"))
+            self.lab_square.set_harmony_mode(cfg.get("labHarmonyMode", "analogous"))
+        else:
+            self.lab_square.set_shape(getattr(main, "shape", None) or cfg.get("labViewShape", "square"))
+            self.lab_square.set_harmony_mode(
+                getattr(main, "harmony_mode", None) or cfg.get("labHarmonyMode", "analogous"))
         if not self.is_floating_lab_page:
             self.lab_slider.setVisible(bool(cfg.get("showLabLightnessSlider", False)))
         main_slider = getattr(self.owner, "lab_slider", None)
@@ -280,6 +286,7 @@ class FloatingLabPage(QWidget):
     def sync_from_owner(self) -> None:
         source = getattr(self.owner, "preview_box", None)
         cfg = getattr(self.owner, "cfg", {}) or {}
+        cfg = picker_config(cfg, registry.lab_panel_id(self.lab_square.render_mode))
         self.preview.position_mode = cfg.get("previewBoxPosition", "top-left")
         if not self.is_floating_lab_page:
             self.show_swatches = bool(cfg.get("showPickerSwatches", True))

@@ -202,6 +202,14 @@ _EN: dict[str, str] = {
     "显示色环模块切换按钮": "Show wheel module switch",
     "在色环区域显示色环模块切换按钮": "Show the wheel module switch button on the wheel",
     "显示色环模块标签栏": "Show wheel module tab bar",
+    "当前模块": "This module",
+    "显示色轮 / LAB 切换键": "Show wheel / LAB switch",
+    "浮窗与停靠面板": "Floating and docked panels",
+    "随主取色器一起隐藏": "Hide with the main picker",
+    "关闭主窗口的色轮或 LAB 时，同时隐藏对应的浮窗和停靠面板。重新开启后恢复原位。": (
+        "Hide matching floating and docked panels when the main wheel or LAB view is off. "
+        "They return to their previous positions when you turn it back on."
+    ),
     "显示模块标签栏": "Show module tab bar",
     "在取色区顶部显示色环模块 / LAB 模式标签栏，可拖拽标签排序":
         "Show the wheel module / LAB mode tab bar above the picker; drag tabs to reorder",
@@ -772,19 +780,18 @@ _EN: dict[str, str] = {
     "当前功能": "Current Action",
     "替换绑定": "Replace Binding",
     "保留冲突": "Keep Conflict",
-    "显示明度/饱和度锁定按钮": "Show Value/Saturation lock button",
     "显示颜色对比": "Show color comparison",
     "调色时在当前色块右下露出上一色月牙用于对比；悬停显示 ↺，点击可切回上一色": (
         "Show a bottom-right crescent of the previous color while adjusting; hover for ↺ and click to revert"
     ),
-    "在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮": (
-        "Show the sun lock button beside the transparent swatch (or in the control bar when ringless)"
+    "太阳锁模式": "Sun lock mode",
+    "点亮太阳按钮后，换色相时尽量保持明暗和鲜艳程度不变。": (
+        "Turn on the sun button to keep brightness and vividness steady as you change hue."
     ),
-    "锁定色彩空间": "Lock color space",
-    "选择开启太阳锁定时保持明度与饱和度不变的色彩空间（OKLCh / CIE LCh / HSV / VHSV / HSL）": (
-        "Choose the color space used to lock lightness/value and saturation/chroma (OKLCh / CIE LCh / HSV / VHSV / HSL)"
-    ),
-    "锁定明度与饱和度 ({space})：{state}": "Lock Value & Saturation ({space}): {state}",
+    "换色相时尽量保持明度和色度不变。": "Keep lightness and chroma as steady as possible when changing hue.",
+    "换色相时保持亮度和饱和度不变。": "Keep value and saturation constant when changing hue.",
+    "换色相时保持明度和饱和度不变。": "Keep lightness and saturation constant when changing hue.",
+    "太阳锁{state}（{space}）": "Sun lock {state} ({space})",
     "已开启": "On",
     "已关闭": "Off",
     # ── PhotoCraft sync ──────────────────────────────────────────────────
@@ -889,6 +896,9 @@ _EN: dict[str, str] = {
         "Hide the outer hue ring to enlarge the color slice for compact windows"
     ),
     "取色辅助": "Picking assists",
+    "加宽前景色块": "Widen foreground swatch",
+    "将前景色块加宽为长方形，方便对比取色前后的颜色": "Use a wider rectangle to compare the current and previous colors.",
+    "前景色块最宽可达原来的两倍，背景色块和透明按钮大小不变": "Widen the foreground swatch up to twice its width. The background swatch and transparency button keep their size.",
     "模块标签栏": "Module tab bar",
     "点击选择顶部标签栏中的模块，至少保留一个。": "Choose the tabs to show. Keep at least one.",
     "点击选择顶部标签栏中的 LAB 模块，至少保留一个。": "Choose the LAB tabs to show. Keep at least one.",
@@ -942,8 +952,8 @@ _EN: dict[str, str] = {
         "The standalone Foreground/background swatch bar can be enabled on the Sliders / Panels page and freely docked or floated."
     ),
     "显示独立前景/背景色条": "Show standalone foreground/background swatch bar",
-    "作为独立面板显示前景/背景色、透明色、对比月牙、SV 锁定与数值读数，支持自由拖拽停靠与浮出独立窗口": (
-        "Show foreground/background colors, the transparent tile, compare crescent, SV lock and numeric readout as a standalone panel that can be docked or floated in its own window"
+    "作为独立面板显示前景/背景色、透明色、对比月牙、太阳锁与数值读数，支持自由拖拽停靠与浮出独立窗口": (
+        "Show foreground/background colors, the transparent tile, compare crescent, Sun lock and numeric readout as a standalone panel that can be docked or floated in its own window"
     ),
     "LAB 视图与调和": "LAB view & harmony",
     "色彩滑块": "Color sliders",

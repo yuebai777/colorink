@@ -3,85 +3,94 @@
 from tests.test_workspace_drop import _run
 
 
-def test_explicit_global_options_follow_space_and_scroll_before_save(tmp_path):
+def test_wheel_options_in_preview_stay_on_the_selected_card(tmp_path):
     _run(tmp_path, r'''
-    from PyQt6.QtGui import QWheelEvent
-    from PyQt6.QtTest import QSignalSpy, QTest
-
-    bar = w.picker_tab_bar
-    editor.library._cards['wheel.hsv'].edit.click()
-    assert 'HSV' in editor.caption.text()
-    assert '共用设置' not in editor.caption.text() and 'Shared' not in editor.caption.text()
-    assert editor.switch.text() in ('全局参数', 'Global options')
-    editor.switch.click()
-    assert 'HSV' not in editor.caption.text()
+    w.workspace_set_option('flipColorWheelHorizontally', False)
+    editor.library._cards['wheel.hls'].edit.click()
     settle()
-    page = editor.pages.currentWidget()
-    combo = page.combo_module
-    assert combo.currentData() == bar.current_key() == 'hsv'
-    changes = QSignalSpy(combo.currentIndexChanged)
-
-    pos = bar.rect().center()
-    screen_pos = bar.mapToGlobal(pos)
-    with patch('PyQt6.QtGui.QCursor.pos', return_value=screen_pos):
-        QTest.keyClick(bar, Qt.Key.Key_Space)
-    assert bar.current_key() == w.cfg['colorSpaceModule'] == 'vhsv'
-    after_space = combo.currentData()
-    app.sendEvent(bar, QWheelEvent(QPointF(pos), QPointF(screen_pos), QPoint(), QPoint(0, -120),
-                                   Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
-                                   Qt.ScrollPhase.NoScrollPhase, False))
-    assert bar.current_key() == w.cfg['colorSpaceModule'] == 'hls'
-    assert editor.pages.currentWidget() is page
-    values = after_space, combo.currentData()
-    assert values == ('vhsv', 'hls'), values
-    assert not changes, 'refresh must not save another edit'
+    page = editor._elements
+    assert editor.pages.currentWidget().widget() is page and page._pid == 'wheel.hls'
+    from PyQt6.QtWidgets import QCheckBox, QComboBox
+    assert not editor._preview.findChildren((QCheckBox, QComboBox))
+    assert w._current_module == 'hsv'
+    page._spots['showLabToggleButton'].click()
+    page._choices['flipColorWheelHorizontally'][True].click()
+    settle()
+    assert w.wheel_panels['hls'].wheel.cfg['flipColorWheelHorizontally']
+    page._choices['previewBoxPosition']['bottom-left'].click()
+    page._choices['hideHueRing'][True].click()
+    settle()
+    assert w.btn_mode_wheel.isVisible() and not w.color_wheel.cfg['flipColorWheelHorizontally']
+    assert w.preview_box.position_mode == 'top-left'
+    w._apply_module('hls')
+    settle()
+    assert not w.btn_mode_wheel.isVisible() and w.color_wheel.cfg['flipColorWheelHorizontally']
+    assert w.preview_box.position_mode == 'bottom-left'
+    assert w.color_wheel._ringless_layout.wheel_enabled
+    w._apply_module('hsv')
+    settle()
+    assert not page._spots['showLabToggleButton'].isChecked() and editor._elements._active == 'hls'
+    assert w.btn_mode_wheel.isVisible() and not w.color_wheel._ringless_layout.wheel_enabled
+    assert config.load_hotkey_config()['pickerOptions']['wheel.hls']['showLabToggleButton'] is False
 ''')
 
 
-def test_lab_options_follow_tab_and_undo_redo(tmp_path):
+def test_lab_appearance_and_switch_are_independent_with_undo(tmp_path):
     _run(tmp_path, r'''
     w.workspace_set_option('labVisualizerTabs', ['lab', 'oklab'])
-    w.workspace_set_option('visualizerMode', 'lab')
+    w.workspace_show_lab(registry.LAB_FLOAT_ID)
+    w.workspace_customize(registry.LAB_FLOAT_ID)
     settle()
-    editor.library._cards[registry.LAB_FLOAT_ID].edit.click()
-    editor.switch.click()
+    page = editor._elements
+    page._spots['showLabToggleButton'].click()
+    page._choices['labViewShape']['disc'].click()
+    page._choices['labHarmonyMode']['triadic'].click()
+    editor._elements._spots['showLabShapeButton'].click()
     settle()
-    bar = w.picker_tab_bar
-    combo = editor.pages.currentWidget().combo_viz_mode
-    assert combo.currentData() == bar.current_key() == 'lab'
-    bar.setCurrentIndex(1)
-    assert bar.current_key() == w.cfg['visualizerMode'] == 'oklab'
-    assert combo.currentData() == 'oklab', combo.currentData()
-    # Undo can return the main picker to the wheel while LAB options stay open.
+    assert not w.btn_mode_lab.isVisible() and not w.btn_lab_shape.isVisible()
+    assert (w.lab_square.shape, w.lab_square.harmony_mode) == ('disc', 'triadic')
     editor.undo.click()
-    assert combo.currentData() == w.cfg['visualizerMode'] == 'lab'
+    settle()
+    assert w.btn_lab_shape.isVisible() and not w.btn_mode_lab.isVisible()
     editor.redo.click()
-    assert combo.currentData() == w.cfg['visualizerMode'] == 'oklab'
+    settle()
+    assert not w.btn_lab_shape.isVisible()
+    w.set_lab_visualizer_mode('oklab')
+    settle()
+    assert w.btn_mode_lab.isVisible() and w.btn_lab_shape.isVisible()
+    assert (w.lab_square.shape, w.lab_square.harmony_mode) == ('square', 'analogous')
+    assert page._choices['labViewShape']['disc'].isChecked()
+    w.set_lab_visualizer_mode('lab')
+    settle()
+    assert not w.btn_mode_lab.isVisible() and w.lab_square.shape == 'disc'
 ''')
 
 
-def test_main_slot_controls_live_in_global_options_not_wheel_elements(tmp_path):
+def test_switch_and_tabs_restore_without_changing_other_wheels(tmp_path):
     _run(tmp_path, r'''
-    editor.library._cards['wheel.hls'].edit.click()
-    editor.switch.click()
+    editor.customize('wheel.hsv')
     settle()
-    tabs, switch = editor.picker_tabs, editor.picker_lab_switch
-    assert tabs.isVisible() and switch.isVisible()
-    assert w._current_module == 'hsv'
-    switch.click()
-    assert not w.cfg['showLabToggleButton'] and 'wheel.hls' not in w.cfg.get('wheelElements', {})
-    editor.undo.click()
-    assert switch.isChecked() and w.cfg['showLabToggleButton']
-    tabs.click()
-    assert not w.cfg['showModuleSwitchButton'] and not w.picker_tab_bar.isVisible()
-    editor.undo.click()
-    assert tabs.isChecked() and w.picker_tab_bar.isVisible()
-    w.workspace_set_faces([dict(name='Group', front=['wheel.hsv'], back=['history'], flipped=False)])
+    page = editor._elements
+    spot = page._spots['showLabToggleButton']
+    assert spot.isVisible()
+    spot.click()
     settle()
-    assert switch.isHidden() and tabs.isVisible()
-    editor.switch.click()
-    assert not tabs.isVisible()
-    assert editor._elements._active == 'hls'
+    assert not w.btn_mode_wheel.isVisible() and not spot.isChecked() and spot.isVisible()
+    editor.undo.click()
+    settle()
+    assert page._spots['showLabToggleButton'].isChecked() and w.btn_mode_wheel.isVisible()
+    page._spots['showModuleSwitchButton'].click()
+    settle()
+    assert not w.picker_tab_bar.isVisible()
+    w._apply_module('rgb')
+    settle()
+    assert w.picker_tab_bar.isVisible()
+    w._apply_module('hsv')
+    settle()
+    assert not w.picker_tab_bar.isVisible()
+    page._spots['showModuleSwitchButton'].click()
+    settle()
+    assert w.picker_tab_bar.isVisible()
 ''')
 
 
@@ -96,7 +105,7 @@ def test_element_edits_pin_the_card_not_the_live_tab_and_float_undo_is_local(tmp
     card.edit.click()
     settle()
     assert isinstance(local._elements, ElementsEditor) and local.pages.currentWidget() is local._preview
-    assert local.switch.isHidden() and local._elements._active == 'rgb'
+    assert local._elements._active == 'rgb'
     swatches = local._elements._spots['showPickerSwatches']
     assert swatches.isVisible() and swatches.isChecked()
     swatches.click()
@@ -112,12 +121,8 @@ def test_element_edits_pin_the_card_not_the_live_tab_and_float_undo_is_local(tmp
     settle()
     assert not lock.isChecked() and w.btn_sv_lock.isVisible()
     assert not wheel_elements.resolve(w.cfg, 'wheel.hls')['showSvLockButton']
-    editor.switch.click()
-    combo = editor.pages.currentWidget().combo_module
-    assert combo.currentData() == w._current_module == 'hsv'
     w.picker_tab_bar.setCurrentIndex(1)
-    assert combo.currentData() == w._current_module == 'vhsv', combo.currentData()
-    editor.switch.click()
+    assert w._current_module == 'vhsv'
     assert 'HLS' in editor.caption.text() and not lock.isChecked()
     assert editor._elements._active == 'hls' and w._current_module == 'vhsv'
     assert local.pages.currentWidget() is local._preview

@@ -19,6 +19,7 @@ from ui.border_themes import (
 )
 from ui.window.color_updates import apply_slider_bleed, slider_unit, slider_value_formatter
 from ui.window.lab_pages import standalone_lab_pages
+from ui.window.picker_elements import lab_config, primary_config
 from ui.chrome_opacity import (
     CHROME_OPACITY_MAX,
     resolve_chrome_opacity,
@@ -184,7 +185,7 @@ class ThemeMixin:
         if scale is None:
             scale = self.cfg.get("uiScale", 100) / 100.0
 
-        visible = bool(self.cfg.get("showLabLightnessSlider", False))
+        visible = bool(lab_config(self.cfg).get("showLabLightnessSlider", False))
         gap = max(4, int(round(8 * scale)))
         bar_w = max(10, int(round(18 * scale)))
 
@@ -1058,7 +1059,7 @@ class ThemeMixin:
         if stack_hidden or not swatches_enabled:
             # No picker / no swatches: leaving the cluster positioned where it
             # last was would paint it over the sliders (or an empty window).
-            if self.cfg.get("hideHueRing", False):
+            if primary_config(self).get("hideHueRing", False):
                 prev_skip = getattr(self, "_skip_ringless_stack_min", False)
                 self._skip_ringless_stack_min = True
                 try:
@@ -1073,7 +1074,7 @@ class ThemeMixin:
                 self.settings_sidebar.raise_()
             return
 
-        if self.cfg.get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             # Chrome placement runs in response to sliders_container events and
             # must never overwrite the bounded stack height constraints.
             prev_skip = getattr(self, "_skip_ringless_stack_min", False)

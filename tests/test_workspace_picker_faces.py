@@ -209,23 +209,24 @@ def test_mode_button_follows_active_pair_instead_of_flipping_the_first_group(tmp
 ''')
 
 
-def test_shared_property_selectors_reveal_the_requested_face_in_one_edit(tmp_path):
+def test_local_properties_edit_the_selected_face_without_flipping(tmp_path):
     _run(tmp_path, r'''
     from ui.panels import flip
-    for first, second, combo_name, key in (
-        ('wheel.hsv', 'wheel.rgb', 'combo_module', 'rgb'),
-        (registry.LAB_FLOAT_ID, registry.OKLAB_FLOAT_ID, 'combo_viz_mode', 'oklab'),
+    for first, second in (
+        ('wheel.hsv', 'wheel.rgb'),
+        (registry.LAB_FLOAT_ID, registry.OKLAB_FLOAT_ID),
     ):
         w.workspace_set_faces([dict(name='Pair', front=[first], back=[second], flipped=False)], enable=first)
         editor.library._cards[first].edit.click()
-        if editor.pages.currentWidget() == editor._preview:
-            editor.switch.click()
         settle()
-        combo = getattr(editor.pages.currentWidget(), combo_name)
+        page = editor._elements
+        assert not page._spots['showLabToggleButton'].isVisible()
         before = len(editor._history)
-        combo.setCurrentIndex(combo.findData(key))
+        page._choices['previewBoxPosition']['bottom-left'].click()
         settle()
-        assert flip.groups(w.cfg)[0]['flipped'] and w.picker_tab_bar.current_key() == key, second
+        assert not flip.groups(w.cfg)[0]['flipped']
+        assert w.cfg['pickerOptions'][first]['previewBoxPosition'] == 'bottom-left'
+        assert second not in w.cfg['pickerOptions']
         assert len(editor._history) == before + 1
         editor.undo.click()
         settle()

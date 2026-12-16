@@ -40,14 +40,14 @@ Because Colorink is a 100% free, independent open-source project without a comme
    - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
    - Adjusting a color smoothly slides out a **30% seamless crescent compare swatch** (or an angled split in Ringless mode); hover and click to revert to the exact prior anchor color.
    - Click the checkerboard capsule to toggle **Transparent Eraser** (native sync with CSP / UDM PAINT).
-   - Toggle **SV Lock** with the top-left lock button to keep perceptual lightness & chroma steady across hue sweeps.
+   - Click the sun on the wheel to turn on **Sun lock** and keep brightness and vividness steady as you change hue.
 4. **Inline Color Readout**: Displayed right inside the wheel and floating panes — left-click to cycle formats, right-click to copy without stealing focus.
 5. **Modular Sliders, History & SAI Color Mixer**: Reorder panels, stack them in tabs, or use them in a floating window. Enable **Record on Stroke** so History only logs colors you paint with.
 6. **Settings**: Organized into `Hotkeys / Interface / Window / Eyedropper / Grayscale filter / Sync / System`, featuring **Per-App Appearance Overrides** and **3-Flavor Auto-Update**.
 
 **See LAB and OKLab together:** Show LAB in the main picker and open **Edit workspace**. Drag **OKLab view** from **Modules → Pickers** to the bottom edge of **History**. Drag the OKLab panel’s grip back to the top tab strip to merge the views again.
 
-**Customize one wheel:** In **Edit workspace → Modules**, click the adjustment icon on that wheel’s card. Click the swatches, previous-color comparison, SV lock button, or color readout in the preview to show or hide it. Each wheel keeps its settings when you move it.
+**Customize one wheel:** In **Edit workspace → Modules**, click the adjustment icon on that wheel’s card. Click the swatches, previous-color comparison, Sun lock button, or color readout in the preview to show or hide it. Each wheel keeps its settings when you move it.
 
 ### Create your first floating window
 
@@ -91,7 +91,7 @@ Hold `Ctrl + Shift` and press a number from `1` to `7` to use the seven global s
 ## Next Steps
 
 - Learn every magnifier gesture and stroke-committed history? See [Global Color Picking](/en/guide/color-picking)
-- Explore LAB harmony, SAI Color Mixer, crescent compare & SV Lock? See [Palette & Color Harmony](/en/guide/palette-and-harmony)
+- Explore LAB harmony, SAI Color Mixer, crescent compare & Sun lock? See [Palette & Color Harmony](/en/guide/palette-and-harmony)
 - Set up the visual workspace, translucent floating & per-app skins? See [Workspace, Panels & Layout](/en/guide/floating-and-layout)
 - Audit values with multi-region hardware OKLCh grayscale? See [Grayscale Filter](/en/guide/grayscale-filter)
 - Connect CSP, Photoshop, PhotoCraft, SAI2, or UDM? See [App Sync Overview](/en/sync/overview)

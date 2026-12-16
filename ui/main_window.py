@@ -32,7 +32,9 @@ from ui.window.workspace import WorkspaceMixin
 from ui.window.lab_pages import standalone_lab_pages
 from ui.color_model import ColorState
 from ui.color_compare import ColorCompareState
-from ui.window.picker_elements import compare_in_use
+from core.color_modules import picker_config
+from ui.panels import registry
+from ui.window.picker_elements import compare_in_use, lab_config, primary_config
 from ui.color_session import ColorSession
 from ui.sv_lock import SvLockState
 from ui.panels.host import PanelHost
@@ -445,6 +447,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._floating_lab_page = None
         for _module_key in _MODULE_ORDER:
             _panel = WheelModulePanel(_module_key, _MODULE_DEFS[_module_key]["wheel"])
+            _panel.wheel.cfg = picker_config(_panel.wheel.cfg, registry.wheel_panel_id(_module_key))
             _panel.shown.connect(self._on_wheel_panel_shown)
             _panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
             _panel.wheel.interactionFinished.connect(self.on_interaction_finished)
@@ -486,7 +489,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
 
         # Pane 2: LAB Space
         self.pane_lab = LabPane(self)
-        self.pane_lab.set_show_checkerboard(self.cfg.get("showLabCheckerboard", True))
+        self.pane_lab.set_show_checkerboard(lab_config(self.cfg).get("showLabCheckerboard", True))
         self.lab_layout = QHBoxLayout(self.pane_lab)
         self.lab_layout.setContentsMargins(0, 0, 0, 0)
         self.lab_layout.setSpacing(6)
@@ -501,8 +504,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         # Set initial visualizer mode from config
         viz_mode = self.cfg.get("visualizerMode", "lab")
         self.lab_square.set_render_mode(viz_mode)
-        self.lab_square.set_shape(self.cfg.get("labViewShape", "square"))
-        self.lab_square.set_harmony_mode(self.cfg.get("labHarmonyMode", "analogous"))
+        self.lab_square.set_shape(lab_config(self.cfg).get("labViewShape", "square"))
+        self.lab_square.set_harmony_mode(lab_config(self.cfg).get("labHarmonyMode", "analogous"))
         
         # Wrap vertical lightness slider in a column widget to support height adjustment and hiding
         self.lab_slider_column = QWidget()
@@ -585,7 +588,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
 
         # Overlapping swatches box (Floating on MainWindow to avoid clipping)
         self.preview_box = ColorPreviewBox(self)
-        self.preview_box.position_mode = self.cfg.get("previewBoxPosition", "top-left")
+        self.preview_box.position_mode = primary_config(self).get("previewBoxPosition", "top-left")
         self.preview_box.set_colors(QColor(*self.current_rgb), QColor(255, 255, 255))
 
         # Sun lock button: locks Lightness/Value + Saturation/Chroma during hue changes

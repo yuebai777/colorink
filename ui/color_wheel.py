@@ -107,8 +107,8 @@ class ColorWheel(
         super().resizeEvent(event)
         self.update()
 
-    def reload_config(self):
-        self.cfg = config.load_hotkey_config()
+    def reload_config(self, cfg=None):
+        self.cfg = config.load_hotkey_config() if cfg is None else cfg
         # Invalidate the ring cache so it gets redrawn with the new settings
         if hasattr(self, "_cached_ring_key"):
             delattr(self, "_cached_ring_key")

@@ -86,6 +86,37 @@ def test_round_trip_is_deep_and_limited_to_workspace():
     assert snap == capture(original)
 
 
+def test_picker_options_are_portable_and_strict():
+    options = {'wheel.hsv': {'hideHueRing': True}, 'lab.visualizer': {'labViewShape': 'disc'}}
+    snap = capture({'pickerOptions': options})
+    cfg = {}
+    restore(cfg, _decode(_encode('Local', snap))[1])
+    assert cfg.get('pickerOptions') == options
+    for invalid in ({'wheel.hsv': {'hideHueRing': 1}}, {'history': {'hideHueRing': True}},
+                    {'lab.visualizer': {'labViewShape': 'bad'}}, {'wheel.hsv': {'labViewShape': 'disc'}}):
+        with pytest.raises(ValueError):
+            _encode('Invalid', dict(snap, pickerOptions=invalid))
+    restore(cfg, capture({}))
+    assert 'pickerOptions' not in cfg
+
+
+def test_swatch_bar_width_roundtrip_and_legacy_preset():
+    flags = {"showBackground": False, "showColorValueReadout": True}
+    snap = capture({"swatchBarWideForeground": True, "swatchBarElements": flags})
+    cfg = {}
+    restore(cfg, _decode(_encode("Wide", snap))[1])
+    assert cfg.get("swatchBarWideForeground") is True
+    assert cfg["swatchBarElements"] == flags
+    for bad in (None, {"other": True}, {"showBackground": 1}):
+        with pytest.raises(ValueError):
+            _encode("Invalid", dict(snap, swatchBarElements=bad))
+    del snap["swatchBarElements"]
+    del snap["swatchBarWideForeground"]
+    restore(cfg, _decode(_encode("Legacy", snap))[1])
+    assert cfg["swatchBarWideForeground"] is False
+    assert not cfg.get("swatchBarElements")
+
+
 def test_flip_groups_roundtrip_are_detached_and_cleared_by_older_presets():
     group = {"name": "切换", "front": ["history"], "back": ["mixer"], "flipped": True}
     cfg = {"workspaceFlips": [deepcopy(group)]}
@@ -426,6 +457,26 @@ def test_builtin_remove_is_a_compact_secondary_action(page):
     remove = _action(widget, "移除 经典")
     assert remove.width() < _button(widget, "经典").width() // 2
     assert remove.palette().buttonText().color().name() == workspace_theme(main)["muted"]
+
+
+def test_thumbnail_uses_only_visible_module_options(page):
+    main, widget = page
+    base = capture({"workspaceView": "wheel", "colorSpaceModule": "hsv", "showColorWheel": True,
+                    "hideHueRing": False, "showPickerSwatches": True})
+    local = dict(base, pickerOptions={"wheel.hsv": {"hideHueRing": True}},
+                 wheelElements={"wheel.hsv": {"showPickerSwatches": False}})
+    main.cfg["workspacePresets"] = {
+        "Local": local, "Equivalent": dict(base, hideHueRing=True, showPickerSwatches=False),
+        "Other": dict(local, colorSpaceModule="rgb"), "Regular": dict(base, colorSpaceModule="rgb"),
+    }
+    widget.refresh()
+
+    def thumbnail(name):
+        return _button(widget, name).icon().pixmap(120, 80).toImage()
+
+    assert thumbnail("Local") == thumbnail("Equivalent")
+    assert thumbnail("Other") == thumbnail("Regular")
+    assert thumbnail("Local") != thumbnail("Regular")
 
 
 def test_thumbnail_and_summary_use_visible_face_without_changing_applied_snapshot(page):

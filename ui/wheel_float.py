@@ -6,6 +6,7 @@ from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
+from core.color_modules import picker_config
 from ui import preview_clearance
 from ui.color_preview_box import ColorPreviewBox
 from ui.panels import wheel_elements
@@ -185,6 +186,7 @@ class FloatingWheelPage(QWidget):
         """Refresh the actual picker as well as its swatches and readout."""
         source = getattr(self.owner, "preview_box", None)
         cfg = getattr(self.owner, "cfg", {}) or {}
+        cfg = picker_config(cfg, self.panel_id)
         self.preview.position_mode = cfg.get("previewBoxPosition", "top-left")
         if source is not None:
             self.preview.set_colors(QColor(source.fg_color), QColor(source.bg_color))

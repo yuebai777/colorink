@@ -202,8 +202,8 @@ _OWNERS = r'''
     settle()
     assert editor._elements._wheel.wheel_mode == 'rgb-slice'
     assert w._current_module == 'hsv'
-    editor.switch.click()
-    assert editor.pages.currentWidget().combo_module.isEnabled()
+    assert editor._elements._pid == 'wheel.rgb'
+    assert editor._elements._choices['flipColorWheelHorizontally'][True].isEnabled()
     editor.back.click()
     editor.library._cards['wheel.rgb'].click()
     settle()

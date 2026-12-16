@@ -10,8 +10,12 @@ from PyQt6.QtWidgets import QMenu, QPushButton
 
 from core import config
 from core.color_modules import (
+    PICKER_OPTIONS,
+    bar_elements,
     enable_lab_tab,
     normalize_lab_visualizer_tabs,
+    picker_changes,
+    picker_config,
     reorder_lab_tabs,
     reorder_wheel_tabs,
 )
@@ -41,7 +45,10 @@ from ui.window.module_defs import (
     _MODULE_ORDER,
 )
 from ui.window.panels_mixin import column_plan
-from ui.window.picker_elements import compare_in_use, decorated_wheels, docked_planes, offers_lab_switch, primary_elements
+from ui.window.picker_elements import (
+    compare_in_use, decorated_wheels, docked_planes, lab_config, offers_lab_switch,
+    primary_config, primary_elements,
+)
 from ui.window.placements import docked_width, workspace_layout
 
 # Kept as module-level names so tests can monkeypatch either these or the
@@ -318,7 +325,6 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if tab_bar is None:
             return False
         cfg = getattr(self, "cfg", {})
-        show_tabs = bool(cfg.get("showModuleSwitchButton", True))
         stack = getattr(self, "stack", None)
         on_lab = stack is not None and stack.currentIndex() == 1
         items = []
@@ -361,6 +367,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             if active_key not in visible and visible:
                 active_key = visible[0]
             items = [(k, _MODULE_NAMES[k]) for k in visible]
+        show_tabs = bool(primary_config(self).get("showModuleSwitchButton", True))
         return_strip = (
             show_tabs
             and not items
@@ -675,11 +682,29 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         sync_lab = getattr(self, "_sync_floating_lab_settings", None)
         if callable(sync_lab):
             sync_lab()
-        _sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
-        if callable(_sync_tabs):
-            _sync_tabs()
+        if not registry.LAB_PANELS.keys().isdisjoint(self.cfg.get(PICKER_OPTIONS, {})):
+            PickerActionsMixin._apply_lab_appearance(self)
+            self.update_mode_buttons_visibility()
+            self._sync_lab_lightness_bar()
+            self._sync_ringless_mode()
+            self._refit_preview_box()
+            self._update_lab_avoid()
+        else:
+            sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
+            if callable(sync_tabs):
+                sync_tabs()
         self._sync_settings_sidebar_lab_controls()
         self.update()
+
+    def _apply_lab_appearance(self):
+        cfg = lab_config(self.cfg)
+        if hasattr(self, "lab_square"):
+            self.lab_square.set_shape(cfg.get("labViewShape", "square"))
+            self.lab_square.set_harmony_mode(cfg.get("labHarmonyMode", "analogous"))
+            self._update_lab_shape_button()
+            self._update_lab_harmony_button()
+        if hasattr(self, "pane_lab"):
+            self.pane_lab.set_show_checkerboard(cfg.get("showLabCheckerboard", True))
 
     def _sync_floating_lab_settings(self) -> None:
         sync_docked_lab_settings(self)
@@ -745,13 +770,14 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
 
     def toggle_lab_view_shape(self):
         """Switch the existing LAB a*b* plane between square and circulant disc."""
-        current = self.cfg.get("labViewShape", "square")
+        current = lab_config(self.cfg).get("labViewShape", "square")
         new_shape = "disc" if current != "disc" else "square"
-        self.cfg["labViewShape"] = new_shape
+        pid = registry.lab_panel_id(self.cfg.get("visualizerMode"))
+        self.cfg.update(picker_changes(self.cfg, pid, labViewShape=new_shape))
         config.save_hotkey_config(self.cfg)
         self.lab_square.set_shape(new_shape)
         self._sync_lab_lightness_bar()
-        if self.cfg.get("hideHueRing", False):
+        if primary_config(self).get("hideHueRing", False):
             self._sync_ringless_mode()
         else:
             self._refit_preview_box()
@@ -766,7 +792,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         """Apply a colour-harmony preset (complementary/split/analogous/...)."""
         if mode not in HARMONY_MODE_NAMES:
             mode = "analogous"
-        self.cfg["labHarmonyMode"] = mode
+        pid = registry.lab_panel_id(self.cfg.get("visualizerMode"))
+        self.cfg.update(picker_changes(self.cfg, pid, labHarmonyMode=mode))
         config.save_hotkey_config(self.cfg)
         self.lab_square.set_harmony_mode(mode)
         sync_lab = getattr(self, "_sync_floating_lab_settings", None)
@@ -789,7 +816,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
     def _update_lab_harmony_button(self):
         if not hasattr(self, "btn_lab_harmony") or not hasattr(self, "cfg"):
             return
-        mode = self.cfg.get("labHarmonyMode", "analogous")
+        mode = lab_config(self.cfg).get("labHarmonyMode", "analogous")
         label = HARMONY_MODE_NAMES.get(mode, "近似")
         if hasattr(self, "btn_lab_harmony"):
             char = label[0] if label else "和"
@@ -809,15 +836,12 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if sv_lock is None:
             return
         from core import i18n
-        from ui.sv_lock import SV_LOCK_SPACE_LABELS
+        from ui.sv_lock import SV_LOCK_SPACE_LABELS, sun_lock_hint
 
         space_label = SV_LOCK_SPACE_LABELS.get(sv_lock.space, sv_lock.space.upper())
         state_text = i18n.tr("已开启") if sv_lock.enabled else i18n.tr("已关闭")
-        tip = i18n.tr(
-            "锁定明度与饱和度 ({space})：{state}",
-            space=space_label,
-            state=state_text,
-        )
+        title = i18n.tr("太阳锁{state}（{space}）", space=space_label, state=state_text)
+        tip = f"{title}\n{sun_lock_hint(sv_lock.space)}"
         btn = getattr(self, "btn_sv_lock", None)
         if btn is not None:
             btn.blockSignals(True)
@@ -863,14 +887,17 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if callable(sync_constraints):
             sync_constraints()
         idx = self.stack.currentIndex()
-        show_module = self.cfg.get("showModuleSwitchButton", True)
-        effective_lab_toggle = offers_lab_switch(self.cfg, self)
+        cfg = primary_config(self)
+        show_module = cfg.get("showModuleSwitchButton", True)
+        effective_lab_toggle = offers_lab_switch(cfg, self)
         elements = primary_elements(self)
         preview = getattr(self, 'preview_box', None)
         if hasattr(preview, 'set_compare_enabled'):
             preview.set_compare_enabled(elements['showColorCompare'])
-        show_lab_shape_btn = self.cfg.get("showLabShapeButton", True)
-        show_lab_harmony_btn = self.cfg.get("showLabHarmonyButton", True)
+        if preview is not None:
+            preview.position_mode = cfg.get("previewBoxPosition", "top-left")
+        show_lab_shape_btn = cfg.get("showLabShapeButton", True)
+        show_lab_harmony_btn = cfg.get("showLabHarmonyButton", True)
         if hasattr(self, "pane_wheel"):
             has_mod_btn = hasattr(self, "btn_module") and self.btn_module is not None
             self.pane_wheel.set_module_slot_reserved(show_module if has_mod_btn else False)
@@ -944,16 +971,17 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             self.pane_lab.set_readout_enabled(show_readout and picker_showing and idx == 1)
             self.pane_lab._reposition_mode_button()
         place_sv = getattr(self, "_place_sv_lock_button", None)
-        if callable(place_sv) and not self.cfg.get("hideHueRing", False):
+        if callable(place_sv) and not primary_config(self).get("hideHueRing", False):
             place_sv()
         sync_ro = getattr(self, "_sync_readout_clearance", None)
         if callable(sync_ro):
             sync_ro()
         swatch_bar = getattr(self, "swatch_bar", None)
         if swatch_bar is not None:
+            bar = bar_elements(self.cfg)
             swatch_bar.set_controls_visibility(
-                show_sv_lock=bool(self.cfg.get("showSvLockButton", True)),
-                show_readout=bool(self.cfg.get("showColorValueReadout", True)),
+                show_sv_lock=bar["showSvLockButton"],
+                show_readout=bar["showColorValueReadout"],
             )
 
     def _on_readout_mode_changed(self, mode: str) -> None:
@@ -1068,7 +1096,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self._update_lab_avoid()
         if hasattr(self, '_sync_preview_compare'):
             self._sync_preview_compare(animate=False)
-        if not self.cfg.get("hideHueRing", False):
+        if not primary_config(self).get("hideHueRing", False):
             refit = getattr(self, "_refit_preview_box", None)
             if callable(refit):
                 refit()
@@ -1521,8 +1549,9 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             # individual toggles were changed
             self.refresh_slider_visibility_and_order()
 
-        for _wheel_panel in getattr(self, "wheel_panels", {}).values():
-            _wheel_panel.wheel.reload_config()
+        for key, panel in getattr(self, "wheel_panels", {}).items():
+            # In-place edits reach the canvas before the workspace is saved.
+            panel.wheel.reload_config(picker_config(self.cfg, registry.wheel_panel_id(key)))
 
         # Update lab visualizer mode. The plane's own axis limit is owned by
         # LabSquare.set_render_mode (110.0 / 0.3); this used to also write a
@@ -1538,19 +1567,14 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 if (lab_slider_column is not None and lab_slider_column.isVisible()
                         and hasattr(self, "_schedule_lab_gamut_range")):
                     self._schedule_lab_gamut_range(50)
-            self.lab_square.set_shape(self.cfg.get("labViewShape", "square"))
-            self.lab_square.set_harmony_mode(self.cfg.get("labHarmonyMode", "analogous"))
-            self._update_lab_shape_button()
-            self._update_lab_harmony_button()
+        PickerActionsMixin._apply_lab_appearance(self)
         sync_lab = getattr(self, "_sync_floating_lab_settings", None)
         if callable(sync_lab):
             sync_lab()
-        if hasattr(self, 'pane_lab'):
-            self.pane_lab.set_show_checkerboard(self.cfg.get("showLabCheckerboard", True))
 
         # Update module button / tab bar visibility
         if hasattr(self, 'btn_module'):
-            show_btn = self.cfg.get("showModuleSwitchButton", True)
+            show_btn = primary_config(self).get("showModuleSwitchButton", True)
             self.btn_module.setVisible(show_btn)
             self._update_module_button_label()
         PickerActionsMixin._sync_picker_view_constraints(self)
@@ -1595,7 +1619,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             if callable(sync_cmp):
                 sync_cmp(animate=True)
 
-        self.preview_box.position_mode = self.cfg.get("previewBoxPosition", "top-left")
+        self.preview_box.position_mode = primary_config(self).get("previewBoxPosition", "top-left")
         self.apply_theme()
         _sync_float = getattr(self, "_sync_floating_wheel_chrome", None)
         if callable(_sync_float):

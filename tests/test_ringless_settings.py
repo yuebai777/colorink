@@ -208,11 +208,9 @@ class TestRinglessSettingsWidget:
     def test_rgb_slice_module_option_is_available(self, qapp):
         from ui.settings_sidebar import SettingsSidebar
 
-        # Use the real sidebar to verify the persisted module selector exposes
-        # the optional RGB slice alongside HSV/HLS/LCH.
         sidebar = SettingsSidebar()
-        wheel = sidebar.workspace_properties("picker", sidebar)
-        assert wheel.combo_module.findText("RGB") >= 0
+        wheel = sidebar.workspace_properties("wheel.rgb", sidebar)
+        assert wheel.ringless_settings.enabled_checkbox.isEnabled()
 
     def test_control_bar_position_setting_can_select_bottom(self, qapp):
         from ui.ringless_mode import RinglessConfig

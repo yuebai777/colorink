@@ -117,6 +117,8 @@ class TrayMixin:
             self._build_tray_menu()
         if hasattr(self, "title_bar"):
             self.title_bar.retranslate_workspace()
+        if hasattr(self, "btn_sv_lock"):
+            self._update_sv_lock_button()
         sw = getattr(self, "settings_window", None)
         if sw is not None and hasattr(sw, "_title_bar"):
             sw._title_bar._label.setText(i18n.tr("设置"))

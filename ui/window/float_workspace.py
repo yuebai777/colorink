@@ -5,6 +5,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication, QLabel
 
+from core.color_modules import BAR_ELEMENTS
 from ui.lab_float import LAB_SWATCH_KEYS
 from ui.panels import flip, layout_codec, rearrange, registry, tree, wheel_elements
 from ui.window.placements import library_state, off_main_panels
@@ -140,6 +141,7 @@ class FloatScope:
 
 
 _SETTINGS = {
+    registry.SWATCH_BAR: ('swatchBarWideForeground', BAR_ELEMENTS, 'svLockSpace'),
     registry.HISTORY: ('historyRecordOnStroke', 'historyColumns', 'historyRows'),
     registry.MIXER: ('mixerRows', 'mixerRowHeight', 'mixerRowSpacing', 'mixerSteps',
                      'mixerStepped', 'mixerColorSpace'),

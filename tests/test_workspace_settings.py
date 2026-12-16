@@ -40,9 +40,9 @@ def test_workspace_is_not_built_in_preferences(sidebar):
 
 
 @pytest.mark.parametrize('pid,control', [
-    (registry.PICKER, 'combo_module'), (registry.LAB_FLOAT_ID, 'combo_viz_mode'),
+    (registry.PICKER, 'combo_pos'), (registry.LAB_FLOAT_ID, 'combo_lab_shape'),
     (registry.MIXER, 'spin_mixer_steps'), (registry.HISTORY, 'combo_history_cols'),
-    (registry.SWATCH_BAR, 'combo_sv_lock_space'), ('layout', 'btn_reset_panel_layout'),
+    (registry.SWATCH_BAR, 'bar_preview'), ('layout', 'btn_reset_panel_layout'),
     *[(registry.slider_panel_id(group), 'btn_scroll_inc') for group in registry.SLIDER_GROUPS],
 ])
 def test_embedded_pages_fit_and_have_no_visibility_switches(sidebar, host, qapp, pid, control):
@@ -60,38 +60,29 @@ def test_embedded_pages_fit_and_have_no_visibility_switches(sidebar, host, qapp,
         assert page.verticalScrollBar().maximum() > 0
     allowed = {getattr(page, name, None) for name in (
         'cb_history_record_on_stroke', 'cb_mixer_stepped', 'cb_sliders_tabs',
-        'cb_flip_wheel', 'cb_hide_wheel_affects_floating')}
+        'cb_flip_wheel', 'cb_hide_wheel_affects_floating', 'cb_lab_switch', 'cb_picker_tabs')}
     if pid == registry.PICKER:
-        assert all(isinstance(b, QPushButton) and b.isCheckable() for b in page.wheel_tab_checks.values())
+        assert not page.findChildren(QPushButton, 'WheelTabChoice')
         allowed.add(page.ringless_settings.enabled_checkbox)
     assert set(page.findChildren(QCheckBox)) <= allowed
 
 
-def test_wheel_tabs_ringless_and_shared_properties(sidebar, host):
-    wheel = sidebar.workspace_properties(registry.PICKER, host)
-    lab = sidebar.workspace_properties(registry.LAB_FLOAT_ID, host)
+def test_wheel_appearance_is_local_and_lock_space_is_shared_with_bar(sidebar, host):
+    wheel = sidebar.workspace_properties('wheel.hsv', host)
+    rgb = sidebar.workspace_properties('wheel.rgb', host)
+    layout = sidebar.workspace_properties('layout', host)
     bar = sidebar.workspace_properties(registry.SWATCH_BAR, host)
-    wheel.combo_module.setCurrentText('RGB')
-    assert config.load_hotkey_config()['colorSpaceModule'] == 'rgb'
-    for key, cb in wheel.wheel_tab_checks.items():
-        if key != 'vhsv':
-            cb.setChecked(False)
-    wheel.wheel_tab_checks['vhsv'].click()
-    assert wheel.wheel_tab_checks['vhsv'].isChecked()
-    assert wheel.combo_module.currentText() == 'VHSV'
     wheel.ringless_settings.enabled_checkbox.click()
     wheel.ringless_settings.side_combo.setCurrentIndex(0)
     wheel.ringless_settings.control_bar_position_combo.setCurrentIndex(1)
-    wheel.cb_hide_wheel_affects_floating.click()
-    bar.combo_sv_lock_space.setCurrentIndex(bar.combo_sv_lock_space.findData('hsv'))
-    lab.combo_viz_mode.setCurrentIndex(1)
-    lab.combo_lab_shape.setCurrentIndex(1)
-    assert wheel.combo_sv_lock_space.currentData() == 'hsv'
+    layout.cb_hide_wheel_affects_floating.click()
+    bar.bar_preview.spaces['hsv'].click()
+    assert layout.combo_sv_lock_space.currentData() == 'hsv'
     cfg = config.load_hotkey_config()
-    assert cfg['wheelModuleTabs'] == ['vhsv'] and cfg['colorSpaceModule'] == 'vhsv'
-    assert cfg['hideHueRing'] and cfg['ringlessControlsSide'] == 'left'
-    assert cfg['ringlessControlBarPosition'] == 'bottom' and cfg['hideWheelAffectsFloating']
-    assert cfg['visualizerMode'] == 'oklab' and cfg['labViewShape'] == 'disc'
+    assert not cfg['hideHueRing'] and cfg['hideWheelAffectsFloating']
+    assert cfg['pickerOptions']['wheel.hsv'] == {
+        'hideHueRing': True, 'ringlessControlsSide': 'left', 'ringlessControlBarPosition': 'bottom'}
+    assert not rgb.ringless_settings.enabled_checkbox.isChecked()
 
 
 def test_local_save_is_a_patch_and_refresh_is_silent(sidebar, host, monkeypatch):
@@ -148,12 +139,12 @@ def test_layout_actions_and_shared_slider_step(sidebar, host):
 
 def test_retranslate_rethemes_and_handles_editor_recreation(sidebar, host):
     page = sidebar.workspace_properties(registry.PICKER, host)
-    tip, css = page.combo_module.toolTip(), page.styleSheet()
+    tip, css = page.combo_pos.toolTip(), page.styleSheet()
     try:
         i18n.set_language(i18n.LANG_EN)
         sidebar._parent.cfg['ui-theme'] = 'white'
         sidebar.retranslate()
-        assert page.combo_module.toolTip() != tip and page.styleSheet() != css
+        assert page.combo_pos.toolTip() != tip and page.styleSheet() != css
         assert page is sidebar.workspace_properties(registry.PICKER, host)
         sip.delete(host)
         sidebar.refresh_ui()
@@ -302,34 +293,14 @@ def test_editing_save_persists_then_applies_then_marks_changed(sidebar, host):
     assert events == [("apply", 14), ("changed", 14)]
 
 
-def test_lab_tab_checks_and_viz_mode_auto_enable(sidebar, host):
+def test_lab_options_leave_tab_membership_unchanged(sidebar, host):
     page = sidebar.workspace_properties(registry.LAB_FLOAT_ID, host)
-    assert list(page.lab_tab_checks) == ["lab", "oklab"]
-    for cb in page.lab_tab_checks.values():
-        assert isinstance(cb, QPushButton) and cb.isCheckable()
-        assert cb.objectName() == "WheelTabChoice"
-    assert not page.lab_tab_checks["lab"].isChecked()
-    assert page.lab_tab_checks["oklab"].isChecked()
-    assert page.combo_viz_mode.currentData() == "oklab"
-
-    # Refuse to uncheck the last enabled LAB tab.
-    page.lab_tab_checks["oklab"].click()
-    assert page.lab_tab_checks["oklab"].isChecked()
-    assert config.load_hotkey_config()["labVisualizerTabs"] == ["oklab"]
-
-    # Switching the LAB mode combo re-enables a disabled mode's tab.
-    page.combo_viz_mode.setCurrentIndex(page.combo_viz_mode.findData("lab"))
+    other = sidebar.workspace_properties(registry.OKLAB_FLOAT_ID, host)
+    assert not page.findChildren(QPushButton, 'WheelTabChoice')
+    before = config.load_hotkey_config()
+    page.combo_lab_shape.setCurrentIndex(1)
     saved = config.load_hotkey_config()
-    assert saved["visualizerMode"] == "lab"
-    assert saved["labVisualizerTabs"] == ["lab", "oklab"]
-    assert page.lab_tab_checks["lab"].isChecked()
-    assert page.lab_tab_checks["oklab"].isChecked()
-
-    # Unchecking a non-last tab saves the remaining tab; the last tab stays.
-    page.lab_tab_checks["oklab"].click()
-    assert config.load_hotkey_config()["labVisualizerTabs"] == ["lab"]
-    assert page.lab_tab_checks["lab"].isChecked()
-    assert not page.lab_tab_checks["oklab"].isChecked()
-    page.lab_tab_checks["lab"].click()
-    assert page.lab_tab_checks["lab"].isChecked()
-    assert config.load_hotkey_config()["labVisualizerTabs"] == ["lab"]
+    assert saved['visualizerMode'] == before['visualizerMode']
+    assert saved['labVisualizerTabs'] == before['labVisualizerTabs']
+    assert other.combo_lab_shape.currentData() == 'square'
+    assert saved['pickerOptions'][registry.LAB_FLOAT_ID]['labViewShape'] == 'disc'

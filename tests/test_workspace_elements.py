@@ -21,7 +21,7 @@ from ._workspace_hover import enter_at_center, show_workspace_page
 SHARED = {'showColorValueReadout', 'showColorCompare', 'showPickerSwatches',
           'showModuleSwitchButton', 'showLabToggleButton'}
 PICKER = SHARED | {'showSvLockButton'}
-WHEEL = {'showPickerSwatches', 'showColorCompare', 'showSvLockButton', 'showColorValueReadout'}
+WHEEL = PICKER
 LAB = SHARED | {'showLabShapeButton', 'showLabHarmonyButton',
                 'showLabLightnessSlider', 'showLabCheckerboard'}
 
@@ -80,7 +80,7 @@ def test_toggle_in_place_and_restore_hidden_elements(editor, pid, keys):
     page.set_panel(pid)
     page.refresh()
     assert main.calls == [] and main.cfg == {}
-    assert {b.objectName() for b in page.findChildren(QAbstractButton) if b.isVisible()} == keys
+    assert {key for key, b in page._spots.items() if b.isVisible()} == keys
     target_id = (pid,) if registry.is_wheel_panel(pid) else ()
     for key in sorted(keys):
         target = button(page, key)
@@ -88,10 +88,18 @@ def test_toggle_in_place_and_restore_hidden_elements(editor, pid, keys):
         assert target.isChecked() == default
         main.calls.clear()
         click(page, key)
-        assert main.calls == [(*target_id, key, not default)]
+        local = registry.is_lab_panel(pid) or (target_id and key not in wheel_elements.KEYS)
+        if local:
+            assert main.cfg['pickerOptions'][pid][key] == (not default)
+            assert key not in main.cfg
+        else:
+            assert main.calls == [(*target_id, key, not default)]
         assert target.isChecked() != default
         click(page, key)
-        assert main.calls[-1] == (*target_id, key, default)
+        if local:
+            assert main.cfg['pickerOptions'][pid][key] == default
+        else:
+            assert main.calls[-1] == (*target_id, key, default)
         assert len(main.calls) == 2
 
 
@@ -197,7 +205,10 @@ def test_main_lab_switch_belongs_to_ungrouped_picker_only(editor, pid):
     main.cfg[flip.KEY] = []
     page.refresh()
     click(page, 'showLabToggleButton')
-    assert main.calls == [('showLabToggleButton', False)]
+    if pid == registry.PICKER:
+        assert main.calls == [('showLabToggleButton', False)]
+    else:
+        assert main.cfg['pickerOptions'][pid]['showLabToggleButton'] is False
     assert not switch.isChecked()
 
 
@@ -233,7 +244,7 @@ def test_preview_shows_actual_values_and_only_docked_tabs(editor):
     readout = page.findChild(ColorValueReadout)
     assert readout.spec.copy_text == '#3581E8'
     page.set_panel('wheel.rgb')
-    assert not tabs.isVisible()
+    assert tabs.isVisible() and 'RGB' in tabs.toolTip() and 'HSV' not in tabs.toolTip()
     assert readout.spec.copy_text in button(page, 'showColorValueReadout').toolTip()
     assert not main.calls
 
@@ -312,26 +323,22 @@ def test_lab_edit_labels_distinguish_views_from_sliders(monkeypatch, language, s
         assert label != module_label(registry.slider_panel_id(title), title)
 
 
-def test_lab_cards_share_options_but_return_to_the_selected_preview(tmp_path):
+def test_lab_cards_show_local_options_in_the_selected_preview(tmp_path):
     from tests.test_workspace_drop import _run
 
     _run(tmp_path, r'''
-    shared = None
     for pid, mode, title in ((registry.OKLAB_FLOAT_ID, 'oklab', 'OKLab'),
                              (registry.LAB_FLOAT_ID, 'lab', 'LAB')):
         editor.library._cards[pid].edit.click()
         settle()
         assert title in editor.caption.text()
-        assert editor.switch.isVisible() and editor.pages.currentWidget() is editor._preview
+        assert editor.pages.currentWidget() is editor._preview
         assert editor._elements._plane.render_mode == mode
-        editor.switch.click()
         options = editor.pages.currentWidget()
-        assert options.pid == registry.LAB_FLOAT_ID
-        assert options.combo_viz_mode.currentData() == w.cfg['visualizerMode']
-        if shared is not None:
-            assert options is shared
-        shared = options
-        editor.switch.click()
+        assert options.widget() is editor._elements and editor._elements._pid == pid
+        assert editor._elements._spots['showLabToggleButton'].isVisible()
+        editor._elements._choices['labViewShape']['disc'].click()
+        assert editor._elements._plane.shape == 'disc'
         assert editor._elements._plane.render_mode == mode
         editor.back.click()
 ''')
@@ -347,7 +354,7 @@ def test_float_lab_cards_open_their_own_properties(tmp_path):
     for pid in (registry.LAB_FLOAT_ID, registry.OKLAB_FLOAT_ID):
         local.library._cards[pid].edit.click()
         settle()
-        assert local.pages.currentWidget() is local._float_picker and local.switch.isHidden()
+        assert local.pages.currentWidget() is local._float_picker and not hasattr(local, 'switch')
         assert local._float_picker._page() is window.panel(pid)
         assert window.panel(pid).lab_square.render_mode == registry.lab_panel_mode(pid)
         local.back.click()
@@ -397,3 +404,81 @@ def test_lab_preview_lists_only_enabled_tabs(editor):
         assert not button(page, 'showModuleSwitchButton').isVisible()
     finally:
         main.__dict__.pop('picker_drop', None)
+
+
+@pytest.mark.parametrize('pid', registry.WHEEL_PANELS)
+def test_wheel_preview_direct_controls(editor, pid):
+    page, main = editor
+    page.set_panel(pid)
+    page.resize(280, 350)
+    click(page, 'previewBoxPosition.bottom-left')
+    assert button(page, 'showPickerSwatches').y() > page.height() // 2
+    click(page, 'flipColorWheelHorizontally')
+    assert not page._wheel.cfg['flipColorWheelHorizontally']
+    click(page, 'showModuleSwitchButton')
+    assert not button(page, 'showModuleSwitchButton').isChecked()
+    QTest.mouseClick(page, Qt.MouseButton.LeftButton, pos=page._wheel.geometry().center())
+    assert page._ring.enabled and not button(page, 'previewBoxPosition.bottom-left').isVisible()
+    click(page, 'ringlessControlsSide.left')
+    click(page, 'ringlessControlBarPosition.bottom')
+    assert button(page, 'showPickerSwatches').x() < 12
+    assert button(page, 'showPickerSwatches').y() > page.height() // 2
+    click(page, 'hideHueRing.False')
+    assert not page._ring.enabled and button(page, 'previewBoxPosition.bottom-left').isChecked()
+    assert set(main.cfg['pickerOptions']) == {pid}
+    assert not main.cfg['pickerOptions'][pid]['showModuleSwitchButton']
+
+
+@pytest.mark.parametrize('pid', registry.LAB_PANELS)
+def test_plane_choices_edit_shape_and_harmony_without_hiding_buttons(editor, pid):
+    page, main = editor
+    page.set_panel(pid)
+    page.resize(280, 350)
+    center = page._plane.mapTo(page, page._plane.rect().center())
+    QTest.mouseClick(page, Qt.MouseButton.LeftButton, pos=center)
+    assert page._plane.shape == 'disc'
+    for key in ('complementary', 'split', 'analogous', 'triadic', 'rectangle'):
+        click(page, 'labHarmonyMode.' + key)
+        assert page._plane.harmony_mode == key
+    click(page, 'labViewShape.square')
+    click(page, 'previewBoxPosition.bottom-left')
+    assert page._plane.shape == 'square'
+    assert button(page, 'showLabShapeButton').isChecked() and button(page, 'showLabHarmonyButton').isChecked()
+    assert main.cfg['pickerOptions'] == {pid: {'labViewShape': 'square', 'labHarmonyMode': 'rectangle',
+                                               'previewBoxPosition': 'bottom-left'}}
+
+
+@pytest.mark.parametrize('language', ['zh', 'en'])
+def test_controls_fit_inside_preview_without_competing_for_clicks(editor, language):
+    page, main = editor
+    i18n.set_language(language)
+    page.resize(280, 350)
+    for pid, ringless in [('wheel.hls', False), ('wheel.rgb', True), ('oklab.visualizer', False),
+                          ('lab.visualizer', True)]:
+        main.cfg.update(hideHueRing=ringless)
+        page.set_panel(pid)
+        QApplication.processEvents()
+        targets = [b for b in page.findChildren(QAbstractButton) if b.isVisible()]
+        for target in targets:
+            assert page.rect().contains(target.geometry()), target.objectName()
+            assert page.childAt(target.geometry().center()) is target
+            assert target.toolTip() and target.accessibleName()
+            assert min(target.width(), target.height()) >= 22
+        for a, b in combinations(targets, 2):
+            assert not a.geometry().intersects(b.geometry()), (a.objectName(), b.objectName())
+    assert not main.calls
+
+
+def test_compact_lab_positions_follow_the_control_bar(editor):
+    from core.color_modules import clean_picker_options
+
+    page, main = editor
+    main.cfg.update(hideHueRing=True, ringlessControlsSide='right', ringlessControlBarPosition='top')
+    page.set_panel('lab.visualizer')
+    click(page, 'ringlessControlsSide.left')
+    click(page, 'ringlessControlBarPosition.bottom')
+    swatches = button(page, 'showPickerSwatches')
+    assert swatches.x() < 12 and swatches.y() > page.height() // 2
+    assert clean_picker_options(main.cfg['pickerOptions']) == main.cfg['pickerOptions']
+    page.set_panel('oklab.visualizer')
+    assert swatches.x() > page.width() // 2 and swatches.y() < page.height() // 2

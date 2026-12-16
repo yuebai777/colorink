@@ -23,7 +23,7 @@ from PyQt6.QtTest import QTest
 
 from core import config
 from ui.color_conversions import rgb_to_hsv
-from ui.color_model import ColorState
+from ui.color_model import Color, ColorState
 from ui.panels import registry
 from ui.panels import tree as dock
 from ui.window.floating_mixin import FloatingPanelsMixin
@@ -43,6 +43,7 @@ NEW_BOOL_KEYS = (
     "hideWheelAffectsFloating",
     "showPickerSwatches",
     "showSlidersSwatchBar",
+    "swatchBarWideForeground",
 )
 
 
@@ -882,11 +883,14 @@ def test_swatch_bar_clicks_dispatch_to_owner(qapp):
         panel.deleteLater()
 
 
-def test_swatch_bar_compare_click_reverts_to_previous_color(qapp):
+@pytest.mark.parametrize("wide", [False, True])
+def test_swatch_bar_compare_click_reverts_to_previous_color(qapp, wide):
     from ui.swatch_bar import SwatchBarPanel
 
     calls = []
-    panel = SwatchBarPanel(_swatch_owner(calls))
+    owner = _swatch_owner(calls)
+    owner.cfg = {"swatchBarWideForeground": wide}
+    panel = SwatchBarPanel(owner)
     try:
         panel.resize(panel.sizeHint())
         panel.show()
@@ -894,11 +898,49 @@ def test_swatch_bar_compare_click_reverts_to_previous_color(qapp):
         panel.set_colors(QColor(10, 20, 30), QColor(40, 50, 60))
         panel.set_compare_state(QColor(200, 0, 0), True, animate=False)
         strip = panel._strip
-        rect = strip._active_rect()
-        point = QPoint(int(rect.right() - 2),
+        rect, bg, tile = strip._swatch_rects()
+        assert rect.width() == rect.height() * (2 if wide else 1)
+        assert bg.width() == tile.width() == rect.height()
+        assert rect.right() < bg.left() < bg.right() < tile.left()
+        assert strip._trans_tile.geometry() == tile.toRect()
+        point = QPoint(int(rect.right() - 6),
                        int(rect.center().y() + rect.height() * 0.15))
+        image = strip.grab().toImage()
+        assert image.pixelColor(point * image.devicePixelRatio()) == QColor(200, 0, 0)
         QTest.mouseClick(strip, Qt.MouseButton.LeftButton, pos=point)
-        assert calls == ["revert"]
+        QTest.mouseClick(strip, Qt.MouseButton.LeftButton, pos=bg.center().toPoint())
+        assert calls == ["revert", "bg"]
+    finally:
+        panel.close()
+        panel.deleteLater()
+
+
+def test_wide_swatch_keeps_controls_separate_in_narrow_bars(qapp):  # noqa: F811
+    from ui.swatch_bar import SwatchBarPanel
+
+    panel = SwatchBarPanel(SimpleNamespace(cfg={"swatchBarWideForeground": True}))
+    try:
+        panel.apply_scale_and_theme(
+            scale=1, bg="#222", bar_bg="#333", text="#fff", border="#444",
+            active_border="#fff", inactive_border="#aaa")
+        panel.readout.set_color(Color.from_rgb(123, 159, 225))
+        panel.resize(180, panel.height())
+        panel.show()
+        qapp.processEvents()
+        assert not panel._strip.geometry().intersects(panel.btn_sv_lock.geometry())
+        assert panel.readout.isHidden() or not panel._strip.geometry().intersects(panel.readout.geometry())
+        # Compact values must still fit when a channel grows from one digit to three.
+        panel.readout.set_color(Color.from_rgb(1, 2, 3))
+        panel.resize(400, panel.height())
+        qapp.processEvents()
+        panel.resize(panel.sizeHint().width() - 1, panel.height())
+        qapp.processEvents()
+        panel.readout.set_color(Color.from_rgb(255, 255, 255))
+        qapp.processEvents()
+        assert panel.readout.isVisible()
+        assert panel.readout.width() >= panel.readout.minimumSizeHint().width()
+        fg = panel._strip._swatch_rects()[0]
+        assert fg.width() == 2 * fg.height()
     finally:
         panel.close()
         panel.deleteLater()
@@ -985,7 +1027,7 @@ def test_workspace_picker_visibility_round_trip(workspace_host):
     main = workspace_host
     sidebar = main.settings_sidebar
     wheel = sidebar.workspace_properties(registry.PICKER, main)
-    lab = sidebar.workspace_properties(registry.LAB_FLOAT_ID, main)
+    layout = sidebar.workspace_properties('layout', main)
     wheel_card = main.library.findChild(QAbstractButton, "module_wheel.hsv")
     lab_card = main.library.findChild(QAbstractButton, "module_" + registry.LAB_FLOAT_ID)
     bar_card = main.library.findChild(QAbstractButton, "module_" + registry.SWATCH_BAR)
@@ -993,7 +1035,7 @@ def test_workspace_picker_visibility_round_trip(workspace_host):
     switch = main.elements.findChild(QAbstractButton, "showLabToggleButton")
     tabs = main.elements.findChild(QAbstractButton, "showModuleSwitchButton")
     assert wheel_card.isChecked() and lab_card.isChecked() and not bar_card.isChecked()
-    assert not wheel.cb_hide_wheel_affects_floating.isChecked()
+    assert not layout.cb_hide_wheel_affects_floating.isChecked()
     assert swatches.isChecked() and switch.isEnabled()
     before = config.load_hotkey_config()
 
@@ -1011,13 +1053,14 @@ def test_workspace_picker_visibility_round_trip(workspace_host):
     assert not lab_card.isChecked() and main.stack.isHidden()
     assert main.picker_tab_bar.isHidden() and not switch.isEnabled()
     # Hidden modules remain configurable in the editor, unlike the old sidebar.
-    wheel.cb_hide_wheel_affects_floating.click()
-    assert lab.cb_hide_wheel_affects_floating.isChecked()
+    layout.cb_hide_wheel_affects_floating.click()
+    assert layout.cb_hide_wheel_affects_floating.isChecked()
     bar_card.click()
     assert bar_card.isChecked()
     assert config.load_hotkey_config() == dict(
         before, showColorWheel=False, showLabVisualizer=False,
-        hideWheelAffectsFloating=True, showPickerSwatches=False, showSlidersSwatchBar=True,
+        hideWheelAffectsFloating=True, showSlidersSwatchBar=True,
+        pickerOptions={registry.LAB_FLOAT_ID: {"showPickerSwatches": False}},
     )
 
     wheel_card.click()
@@ -1026,13 +1069,12 @@ def test_workspace_picker_visibility_round_trip(workspace_host):
     lab_card.click()
     main.elements.set_panel(registry.PICKER)
     assert wheel_card.isChecked() and lab_card.isChecked() and switch.isEnabled()
-    assert wheel.combo_module.isEnabled() and wheel.cb_flip_wheel.isEnabled()
+    assert wheel.cb_flip_wheel.isEnabled()
     assert wheel.ringless_settings.isEnabled() and wheel.combo_pos.isEnabled()
-    assert swatches.isEnabled() and not swatches.isChecked() and tabs.isEnabled()
-    assert all(cb.isEnabled() for cb in wheel.wheel_tab_checks.values())
-    assert any(cb.isChecked() for cb in wheel.wheel_tab_checks.values())
+    assert swatches.isEnabled() and swatches.isChecked() and tabs.isEnabled()
     assert config.load_hotkey_config() == dict(
-        before, hideWheelAffectsFloating=True, showPickerSwatches=False, showSlidersSwatchBar=True,
+        before, hideWheelAffectsFloating=True, showSlidersSwatchBar=True,
+        pickerOptions={registry.LAB_FLOAT_ID: {"showPickerSwatches": False}},
     )
 
 

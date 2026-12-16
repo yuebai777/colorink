@@ -176,15 +176,15 @@ const showcases = computed(() => {
       },
       {
         id: 'mixer',
-        tab: 'Mixer, Compare & SV Lock',
+        tab: 'Mixer, Compare & Sun lock',
         summary: 'OKLab intermediate mixing, crescent revert & value lock',
         badge: 'Color Mixing Suite',
-        title: 'SAI-Style Mixer, Crescent Compare & SV Lock',
+        title: 'SAI-Style Mixer, Crescent Compare & Sun lock',
         desc: 'Mix clean intermediate tones in OKLab/OKLCh, compare and one-click revert via the crescent swatch, and lock value while shifting hue.',
         bullets: [
           'Up to 20 mixer rows with smooth or 2–32 stepped OKLab/OKLCh bands',
           '30% crescent swatch lets you compare and revert to the exact prior color',
-          'Cross-space SV Lock anchors perceived lightness while sweeping hue'
+          'Sun lock helps keep brightness and vividness steady as you change hue'
         ],
         image: '/shots/mixer-compare-svlock.webp',
         link: '/en/guide/palette-and-harmony'
@@ -299,15 +299,15 @@ const showcases = computed(() => {
     },
     {
       id: 'mixer',
-      tab: '中间色混色 · 月牙 · SV Lock',
+      tab: '中间色混色 · 月牙 · 太阳锁',
       summary: 'OKLab 混色条、原色月牙还原与跨空间锁明度',
       badge: '进阶调色套件',
-      title: 'SAI 中间色混色、月牙对比与 SV Lock',
+      title: 'SAI 中间色混色、月牙对比与太阳锁',
       desc: '在 OKLab / OKLCh 中调出干净自然的过渡色，调色时实时对比原色并一键还原，锁住明度后扫动色相不破坏素描关系。',
       bullets: [
         '最多 20 行混色条，支持 sRGB / OKLab / OKLCh 平滑或 2–32 阶分段',
         '前景色 30% 无缝月牙滑出，悬停点击一键还原调整前原色',
-        '跨色彩空间 SV Lock 求解，换色相同时稳住视觉明度与饱和度'
+        '点亮太阳按钮，换色相时尽量保持明暗和鲜艳程度不变'
       ],
       image: '/shots/mixer-compare-svlock.webp',
       link: '/guide/palette-and-harmony'

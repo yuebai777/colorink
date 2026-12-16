@@ -1,6 +1,6 @@
 # Color Wheels, Spaces, Mixer & LAB Harmony
 
-Colorink's floating-point color engine brings together **5 color wheel modules**, **LAB and OKLab discs**, **5 harmony skeletons**, the **SAI-style Color Mixer**, **Crescent & Ringless Angled Color Compare**, **Cross-Space SV Lock**, and an **inline color readout**.
+Colorink's floating-point color engine brings together **5 color wheel modules**, **LAB and OKLab discs**, **5 harmony skeletons**, the **SAI-style Color Mixer**, **Crescent & Ringless Angled Color Compare**, **Sun lock**, and an **inline color readout**.
 
 ![Colorink 5 Color Modules & Circulant LAB Harmony Disc](/shots/color-engine.webp)
 
@@ -55,9 +55,9 @@ Enable harmony on the LAB disc to display live color-theory skeletons:
 
 ---
 
-## 4. SAI-Style Color Mixer · Color Compare · SV Lock
+## 4. SAI-Style Color Mixer · Color Compare · Sun lock
 
-![SAI Color Mixer, Crescent Compare & Cross-Space SV Lock](/shots/mixer-compare-svlock.webp)
+![SAI Color Mixer, Crescent Compare & Sun lock](/shots/mixer-compare-svlock.webp)
 
 ### SAI-Style Intermediate Color Mixer
 - **Paint-Bucket Endpoints**: Click either end swatch (hover shows a paint-bucket cursor) to pour your active Foreground color into that endpoint;
@@ -70,16 +70,23 @@ Enable harmony on the LAB disc to display live color-theory skeletons:
 - **Ringless Mode (Angled Split Compare)**: In Ringless mode, the rectangular Foreground swatch displays a crisp **diagonal split** comparing previous vs. current color;
 - **Exact One-Click Revert**: Hover the previous-color zone to reveal the high-contrast `↺` revert icon and click to restore the exact prior source-space anchor color. Automatically dismisses on eyedropper pick, external app sync, or transparent toggle.
 
-### Cross-Space SV Lock (Value / Saturation Lock)
-- Click the lock icon at the top left of the wheel to enable **SV Lock**. In the main window’s wheel properties, use **Global options → Lock color space** to anchor perceptual lightness and chroma/saturation in **`OKLCh`**, **`CIE LCh`**, **`HSV`**, **`VHSV`**, or **`HSL`**;
-- Sweep hues across the outer ring or hue slider **without breaking your painting's value structure**; wide-gamut target values are preserved so passing through narrow-gamut hues never permanently desaturates your color;
-- Adjusting saturation/chroma in another color space projects cleanly onto the locked lightness anchor.
+### Sun lock
+
+Click the sun on the wheel or swatch bar, then drag the hue ring or hue slider. Sun lock keeps brightness and vividness as steady as possible. Click the sun again to turn it off.
+
+Choose **Sun lock mode** under **Edit workspace → Layout → Picking assists** or below the swatch bar preview. The wheels and swatch bar share this setting. Changing the mode or hiding the button leaves the lock in its current state.
+
+- **OKLCh and CIE LCh** preserve lightness and chroma where possible. If a hue falls outside the display gamut, chroma drops temporarily and recovers when you return to the original hue.
+- **HSV and VHSV** keep value and saturation constant.
+- **HSL** keeps lightness and saturation constant.
+
+When you adjust saturation or chroma separately, Sun lock keeps the lightness or value steady.
 
 ---
 
 ## 5. Inline Color Readout & Dual Swatches
 
-In **Edit workspace → Modules**, click the adjustment icon on a wheel card. Use the preview to show or hide that wheel’s swatches, previous-color comparison, SV lock button, and color readout. Keep the swatches visible to see the previous color. Each wheel saves these choices independently and keeps them when moved to another window.
+In **Edit workspace → Modules**, click the adjustment icon on a wheel card. Use the preview to show or hide that wheel’s swatches, previous-color comparison, Sun lock button, and color readout. Keep the swatches visible to see the previous color. Each wheel saves these choices independently and keeps them when moved to another window.
 
 - **ColorValueReadout**: Embedded directly beneath the wheel, LAB view, and floating panes — **left-click** to cycle `RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX`, **right-click** to select a format or **copy without stealing focus**;
 - **Foreground / Background Dual Slots**: Click to select the active slot; right-click for multi-format copy;

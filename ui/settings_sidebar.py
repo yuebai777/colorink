@@ -23,7 +23,7 @@ from ui.chrome_opacity import (
     resolve_chrome_opacity,
 )
 from ui.hotkey_button import display_hotkey, is_mouse_hotkey
-from ui.panels import flip, registry, store
+from ui.panels import registry, store
 from ui.settings.appearance_panel import AppearancePanelMixin
 from ui.settings.group_hotkeys import GroupHotkeysMixin, GroupNameLabel
 from ui.settings.settings_helpers import SettingsHelpersMixin
@@ -33,7 +33,6 @@ from ui.settings.update_panel import UpdatePanelMixin
 from ui.settings.workspace_properties import WorkspaceProperties
 from ui.window.hotkey_mixin import FLOAT_TAB_HOTKEY_PREFIX
 from ui.window.lab_pages import offers_picker_tabs
-from ui.window.module_defs import normalize_lab_visualizer_tabs, normalize_wheel_module_tabs
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
@@ -1076,33 +1075,6 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             from ui.window.panels_mixin import set_slider_tabs
             set_slider_tabs(latest, changes.pop("slidersTabs"))
         latest.update(changes)
-        if "wheelModuleTabs" in changes or "colorSpaceModule" in changes:
-            active = latest["colorSpaceModule"]
-            tabs = normalize_wheel_module_tabs(
-                latest["wheelModuleTabs"], latest["wheelModuleOrder"], active)
-            if "colorSpaceModule" in changes and active not in tabs:
-                tabs = normalize_wheel_module_tabs(tabs + [active], latest["wheelModuleOrder"])
-            latest["wheelModuleTabs"] = tabs
-            latest["colorSpaceModule"] = active if active in tabs else tabs[0]
-        if "labVisualizerTabs" in changes or "visualizerMode" in changes:
-            active = latest.get("visualizerMode", "oklab")
-            tabs = normalize_lab_visualizer_tabs(
-                latest.get("labVisualizerTabs"), latest.get("labVisualizerOrder"), active)
-            if "visualizerMode" in changes and active not in tabs:
-                tabs = normalize_lab_visualizer_tabs(
-                    tabs + [active], latest.get("labVisualizerOrder"))
-            latest["labVisualizerTabs"] = tabs
-            latest["visualizerMode"] = active if active in tabs else tabs[0]
-
-        # A concrete picker selected in Properties can live on the other
-        # face. Reveal it in the same undo step as the mode change. Do not
-        # treat a legacy shared slot as an individual mode assignment.
-        groups = flip.groups(latest)
-        if groups and registry.PICKER not in flip.members(groups):
-            if "colorSpaceModule" in changes:
-                latest[flip.KEY] = flip.revealed(groups, registry.wheel_panel_id(latest["colorSpaceModule"]))
-            elif "visualizerMode" in changes:
-                latest[flip.KEY] = flip.revealed(groups, registry.lab_panel_id(latest["visualizerMode"]))
 
         picker_drop = getattr(window, "picker_drop", None) if reset_layout else None
         begin = getattr(picker_drop, "begin_workspace_replace", None)

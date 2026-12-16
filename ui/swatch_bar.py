@@ -24,6 +24,7 @@ from PyQt6.QtCore import QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QSizePolicy, QWidget
 
+from core.color_modules import bar_elements
 from ui import color_compare as _cmp
 from ui.color_context_menu import show_color_context_menu
 from ui.color_session import (
@@ -66,7 +67,7 @@ class _SwatchStrip(QWidget):
         self._ringless_layout = None
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._apply_metrics()
 
     # ── geometry ──────────────────────────────────────────────────────────
@@ -77,8 +78,14 @@ class _SwatchStrip(QWidget):
         self._apply_metrics()
 
     def _apply_metrics(self) -> None:
-        wanted = self._hint_size()
-        self.setFixedSize(wanted)
+        cfg = getattr(self._parent, "cfg", None) or {}
+        self._wide_foreground = bool(cfg.get("swatchBarWideForeground", False))
+        flags = bar_elements(cfg)
+        self._show_bg = flags["showBackground"]
+        self._show_tile = flags["showTransparent"]
+        self._trans_tile.setVisible(self._show_tile)
+        self.setMinimumSize(self.minimumSizeHint())
+        self.setMaximumSize(self.sizeHint())
         self._sync_tile_geometry()
         self.updateGeometry()
         self.update()
@@ -91,29 +98,34 @@ class _SwatchStrip(QWidget):
         size = max(8.0, float(height) - 2.0 * pad)
         return pad, size, gap
 
-    def _hint_size(self) -> QSize:
+    def _hint_size(self, wide: bool) -> QSize:
         pad, size, gap = self._metrics_for(float(self._bar_height))
-        width = pad * 2.0 + size * 3.0 + gap * 2.0
+        width = pad * 2.0 + size * (2 if wide else 1) + (size + gap) * (self._show_bg + self._show_tile)
         return QSize(max(1, int(math.ceil(width))), self._bar_height)
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt override)
-        return self._hint_size()
+        return self._hint_size(self._wide_foreground)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt override)
-        return self._hint_size()
+        return self._hint_size(False)
 
     def _swatch_rects(self) -> tuple[QRectF, QRectF, QRectF]:
         height = float(self.height() if self.height() > 0 else self._bar_height)
         pad, size, gap = self._metrics_for(height)
-        x = pad
-        fg = QRectF(x, pad, size, size)
-        x += size + gap
-        bg = QRectF(x, pad, size, size)
-        x += size + gap
-        tile = QRectF(x, pad, size, size)
+        # Hidden controls reserve neither space nor a mouse target.
+        end = self.width() - pad
+        tile = QRectF(end - size, pad, size, size) if self._show_tile else QRectF()
+        if self._show_tile:
+            end -= size + gap
+        bg = QRectF(end - size, pad, size, size) if self._show_bg else QRectF()
+        if self._show_bg:
+            end -= size + gap
+        fg = QRectF(pad, pad, end - pad, size)
         return fg, bg, tile
 
     def _sync_tile_geometry(self) -> None:
+        if not self._show_tile:
+            return
         _fg, _bg, tile = self._swatch_rects()
         self._trans_tile.setGeometry(
             int(round(tile.x())), int(round(tile.y())),
@@ -295,7 +307,10 @@ class SwatchBarPanel(QWidget):
         self._layout.setSpacing(6)
 
         self._strip = _SwatchStrip(self)
-        self.readout = ColorValueReadout(self, pill_backdrop=False)
+        # A change in channel digits must not shift the swatches under the cursor.
+        self.readout = ColorValueReadout(self, reserve_digits=True)
+        self._show_readout = True
+        self.readout.layoutMetricsChanged.connect(self._fit_readout)
         self.btn_sv_lock = PickerIconButton(
             "", self, icon_kind="lock:sv", circular=True)
         self.btn_sv_lock.setCheckable(True)
@@ -382,7 +397,7 @@ class SwatchBarPanel(QWidget):
         self, color: QColor | None, active: bool, *, animate: bool = True,
     ) -> None:
         cfg = getattr(self.owner, "cfg", None) or {}
-        self._strip.set_compare_state(color, active and cfg.get("showColorCompare", True), animate=animate)
+        self._strip.set_compare_state(color, active and bar_elements(cfg)["showColorCompare"], animate=animate)
 
     def set_theme_colors(
         self, active_border, inactive_border, swatch_shape: str | None = None,
@@ -409,8 +424,31 @@ class SwatchBarPanel(QWidget):
         self, *, show_sv_lock: bool, show_readout: bool,
     ) -> None:
         self.btn_sv_lock.setVisible(bool(show_sv_lock))
-        self.readout.setVisible(bool(show_readout))
+        self._show_readout = bool(show_readout)
+        self._fit_readout()
         self.updateGeometry()
+
+    def _fit_readout(self) -> None:
+        # Reserve both square controls and the lock before fitting the text.
+        margins = self._layout.contentsMargins()
+        reserved = margins.left() + margins.right()
+        if not self.btn_sv_lock.isHidden():
+            reserved += self.btn_sv_lock.width() + self._layout.spacing()
+        self.setMinimumWidth(max(_MIN_WIDTH, reserved + self._strip.minimumWidth()))
+        if not self._show_readout:
+            self.readout.hide()
+            return
+        available = self.width() - reserved - self._layout.spacing()
+        size = self.readout.fit_width(available - self._strip.maximumWidth())
+        if size is None:
+            size = self.readout.fit_width(available - self._strip.minimumWidth())
+        if size is not None:
+            self.readout.setFixedWidth(size.width())
+        self.readout.setVisible(size is not None)
+
+    def resizeEvent(self, event) -> None:
+        self._fit_readout()
+        super().resizeEvent(event)
 
     # ── theme / scale ─────────────────────────────────────────────────────
 
@@ -421,8 +459,10 @@ class SwatchBarPanel(QWidget):
         self._layout.setContentsMargins(margin, 0, margin, 0)
         self._layout.setSpacing(max(2, int(round(6.0 * self._scale))))
         self._strip.apply_scale(self._scale, self._bar_height)
-        self.setMinimumWidth(_MIN_WIDTH)
+        button_side = max(16, int(round(24.0 * self._scale)))
+        self.btn_sv_lock.setFixedSize(button_side, button_side)
         self.setFixedHeight(self._bar_height)
+        self._fit_readout()
         self.updateGeometry()
 
     def apply_scale_and_theme(
@@ -467,8 +507,6 @@ class SwatchBarPanel(QWidget):
             chip_radius=0.5 if is_sharp else 1.5,
         )
 
-        button_side = max(16, int(round(24.0 * self._scale)))
-        self.btn_sv_lock.setFixedSize(button_side, button_side)
         self.btn_sv_lock.set_circle_theme(
             bg=bg,
             bar_bg=bar_bg,

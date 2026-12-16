@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import i18n
+from core.color_modules import picker_changes, picker_config
 from ui.lab_harmony import HARMONY_MODE_NAMES
 from ui.panels import registry, store
 from ui.ringless_mode import RinglessConfig
@@ -26,12 +27,7 @@ from ui.settings.settings_helpers import (
     _step_value_label,
 )
 from ui.settings.tooltips import _WORKSPACE_TOOLTIPS, apply_settings_tooltips
-from ui.window.module_defs import (
-    _LAB_VIZ_NAMES,
-    _LAB_VIZ_ORDER,
-    normalize_lab_visualizer_tabs,
-    normalize_wheel_module_tabs,
-)
+from ui.window.picker_elements import docked_planes, docked_wheels, switch_state
 
 
 class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
@@ -69,11 +65,6 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
             QPushButton#StepButton {{ min-width: 20px; max-width: 20px; min-height: 18px;
                 max-height: 18px; font-size: 12px; border-radius: 1px; padding: 0; }}
             QLabel#StepValueLabel {{ min-height: 18px; min-width: 32px; font-size: 11px; border-radius: 1px; }}
-            QPushButton#WheelTabChoice {{ padding: 0 1px; min-width: 0px; }}
-            QPushButton#WheelTabChoice:checked {{ border: 1px solid {colors['accent']};
-                background: {palette['selected']}; color: {palette['selected_text']}; font-weight: bold; }}
-            QPushButton#WheelTabChoice:disabled {{ color: {palette['disabled']};
-                background: {bg}; border: 1px dashed {palette['subtle_border']}; }}
             QPushButton#LayoutAction {{ background: {palette['card']}; color: {palette['card_text']};
                 padding: 2px 7px; border: 1px solid {palette['subtle_border']}; }}
             QPushButton#LayoutAction:hover {{ border-color: {palette['accent']}; }}
@@ -81,6 +72,8 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         """
         if self.styleSheet() != style:
             self.setStyleSheet(style)
+        if self.pid == registry.SWATCH_BAR:
+            self.bar_preview.apply_theme()
 
     def rebuild(self):
         """Replace the translated content, preserving the editor's page handle."""
@@ -95,14 +88,14 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         self._steps = {}
         self._mixer_pairs = {}
         builders = {
-            registry.PICKER: self._wheel,
-            registry.LAB_FLOAT_ID: self._lab,
             registry.HISTORY: self._history,
             registry.MIXER: self._mixer,
-            registry.SWATCH_BAR: self._lock_space,
+            registry.SWATCH_BAR: self._swatch_bar,
             "layout": self._layout_properties,
         }
-        if self.pid.startswith(registry.SLIDER_PREFIX):
+        if self.pid == registry.PICKER or registry.is_wheel_panel(self.pid) or registry.is_lab_panel(self.pid):
+            self._picker()
+        elif self.pid.startswith(registry.SLIDER_PREFIX):
             self._step(self._card("色彩滑块"), "滑块滚轮步长", "scroll", "scroll_step",
                        "sliderScrollStep", 1, 10)
         elif self.pid in builders:
@@ -130,9 +123,9 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         for text, data in items:
             combo.addItem(i18n.tr(text), data)
         combo.currentIndexChanged.connect(
-            lambda: self.sidebar._save_workspace(**{key: combo.currentData()}))
+            lambda: self._save(**{key: combo.currentData()}))
         self._combos[key] = combo
-        if key in ("visualizerMode", "labHarmonyMode", "previewBoxPosition"):
+        if key in ("labHarmonyMode", "previewBoxPosition"):
             # Long translated option names should not push the label outside
             # the editor at large font sizes. Let the popup use the full list.
             combo.setSizeAdjustPolicy(combo.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -144,120 +137,61 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
 
     def _check(self, section, title, subtitle, key):
         check = QCheckBox()
-        check.toggled.connect(lambda on: self.sidebar._save_workspace(**{key: on}))
+        check.toggled.connect(lambda on: self._save(**{key: on}))
         self._checks[key] = check
         section.addWidget(self._make_setting_row(i18n.tr(title), i18n.tr(subtitle), check))
         return check
 
-    def _wheel(self):
-        basic = self._card("基础与布局")
-        self.combo_module = self._combo(basic, "色环模块", "colorSpaceModule",
-                                        [(k.upper(), k) for k in registry.WHEEL_MODULES])
-        self.combo_pos = self._combo(basic, "前景/背景色位置", "previewBoxPosition",
-                                    [("左上角", "top-left"), ("左下角", "bottom-left")])
-        self.cb_flip_wheel = self._check(basic, "水平翻转色环", "水平镜像色环（颜色排列左右翻转）",
-                                         "flipColorWheelHorizontally")
-        self.ringless_settings = RinglessSettingsWidget()
-        self.ringless_settings.changed.connect(self._save_ringless)
-        basic.addWidget(self.ringless_settings)
+    def _save(self, **changes):
+        if not changes:
+            return
+        if registry.is_wheel_panel(self.pid) or registry.is_lab_panel(self.pid):
+            changes = picker_changes(self.sidebar._workspace_config(), self.pid, **changes)
+        self.sidebar._save_workspace(**changes)
 
-        tabs = self._card("标签栏显示的模块")
-        hint = QLabel(i18n.tr("点击选择顶部标签栏中的模块，至少保留一个。"))
-        hint.setObjectName("RowSubtitle")
-        tabs.addWidget(hint)
-        grid = QHBoxLayout()
-        grid.setSpacing(4)
-        self.wheel_tab_checks = {}
-        for key in registry.WHEEL_MODULES:
-            cb = QPushButton(key.upper())
-            cb.setObjectName("WheelTabChoice")
-            cb.setCheckable(True)
-            cb.setCursor(Qt.CursorShape.PointingHandCursor)
-            cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            cb.toggled.connect(self._save_tabs)
-            grid.addWidget(cb, 1)
-            self.wheel_tab_checks[key] = cb
-        tabs.addLayout(grid)
-        self._lock_space()
-        self._floating_scope()
+    def _picker(self):
+        basic = self._card("当前模块")
+        self.cb_lab_switch = self._check(basic, "显示色轮 / LAB 切换键", "", "showLabToggleButton")
+        self.cb_picker_tabs = self._check(basic, "显示模块标签栏", "", "showModuleSwitchButton")
+        self.combo_pos = self._combo(basic, "前景/背景色位置", "previewBoxPosition",
+                                     [("左上角", "top-left"), ("左下角", "bottom-left")])
+        if registry.is_lab_panel(self.pid):
+            self._lab()
+        else:
+            self.cb_flip_wheel = self._check(basic, "水平翻转色环", "", "flipColorWheelHorizontally")
+            self.ringless_settings = RinglessSettingsWidget()
+            self.ringless_settings.changed.connect(self._save_ringless)
+            basic.addWidget(self.ringless_settings)
 
     def _save_ringless(self):
         rc = self.ringless_settings.config()
         values = dict(hideHueRing=rc.enabled, ringlessControlsSide=rc.controls_side,
                       ringlessControlBarPosition=rc.control_bar_position)
-        cfg = self.sidebar._workspace_config()
-        self.sidebar._save_workspace(**{k: v for k, v in values.items() if cfg.get(k) != v})
+        cfg = picker_config(self.sidebar._workspace_config(), self.pid)
+        self._save(**{k: v for k, v in values.items() if cfg.get(k) != v})
 
-    def _save_tabs(self):
-        wheel = self.pid == registry.PICKER
-        buttons = self.wheel_tab_checks if wheel else self.lab_tab_checks
-        enabled = [k for k, cb in buttons.items() if cb.isChecked() and cb.isEnabled()]
-        if not enabled:
-            check = self.sender()
-            with QSignalBlocker(check):
-                check.setChecked(True)
-            return
-        # Preserve borrowed pages' return slots, but never count one as the
-        # final usable page or switch the picker to it.
-        field = "wheelModuleTabs" if wheel else "labVisualizerTabs"
-        self.sidebar._save_workspace(**{field: enabled + self._return_tabs})
-
-    def _sync_tabs(self, buttons, combo, panel_id, enabled):
-        state = getattr(self.sidebar._parent, "library_state", None)
-        blocked = state().layout.unavailable_tabs if callable(state) else ()
-        self._return_tabs = []
-        for key, button in buttons.items():
-            available = panel_id(key) not in blocked
-            if not available and key in enabled:
-                self._return_tabs.append(key)
-            tip = "" if available else i18n.tr("已单独放置，移回主取色区后可选。")
-            with QSignalBlocker(button):
-                button.setEnabled(available)
-                button.setChecked(available and key in enabled)
-                button.setToolTip(tip)
-            item = combo.model().item(combo.findData(key))
-            item.setEnabled(available)
-            item.setToolTip(tip)
-        combo.setEnabled(any(b.isEnabled() for b in buttons.values()))
-
-    def _floating_scope(self):
-        self.cb_hide_wheel_affects_floating = self._check(
-            self._card("独立窗口"), "隐藏时同步作用于浮出/停靠面板",
-            "关闭色轮或 LAB 时一并隐藏已浮出或停靠的对应面板（保留窗口位置与快捷键，重开后原位恢复）",
-            "hideWheelAffectsFloating")
+    def _swatch_bar(self):
+        from ui.workspace_swatch_bar import SwatchBarEditor
+        self.bar_preview = SwatchBarEditor(self.sidebar)
+        self._card("外观").addWidget(self.bar_preview)
 
     def _lock_space(self):
-        self.combo_sv_lock_space = self._combo(
-            self._card("取色辅助"), "锁定色彩空间", "svLockSpace",
-            [("OKLCh", "oklch"), ("CIE LCh", "lch"), ("HSV", "hsv"),
-             ("VHSV", "vhsv"), ("HSL", "hls")])
+        from ui.sv_lock import sun_lock_hint
+        from ui.workspace_swatch_bar import LOCK_SPACES
+        card = self._card("取色辅助")
+        self.combo_sv_lock_space = self._combo(card, "太阳锁模式", "svLockSpace", LOCK_SPACES)
+        for i, (_, space) in enumerate(LOCK_SPACES):
+            self.combo_sv_lock_space.setItemData(i, sun_lock_hint(space), Qt.ItemDataRole.ToolTipRole)
+        hint = QLabel(i18n.tr(_WORKSPACE_TOOLTIPS["combo_sv_lock_space"]))
+        hint.setObjectName("RowSubtitle")
+        card.addWidget(hint)
 
     def _lab(self):
         lab = self._card("LAB 视图与调和")
-        self.combo_viz_mode = self._combo(lab, "LAB 视图模式", "visualizerMode",
-                                         [("LAB 色彩空间", "lab"), ("OKLab 色彩空间", "oklab")])
         self.combo_lab_shape = self._combo(lab, "LAB 视图形状", "labViewShape",
                                           [("方形", "square"), ("圆形", "disc")])
         self.combo_lab_harmony = self._combo(lab, "LAB 调和模式", "labHarmonyMode",
                                             [(v, k) for k, v in HARMONY_MODE_NAMES.items()])
-        tabs = self._card("标签栏显示的模块")
-        hint = QLabel(i18n.tr("点击选择顶部标签栏中的 LAB 模块，至少保留一个。"))
-        hint.setObjectName("RowSubtitle")
-        tabs.addWidget(hint)
-        grid = QHBoxLayout()
-        grid.setSpacing(4)
-        self.lab_tab_checks = {}
-        for key in _LAB_VIZ_ORDER:
-            cb = QPushButton(_LAB_VIZ_NAMES[key])
-            cb.setObjectName("WheelTabChoice")
-            cb.setCheckable(True)
-            cb.setCursor(Qt.CursorShape.PointingHandCursor)
-            cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            cb.toggled.connect(self._save_tabs)
-            grid.addWidget(cb, 1)
-            self.lab_tab_checks[key] = cb
-        tabs.addLayout(grid)
-        self._floating_scope()
 
     def _history(self):
         from ui.color_history import MAX_COLS, MAX_ROWS
@@ -335,7 +269,11 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         self._step(gaps, "面板间距", "diff", "diff_space", "sliderDiffSpace", 2, 30)
         self._step(gaps, "上下边距", "top_gap", "top_gap", "panelTopGap", 0, 30)
 
-        cl_float = self._card("独立窗口")
+        self._lock_space()
+        cl_float = self._card("浮窗与停靠面板")
+        self.cb_hide_wheel_affects_floating = self._check(
+            cl_float, "随主取色器一起隐藏", "关闭主窗口的色轮或 LAB 时，同时隐藏对应的浮窗和停靠面板。重新开启后恢复原位。",
+            "hideWheelAffectsFloating")
         row = QHBoxLayout()
         cl_float.addLayout(row)
         self.lbl_floating_panels = QLabel(i18n.tr("浮出的面板：无"))
@@ -359,6 +297,9 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         """Apply the model silently, including settings shared by multiple panels."""
         if self._language != i18n.get_language():
             self.rebuild()
+        cfg = picker_config(cfg, self.pid)
+        if self.pid == registry.SWATCH_BAR:
+            self.bar_preview.refresh(cfg)
         for key, combo in self._combos.items():
             with QSignalBlocker(combo):
                 combo.setCurrentIndex(max(0, combo.findData(cfg.get(key))))
@@ -376,18 +317,20 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
                     control.setValue(value)
                 if key == "mixerSteps":
                     control.setEnabled(self.cb_mixer_stepped.isChecked())
-        if self.pid == registry.PICKER:
-            self.ringless_settings.set_config(RinglessConfig.from_values(
-                cfg.get("hideHueRing"), cfg.get("ringlessControlsSide"),
-                cfg.get("ringlessControlBarPosition")))
-            enabled = normalize_wheel_module_tabs(
-                cfg.get("wheelModuleTabs"), cfg.get("wheelModuleOrder"), cfg.get("colorSpaceModule"))
-            self._sync_tabs(self.wheel_tab_checks, self.combo_module, registry.wheel_panel_id, enabled)
-        elif self.pid == registry.LAB_FLOAT_ID:
-            enabled = normalize_lab_visualizer_tabs(
-                cfg.get("labVisualizerTabs"), cfg.get("labVisualizerOrder"),
-                cfg.get("visualizerMode"))
-            self._sync_tabs(self.lab_tab_checks, self.combo_viz_mode, registry.lab_panel_id, enabled)
+        if "showLabToggleButton" in self._checks:
+            owner = self.sidebar._parent
+            lab = registry.is_lab_panel(self.pid)
+            visible, enabled = switch_state(owner, cfg, self.pid)
+            separate = (self.pid in docked_planes(owner) if lab else
+                        any(page.panel_id == self.pid for page in docked_wheels(owner)))
+            self.cb_lab_switch.parentWidget().setVisible(not separate and visible)
+            self.cb_lab_switch.setEnabled(enabled)
+            self.cb_picker_tabs.parentWidget().setVisible(not separate)
+            if not lab:
+                self.ringless_settings.setVisible(not separate)
+                self.ringless_settings.set_config(RinglessConfig.from_values(
+                    cfg.get("hideHueRing"), cfg.get("ringlessControlsSide"),
+                    cfg.get("ringlessControlBarPosition")))
         elif self.pid == "layout":
             floating = store.load_floating_from(cfg)
             english = i18n.get_language() == i18n.LANG_EN

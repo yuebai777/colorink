@@ -47,6 +47,21 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     assert w.stack.currentIndex() == 1 and w.lab_square.render_mode == 'oklab'
     w.workspace_set_option('showLabShapeButton', False)
     assert w.btn_lab_shape.isHidden()
+    w.workspace_toggle(reg.SWATCH_BAR)
+    w.workspace_customize(reg.SWATCH_BAR)
+    w.resize(480, w.height())
+    app.processEvents()
+    wide = e.pages.currentWidget().bar_preview.spots['swatchBarWideForeground']
+    strip = w.swatch_bar._strip
+    square = strip._swatch_rects()[0]
+    assert not wide.isChecked() and square.width() == square.height()
+    wide.click()
+    app.processEvents()
+    assert strip._swatch_rects()[0].width() == 2 * square.width()
+    assert config.load_hotkey_config()['swatchBarWideForeground']
+    e.undo.click()
+    app.processEvents()
+    assert not wide.isChecked() and strip._swatch_rects()[0] == square
     for pid in ('history','mixer','sliders.hsv',reg.SWATCH_BAR,'layout',reg.PICKER):
         w.workspace_customize(pid)
         app.processEvents()
@@ -172,8 +187,8 @@ def test_picker_grips_reopen_same_per_wheel_preview_as_cards(tmp_path):
         assert isinstance(preview, ElementsEditor)
         assert active.pages.currentWidget() is active._preview
         assert active._pid == pid and preview._active == pid.split('.')[1]
-        assert not preview._spots['showLabToggleButton'].isVisible()
-        assert not preview._spots['showModuleSwitchButton'].isVisible()
+        assert preview._spots['showLabToggleButton'].isVisible() == (active is editor)
+        assert preview._spots['showModuleSwitchButton'].isVisible() == (active is editor)
         active.back.click()
         assert bar._edit_buttons[0].isVisible()
         bar._edit_buttons[0].click()

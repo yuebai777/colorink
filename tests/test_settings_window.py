@@ -290,8 +290,8 @@ class TestTabStructure:
     def test_workspace_controls_are_outside_the_preferences_stack(self, sidebar):
         host = QWidget()
         wheel = sidebar.workspace_properties("picker", host)
-        assert wheel.isAncestorOf(wheel.combo_module)
-        assert not sidebar.stack.isAncestorOf(wheel.combo_module)
+        assert wheel.isAncestorOf(wheel.combo_pos)
+        assert not sidebar.stack.isAncestorOf(wheel.combo_pos)
 
     def test_combo_theme_in_interface_page(self, sidebar):
         # Page index 1 = "界面"

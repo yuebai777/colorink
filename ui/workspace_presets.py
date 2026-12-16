@@ -33,8 +33,8 @@ from PyQt6.QtWidgets import (
 )
 
 from core import config, i18n
-from core.color_modules import normalize_lab_visualizer_tabs
-from ui.panels import flip, layout_codec, registry, store
+from core.color_modules import normalize_lab_visualizer_tabs, picker_config
+from ui.panels import flip, layout_codec, registry, store, wheel_elements
 from ui.theme_contrast import blend_colors, readable_ink
 from ui.workspace_theme import tr_bi as _tr
 from ui.workspace_theme import vertical_scrollbar_qss, workspace_theme
@@ -204,6 +204,11 @@ def _thumbnail(s, theme):
     y = 5
     if has_picker:
         show_wheel = s["showColorWheel"] and (s["workspaceView"] != "lab" or not s["showLabVisualizer"])
+        if show_wheel:
+            pid = registry.wheel_panel_id(s["colorSpaceModule"])
+            s = picker_config(s, pid) | wheel_elements.resolve(s, pid)
+        else:
+            s = picker_config(s, registry.lab_panel_id(s["visualizerMode"]))
         size = min(56, 68 - len(rows) * 9 - (5 if tabs else 0))
         p.save()
         p.translate(60, y + size / 2)
@@ -222,7 +227,8 @@ def _thumbnail(s, theme):
         gradient.setColorAt(1, QColor("#312634"))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(gradient)
-        if s["colorSpaceModule"] == "lch" or not show_wheel:
+        circular = s["colorSpaceModule"] == "lch" if show_wheel else s["labViewShape"] == "disc"
+        if circular:
             p.drawEllipse(-19, -19, 38, 38)
         else:
             p.drawRect(-15, -15, 30, 30)
@@ -231,7 +237,7 @@ def _thumbnail(s, theme):
             sy = y if s["previewBoxPosition"] == "top-left" else y + size - 6
             p.fillRect(33, sy + 2, 5, 5, edge)
             p.fillRect(30, sy, 5, 5, accent)
-        if s["showLabLightnessSlider"]:
+        if not show_wheel and s["showLabLightnessSlider"]:
             p.fillRect(88, y, 2, size, edge)
         y += size + 3
     if tabs:

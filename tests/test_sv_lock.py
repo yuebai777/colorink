@@ -306,11 +306,13 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             assert win.sv_lock.anchor[1] == pytest.approx(after_square.oklch[0], abs=1e-4)
 
             # 3) Switch lock space to HSV, adjust H_hsv slider -> S and V stay locked
-            props = win.settings_sidebar.workspace_properties("picker", win.settings_sidebar)
+            props = win.settings_sidebar.workspace_properties("layout", win.settings_sidebar)
             props.combo_sv_lock_space.setCurrentIndex(
                 props.combo_sv_lock_space.findData("hsv")
             )
             assert win.sv_lock.space == "hsv"
+            assert i18n.tr("换色相时保持亮度和饱和度不变。") in win.btn_sv_lock.toolTip()
+            assert win.swatch_bar.btn_sv_lock.toolTip() == win.btn_sv_lock.toolTip()
             s_before, v_before = win.color_state.current.hsv[1], win.color_state.current.hsv[2]
             h_slider = win.slider_widgets["H_hsv"][0]
             h_slider.setValue(40)
@@ -327,6 +329,7 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             assert win.btn_sv_lock.isHidden() is False
 
             # 5) Bottom-left legacy layout: sun button sits beside transparent tile and clears readout
+            props = win.settings_sidebar.workspace_properties("wheel.hsv", win.settings_sidebar)
             idx_bl = props.combo_pos.findData("bottom-left")
             props.combo_pos.setCurrentIndex(idx_bl)
             qapp.processEvents()
@@ -350,6 +353,7 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             fpage = win._floating_wheel_pages["wheel.hsv"]
             assert fpage.sv_lock_btn.isHidden() is False
             assert fpage.sv_lock_btn.isChecked() is win.sv_lock.enabled
+            assert fpage.sv_lock_btn.toolTip() == win.btn_sv_lock.toolTip()
             before_enabled = win.sv_lock.enabled
             fpage.sv_lock_btn.click()
             assert win.sv_lock.enabled is (not before_enabled)
@@ -364,17 +368,16 @@ def test_new_i18n_strings_have_english_translations():
     i18n.set_language(i18n.LANG_EN)
     try:
         for text in (
-            "显示明度/饱和度锁定按钮",
-            "在透明色块旁（无环模式下在控制栏）显示太阳锁定按钮",
-            "锁定色彩空间",
-            "选择开启太阳锁定时保持明度与饱和度不变的色彩空间（OKLCh / CIE LCh / HSV / VHSV / HSL）",
+            "太阳锁模式",
+            "点亮太阳按钮后，换色相时尽量保持明暗和鲜艳程度不变。",
+            "换色相时尽量保持明度和色度不变。",
+            "换色相时保持亮度和饱和度不变。",
+            "换色相时保持明度和饱和度不变。",
             "已开启",
             "已关闭",
         ):
             assert i18n.tr(text) != text
-        assert i18n.tr("锁定明度与饱和度 ({space})：{state}", space="OKLCh", state="On") != (
-            "锁定明度与饱和度 (OKLCh)：On"
-        )
+        assert i18n.tr("太阳锁{state}（{space}）", space="OKLCh", state="On") == "Sun lock On (OKLCh)"
     finally:
         i18n.set_language(i18n.LANG_ZH)
 

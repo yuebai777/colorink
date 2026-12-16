@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import math
 
+from core import i18n
 from ui import color_conversions as cc
 from ui.color_model import Color
 
@@ -102,6 +103,16 @@ def normalize_sv_lock_space(raw: object) -> str:
         if key in SV_LOCK_SPACES:
             return key
     return DEFAULT_SV_LOCK_SPACE
+
+
+def sun_lock_hint(space: str) -> str:
+    """Describe the two channels kept steady during a hue edit."""
+    key = normalize_sv_lock_space(space)
+    if key in ("hsv", "vhsv"):
+        return i18n.tr("换色相时保持亮度和饱和度不变。")
+    if key == "hls":
+        return i18n.tr("换色相时保持明度和饱和度不变。")
+    return i18n.tr("换色相时尽量保持明度和色度不变。")
 
 
 def extract_sv_components(color: Color, space: str) -> tuple[float, float]:

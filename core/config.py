@@ -7,9 +7,13 @@ from tempfile import TemporaryDirectory
 from typing import Callable
 
 from core.color_modules import (
+    BAR_ELEMENTS,
+    PICKER_OPTIONS,
     SLIDER_SPACES,
     WHEEL_ELEMENTS,
     WHEEL_ORDER,
+    clean_bar_elements,
+    clean_picker_options,
     clean_wheel_elements,
     normalize_lab_visualizer_order,
 )
@@ -148,10 +152,10 @@ def default_hotkey_config():
         "showLabToggleButton": True,      # 主取色区未分组时的色轮/LAB 切换按钮
         "showLabShapeButton": True,       # 显示/隐藏 LAB 视图形状切换按钮
         "showLabHarmonyButton": True,     # 显示/隐藏 LAB 调和模式按钮
-        "showSvLockButton": True,         # 显示/隐藏明度/饱和度锁定按钮
+        "showSvLockButton": True,         # 显示/隐藏太阳锁按钮
         "showColorCompare": True,         # 显示/隐藏调色时的上一色对比月牙
-        "svLockEnabled": False,           # 明度/饱和度锁定开关状态
-        "svLockSpace": "oklch",           # 明度/饱和度锁定色彩空间 (hsv / vhsv / hls / oklch / lch)
+        "svLockEnabled": False,           # 太阳锁开关状态
+        "svLockSpace": "oklch",           # 太阳锁模式 (hsv / vhsv / hls / oklch / lch)
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
         # 正交的取色器显隐开关：主窗口色轮 / LAB 视图 / 浮窗范围 / 色块。
         "showColorWheel": True,
@@ -162,6 +166,8 @@ def default_hotkey_config():
         # Reserved for Batch 2 (swatch bar); kept in the v9 schema so the
         # version does not have to move again for those keys.
         "showSlidersSwatchBar": False,
+        "swatchBarWideForeground": False,
+        BAR_ELEMENTS: {},
         "orderSlidersSwatchBar": 0,
         "showTitleBar": True,             # 显示/隐藏标题栏（隐藏后顶部边框与四周一致）
         "showWindowBorder": True,         # 显示/隐藏窗口外边框（主窗口与浮出面板外框）
@@ -660,7 +666,7 @@ _BOOL_KEYS = frozenset({
     "showColorValueReadout", "pickerShowShortcutsHint",
     "perAppAppearanceEnabled",
     "showColorWheel", "showLabVisualizer", "hideWheelAffectsFloating",
-    "showPickerSwatches", "showSlidersSwatchBar",
+    "showPickerSwatches", "showSlidersSwatchBar", "swatchBarWideForeground",
 })
 _INT_KEYS = frozenset({
     "uiScale", "fontSize", "pickerZoom", "pickerSampleSize", "historyColumns", "historyRows",
@@ -681,6 +687,12 @@ _VALID_SV_LOCK_SPACES = frozenset({
 
 def _sanitize_types(cfg: dict) -> dict:
     """Coerce known keys to bool/int/enum, dropping values that cannot convert."""
+    if BAR_ELEMENTS in cfg:
+        cfg[BAR_ELEMENTS] = clean_bar_elements(cfg[BAR_ELEMENTS])
+    if PICKER_OPTIONS in cfg:
+        options = clean_picker_options(cfg.pop(PICKER_OPTIONS))
+        if options:
+            cfg[PICKER_OPTIONS] = options
     if WHEEL_ELEMENTS in cfg:
         overrides = clean_wheel_elements(cfg.pop(WHEEL_ELEMENTS))
         if overrides:

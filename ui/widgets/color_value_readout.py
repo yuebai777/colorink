@@ -195,13 +195,14 @@ class ColorValueReadout(QWidget):
     modeChanged = pyqtSignal(str)
     layoutMetricsChanged = pyqtSignal()
 
-    def __init__(self, parent=None, *, pill_backdrop: bool = False):
+    def __init__(self, parent=None, *, pill_backdrop: bool = False, reserve_digits: bool = False):
         super().__init__(parent)
         self._color: Color = Color.from_rgb(0, 0, 0)
         self._hsv_override: tuple[float, float, float] | None = None
         self._mode: str = "rgb"
         self._scale: float = 1.0
         self._pill_backdrop: bool = bool(pill_backdrop)
+        self._reserve_digits = reserve_digits
         self._compact: bool = False
         self._hovered: bool = False
         self._pressed_left: bool = False
@@ -361,7 +362,9 @@ class ColorValueReadout(QWidget):
     ) -> float:
         is_compact = self._compact if compact is None else compact
         val_w = fm.horizontalAdvance(value)
-        return val_w if is_compact else max(val_w, fm.horizontalAdvance(sample))
+        if is_compact and not self._reserve_digits:
+            return val_w
+        return max(val_w, fm.horizontalAdvance(sample))
 
     def _measure_size(self, compact: bool) -> QSize:
         spec = self.spec

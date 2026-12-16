@@ -24,7 +24,6 @@ from ui.panels.edit_controls import module_label, on_language_change
 from ui.panels.edit_history import EditHistory
 from ui.settings.settings_helpers import NonScrollComboBox
 from ui.theme_contrast import blend_colors
-from ui.window.picker_elements import lab_switch_ungrouped, offers_lab_switch
 from ui.workspace_library import ModuleLibrary
 from ui.workspace_presets import PresetsPage, preset_names
 from ui.workspace_theme import tr_bi as _tr
@@ -120,22 +119,8 @@ class WorkspaceEditor(QWidget):
         self.caption = QLabel()
         self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         row.addWidget(self.caption, 1)
-        self.switch = self._button(row, self._switch_detail)
         box.addWidget(self.detail)
         self.pages = QStackedWidget()
-        if not session:
-            # These two controls belong to the main picker, not any wheel card.
-            self.picker_controls = QWidget()
-            row = QHBoxLayout(self.picker_controls)
-            row.setContentsMargins(0, 0, 0, 0)
-            self.picker_tabs = self._button(
-                row, lambda on: main.workspace_set_option('showModuleSwitchButton', on), 1)
-            self.picker_lab_switch = self._button(
-                row, lambda on: main.workspace_set_option('showLabToggleButton', on), 1)
-            for button in (self.picker_tabs, self.picker_lab_switch):
-                button.setCheckable(True)
-            box.addWidget(self.picker_controls)
-            self.pages.currentChanged.connect(self._sync_picker_controls)
         box.addWidget(self.pages, 1)
         if session:
             self._init_float_pages()
@@ -292,7 +277,6 @@ class WorkspaceEditor(QWidget):
         elif hasattr(page, "refresh"):
             page.refresh()
         if self._target is None:
-            self._sync_picker_controls()
             self._refresh_binding()
 
     def _update_target(self):
@@ -528,13 +512,6 @@ class WorkspaceEditor(QWidget):
             pid = self._pid
             spec = registry.panel(pid)
             caption = module_label(pid, spec.title if spec else pid)
-            if not self.switch.isHidden():
-                if self.pages.currentWidget() is self._preview:
-                    self.switch.setText(_tr('全局参数', 'Global options'))
-                else:
-                    caption = (_tr('LAB · 全局', 'LAB · Global') if registry.is_lab_panel(pid)
-                               else _tr('主取色器 · 全局', 'Picker · Global'))
-                    self.switch.setText(_tr('元素', 'Elements'))
             self.caption.setText(caption)
             return
         local = self._target is not None
@@ -563,24 +540,6 @@ class WorkspaceEditor(QWidget):
             self.pages.addWidget(prop)
         self.pages.setCurrentWidget(prop)
 
-    def _sync_picker_controls(self):
-        global_options = getattr(self.pages.currentWidget(), 'pid', None) == registry.PICKER
-        self.picker_controls.setVisible(global_options)
-        if not global_options:
-            return
-        cfg = self.main.cfg
-        self.picker_tabs.setText(_tr('显示模块标签栏', 'Show module tabs'))
-        self.picker_tabs.setChecked(cfg.get('showModuleSwitchButton', True))
-        self.picker_lab_switch.setText(_tr('显示色轮 / LAB 切换键', 'Show wheel / LAB switch'))
-        self.picker_lab_switch.setChecked(cfg.get('showLabToggleButton', True))
-        ungrouped = lab_switch_ungrouped(cfg)
-        # The checkbox itself owns showLabToggleButton, so evaluate the same
-        # prerequisites the main button uses without letting its own off state
-        # disable the control needed to turn it back on.
-        offered = offers_lab_switch(dict(cfg, showLabToggleButton=True), self.main)
-        self.picker_lab_switch.setVisible(ungrouped)
-        self.picker_lab_switch.setEnabled(offered)
-
     def customize(self, pid):
         if pid == 'layout':
             self.select(1)
@@ -590,10 +549,11 @@ class WorkspaceEditor(QWidget):
         self.create_float.hide()
         self.detail.show()
         self.hint.hide()
+        if pid == registry.PICKER:
+            pid = registry.wheel_panel_id(self.main.cfg.get("colorSpaceModule", "hsv"))
         self._pid = pid
         local = self._target is not None
         picker = registry.is_wheel_panel(pid) or registry.is_lab_panel(pid) or pid == registry.PICKER
-        self.switch.setVisible(picker and not local)
         if local and pid.startswith(registry.SLIDER_PREFIX):
             self._float_slider.refresh()
             self.pages.setCurrentWidget(self._float_slider)
@@ -607,8 +567,9 @@ class WorkspaceEditor(QWidget):
         self._sync_page_labels()
 
     def _show_elements(self):
+        from ui.workspace_elements import ElementsEditor
+
         if self._elements is None:
-            from ui.workspace_elements import ElementsEditor
             self._elements = ElementsEditor(self.session, pid=self._pid)
             self._preview = QScrollArea()
             self._preview.setFrameShape(QFrame.Shape.NoFrame)
@@ -619,17 +580,7 @@ class WorkspaceEditor(QWidget):
         else:
             self._elements.set_panel(self._pid)
         self.pages.setCurrentWidget(self._preview)
-
-    def _switch_detail(self):
-        if self._target is not None:
-            return
-        if self.pages.currentWidget() == self._preview:
-            # Keep the original ID pinned for the return to element editing.
-            lab = registry.is_lab_panel(self._pid)
-            self._properties(registry.LAB_FLOAT_ID if lab else registry.PICKER)
-        else:
-            self._show_elements()
-        self._sync_page_labels()
+        self._preview.verticalScrollBar().setValue(0)
 
     def _refresh_binding(self):
         self.assignment.clear()
@@ -688,9 +639,8 @@ class WorkspaceEditor(QWidget):
         page = self.pages.currentWidget()
         if self._target is None and page is self.presets:
             self.presets.refresh_active()
-        if self._target is None and getattr(page, 'pid', None) in (registry.PICKER, registry.LAB_FLOAT_ID):
-            page.refresh(self.main.cfg)
-            self._sync_picker_controls()
+        if self._elements is not None and page is self._preview:
+            self._elements.refresh()
 
     def _refresh_after_change(self):
         page = self.pages.currentWidget()
@@ -699,8 +649,6 @@ class WorkspaceEditor(QWidget):
             if page in (self._float_layout, self._float_picker, self._float_slider):
                 page.refresh()
         self.refresh_placements()
-        if self._elements is not None and page == self._preview:
-            self._elements.refresh()
         if self.flips is not None and page == self.flips:
             self.flips.refresh()
         if self.binding.isVisible():

@@ -10,7 +10,13 @@ import json
 from copy import deepcopy
 
 from core import config
-from core.color_modules import normalize_lab_visualizer_order
+from core.color_modules import (
+    BAR_ELEMENTS,
+    PICKER_OPTIONS,
+    clean_bar_elements,
+    clean_picker_options,
+    normalize_lab_visualizer_order,
+)
 from ui.lab_harmony import HARMONY_MODE_OFFSETS
 from ui.panels import flip, registry, store, tree, wheel_elements
 
@@ -25,7 +31,7 @@ _FLAGS = (
     "showColorWheel", "showLabVisualizer", "hideWheelAffectsFloating",
     "showPickerSwatches", "showLabToggleButton", "showLabShapeButton",
     "showLabHarmonyButton", "showLabCheckerboard", "showLabLightnessSlider",
-    "showSvLockButton", "showColorCompare", "showColorValueReadout",
+    "showSvLockButton", "showColorCompare", "showColorValueReadout", "swatchBarWideForeground",
     "showModuleSwitchButton", "flipColorWheelHorizontally", "hideHueRing",
     "floatingWheelShowSwatches", "floatingWheelShowButtons", "slidersTabs",
     "mixerStepped", *(f"showSliders{g}" for g in config.SLIDER_GROUPS),
@@ -48,8 +54,8 @@ _MODES = {
 _ORDERS = {"wheelModuleOrder": registry.WHEEL_MODULES, "wheelModuleTabs": registry.WHEEL_MODULES,
            "labVisualizerOrder": _MODES["visualizerMode"],
            "labVisualizerTabs": _MODES["visualizerMode"]}
-_KEYS = (*_FLAGS, *_RANGES, *_MODES, *_ORDERS, store.FLOATING_KEY, "floatingWheelPageOptions")
-_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY)
+_KEYS = (*_FLAGS, *_RANGES, *_MODES, *_ORDERS, store.FLOATING_KEY, "floatingWheelPageOptions", BAR_ELEMENTS)
+_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS)
 
 
 def capture(cfg: dict) -> dict:
@@ -167,16 +173,21 @@ def valid_snapshot(s):
     """Check imported files and library entries from settings backups alike."""
     if not isinstance(s, dict):
         return False
-    # Accept legacy snapshots written before LAB/OKLab became modular tabs,
-    # while still validating the key strictly whenever it is present.
-    required = set(_KEYS) - {"labVisualizerTabs"}
+    # Older snapshots can omit these settings. Validate them whenever present.
+    required = set(_KEYS) - {"labVisualizerTabs", "swatchBarWideForeground", BAR_ELEMENTS}
     if required - s.keys() or s.keys() - (set(_KEYS) | set(_OPTIONAL)):
         return False
     if not flip.valid_groups(s.get(flip.KEY, [])) or not _valid_wheel_options(s["floatingWheelPageOptions"]):
         return False
+    options = s.get(PICKER_OPTIONS, {})
+    if options != clean_picker_options(options):
+        return False
+    bar = s.get(BAR_ELEMENTS, {})
+    if bar != clean_bar_elements(bar):
+        return False
     if not _valid_wheel_elements(s):
         return False
-    if any(type(s[k]) is not bool for k in _FLAGS):
+    if any(type(s[k]) is not bool for k in _FLAGS if k in s):
         return False
     if any(type(s[k]) is not int or not lo <= s[k] <= hi for k, (lo, hi) in _RANGES.items()):
         return False
