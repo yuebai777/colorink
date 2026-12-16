@@ -210,6 +210,8 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         label = QLabel(i18n.tr(title))
         row.addWidget(label, 1)
         slider = NonScrollSlider(Qt.Orientation.Horizontal)
+        # The native Windows height hint can be smaller than the styled handle.
+        slider.setMinimumHeight(18)
         spin = NonScrollSpinBox()
         spin.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         for control in (slider, spin):

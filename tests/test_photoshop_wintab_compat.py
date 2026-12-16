@@ -369,3 +369,166 @@ def test_lab_slider_blanks_cursor_on_drag(qapp):
     slider.mouseReleaseEvent(release)
     assert slider.dragging is False
     assert slider.cursor().shape() != Qt.CursorShape.BlankCursor
+
+
+def test_apply_no_activate_passes_swp_noactivate(monkeypatch):
+    """SetWindowPos without SWP_NOACTIVATE activates the window it tries to make
+    non-activating, sending WM_NCACTIVATE(0)/WM_KILLFOCUS to UDM/CSP/PS."""
+    import types
+    from ui.panels.floating import apply_no_activate
+
+    recorded = []
+
+    fake_con = types.SimpleNamespace(
+        GWL_EXSTYLE=-20,
+        WS_EX_NOACTIVATE=0x08000000,
+        SWP_NOMOVE=0x0002,
+        SWP_NOSIZE=0x0001,
+        SWP_NOZORDER=0x0004,
+        SWP_NOACTIVATE=0x0010,
+        SWP_FRAMECHANGED=0x0020,
+    )
+
+    class FakeWin32Gui:
+        def GetWindowLong(self, hwnd, idx):
+            return 0
+
+        def SetWindowLong(self, hwnd, idx, val):
+            recorded.append(("SetWindowLong", val))
+
+        def SetWindowPos(self, hwnd, insert_after, x, y, cx, cy, flags):
+            recorded.append(("SetWindowPos", flags))
+
+    class FakeWidget:
+        def windowHandle(self):
+            return object()
+
+        def effectiveWinId(self):
+            return 12345
+
+    monkeypatch.setitem(sys.modules, "win32con", fake_con)
+    monkeypatch.setitem(sys.modules, "win32gui", FakeWin32Gui())
+
+    apply_no_activate(FakeWidget(), True)
+    swp = [flags for op, flags in recorded if op == "SetWindowPos"]
+    assert swp and (swp[0] & fake_con.SWP_NOACTIVATE)
+
+
+def test_picker_overlay_noactivate_passes_swp_noactivate(monkeypatch):
+    import types
+    from ui.color_picker_overlay import _apply_win_noactivate
+
+    recorded = []
+    fake_con = types.SimpleNamespace(
+        GWL_EXSTYLE=-20,
+        WS_EX_NOACTIVATE=0x08000000,
+        SWP_NOMOVE=0x0002,
+        SWP_NOSIZE=0x0001,
+        SWP_NOZORDER=0x0004,
+        SWP_NOACTIVATE=0x0010,
+        SWP_FRAMECHANGED=0x0020,
+    )
+
+    class FakeWin32Gui:
+        def GetWindowLong(self, hwnd, idx):
+            return 0
+
+        def SetWindowLong(self, hwnd, idx, val):
+            pass
+
+        def SetWindowPos(self, hwnd, insert_after, x, y, cx, cy, flags):
+            recorded.append(flags)
+
+    class FakeWidget:
+        def winId(self):
+            return 54321
+
+    monkeypatch.setitem(sys.modules, "win32con", fake_con)
+    monkeypatch.setitem(sys.modules, "win32gui", FakeWin32Gui())
+
+    _apply_win_noactivate(FakeWidget())
+    assert recorded and (recorded[0] & fake_con.SWP_NOACTIVATE)
+
+
+def test_slider_and_stepper_do_not_steal_focus_or_expand_mid_drag(qapp):
+    """GradientSlider defaults to NoFocus, _ValueStepper returns MA_NOACTIVATE
+    on WM_MOUSEACTIVATE, and SliderValueLabel does not pop up while dragging."""
+    import ctypes
+    import ctypes.wintypes
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QEnterEvent
+    from PyQt6.QtWidgets import QWidget
+    from ui.widgets.gradient_slider import GradientSlider
+    from ui.widgets.slider_value_label import SliderValueLabel, _ValueStepper
+
+    host = QWidget()
+    slider = GradientSlider(Qt.Orientation.Horizontal, host)
+    assert slider.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    label = SliderValueLabel(slider, host)
+    host.show()
+
+    # Hovering while slider is actively dragged must not spawn the stepper tool window.
+    slider.setSliderDown(True)
+    enter = QEnterEvent(QPointF(5, 5), QPointF(5, 5), QPointF(5, 5))
+    label.enterEvent(enter)
+    assert label._stepper is None
+    slider.setSliderDown(False)
+
+    stepper = _ValueStepper(label)
+    assert stepper.focusPolicy() == Qt.FocusPolicy.NoFocus
+    if sys.platform == "win32":
+        msg = ctypes.wintypes.MSG()
+        msg.message = 0x0021  # WM_MOUSEACTIVATE
+        handled, result = stepper.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        assert handled is True and result == 3
+    stepper.close()
+    host.close()
+
+
+def test_popup_shield_window_answers_mouseactivate_with_noactivate(qapp):
+    import ctypes
+    import ctypes.wintypes
+    from ui.window.popup_shield import _ShieldWindow
+
+    win = _ShieldWindow()
+    if sys.platform == "win32":
+        msg = ctypes.wintypes.MSG()
+        msg.message = 0x0021  # WM_MOUSEACTIVATE
+        handled, result = win.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        assert handled is True and result == 3
+    win.close()
+
+
+def test_tablet_press_falls_back_to_drawing_app_when_foreground_is_ours(qapp, monkeypatch):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtWidgets import QWidget
+    import ui.window.layout as layout
+
+    calls = []
+
+    class _Guard:
+        def capture(self):
+            calls.append("capture")
+            return False
+
+        def capture_drawing_app_fallback(self):
+            calls.append("fallback")
+            return True
+
+        def restore(self):
+            calls.append("restore")
+            return True
+
+    class _Host(layout.LayoutMixin, QWidget):
+        pass
+
+    monkeypatch.setattr(layout, "focus_guard", _Guard())
+    host = _Host()
+    try:
+        host.eventFilter(host, QEvent(QEvent.Type.TabletPress))
+        host.eventFilter(host, QEvent(QEvent.Type.TabletRelease))
+    finally:
+        host.close()
+
+    assert calls == ["capture", "fallback", "restore"]

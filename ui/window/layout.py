@@ -1876,7 +1876,10 @@ class LayoutMixin:
             # 握手 —— 第一包（带压力的那包）就没了。在笔往画布移动的过程中就
             # 还回去，落笔时上下文已经是活的。只挂在笔事件上，鼠标不碰。
             if event.type() == QEvent.Type.TabletPress:
-                focus_guard.capture()
+                if not focus_guard.capture():
+                    fallback = getattr(focus_guard, "capture_drawing_app_fallback", None)
+                    if callable(fallback):
+                        fallback()
             elif event.type() == QEvent.Type.TabletRelease:
                 focus_guard.restore()
             # The swatch cluster is fitted while sliders_container may still

@@ -158,7 +158,8 @@ def _update_ex_style_bits(widget, *, set_mask: int = 0, clear_mask: int = 0) -> 
             win32gui.SetWindowPos(
                 hwnd, 0, 0, 0, 0, 0,
                 win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-                | win32con.SWP_NOZORDER | win32con.SWP_FRAMECHANGED,
+                | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+                | win32con.SWP_FRAMECHANGED,
             )
     except Exception:
         pass

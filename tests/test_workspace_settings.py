@@ -3,10 +3,24 @@
 # ruff: noqa: F811  -- parameters request shared pytest fixtures by name.
 import pytest
 from PyQt6 import sip
-from PyQt6.QtWidgets import QCheckBox, QFrame, QPushButton, QScrollArea, QWidget
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QStyle,
+    QStyleFactory,
+    QStyleOptionFrame,
+    QStyleOptionSlider,
+    QStyleOptionSpinBox,
+    QWidget,
+)
 
 from core import config, i18n
 from ui.panels import registry, store, tree
+from ui.workspace_float_pages import FloatLayoutPage
 
 from .test_settings_window import qapp, sidebar, stub_main_window  # noqa: F401
 
@@ -203,6 +217,65 @@ def test_layout_list_tracks_native_floats_before_preferences_reload(sidebar, hos
     sidebar.refresh_floating_panel_list()
     assert page.btn_dock_all_panels.isEnabled()
     assert registry.panel(registry.MIXER).title in page.lbl_floating_panels.text()
+
+
+def test_mixer_slider_handles_fit_in_the_row(sidebar, host, qapp):
+    style = QStyleFactory.create('windows11')
+    if style is None:
+        pytest.skip('windows11 unavailable')
+    page = sidebar.workspace_properties(registry.MIXER, host)
+    style.setParent(page)
+    sliders = page.findChildren(QSlider)
+    assert sliders
+    for slider in sliders:
+        slider.setStyle(style)
+    page.resize(320, 300)
+    host.show()
+    qapp.processEvents()
+    for slider in sliders:
+        option = QStyleOptionSlider()
+        slider.initStyleOption(option)
+        handle = slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, slider)
+        assert slider.rect().contains(handle)
+
+
+@pytest.mark.parametrize('style_name', ['windows11', 'Fusion'])
+@pytest.mark.parametrize('panel', ['mixer', 'float_layout'])
+def test_workspace_spin_values_fit_beside_buttons(sidebar, host, qapp, style_name, panel):
+    style = QStyleFactory.create(style_name)
+    if style is None:
+        pytest.skip(f'{style_name} unavailable')
+    if panel == 'mixer':
+        page = sidebar.workspace_properties(registry.MIXER, host)
+    else:
+        sidebar._parent.workspace_float_snapshot = lambda: {'spacing': 30, 'tabs': False, 'onTop': True}
+        page = FloatLayoutPage(sidebar._parent)
+        page.setParent(host)
+    style.setParent(page)
+    spins = page.findChildren(QSpinBox)
+    assert spins
+    for spin in spins:
+        spin.setStyle(style)
+        spin.lineEdit().setStyle(style)
+    page.resize(320, 300)
+    host.show()
+    qapp.processEvents()
+
+    for spin in spins:
+        edit = spin.lineEdit()
+        frame = QStyleOptionFrame()
+        edit.initStyleOption(frame)
+        text = edit.style().subElementRect(QStyle.SubElement.SE_LineEditContents, frame, edit)
+        text.translate(edit.pos())
+        value = str(spin.maximum()) + spin.suffix()
+        # QLineEdit keeps a two-pixel margin on either side of the text.
+        assert text.width() >= edit.fontMetrics().horizontalAdvance(value) + 4
+        option = QStyleOptionSpinBox()
+        spin.initStyleOption(option)
+        for button in (QStyle.SubControl.SC_SpinBoxUp, QStyle.SubControl.SC_SpinBoxDown):
+            rect = spin.style().subControlRect(QStyle.ComplexControl.CC_SpinBox, option, button, spin)
+            assert not rect.intersects(text)
 
 
 def test_history_displays_intermediate_preset_sizes(sidebar, host):

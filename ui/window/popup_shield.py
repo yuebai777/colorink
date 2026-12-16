@@ -1,5 +1,7 @@
 """Non-activating input surfaces for CSP-style pop-ups."""
 
+import sys
+
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
 from PyQt6.QtGui import QRegion
@@ -9,6 +11,21 @@ from core import global_hotkeys
 from ui.chrome_opacity import CHROME_ALPHA_FLOOR
 from ui.hotkey_button import MOUSE_BUTTON_NAME_BY_QT
 from ui.panels.floating import apply_no_activate
+
+
+class _ShieldWindow(QWidget):
+    """Non-activating full-screen shield surface (answers WM_MOUSEACTIVATE with MA_NOACTIVATE)."""
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
+            try:
+                import ctypes.wintypes
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0021:  # WM_MOUSEACTIVATE
+                    return True, 3  # MA_NOACTIVATE
+            except Exception:
+                pass
+        return False, 0
 
 
 class PopupClickShield(QObject):
@@ -28,7 +45,8 @@ class PopupClickShield(QObject):
         flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         for screen in QApplication.screens():
-            window = QWidget(host, flags)
+            window = _ShieldWindow(host, flags)
+            window.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             window.setWindowOpacity(CHROME_ALPHA_FLOOR)
             window.setScreen(screen)

@@ -1,5 +1,7 @@
 """Compact numeric slider labels with an expanding, non-activating stepper."""
 
+import sys
+
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
@@ -32,6 +34,8 @@ class SliderValueLabel(QLabel):
     def enterEvent(self, event):
         super().enterEvent(event)
         if not self.isVisible() or QApplication.activePopupWidget() is not None:
+            return
+        if self.slider.isSliderDown():
             return
         if self._stepper is None:
             self._stepper = _ValueStepper(self)
@@ -73,14 +77,29 @@ class _ValueStepper(QWidget):
         flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
         super().__init__(label, flags)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._arrow_width = 14
+        self._left = False
+        self._upper = False
         # Some platforms skip Leave when crossing back to the owner window.
         # Only check the cursor while this small tool is actually on screen.
         self._hover_timer = QTimer(self)
         self._hover_timer.timeout.connect(self._hide_if_outside)
+
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and eventType == b"windows_generic_MSG":
+            try:
+                import ctypes.wintypes
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0021:  # WM_MOUSEACTIVATE
+                    return True, 3  # MA_NOACTIVATE
+            except Exception:
+                pass
+        return False, 0
 
     def expand(self, y):
         from ui.panels.floating import apply_no_activate

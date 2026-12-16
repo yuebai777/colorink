@@ -86,7 +86,8 @@ def _apply_win_noactivate(widget: QWidget) -> None:
             win32gui.SetWindowPos(
                 hwnd, 0, 0, 0, 0, 0,
                 win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
-                | win32con.SWP_NOZORDER | win32con.SWP_FRAMECHANGED,
+                | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE
+                | win32con.SWP_FRAMECHANGED,
             )
     except Exception:
         pass

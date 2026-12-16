@@ -17,9 +17,11 @@ from PyQt6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QSlider,
     QSizePolicy,
+    QSlider,
     QSpinBox,
+    QStyle,
+    QStyleOptionFrame,
     QVBoxLayout,
     QWidget,
 )
@@ -81,6 +83,23 @@ class NonScrollSpinBox(QSpinBox):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setKeyboardTracking(False)
+        # Qt's styled spin box reserves one column even when Windows 11
+        # places the two arrows side by side.
+        self.setStyleSheet("""
+            QSpinBox::up-button { subcontrol-position: top right; }
+            QSpinBox::down-button { subcontrol-position: bottom right; }
+        """)
+
+    def sizeHint(self):
+        # The spin box measures the value and suffix, but not the native
+        # line edit's internal padding (8 px on each side on Windows 11).
+        size = super().sizeHint()
+        edit = self.lineEdit()
+        option = QStyleOptionFrame()
+        edit.initStyleOption(option)
+        contents = edit.style().subElementRect(QStyle.SubElement.SE_LineEditContents, option, edit)
+        size.setWidth(size.width() + option.rect.width() - contents.width())
+        return size
 
     def wheelEvent(self, event):
         event.ignore()

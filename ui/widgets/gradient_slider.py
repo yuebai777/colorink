@@ -76,6 +76,7 @@ def handle_slider_jump_press(slider: QSlider, event: QMouseEvent) -> bool:
 class GradientSlider(QSlider):
     def __init__(self, orientation, parent=None):
         super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.gradient_colors = []
         self.groove_h = 16
         self.groove_radius = 3.0
