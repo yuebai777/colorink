@@ -1,3 +1,20 @@
+## v1.9.4
+
+为各色轮与 LAB/OKLab 视图新增按模块独立保存的取色器选项，新增独立前景/背景色条可视化图解编辑器与加宽前景色块选项，并将 SV 锁定统一升级为「太阳锁」体验。
+
+### 新增
+
+- **按模块独立保存取色器选项（`core/color_modules.py`、`core/config.py`、`ui/workspace_elements.py`、`ui/window/picker_actions.py`、`ui/window/picker_elements.py`）**：
+  - 支持在 `pickerOptions` 中为每个色轮（`wheel.*`）与 `LAB / OKLab` 视图单独保存外观与控件配置（包括水平翻转、隐藏外环、色块位置、无环控制栏侧边与上下位置，以及 LAB 形状、调和模式、对比月牙、数值读数、亮度滑条、灰白网格与切换按钮），不再互相覆盖，移至浮窗或重启后完整保留；既有工作区与旧预设自动向后兼容。
+- **独立双色条可视化图解编辑器与加宽前景色块（`ui/workspace_swatch_bar.py`、`ui/swatch_bar.py`、`ui/settings/workspace_properties.py`、`ui/workspace_presets.py`）**：
+  - 在编辑工作区中为独立前景/背景色条新增交互式预览图解编辑器，可直接点击预览切换背景色块、透明按钮、颜色对比、太阳锁与数值读数（`swatchBarElements`），并支持按需切换太阳锁模式。
+  - 新增「加宽前景色块」（`swatchBarWideForeground`）选项，可将前景色块加宽至最高 2 倍宽度以方便对比新旧颜色，同时保持背景色块与透明按钮尺寸不变。
+
+### 变更
+
+- **统一升级为「太阳锁」命名与取色器设置梳理（`core/i18n.py`、`ui/sv_lock.py`、`ui/settings/workspace_properties.py`、`ui/settings_sidebar.py`、`README.md`、`docs/`）**：
+  - 将原先的「SV Lock / 明度与饱和度锁定」统一更名为更直观的「太阳锁（Sun lock）」，同步精简编辑工作区属性侧栏分组并优化「随主取色器一起隐藏」文案与中英文文档说明。
+
 ## v1.9.3
 
 全面升级 Rust DComp 硬件灰度滤镜以支持竖屏/旋转显示器并消除分层窗口自激重绘，同时将默认全局快捷键统一调整为 `Ctrl+Shift+1~7` 并禁止鼠标左键误绑定。
