@@ -142,6 +142,10 @@ def test_dcomp_ownership_isolation_between_fullscreen_and_region(monkeypatch):
             self.region = (0, 0, 0, 0)
             self.regions = []
             self.cleanup_calls = 0
+            self.raise_calls = 0
+
+        def dcomp_filter_raise_overlays(self):
+            self.raise_calls += 1
 
         def dcomp_filter_init(self):
             return True
@@ -200,6 +204,10 @@ def test_dcomp_ownership_isolation_between_fullscreen_and_region(monkeypatch):
     assert fs_ctrl.set_active(True) is True
     assert fs_ctrl.is_active is True
     assert reg_ctrl.is_active is False
+    reg_ctrl.raise_overlays()
+    assert shared_dll.raise_calls == 0
+    fs_ctrl.raise_overlays()
+    assert shared_dll.raise_calls == 1
 
     reg_ctrl.set_regions([(10, 20, 300, 200)])
     reg_ctrl.set_mode("luma")
@@ -219,6 +227,10 @@ def test_dcomp_ownership_isolation_between_fullscreen_and_region(monkeypatch):
     assert reg_ctrl.set_active(True) is True
     assert reg_ctrl.is_active is True
     assert fs_ctrl.is_active is False
+    fs_ctrl.raise_overlays()
+    assert shared_dll.raise_calls == 1
+    reg_ctrl.raise_overlays()
+    assert shared_dll.raise_calls == 2
     assert shared_dll.regions == [(10, 20, 300, 200)]
     assert shared_dll.mode == 1
     assert shared_dll.target == 1

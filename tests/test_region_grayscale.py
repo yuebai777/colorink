@@ -33,6 +33,59 @@ def qapp():
     return app
 
 
+@pytest.mark.parametrize("region", [False, True])
+def test_foreground_restore_raises_only_active_filter_once(qapp, monkeypatch, region):
+    from PyQt6.QtWidgets import QWidget
+
+    from ui.window import picker_actions
+    from ui.window.picker_actions import PickerActionsMixin
+
+    class Palette(PickerActionsMixin, QWidget):
+        pass
+
+    win = Palette()
+    win.cfg = {"onlyShowInCsp": True, "syncSoftware": "sai"}
+    win.grayscale_overlay = MagicMock(is_active=not region)
+    win.region_grayscale_overlay = MagicMock(is_active=region)
+    active, inactive = win.grayscale_overlay, win.region_grayscale_overlay
+    if region:
+        active, inactive = inactive, active
+    win.set_floating_foreground_visible = MagicMock()
+    gui, proc = MagicMock(), MagicMock()
+    proc.GetWindowThreadProcessId.return_value = (1, os.getpid() + 1)
+    monkeypatch.setattr(picker_actions, "win32gui", gui)
+    monkeypatch.setattr(picker_actions, "win32process", proc)
+    monkeypatch.setattr(picker_actions, "_resolve_process_exe", lambda pid: "other.exe")
+    gui.GetClassName.return_value = "Test"
+    gui.GetWindowText.return_value = "other"
+    try:
+        win.show()
+        win.check_foreground_window()
+        qapp.processEvents()
+        assert not win.isVisible()
+        active.raise_overlays.assert_not_called()
+
+        gui.GetWindowText.return_value = "Paint Tool SAI"
+        win.check_foreground_window()
+        assert win.isVisible()
+        win.set_floating_foreground_visible.assert_called_with(True)
+        active.raise_overlays.assert_not_called()
+        qapp.processEvents()
+        win.check_foreground_window()
+        qapp.processEvents()
+        active.raise_overlays.assert_called_once_with()
+        inactive.raise_overlays.assert_not_called()
+        active.set_active.assert_not_called()
+
+        win.hide()
+        win.show()
+        active.is_active = False
+        qapp.processEvents()
+        active.raise_overlays.assert_called_once_with()
+    finally:
+        win.close()
+
+
 def test_normalize_region_tuple_and_dict():
     assert normalize_region_tuple(None) is None
     assert normalize_region_tuple((100, 200, 640, 480)) == (100, 200, 640, 480)
@@ -167,9 +220,13 @@ def test_region_grayscale_controller_lifecycle_and_reset():
     assert ctrl.format_region_status() == "已启用 2 个区域"
     fake_dcomp.set_regions.assert_called_with([(10, 20, 300, 400), (500, 100, 250, 350)])
 
-    # Turning off region grayscale clears underlying DComp clip so fullscreen grayscale isn't clipped
+    # Removing the clip on a live renderer can briefly enlarge it to the entire screen.
+    fake_dcomp.reset_mock()
     assert ctrl.toggle() is False or ctrl.is_active is False
+    fake_dcomp.set_active.assert_called_once_with(False)
     fake_dcomp.clear_region.assert_called_once()
+    calls = [call[0] for call in fake_dcomp.method_calls]
+    assert calls.index("set_active") < calls.index("clear_region")
 
 
 def _mouse_event(ev_type, x: float, y: float, button, buttons, mod=None):
@@ -346,7 +403,7 @@ def test_settings_sidebar_multi_region_controls_and_toggles(qapp, monkeypatch):
     sidebar.setVisible(False)
     parent.settings_sidebar = sidebar
 
-    assert sidebar.btn_region_grayscale.val == "Ctrl+Alt+G"
+    assert sidebar.btn_region_grayscale.val == config.DEFAULT_HOTKEYS["regionGrayscaleKey"]
     assert sidebar.lbl_grayscale_region.text() == "默认最大化"
     assert not sidebar.btn_reset_grayscale_region.isEnabled()
 

@@ -42,6 +42,8 @@ _WS_EX_NOACTIVATE = 0x08000000
 
 _LWA_ALPHA = 0x00000002
 _HWND_TOPMOST = -1
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
 _SWP_SHOWWINDOW = 0x0040
 _SW_HIDE = 0
@@ -280,6 +282,7 @@ class WindowedMagGrayscale:
         self._kernel32 = None
         self._mag_dll = None
         self._is_active = False
+        self._raise_generation = 0
         self._running = False
         self._target = "all"
         self._target_index = -1
@@ -525,6 +528,9 @@ class WindowedMagGrayscale:
             exclude_list = (wintypes.HWND * len(ordered))(*ordered)
             mag.MagSetWindowFilterList(mag_i, _MW_FILTERMODE_EXCLUDE, len(ordered), exclude_list)
 
+    def raise_overlays(self) -> None:
+        self._raise_generation += 1
+
     def _worker_loop(self) -> None:
         user32 = self._user32
         mag = self._mag_dll
@@ -565,6 +571,7 @@ class WindowedMagGrayscale:
         slots: list[tuple[int, int]] = [first_slot]
         applied_bounds: list[tuple[int, int, int, int] | None] = [None]
         applied_active_count = 0
+        last_raise = self._raise_generation
         self._update_mag_filter_lists(mag, slots, 1)
 
         self._init_ok = True
@@ -609,6 +616,7 @@ class WindowedMagGrayscale:
                 applied_active_count = active_count
 
             t0 = time.perf_counter()
+            raise_generation = self._raise_generation
             for idx in range(active_count):
                 host, mag_hwnd = slots[idx]
                 bounds = bounds_list[idx]
@@ -633,9 +641,15 @@ class WindowedMagGrayscale:
                         _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
                     )
                     applied_bounds[idx] = bounds
+                elif raise_generation != last_raise:
+                    user32.SetWindowPos(
+                        host, _HWND_TOPMOST, 0, 0, 0, 0,
+                        _SWP_NOACTIVATE | _SWP_NOMOVE | _SWP_NOSIZE,
+                    )
 
                 rect = wintypes.RECT(bx, by, bx + bw, by + bh)
                 mag.MagSetWindowSource(mag_hwnd, rect)
+            last_raise = raise_generation
 
             if dwm_flush is not None:
                 try:
@@ -859,12 +873,11 @@ class RegionGrayscaleController:
 
         if not active:
             if self._active_engine is not None:
-                if self._active_engine is self._dcomp:
-                    # 关闭区域模式时重置底层 DComp 的裁剪状态，避免影响原有全屏灰度滤镜
-                    self._dcomp.clear_region()
+                # Stop first. Clearing a live clip requests a fullscreen frame.
                 ok = self._active_engine.set_active(False)
+                if self._active_engine is self._dcomp:
+                    self._dcomp.clear_region()
                 self._active_engine = None
-                self._sync_engine_regions(self._dcomp)
                 return ok
             return True
 
@@ -889,6 +902,10 @@ class RegionGrayscaleController:
         if not self.last_error:
             self.last_error = "所选区域灰度后端不可用"
         return False
+
+    def raise_overlays(self) -> None:
+        if self._active_engine is not None:
+            self._active_engine.raise_overlays()
 
     def toggle(self) -> bool:
         return self.set_active(not self.is_active, self._mode)

@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetDC, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER,
+    BeginPaint, EndPaint, GdiFlush, GetDC, ReleaseDC, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,7 +52,6 @@ struct VS_OUT {
 };
 
 Texture2D screenTex : register(t0);
-SamplerState smp : register(s0);
 
 VS_OUT VS(VS_IN v) {
     VS_OUT o;
@@ -73,7 +72,7 @@ float linear_to_srgb(float c) {
 }
 
 float4 PS_OKLCh(VS_OUT input) : SV_TARGET {
-    float3 col = screenTex.Load(int3(int2(input.pos.xy), 0)).rgb;
+    float3 col = screenTex.Load(int3(int2(input.uv), 0)).rgb;
     float3 lin = srgb_to_linear(col);
     float3 lms = float3(
         dot(lin, float3(0.4122214708, 0.5363325363, 0.0514459929)),
@@ -88,7 +87,7 @@ float4 PS_OKLCh(VS_OUT input) : SV_TARGET {
 }
 
 float4 PS_Luma(VS_OUT input) : SV_TARGET {
-    float3 col = screenTex.Load(int3(int2(input.pos.xy), 0)).rgb;
+    float3 col = screenTex.Load(int3(int2(input.uv), 0)).rgb;
     float gray = dot(col, float3(0.2126, 0.7152, 0.0722));
     return float4(gray, gray, gray, 1.0);
 }
@@ -100,6 +99,87 @@ struct Vertex {
     y: f32,
     u: f32,
     v: f32,
+}
+
+// Desktop Duplication returns an unrotated surface, even when DesktopCoordinates
+// and ModeDesc describe a portrait desktop. Keep all clipping in desktop pixels.
+#[derive(Clone, Copy)]
+struct OutputTransform {
+    width: i32,
+    height: i32,
+    rotation: DXGI_MODE_ROTATION,
+}
+
+impl OutputTransform {
+    fn new(desc: &DXGI_OUTPUT_DESC) -> Self {
+        let r = desc.DesktopCoordinates;
+        Self {
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+            rotation: desc.Rotation,
+        }
+    }
+
+    fn surface_size(self) -> (u32, u32) {
+        match self.rotation {
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 =>
+                (self.height as u32, self.width as u32),
+            _ => (self.width as u32, self.height as u32),
+        }
+    }
+
+    // Transform pixel edges (exclusive right/bottom), not integer pixel indices.
+    // Interpolation at the pixel center then gives the correct texel for Load.
+    fn surface_edge(self, x: i32, y: i32) -> (i32, i32) {
+        match self.rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => (y, self.width - x),
+            DXGI_MODE_ROTATION_ROTATE180 => (self.width - x, self.height - y),
+            DXGI_MODE_ROTATION_ROTATE270 => (self.height - y, x),
+            _ => (x, y),
+        }
+    }
+
+    fn surface_rect(self, r: RECT) -> RECT {
+        let (x1, y1) = self.surface_edge(r.left, r.top);
+        let (x2, y2) = self.surface_edge(r.right, r.bottom);
+        RECT { left: x1.min(x2), top: y1.min(y2), right: x1.max(x2), bottom: y1.max(y2) }
+    }
+
+    fn desktop_rect(self, r: RECT) -> RECT {
+        let (w, h) = self.surface_size();
+        let inverse = match self.rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => DXGI_MODE_ROTATION_ROTATE270,
+            DXGI_MODE_ROTATION_ROTATE270 => DXGI_MODE_ROTATION_ROTATE90,
+            other => other,
+        };
+        Self { width: w as i32, height: h as i32, rotation: inverse }.surface_rect(r)
+    }
+
+    fn create_quad(self, device: &ID3D11Device) -> windows::core::Result<ID3D11Buffer> {
+        let vertex = |x, y, px, py| {
+            let (u, v) = self.surface_edge(px, py);
+            Vertex { x, y, u: u as f32, v: v as f32 }
+        };
+        let vertices = [
+            vertex(-1.0,  1.0, 0, 0),
+            vertex( 1.0,  1.0, self.width, 0),
+            vertex(-1.0, -1.0, 0, self.height),
+            vertex( 1.0, -1.0, self.width, self.height),
+        ];
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of_val(&vertices) as u32,
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: vertices.as_ptr().cast(),
+            ..Default::default()
+        };
+        let mut vbo = None;
+        unsafe { device.CreateBuffer(&desc, Some(&init_data), Some(&mut vbo))?; }
+        vbo.ok_or_else(|| windows::Win32::Foundation::E_FAIL.into())
+    }
 }
 
 pub struct ContextWrapper(ID3D11DeviceContext);
@@ -114,8 +194,6 @@ struct D3DResources {
     ps_oklch: ID3D11PixelShader,
     ps_luma: ID3D11PixelShader,
     input_layout: ID3D11InputLayout,
-    vbo: ID3D11Buffer,
-    sampler: ID3D11SamplerState,
     raster_state: ID3D11RasterizerState,
     _dcomp_device: IDCompositionDevice,
 }
@@ -137,29 +215,28 @@ const MAX_DIRTY_RECTS: usize = 16;
 
 #[derive(Clone, Debug, Default)]
 struct PendingDirty {
+    region_gen: u64,
     full_dirty: bool,
     rects: Vec<RECT>,
 }
 
 impl PendingDirty {
+    fn begin_capture(&mut self, region_gen: u64) {
+        if self.region_gen != region_gen {
+            self.full_dirty = false;
+            self.rects.clear();
+            self.region_gen = region_gen;
+        }
+    }
+
     fn push_full(&mut self) {
         self.full_dirty = true;
         self.rects.clear();
     }
 
     fn push_rect(&mut self, r: RECT) {
-        if self.full_dirty || r.right <= r.left || r.bottom <= r.top {
-            return;
-        }
-        if self.rects.len() < MAX_DIRTY_RECTS {
-            self.rects.push(r);
-        } else {
-            // Merge into a bounding rect of the overflow slot to bound scissor/BitBlt calls.
-            let last = self.rects.last_mut().unwrap();
-            last.left = last.left.min(r.left);
-            last.top = last.top.min(r.top);
-            last.right = last.right.max(r.right);
-            last.bottom = last.bottom.max(r.bottom);
+        if !self.full_dirty {
+            append_unique_rect(&mut self.rects, r);
         }
     }
 
@@ -175,8 +252,10 @@ struct ScreenChannels {
     output_idx: usize,
     rect: RECT,
     hwnds: Vec<HWND>,
+    vbo: ID3D11Buffer,
     rt_tex: ID3D11Texture2D,
     stg_tex: ID3D11Texture2D,
+    last_gray: Vec<u8>,
     rtv: ID3D11RenderTargetView,
     ping_pong_srv: ID3D11ShaderResourceView,
     has_new_frame: Arc<AtomicBool>,
@@ -198,8 +277,8 @@ static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 static IS_HEALTHY: AtomicBool = AtomicBool::new(true);
 static TARGET_SCREEN: AtomicI32 = AtomicI32::new(-1);
 static FILTER_MODE: AtomicI32 = AtomicI32::new(0);
-static REGION_ENABLED: AtomicBool = AtomicBool::new(false);
 static REGION_GEN: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_RAISE_GEN: AtomicU64 = AtomicU64::new(0);
 static REGIONS: Mutex<Vec<RegionRect>> = Mutex::new(Vec::new());
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static CNT_ACQ_OK: AtomicU64 = AtomicU64::new(0);
@@ -226,6 +305,12 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn set_overlay_alpha(hwnd: HWND, alpha: u8) -> windows::core::Result<()> {
+    unsafe {
+        SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA)
     }
 }
 
@@ -265,7 +350,6 @@ pub fn create_screen_overlay_window(x: i32, y: i32, w: i32, h: i32) -> windows::
             None,
         )?;
 
-        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
         let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDEFROMCAPTURE));
         let _ = ShowWindow(hwnd, SW_HIDE);
 
@@ -408,42 +492,6 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
         )?;
         let input_layout = input_layout.unwrap();
 
-        // Quad VBO
-        let vertices = [
-            Vertex { x: -1.0, y:  1.0, u: 0.0, v: 0.0 },
-            Vertex { x:  1.0, y:  1.0, u: 1.0, v: 0.0 },
-            Vertex { x: -1.0, y: -1.0, u: 0.0, v: 1.0 },
-            Vertex { x:  1.0, y: -1.0, u: 1.0, v: 1.0 },
-        ];
-        let vbo_desc = D3D11_BUFFER_DESC {
-            ByteWidth: (vertices.len() * std::mem::size_of::<Vertex>()) as u32,
-            Usage: D3D11_USAGE_IMMUTABLE,
-            BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        let init_data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: vertices.as_ptr() as *const c_void,
-            SysMemPitch: 0,
-            SysMemSlicePitch: 0,
-        };
-        let mut vbo = None;
-        device.CreateBuffer(&vbo_desc, Some(&init_data), Some(&mut vbo))?;
-        let vbo = vbo.unwrap();
-
-        // Sampler
-        let sampler_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            MaxLOD: D3D11_FLOAT32_MAX,
-            ..Default::default()
-        };
-        let mut sampler = None;
-        device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
-        let sampler = sampler.unwrap();
-
         // Scissor-enabled rasterizer state so regional grayscale only shades the active region
         let rast_desc = D3D11_RASTERIZER_DESC {
             FillMode: D3D11_FILL_SOLID,
@@ -467,8 +515,6 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
             ps_oklch,
             ps_luma,
             input_layout,
-            vbo,
-            sampler,
             raster_state,
             _dcomp_device: dcomp_device,
         })
@@ -507,6 +553,11 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
         let mut session_guard = SESSION.lock().unwrap();
         if let Some(session) = session_guard.as_ref() {
             if session.running.load(Ordering::SeqCst) && IS_HEALTHY.load(Ordering::SeqCst) {
+                // A quick off/on can happen between two capture polls. Require
+                // fresh pixels even when the region coordinates did not change.
+                if !session.active.load(Ordering::SeqCst) {
+                    REGION_GEN.fetch_add(1, Ordering::Release);
+                }
                 session.active.store(true, Ordering::SeqCst);
                 session.cv.notify_all();
                 return true;
@@ -578,6 +629,10 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
     }
 }
 
+fn has_desktop_pixels(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0 || info.AccumulatedFrames != 0
+}
+
 fn attach_input_desktop() {
     unsafe {
         let hdesk = OpenInputDesktop(0, 0, 0x01ff);
@@ -603,6 +658,12 @@ fn append_unique_rect(dst: &mut Vec<RECT>, candidate: RECT) {
     if candidate.right <= candidate.left || candidate.bottom <= candidate.top {
         return;
     }
+    // Several captured frames can be pending before one draw. In particular,
+    // avoid shading and reading back the same full 4K surface multiple times.
+    if dst.iter().any(|r| intersect_rect(r, &candidate) == Some(candidate)) {
+        return;
+    }
+    dst.retain(|r| intersect_rect(r, &candidate) != Some(*r));
     if dst.len() < MAX_DIRTY_RECTS {
         dst.push(candidate);
     } else {
@@ -614,12 +675,41 @@ fn append_unique_rect(dst: &mut Vec<RECT>, candidate: RECT) {
     }
 }
 
+// A layered-window blit can itself mark the entire overlay dirty in DXGI,
+// even with the window excluded from capture. Break that feedback loop by
+// updating only the band of rows whose output pixels actually changed.
+// Both shaders produce opaque gray BGRA, so one byte per pixel is exact.
+fn changed_gray_band<'a>(
+    last_gray: &mut [u8],
+    width: usize,
+    area: RECT,
+    mut read_row: impl FnMut(usize) -> &'a [u8],
+) -> Option<RECT> {
+    let mut top = area.bottom;
+    let mut bottom = area.top;
+    for y in area.top..area.bottom {
+        let offset = y as usize * width;
+        let old = &mut last_gray[offset + area.left as usize..offset + area.right as usize];
+        let mut changed = 0u8;
+        for (gray, pixel) in old.iter_mut().zip(read_row(y as usize).chunks_exact(4)) {
+            changed |= *gray ^ pixel[0];
+            *gray = pixel[0];
+        }
+        if changed != 0 {
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    (bottom > top).then_some(RECT { top, bottom, ..area })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_worker_thread(
     device: ID3D11Device,
     context: Arc<Mutex<ContextWrapper>>,
     output1: IDXGIOutput1,
     screen_rect: RECT,
+    transform: OutputTransform,
     ping_pong_tex: ID3D11Texture2D,
     has_new_frame: Arc<AtomicBool>,
     pending_dirty: Arc<Mutex<PendingDirty>>,
@@ -642,6 +732,7 @@ fn capture_worker_thread(
 
     let mut dup: Option<IDXGIOutputDuplication> = None;
     let mut dup_has_initial_frame = false;
+    let mut idle_ms = 1;
     let mut ever_succeeded = false;
     let mut dup_fail_count = 0u32;
     let mut cached_region_gen = u64::MAX;
@@ -674,7 +765,7 @@ fn capture_worker_thread(
             cached_region_gen = cur_region_gen;
         }
 
-        let reg_en = REGION_ENABLED.load(Ordering::Relaxed);
+        let reg_en = !cached_regions.is_empty();
         if reg_en {
             let intersects_screen = cached_regions.iter().any(|r| {
                 r.w > 0
@@ -755,19 +846,19 @@ fn capture_worker_thread(
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource: Option<IDXGIResource> = None;
 
-        let acq_res = unsafe { duplication.AcquireNextFrame(16, &mut frame_info, &mut desktop_resource) };
+        // All outputs share the same D3D11 device. A blocking DXGI wait on
+        // a static monitor can serialize unrelated captures and render calls.
+        // Poll once and sleep *outside* DXGI when there is no frame.
+        let acq_res = unsafe { duplication.AcquireNextFrame(0, &mut frame_info, &mut desktop_resource) };
 
         match acq_res {
             Ok(_) => {
+                idle_ms = 1;
                 CNT_ACQ_OK.fetch_add(1, Ordering::Relaxed);
                 if let Some(res) = desktop_resource.take() {
-                    // Cursor-only updates set LastPresentTime == 0 and AccumulatedFrames == 0;
-                    // hardware cursor is drawn above WDA_EXCLUDEFROMCAPTURE windows, so avoid
-                    // copying/shading/GDI-blitting the whole desktop at stylus/mouse polling rates.
-                    if dup_has_initial_frame
-                        && frame_info.LastPresentTime == 0
-                        && frame_info.AccumulatedFrames == 0
-                    {
+                    // The first acquisition can also be cursor-only. Its texture may be
+                    // entirely black. Leave the first full copy pending for a real present.
+                    if !has_desktop_pixels(&frame_info) {
                         drop(res);
                         let _ = unsafe { duplication.ReleaseFrame() };
                         continue;
@@ -775,6 +866,27 @@ fn capture_worker_thread(
 
                     CNT_RES_SOME.fetch_add(1, Ordering::Relaxed);
                     if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
+                        // A mode change can race the cached topology. Never hand
+                        // mismatched textures or out-of-range boxes to the driver.
+                        let mut frame = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { tex.GetDesc(&mut frame); }
+                        if (frame.Width, frame.Height) != transform.surface_size()
+                            || frame.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            || (!dup_has_initial_frame && unsafe { duplication.GetDesc() }.Rotation != transform.rotation)
+                        {
+                            drop(tex);
+                            drop(res);
+                            let _ = unsafe { duplication.ReleaseFrame() };
+                            let changed = unsafe { output1.GetDesc() }.map_or(true, |current|
+                                current.DesktopCoordinates != screen_rect || current.Rotation != transform.rotation);
+                            if changed {
+                                topology_dirty.store(true, Ordering::Release);
+                            } else {
+                                IS_HEALTHY.store(false, Ordering::Release);
+                            }
+                            shared_notify.1.notify_one();
+                            break;
+                        }
                         let mut frame_full_dirty =
                             !dup_has_initial_frame || frame_info.TotalMetadataBufferSize == 0;
                         copy_boxes.clear();
@@ -811,7 +923,7 @@ fn capture_worker_thread(
                                         frame_full_dirty = true;
                                     } else {
                                         for raw_r in &dirty_buf[..dirty_cnt] {
-                                            if let Some(clamped) = intersect_rect(raw_r, &local_bounds) {
+                                            if let Some(clamped) = intersect_rect(&transform.desktop_rect(*raw_r), &local_bounds) {
                                                 append_unique_rect(&mut copy_boxes, clamped);
                                             }
                                         }
@@ -861,39 +973,17 @@ fn capture_worker_thread(
                                 let _ = unsafe { duplication.ReleaseFrame() };
                                 continue;
                             }
-                            {
-                                let ctx = context.lock().unwrap();
-                                unsafe {
-                                    for b in &region_clipped {
-                                        let src_box = D3D11_BOX {
-                                            left: b.left as u32,
-                                            top: b.top as u32,
-                                            front: 0,
-                                            right: b.right as u32,
-                                            bottom: b.bottom as u32,
-                                            back: 1,
-                                        };
-                                        ctx.0.CopySubresourceRegion(
-                                            &ping_pong_tex,
-                                            0,
-                                            b.left as u32,
-                                            b.top as u32,
-                                            0,
-                                            &tex,
-                                            0,
-                                            Some(&src_box),
-                                        );
-                                    }
-                                }
-                            }
                             copy_boxes = region_clipped;
-                        } else {
+                        }
+
+                        {
                             let ctx = context.lock().unwrap();
                             unsafe {
-                                if frame_full_dirty {
+                                if frame_full_dirty && !reg_en {
                                     ctx.0.CopyResource(&ping_pong_tex, &tex);
                                 } else {
-                                    for b in &copy_boxes {
+                                    for desktop_box in &copy_boxes {
+                                        let b = transform.surface_rect(*desktop_box);
                                         let src_box = D3D11_BOX {
                                             left: b.left as u32,
                                             top: b.top as u32,
@@ -924,6 +1014,7 @@ fn capture_worker_thread(
 
                         {
                             let mut pd = pending_dirty.lock().unwrap();
+                            pd.begin_capture(cur_region_gen);
                             if frame_full_dirty && !reg_en {
                                 pd.push_full();
                             } else {
@@ -947,6 +1038,8 @@ fn capture_worker_thread(
             Err(e) => {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     CNT_ACQ_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(idle_ms));
+                    idle_ms = (idle_ms * 2).min(4);
                 } else {
                     println!("[Capture {}] Acquire error: {:?}", output_idx, e);
                     dup = None;
@@ -1055,12 +1148,18 @@ fn build_topology_state(
         let mut out_idx = 0;
         while let Ok(output) = adapter.EnumOutputs(out_idx) {
             if let Ok(desc) = output.GetDesc() {
+                let transform = OutputTransform::new(&desc);
+                if !desc.AttachedToDesktop.as_bool() || transform.width <= 0 || transform.height <= 0 {
+                    out_idx += 1;
+                    continue;
+                }
+                let (surface_w, surface_h) = transform.surface_size();
                 let x = desc.DesktopCoordinates.left;
                 let y = desc.DesktopCoordinates.top;
-                let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
-                let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+                let w = transform.width as u32;
+                let h = transform.height as u32;
 
-                if let Ok(output1) = output.cast::<IDXGIOutput1>() {
+                if let (Ok(output1), Ok(vbo)) = (output.cast::<IDXGIOutput1>(), transform.create_quad(device)) {
                     if let Ok(hwnd) = create_screen_overlay_window(x, y, w as i32, h as i32) {
                         let rt_desc = D3D11_TEXTURE2D_DESC {
                             Width: w,
@@ -1098,8 +1197,8 @@ fn build_topology_state(
                             if device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv_opt)).is_ok() {
                                 if let Some(rtv) = rtv_opt {
                                     let ping_pong_desc = D3D11_TEXTURE2D_DESC {
-                                        Width: w,
-                                        Height: h,
+                                        Width: surface_w,
+                                        Height: surface_h,
                                         MipLevels: 1,
                                         ArraySize: 1,
                                         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1138,6 +1237,7 @@ fn build_topology_state(
                                                     ctx_c,
                                                     out1_c,
                                                     rect_c,
+                                                    transform,
                                                     tex_c,
                                                     has_frame_c,
                                                     dirty_c,
@@ -1155,8 +1255,10 @@ fn build_topology_state(
                                                 output_idx: out_idx as usize,
                                                 rect: desc.DesktopCoordinates,
                                                 hwnds: vec![hwnd],
+                                                vbo,
                                                 rt_tex,
                                                 stg_tex,
+                                                last_gray: Vec::new(),
                                                 rtv,
                                                 ping_pong_srv,
                                                 has_new_frame,
@@ -1225,8 +1327,6 @@ fn render_worker_thread(
     let ps_oklch = res.ps_oklch;
     let ps_luma = res.ps_luma;
     let input_layout = res.input_layout;
-    let vbo = res.vbo;
-    let sampler = res.sampler;
     let raster_state = res.raster_state;
     let _dcomp_device = res._dcomp_device;
 
@@ -1257,6 +1357,7 @@ fn render_worker_thread(
 
     let mut timer_period_active = false;
     let mut was_active = false;
+    let mut last_raise = OVERLAY_RAISE_GEN.load(Ordering::Relaxed);
     let mut cached_region_gen = u64::MAX;
     let mut cached_regions: Vec<RegionRect> = Vec::new();
     let mut target_rects: Vec<(i32, i32, i32, i32, i32, i32)> = Vec::new();
@@ -1275,13 +1376,15 @@ fn render_worker_thread(
         let req_target = target_screen.load(Ordering::Relaxed);
         let cur_region_gen = REGION_GEN.load(Ordering::Acquire);
         if cur_region_gen != cached_region_gen {
+            // A clipped capture may have no valid pixels outside the old regions.
+            topo.screen_has_presented.fill(false);
             if let Ok(guard) = REGIONS.lock() {
                 cached_regions.clear();
                 cached_regions.extend_from_slice(&guard);
             }
             cached_region_gen = cur_region_gen;
         }
-        let reg_en = REGION_ENABLED.load(Ordering::Relaxed);
+        let reg_en = !cached_regions.is_empty();
 
         if !is_act {
             was_active = false;
@@ -1356,6 +1459,9 @@ fn render_worker_thread(
         let mut any_rendered = false;
         let mut any_visible_target = false;
         let cur_mode = mode.load(Ordering::Relaxed);
+        let raise_gen = OVERLAY_RAISE_GEN.load(Ordering::Relaxed);
+        let raise_overlays = raise_gen != last_raise;
+        last_raise = raise_gen;
 
         for (idx, screen) in topo.screens.iter_mut().enumerate() {
             compute_screen_target_rects(
@@ -1367,6 +1473,7 @@ fn render_worker_thread(
                 &mut target_rects,
             );
             if target_rects.is_empty() {
+                topo.screen_has_presented[idx] = false;
                 for (j, &hwnd) in screen.hwnds.iter().enumerate() {
                     if topo.screen_applied_rects[idx][j].is_some() {
                         unsafe {
@@ -1394,6 +1501,22 @@ fn render_worker_thread(
             }
             let active_hwnd_count = target_rects.len().min(screen.hwnds.len());
 
+            // A restored topmost palette can cover the filter even on a static
+            // desktop. Reorder existing overlays before the no-frame fast path.
+            // Newly created windows remain hidden until their first frame.
+            if raise_overlays {
+                for (j, &hwnd) in screen.hwnds[..active_hwnd_count].iter().enumerate() {
+                    if topo.screen_applied_rects[idx][j].is_some() {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                        }
+                    }
+                }
+            }
+
             let mut surplus_hidden = false;
             for j in active_hwnd_count..screen.hwnds.len() {
                 if topo.screen_applied_rects[idx][j].is_some() {
@@ -1415,22 +1538,28 @@ fn render_worker_thread(
 
             let (mut frame_full, frame_rects) = if screen.has_new_frame.load(Ordering::Acquire) {
                 let mut pd = screen.pending_dirty.lock().unwrap();
+                // Leave newer work queued for the next region snapshot.
+                if pd.region_gen > cur_region_gen {
+                    continue;
+                }
                 screen.has_new_frame.store(false, Ordering::Release);
+                if pd.region_gen != cur_region_gen {
+                    continue;
+                }
                 pd.take()
             } else {
                 (false, Vec::new())
             };
 
-            let force_full = !topo.screen_has_presented[idx] || geom_changed || mode_changed;
-            if force_full {
-                frame_full = true;
-            }
-
-            let has_pending_work = frame_full || !frame_rects.is_empty();
-            let should_draw = has_pending_work && (topo.screen_has_presented[idx] || !frame_rects.is_empty() || frame_full);
-            if !should_draw {
+            // Do not display an uninitialized texture while another output
+            // is still acquiring its first frame.
+            if !frame_full && frame_rects.is_empty()
+                && (!topo.screen_has_presented[idx] || !(geom_changed || mode_changed))
+            {
                 continue;
             }
+            let force_redraw = !topo.screen_has_presented[idx] || geom_changed || mode_changed;
+            frame_full |= force_redraw;
 
             draw_scissors.clear();
             if frame_full {
@@ -1487,9 +1616,8 @@ fn render_worker_thread(
                     ctx.0.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     let stride = std::mem::size_of::<Vertex>() as u32;
                     let offset = 0u32;
-                    ctx.0.IASetVertexBuffers(0, 1, Some(&Some(vbo.clone())), Some(&stride), Some(&offset));
+                    ctx.0.IASetVertexBuffers(0, 1, Some(&Some(screen.vbo.clone())), Some(&stride), Some(&offset));
                     ctx.0.VSSetShader(&vs, None);
-                    ctx.0.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
 
                     if cur_mode == 1 {
                         ctx.0.PSSetShader(&ps_luma, None);
@@ -1498,8 +1626,12 @@ fn render_worker_thread(
                     }
 
                     ctx.0.PSSetShaderResources(0, Some(&[Some(screen.ping_pong_srv.clone())]));
-                    ctx.0.RSSetScissorRects(Some(&draw_scissors));
-                    ctx.0.Draw(4, 0);
+                    // A single viewport uses only scissor slot 0. Draw each dirty
+                    // area separately, including regions beyond D3D11's 16 slots.
+                    for scissor in &draw_scissors {
+                        ctx.0.RSSetScissorRects(Some(std::slice::from_ref(scissor)));
+                        ctx.0.Draw(4, 0);
+                    }
                     ctx.0.PSSetShaderResources(0, Some(&[None]));
 
                     if frame_full {
@@ -1555,26 +1687,6 @@ fn render_worker_thread(
                 }
             };
 
-            // Ensure window bounds match before blitting into their redirection surfaces
-            for j in 0..active_hwnd_count {
-                let (win_x, win_y, win_w, win_h, _, _) = target_rects[j];
-                if topo.screen_applied_rects[idx][j] != Some((win_x, win_y, win_w, win_h)) {
-                    unsafe {
-                        let _ = SetWindowPos(
-                            screen.hwnds[j],
-                            HWND_TOPMOST,
-                            win_x,
-                            win_y,
-                            win_w,
-                            win_h,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
-                    topo.screen_applied_rects[idx][j] = Some((win_x, win_y, win_w, win_h));
-                }
-            }
-            topo.screen_applied_clipped[idx] = reg_en;
-
             if map_ok && !mapped.pData.is_null() {
                 let pitch_bytes = mapped.RowPitch as usize;
                 let pitch_px = (pitch_bytes / 4) as i32;
@@ -1582,9 +1694,50 @@ fn render_worker_thread(
                 let mut all_ok = true;
 
                 unsafe {
+                    // Pseudo-fullscreen has one window per output. Independent
+                    // regional windows can overlap and must each get their blit.
+                    if !reg_en {
+                        screen.last_gray.resize(raw_w as usize * raw_h as usize, 0);
+                        draw_scissors.retain_mut(|area| {
+                            let left = area.left as usize * 4;
+                            let len = (area.right - area.left) as usize * 4;
+                            let band = changed_gray_band(
+                                &mut screen.last_gray, raw_w as usize, *area, |y| {
+                                    // Read only the clipped pixels copied into the mapped
+                                    // staging texture, respecting the driver's row padding.
+                                    std::slice::from_raw_parts(base_ptr.add(y * pitch_bytes + left), len)
+                                },
+                            );
+                            if force_redraw {
+                                return true;
+                            }
+                            if let Some(changed) = band {
+                                *area = changed;
+                                return true;
+                            }
+                            false
+                        });
+                    }
                     for j in 0..active_hwnd_count {
-                        let (_, _, win_w, win_h, local_left, local_top) = target_rects[j];
+                        if draw_scissors.is_empty() {
+                            break;
+                        }
+                        let (x, y, win_w, win_h, local_left, local_top) = target_rects[j];
                         let hwnd = screen.hwnds[j];
+                        let bounds = (x, y, win_w, win_h);
+                        let applied = &mut topo.screen_applied_rects[idx][j];
+                        let revealing = *applied != Some(bounds);
+                        // Allocate the visible GDI surface at zero opacity so neither
+                        // a blank buffer nor a previous region reaches the desktop.
+                        if revealing && (set_overlay_alpha(hwnd, 0).is_err()
+                            || SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w, win_h,
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err())
+                        {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            *applied = None;
+                            all_ok = false;
+                            continue;
+                        }
                         let win_hdc = GetDC(hwnd);
                         let blit_slice = |dl: i32, dt: i32, dr: i32, db: i32| {
                             let bw = dr - dl;
@@ -1619,13 +1772,12 @@ fn render_worker_thread(
                                 &bmi,
                                 DIB_RGB_COLORS,
                             );
-                            res > 0
+                            if revealing { res == bh } else { res > 0 }
                         };
 
-                        if frame_full {
-                            if !blit_slice(local_left, local_top, local_left + win_w, local_top + win_h) {
-                                all_ok = false;
-                            }
+                        let mut painted = true;
+                        if frame_full && (reg_en || revealing) {
+                            painted = blit_slice(local_left, local_top, local_left + win_w, local_top + win_h);
                         } else {
                             let target_box = RECT {
                                 left: local_left,
@@ -1636,12 +1788,26 @@ fn render_worker_thread(
                             for sc_r in &draw_scissors {
                                 if let Some(ov) = intersect_rect(sc_r, &target_box) {
                                     if !blit_slice(ov.left, ov.top, ov.right, ov.bottom) {
-                                        all_ok = false;
+                                        painted = false;
                                     }
                                 }
                             }
                         }
                         let _ = ReleaseDC(hwnd, win_hdc);
+                        if revealing {
+                            if painted && GdiFlush().as_bool()
+                                && active.load(Ordering::Acquire)
+                                && cur_region_gen == REGION_GEN.load(Ordering::Acquire)
+                                && set_overlay_alpha(hwnd, 255).is_ok()
+                            {
+                                *applied = Some(bounds);
+                            } else {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                *applied = None;
+                                painted = false;
+                            }
+                        }
+                        all_ok &= painted;
                     }
                     {
                         let ctx = context.lock().unwrap();
@@ -1649,15 +1815,24 @@ fn render_worker_thread(
                     }
                 }
 
+                // A toggle during a blit cancels the frame, not a presentation error.
+                if !active.load(Ordering::Acquire) || cur_region_gen != REGION_GEN.load(Ordering::Acquire) {
+                    continue;
+                }
                 if all_ok {
-                    FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
-                    CNT_PRESENT_OK.fetch_add(1, Ordering::Relaxed);
+                    if !draw_scissors.is_empty() {
+                        FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
+                        CNT_PRESENT_OK.fetch_add(1, Ordering::Relaxed);
+                    }
                     topo.screen_has_presented[idx] = true;
+                    topo.screen_applied_clipped[idx] = reg_en;
                     topo.screen_applied_modes[idx] = cur_mode;
                 } else {
+                    topo.screen_has_presented[idx] = false;
                     CNT_PRESENT_ERR.fetch_add(1, Ordering::Relaxed);
                 }
             } else {
+                topo.screen_has_presented[idx] = false;
                 CNT_PRESENT_ERR.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1694,6 +1869,11 @@ fn render_worker_thread(
 }
 
 #[no_mangle]
+pub extern "C" fn dcomp_filter_raise_overlays() {
+    OVERLAY_RAISE_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+#[no_mangle]
 pub extern "C" fn dcomp_filter_set_mode(mode: i32) {
     FILTER_MODE.store(mode, Ordering::SeqCst);
     let session_guard = SESSION.lock().unwrap();
@@ -1714,12 +1894,13 @@ pub extern "C" fn dcomp_filter_set_target(screen_index: i32) -> bool {
 }
 
 fn update_regions_vec(new_regions: Vec<RegionRect>) {
-    let has_any = !new_regions.is_empty();
     if let Ok(mut guard) = REGIONS.lock() {
+        if *guard == new_regions {
+            return;
+        }
         *guard = new_regions;
+        REGION_GEN.fetch_add(1, Ordering::Release);
     }
-    REGION_ENABLED.store(has_any, Ordering::SeqCst);
-    REGION_GEN.fetch_add(1, Ordering::Release);
     let session_guard = SESSION.lock().unwrap();
     if let Some(session) = session_guard.as_ref() {
         session.cv.notify_all();
@@ -1831,6 +2012,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_pointer_update_is_not_a_desktop_frame() {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: 123,
+            ..Default::default()
+        };
+        assert!(!has_desktop_pixels(&info));
+        info.LastPresentTime = 456;
+        assert!(has_desktop_pixels(&info));
+        info.LastPresentTime = 0;
+        info.AccumulatedFrames = 1;
+        assert!(has_desktop_pixels(&info));
+    }
+
+    #[test]
+    fn new_region_discards_pending_pixels_from_previous_capture() {
+        let mut dirty = PendingDirty::default();
+        let area = RECT { left: 10, top: 10, right: 50, bottom: 30 };
+        dirty.begin_capture(1);
+        dirty.push_full();
+        dirty.begin_capture(2);
+        dirty.push_rect(area);
+        dirty.begin_capture(2);
+        assert_eq!(dirty.take(), (false, vec![area]));
+        dirty.push_rect(area);
+        dirty.begin_capture(3);
+        assert_eq!(dirty.take(), (false, vec![]));
+    }
+
+    #[test]
+    fn desktop_and_surface_rects_round_trip_for_all_rotations() {
+        let area = RECT { left: 1, top: 3, right: 4, bottom: 8 };
+        let full = RECT { left: 0, top: 0, right: 6, bottom: 10 };
+        for (rotation, size, expected) in [
+            (DXGI_MODE_ROTATION_IDENTITY, (6, 10), area),
+            (DXGI_MODE_ROTATION_ROTATE90, (10, 6), RECT { left: 3, top: 2, right: 8, bottom: 5 }),
+            (DXGI_MODE_ROTATION_ROTATE180, (6, 10), RECT { left: 2, top: 2, right: 5, bottom: 7 }),
+            (DXGI_MODE_ROTATION_ROTATE270, (10, 6), RECT { left: 2, top: 1, right: 7, bottom: 4 }),
+        ] {
+            let transform = OutputTransform { width: 6, height: 10, rotation };
+            assert_eq!(transform.surface_size(), size);
+            assert_eq!(transform.surface_rect(area), expected);
+            assert_eq!(transform.desktop_rect(expected), area);
+            assert_eq!(transform.surface_rect(full), RECT {
+                left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32
+            });
+        }
+    }
+
+    #[test]
+    fn region_spanning_portrait_and_landscape_uses_local_surface_bounds() {
+        let portrait = RECT { left: -1080, top: -120, right: 0, bottom: 1800 };
+        let landscape = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let regions = [RegionRect { x: -50, y: 1300, w: 150, h: 240 }];
+        let mut out = Vec::new();
+        compute_screen_target_rects(&landscape, 0, -1, true, &regions, &mut out);
+        assert_eq!(out, vec![(0, 1300, 100, 140, 0, 1300)]);
+        compute_screen_target_rects(&portrait, 1, -1, true, &regions, &mut out);
+        assert_eq!(out, vec![(-50, 1300, 50, 240, 1030, 1420)]);
+        let transform = OutputTransform::new(&DXGI_OUTPUT_DESC {
+            DesktopCoordinates: portrait,
+            Rotation: DXGI_MODE_ROTATION_ROTATE90,
+            ..Default::default()
+        });
+        let (_, _, w, h, x, y) = out[0];
+        let area = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let surface = transform.surface_rect(area);
+        assert_eq!(surface, RECT { left: 1420, top: 0, right: 1660, bottom: 50 });
+        assert_eq!(transform.desktop_rect(surface), area);
+    }
+
+    #[test]
     fn test_compute_screen_target_rects_pseudo_fullscreen_multi_monitor() {
         let mut out = Vec::new();
         let mon0 = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
@@ -1855,6 +2107,16 @@ mod tests {
     }
 
     #[test]
+    fn portrait_overlay_leaves_the_bottom_strip_in_desktop_coordinates() {
+        let portrait = RECT { left: 3840, top: -140, right: 5440, bottom: 2420 };
+        let mut out = Vec::new();
+        for target in [-1, 1] {
+            compute_screen_target_rects(&portrait, 1, target, false, &[], &mut out);
+            assert_eq!(out, vec![(3840, -140, 1600, 2556, 0, 0)]);
+        }
+    }
+
+    #[test]
     fn test_compute_screen_target_rects_multi_region() {
         let mut out = Vec::new();
         let mon0 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -1872,6 +2134,37 @@ mod tests {
         assert_eq!(out, vec![
             (1920, 200, 380, 300, 0, 200),
         ]);
+    }
+
+    #[test]
+    fn pending_frames_do_not_duplicate_covered_pixels() {
+        let small = RECT { left: 120, top: 100, right: 200, bottom: 300 };
+        let big = RECT { left: 0, top: 0, right: 3840, bottom: 2156 };
+        let mut pending = PendingDirty::default();
+        for rect in [small, big, big, small] {
+            pending.push_rect(rect);
+        }
+        assert_eq!(pending.take(), (false, vec![big]));
+    }
+
+    #[test]
+    fn unchanged_overlay_is_not_blitted_again() {
+        let full = RECT { left: 0, top: 0, right: 4, bottom: 5 };
+        let mut last = vec![0; 20];
+        let mut pixels = [[60u8; 16]; 5];
+        assert_eq!(changed_gray_band(&mut last, 4, full, |y| &pixels[y]), Some(full));
+        assert_eq!(changed_gray_band(&mut last, 4, full, |y| &pixels[y]), None);
+
+        // A partial update must not change the cached pixels to its left.
+        pixels[1][4..8].fill(120);
+        pixels[2][0..4].fill(100);
+        pixels[3][8..12].fill(80);
+        let area = RECT { left: 1, right: 3, ..full };
+        assert_eq!(changed_gray_band(&mut last, 4, area, |y| &pixels[y][4..12]),
+            Some(RECT { top: 1, bottom: 4, ..area }));
+        assert_eq!(changed_gray_band(&mut last, 4, full, |y| &pixels[y]),
+            Some(RECT { top: 2, bottom: 3, ..full }));
+        assert_eq!(changed_gray_band(&mut last, 4, full, |y| &pixels[y]), None);
     }
 
     #[test]
@@ -1903,6 +2196,7 @@ mod tests {
     fn test_pipeline() {
         println!("=== Starting test_pipeline ===");
         unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hdesk = OpenInputDesktop(0, 0, 0x01ff);
             if hdesk != 0 {
                 let _ = SetThreadDesktop(hdesk);
@@ -1947,6 +2241,13 @@ mod tests {
                             match dup.AcquireNextFrame(20, &mut f_info, &mut d_res) {
                                 Ok(_) => {
                                     _frame_count += 1;
+                                    if _frame_count == 1 {
+                                        let tex: ID3D11Texture2D = d_res.as_ref().unwrap().cast().unwrap();
+                                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                        tex.GetDesc(&mut desc);
+                                        let transform = OutputTransform::new(&out_desc);
+                                        assert_eq!((desc.Width, desc.Height), transform.surface_size());
+                                    }
                                     let _ = dup.ReleaseFrame();
                                 }
                                 Err(e) => {

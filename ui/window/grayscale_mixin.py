@@ -2,10 +2,27 @@
 
 from __future__ import annotations
 
+from PyQt6.QtCore import QTimer
+
 from core import config
 
 
 class GrayscaleMixin:
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Let show(), raise_() and the floating panels finish changing Z order.
+        QTimer.singleShot(0, self._restore_grayscale_order)
+
+    def _restore_grayscale_order(self) -> None:
+        if not self.isVisible():
+            return
+        for name in ("grayscale_overlay", "region_grayscale_overlay"):
+            controller = getattr(self, name, None)
+            # System-wide Magnification has no overlay windows.
+            raise_overlays = getattr(controller, "raise_overlays", None)
+            if callable(raise_overlays) and controller.is_active:
+                raise_overlays()
 
     def _apply_grayscale_settings_from_cfg(self) -> None:
         """Synchronize fullscreen and region grayscale controllers with ``self.cfg``."""

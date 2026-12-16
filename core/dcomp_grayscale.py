@@ -113,6 +113,10 @@ class DCompGrayscaleController:
         dll.dcomp_filter_cleanup.argtypes = []
         dll.dcomp_filter_cleanup.restype = None
 
+        if hasattr(dll, "dcomp_filter_raise_overlays"):
+            dll.dcomp_filter_raise_overlays.argtypes = []
+            dll.dcomp_filter_raise_overlays.restype = None
+
         if hasattr(dll, "dcomp_filter_get_stats"):
             dll.dcomp_filter_get_stats.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
             dll.dcomp_filter_get_stats.restype = None
@@ -182,6 +186,12 @@ class DCompGrayscaleController:
             return bool(self._dll.dcomp_filter_is_healthy())
         except Exception:
             return False
+
+    def raise_overlays(self) -> None:
+        """Request a Z-order update on the renderer that owns the windows."""
+        request = getattr(self._dll, "dcomp_filter_raise_overlays", None)
+        if self._session_claimed and request is not None:
+            request()
 
     def prepare(self) -> None:
         """后台预热：初始化 D3D11 和 DirectComposition 设备与着色器."""
