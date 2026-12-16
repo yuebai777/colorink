@@ -57,7 +57,7 @@ class FaceButtons(QWidget):
         self.hide()
 
     def set_groups(self, groups, *, disabled=()):
-        rows = [(flip.face_identity(g), str(i), g['name'], g['flipped'], g.get('hotkey', ''))
+        rows = [(flip.face_identity(g), str(i), g['name'], g['flipped'], flip.group_hotkey(g))
                 for i, g in enumerate(groups, 1) if flip.button_available(g, disabled)]
         if rows == self._rows:
             return

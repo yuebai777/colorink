@@ -31,7 +31,7 @@ Dragging a grip in the main window on the left changes where the view docks, not
 
 ### How do I switch between a wheel and LAB in a floating window after upgrading?
 
-Floating wheels no longer include a LAB mode. The old per-window picker shortcut and the option to follow the main picker no longer apply. In the floating window, add **LAB view** or **OKLab view** under **Modules → Pickers**. Put the view and the wheel on opposite faces of one group. Click its button or assign a key under **Settings → Hotkeys → Flip a specific group**. The main window still has its own picker switch and `Ctrl + Alt + L` shortcut.
+Floating wheels no longer include a LAB mode. The old per-window picker shortcut and the option to follow the main picker no longer apply. In the floating window, add **LAB view** or **OKLab view** under **Modules → Pickers**. Put the view and the wheel on opposite faces of one group. Click its button or assign a key under **Settings → Hotkeys → Flip a specific group**. The main window still has its own picker switch and `Ctrl + Shift + 7` shortcut.
 
 ---
 

@@ -103,7 +103,8 @@ class PopupClickShield(QObject):
                     and popup_w.frameGeometry().contains(event.globalPosition().toPoint())):
                 return False
             button = event.button() or Qt.MouseButton.LeftButton
-            name = MOUSE_BUTTON_NAME_BY_QT.get(button)
+            # Left click dismisses popups even though it cannot be a shortcut.
+            name = "LeftButton" if button == Qt.MouseButton.LeftButton else MOUSE_BUTTON_NAME_BY_QT.get(button)
             if self._target is not None and global_hotkeys.is_outside_click_button(name):
                 # A pen driver can send a compatibility mouse up before pen up.
                 release = (QEvent.Type.TabletRelease if kind == QEvent.Type.TabletPress

@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
 from core import autostart, i18n
 from core.config import (
     APP_APPEARANCE_IDS,
+    DEFAULT_HOTKEYS,
     clear_app_appearance_override,
     get_app_appearance_override,
     normalize_app_appearance_id,
@@ -263,9 +264,9 @@ class AppearancePanelMixin:
         fs_active = bool(getattr(fs_ctrl, "is_active", False))
         rg_active = bool(getattr(rg_ctrl, "is_active", False))
 
-        fs_key = self.cfg.get("grayscaleFilterKey", "Ctrl+Alt+D")
+        fs_key = self.cfg.get("grayscaleFilterKey", DEFAULT_HOTKEYS["grayscaleFilterKey"])
         fs_key_disp = display_hotkey(fs_key) if fs_key else i18n.tr("未绑定")
-        rg_key = self.cfg.get("regionGrayscaleKey", "Ctrl+Alt+G")
+        rg_key = self.cfg.get("regionGrayscaleKey", DEFAULT_HOTKEYS["regionGrayscaleKey"])
         rg_key_disp = display_hotkey(rg_key) if rg_key else i18n.tr("未绑定")
 
         if hasattr(self, "lbl_fullscreen_grayscale_status"):

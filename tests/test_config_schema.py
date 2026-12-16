@@ -46,6 +46,43 @@ def test_migrate_config_stamps_version_when_absent():
     assert cfg["pickKey"] == "F2"
 
 
+def test_upgrade_only_previous_defaults_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    old = {
+        "schemaVersion": 9, "workspaceView": "wheel", "pickKey": "Ctrl+Alt+Q",
+        "hideWindowKey": "", "toggleLabLocalKey": "RightButton", "followMouseKey": "F9",
+        "grayscaleFilterKey": "Ctrl+Alt+D", "regionGrayscaleKey": "Ctrl+Alt+G",
+    }
+    (tmp_path / config.HOTKEY_CFG_NAME).write_text(json.dumps(old), encoding="utf-8")
+    updated = config.load_startup_config()
+    assert updated == config.load_hotkey_config() == import_settings(export_settings(old))
+    assert updated["pickKey"] == "Ctrl+Shift+1"
+    assert updated["grayscaleFilterKey"] == "Ctrl+Shift+5"
+    assert updated["regionGrayscaleKey"] == "Ctrl+Shift+6"
+    assert updated["hideWindowKey"] == ""
+    assert updated["followMouseKey"] == "F9"
+    assert updated["toggleLabLocalKey"] == "RightButton"
+    updated["grayscaleFilterKey"] = "Ctrl+Alt+D"
+    config.save_hotkey_config(updated)
+    assert config.load_hotkey_config()["grayscaleFilterKey"] == "Ctrl+Alt+D"
+
+
+def test_new_defaults_do_not_override_existing_shortcuts():
+    updated = config.merge_imported_config({
+        "pickKey": "Ctrl+Alt+Q", "popupMainWindowKey": "Ctrl+Shift+1",
+        "followMouseKey": "Ctrl+Alt+J",
+        "workspacePresets": {"ink": {"workspaceFlips": [{"hotkey": "Shift+Ctrl+2"}]}},
+        "floatingWindowHotkeys": {"wheel": {"tab_key": "ctrl+shift+5"}},
+        "workspaceFlips": [{"hotkey": "Ctrl+Shift+6"}],
+        "floatingWorkspaces": {"wheel": {"groups": [{"hotkey": "Ctrl+Shift+7"}]}},
+    })
+    assert updated["pickKey"] == "Ctrl+Alt+Q"
+    assert updated["popupMainWindowKey"] == "Ctrl+Shift+1"
+    assert updated["followMouseKey"] == "Ctrl+Alt+J"
+    assert updated["grayscaleFilterKey"] == updated["regionGrayscaleKey"] == ""
+    assert updated["toggleLabGlobalKey"] == ""
+
+
 def test_migrate_config_runs_legacy_cleanup_from_version_zero():
     cfg = migrate_config({
         "pickKey": "F2",

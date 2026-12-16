@@ -12,8 +12,8 @@ Colorink features a sub-millisecond hardware grayscale engine powered by **Rust 
 
 | Mode | Default Hotkey | Best For |
 | :--- | :--- | :--- |
-| **Fullscreen / Per-Monitor** | **`Ctrl + Alt + D`** | Turn your entire desktop or **only your pen display** black-and-white while keeping references in full color on your second monitor. |
-| **Multi-Region Window Grayscale** | **`Ctrl + Alt + G`** | Draw up to **64 custom screen rectangles** to inspect focal values and shadows in B&W while the rest of your workspace stays in full color. |
+| **Fullscreen / Per-Monitor** | **`Ctrl + Shift + 5`** | Turn your entire desktop or **only your pen display** black-and-white while keeping references in full color on your second monitor. |
+| **Multi-Region Window Grayscale** | **`Ctrl + Shift + 6`** | Draw up to **64 custom screen rectangles** to inspect focal values and shadows in B&W while the rest of your workspace stays in full color. |
 
 - **Paint right through the filter**: 100% mouse and stylus pass-through — sculpt lighting and values live in grayscale;
 - **Zero layer pollution**: never forget to delete a temporary B&W adjustment layer before exporting again.
@@ -51,4 +51,4 @@ Choose your luminance model under **Settings → Grayscale Filter → Mode**:
 
 1. Open **Settings → Grayscale Filter → Target Display**;
 2. Select your **pen display** (e.g., `1: DISPLAY2`);
-3. Tap `Ctrl + Alt + D` — **only your drawing screen goes OKLCh grayscale while your reference monitor stays in full color**!
+3. Tap `Ctrl + Shift + 5` — **only your drawing screen goes OKLCh grayscale while your reference monitor stays in full color**!

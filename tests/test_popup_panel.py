@@ -621,10 +621,11 @@ def test_settings_sidebar_prompts_and_replaces_conflict_when_visible(qapp, tmp_p
             return self._clicked
 
     monkeypatch.setattr("PyQt6.QtWidgets.QMessageBox", _FakeBox)
-    sidebar.btn_popup_main._finish_capture("Ctrl+Alt+J")
+    follow_key = sidebar.btn_follow.val
+    sidebar.btn_popup_main._finish_capture(follow_key)
 
     assert replaced_calls and "快捷键冲突" in replaced_calls[0]
-    assert host.cfg["popupMainWindowKey"] == "Ctrl+Alt+J"
+    assert host.cfg["popupMainWindowKey"] == follow_key
     assert host.cfg["followMouseKey"] == ""
     assert sidebar.btn_follow.val == ""
     assert sidebar._conflict_banner.isHidden()

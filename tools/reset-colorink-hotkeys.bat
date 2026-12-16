@@ -65,11 +65,13 @@ if exist "%CFG%" (
   echo     %CFG%.bak
   echo.
   echo   Start Colorink again - every hotkey is back to default:
-  echo     pick color ....... Ctrl + Alt + Q
-  echo     hide window ...... Ctrl + Alt + Y
-  echo     follow mouse ..... Ctrl + Alt + J
-  echo     title bar ........ Ctrl + Alt + K
-  echo     grayscale ........ Ctrl + Alt + D
+  echo     pick color ....... Ctrl + Shift + 1
+  echo     follow mouse ..... Ctrl + Shift + 2
+  echo     hide window ...... Ctrl + Shift + 3
+  echo     title bar ........ Ctrl + Shift + 4
+  echo     grayscale ........ Ctrl + Shift + 5
+  echo     region grayscale . Ctrl + Shift + 6
+  echo     flip picker ...... Ctrl + Shift + 7
   echo.
   echo   Keep at least one KEYBOARD hotkey bound. Binding "hide
   echo   window" to a bare mouse button can lock you out again.

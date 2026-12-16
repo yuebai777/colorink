@@ -3,6 +3,7 @@ import mouse as _mouse
 from PyQt6.QtCore import QObject, pyqtSignal
 
 from core import win_hotkey_hooks as _win_hooks
+from core.config import normalize_hotkey
 
 # Replace keyboard/mouse's broken Win32 listen() loops (NULL LPMSG() + inverted
 # GetMessage + leaked HHOOK) before any listener thread starts.
@@ -44,7 +45,6 @@ _bound_hotkeys = {}
 
 # Canonical mouse-button hotkey names (ui.hotkey_button) → mouse-lib button names.
 _MOUSE_BUTTON_NAMES = {
-    "LeftButton": _mouse.LEFT,
     "RightButton": _mouse.RIGHT,
     "MiddleButton": _mouse.MIDDLE,
     "X1": _mouse.X,
@@ -105,10 +105,10 @@ def _to_keyboard_hotkey(normalized: str) -> str:
 
 
 def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
-    if not hotkey_str:
+    if not normalize_hotkey(hotkey_str):
         return
 
-    # Normalize shortcut (e.g. "Ctrl+Alt+J" -> "ctrl+alt+j")
+    # Normalize shortcut (e.g. "Ctrl+Shift+2" -> "ctrl+shift+2")
     normalized = hotkey_str.lower().strip()
 
     # 拒绝同一组合绑定到两个功能：keyboard 库以组合名为字典键，

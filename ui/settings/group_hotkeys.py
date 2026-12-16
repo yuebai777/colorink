@@ -73,7 +73,7 @@ class GroupHotkeysMixin:
         detail = f"{face('front')} ⇄ {face('back')}"
         action = f"{scope} · {group['name']} · {detail}"
         row, button, clear = self._make_hotkey_row(
-            f'__group__:{len(self._group_hotkey_buttons)}', group.get('hotkey', ''),
+            f'__group__:{len(self._group_hotkey_buttons)}', flip.group_hotkey(group),
             partial(self._save_group_hotkey, window, flip.face_identity(group)), allow_mouse=True)
         line = self._hotkey_line(group['name'], row, button, clear, scope, detail, elide_title=True)
         button.setAccessibleName(action)

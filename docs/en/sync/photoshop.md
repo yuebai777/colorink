@@ -27,7 +27,7 @@ Colorink ships a **privilege-free unified user-directory CEP bridge** for Adobe 
 ### Step 2: Start Painting
 1. Launch Photoshop and **open or create a canvas**.
 2. Status in Colorink turns green (**Photoshop Connected**).
-3. Pick with `Ctrl + Alt + Q`, drag the wheel, or mix in the Color Mixer — Photoshop updates instantaneously.
+3. Pick with `Ctrl + Shift + 1`, drag the wheel, or mix in the Color Mixer — Photoshop updates instantaneously.
 
 ---
 

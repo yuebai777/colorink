@@ -27,7 +27,7 @@ Switch modules from the top **PickerTabBar** via click, drag-to-reorder, or scro
 
 ## 2. Color wheels and LAB / OKLab discs
 
-- **Main window:** When the wheel and LAB view are both enabled and ungrouped, use the switch in the main picker. If it’s hidden, open a wheel card’s properties in the main window and check **Global options → Show wheel / LAB switch**. The global shortcut `Ctrl + Alt + L` affects only the main picker.
+- **Main window:** When the wheel and LAB view are both enabled and ungrouped, use the switch in the main picker. If it’s hidden, open a wheel card’s properties in the main window and check **Global options → Show wheel / LAB switch**. The global shortcut `Ctrl + Shift + 7` affects only the main picker.
 - **Switch between LAB and OKLab or compare them:** New installations start with OKLab. Add **LAB view** under **Edit workspace → Modules → Pickers** to switch between the two views using tabs. To see both, drag a view’s grip or card to the bottom edge of **History** or an edge of the picker. Drag the docked view back to the top tab strip to merge it into the picker. See [Docking and face groups](/en/guide/floating-and-layout).
 - **Floating windows:** A floating wheel no longer has a built-in LAB mode. Open **Modules → Pickers** in that window and add **LAB view** or **OKLab view** separately. Flipping the main picker leaves floating windows unchanged.
 - **Grouped pickers:** In either window, place the wheel and view on opposite faces of one group. Click **⇄** next to the workspace icon at the top left to flip the whole group. Once grouped, the main picker uses the group button instead of its own switch.

@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import zip_longest
 
+from core.config import normalize_hotkey
 from ui.panels import registry
 
 # Compatibility names for windows, settings and saved presets.
@@ -20,8 +21,12 @@ def valid_hotkey(value):
     return isinstance(value, str) and len(value) <= 128 and value.isprintable()
 
 
+def group_hotkey(group):
+    return normalize_hotkey(group.get('hotkey')).strip()
+
+
 def set_hotkey(group, value):
-    if key := value.strip():
+    if key := normalize_hotkey(value).strip():
         group['hotkey'] = key
     else:
         group.pop('hotkey', None)
@@ -52,7 +57,7 @@ def button_available(group, disabled=()):
 
 def hotkey_target(group):
     """A native grip drag can reorder both groups and members without a rebind."""
-    key = group.get('hotkey', '').strip()
+    key = group_hotkey(group)
     if key and (group['front'] or group['back']):
         return key, *face_identity(group)
     return None

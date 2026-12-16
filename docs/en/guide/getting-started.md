@@ -34,7 +34,7 @@ Because Colorink is a 100% free, independent open-source project without a comme
 
 ## 3. Core Workspace Overview
 
-1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Combine any of the 17 modules and undo / redo as you go. Click **Done** to finish editing. Press `Ctrl + Alt + K` anytime to hide the entire title bar for ultra-clean floating.
+1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Combine any of the 17 modules and undo / redo as you go. Click **Done** to finish editing. Press `Ctrl + Shift + 4` anytime to hide the entire title bar for ultra-clean floating.
 2. **Module Tab Bar**: Click or scroll to switch between `HSV / VHSV / HLS / RGB / LCH` wheels. Drag tabs to reorder them. New installations start with `OKLab` in the LAB picker. Add **LAB view** under **Edit workspace → Modules → Pickers** to switch between the two views using the same tab strip.
 3. **Dual Swatches, Color Compare & Transparent Capsule**:
    - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
@@ -63,20 +63,20 @@ Click **⇄** next to the workspace icon at the top left of the main window or a
 
 ## 4. Default Shortcuts
 
-Colorink uses `Ctrl + Alt` defaults to stay out of the way of Photoshop, CSP, PhotoCraft, and SAI2 hotkeys:
+Hold `Ctrl + Shift` and press a number from `1` to `7` to use the seven global shortcuts below. Colorink updates a previous default only when the new combination is available in Colorink. Custom and cleared shortcuts stay as you set them. If a shortcut conflicts with your drawing app, change or clear it in **Settings → Hotkeys**.
 
 | Action | Default Shortcut | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| **Global Pixel Magnifier** | `Ctrl + Alt + Q` | Global | Opens full-screen magnifier (`1/2/3` multi-pixel average, `Alt` freeze, `Ctrl` multi-pick) |
-| **Move to cursor** | `Ctrl + Alt + J` | Global | Summons Colorink directly to your cursor in a single press |
-| **Show / Hide Window** | `Ctrl + Alt + Y` | Global | Toggle window visibility to/from system tray |
-| **Show / Hide Title Bar** | `Ctrl + Alt + K` | Global | Switch to minimal borderless floating mode |
-| **Fullscreen / Monitor Grayscale** | `Ctrl + Alt + D` | Global | Toggle OKLCh perceptual grayscale on all screens or a chosen pen display |
-| **Multi-Region Grayscale** | `Ctrl + Alt + G` | Global | Toggle up to 64 custom hardware B&W value-check regions |
+| **Global Pixel Magnifier** | `Ctrl + Shift + 1` | Global | Opens full-screen magnifier (`1/2/3` multi-pixel average, `Alt` freeze, `Ctrl` multi-pick) |
+| **Move to cursor** | `Ctrl + Shift + 2` | Global | Summons Colorink directly to your cursor in a single press |
+| **Show / Hide Window** | `Ctrl + Shift + 3` | Global | Toggle window visibility to/from system tray |
+| **Show / Hide Title Bar** | `Ctrl + Shift + 4` | Global | Switch to minimal borderless floating mode |
+| **Fullscreen / Monitor Grayscale** | `Ctrl + Shift + 5` | Global | Toggle OKLCh perceptual grayscale on all screens or a chosen pen display |
+| **Multi-Region Grayscale** | `Ctrl + Shift + 6` | Global | Toggle up to 64 custom hardware B&W value-check regions |
 | **Cycle tabs (hover)** | `Space` | Hover | Hover over the wheel or a tabbed slider panel to cycle through its tabs |
 | **Flip a specific group** | Unassigned | Global | Give each main or floating group its own shortcut. No hovering required. |
 | **Flip group** | Unassigned | Hover | Flip the group under the pointer, or switch between the wheel and LAB over the ungrouped main picker |
-| **Flip picker** | `Ctrl + Alt + L` | Global | Switch the main picker between wheel and LAB without changing any floating window |
+| **Flip picker** | `Ctrl + Shift + 7` | Global | Switch the main picker between wheel and LAB without changing any floating window |
 | **Failsafe Open Settings** | `Ctrl + Alt + Shift + ,` | Hardcoded | Cannot be unbound — always opens Settings even if hidden |
 
 **Hide and recall with one key:** In **Settings → Hotkeys → Window controls**, check **Move to cursor when showing**. Press your **Show / hide window** shortcut (such as `J`) once to hide, move the pointer, then press again to show the window at the cursor. A locked window reappears in place. Keep **Move to cursor** if you also want a one-press shortcut to pull an already visible window straight to the cursor without hiding it first (or click **Clear** if you do not need it).

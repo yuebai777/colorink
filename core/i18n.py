@@ -495,7 +495,7 @@ _EN: dict[str, str] = {
     "类 SAI": "SAI-like",
     "类 PS": "PS-like",
     "未绑定": "Unbound",
-    "请按键盘或鼠标键...": "Press a key or click…",
+    "请按键，左键取消": "Press a key, left click cancels",
     "请按键盘...": "Press a key...",
     "复制 RGB": "Copy RGB",
     "复制 HEX": "Copy HEX",

@@ -8,7 +8,7 @@ Colorink includes a native-DPI full-screen pixel magnifier, multi-pixel average 
 
 ## 1. Summoning the Magnifier
 
-Press **`Ctrl + Alt + Q`** anywhere (customizable to mouse side buttons or stylus keys):
+Press **`Ctrl + Shift + 1`** anywhere (customizable to mouse side buttons or stylus keys):
 - Captures the screen off-screen instantaneously and opens a crisp pixel grid around your cursor;
 - Automatically repositions its readout panel away from your cursor, showing the **live color dot**, **zoom factor**, **sampling size (`1×1 / 3×3 / 5×5`)**, **HEX**, and **RGB** values;
 - **Zero Self-Interference**: Colorink excludes its own windows and cursor shadows during capture;

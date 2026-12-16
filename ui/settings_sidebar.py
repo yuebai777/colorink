@@ -39,21 +39,21 @@ if TYPE_CHECKING:
     from ui.main_window import MainWindow
 
 
-# UI name → (stored key, default, action, scope). Keep the existing config keys
+# UI name → (stored key, action, scope). Keep the existing config keys
 # even though a local flip now works on groups of arbitrary modules.
 _HOTKEYS = {
-    'hide': ('hideWindowKey', 'Ctrl+Alt+Y', '显示 / 隐藏窗口', ''),
-    'follow': ('followMouseKey', 'Ctrl+Alt+J', '移到鼠标位置', ''),
-    'title_bar': ('toggleTitleBarKey', 'Ctrl+Alt+K', '标题栏显示/隐藏', ''),
-    'lab_local': ('toggleLabLocalKey', '', '翻转当前组', '指针处'),
-    'lab_toggle': ('toggleLabKey', 'Space', '切换标签页', '指针处'),
-    'lab_global': ('toggleLabGlobalKey', 'Ctrl+Alt+L', '主取色区翻面', '全局'),
-    'wheel_tab_global': ('toggleWheelTabGlobalKey', '', '切换色轮标签', '全局'),
-    'slider_tab_global': ('toggleSliderTabGlobalKey', '', '切换滑条标签', '全局'),
-    'pick': ('pickKey', 'Ctrl+Alt+Q', '全局取色', ''),
-    'grayscale': ('grayscaleFilterKey', 'Ctrl+Alt+D', '全屏灰度滤镜', ''),
-    'region_grayscale': ('regionGrayscaleKey', 'Ctrl+Alt+G', '区域灰度滤镜', ''),
-    'popup_main': ('popupMainWindowKey', '', '主窗口', ''),
+    'hide': ('hideWindowKey', '显示 / 隐藏窗口', ''),
+    'follow': ('followMouseKey', '移到鼠标位置', ''),
+    'title_bar': ('toggleTitleBarKey', '标题栏显示/隐藏', ''),
+    'lab_local': ('toggleLabLocalKey', '翻转当前组', '指针处'),
+    'lab_toggle': ('toggleLabKey', '切换标签页', '指针处'),
+    'lab_global': ('toggleLabGlobalKey', '主取色区翻面', '全局'),
+    'wheel_tab_global': ('toggleWheelTabGlobalKey', '切换色轮标签', '全局'),
+    'slider_tab_global': ('toggleSliderTabGlobalKey', '切换滑条标签', '全局'),
+    'pick': ('pickKey', '全局取色', ''),
+    'grayscale': ('grayscaleFilterKey', '全屏灰度滤镜', ''),
+    'region_grayscale': ('regionGrayscaleKey', '区域灰度滤镜', ''),
+    'popup_main': ('popupMainWindowKey', '主窗口', ''),
 }
 
 
@@ -249,9 +249,9 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             return layout
 
         def action(layout, name, detail=''):
-            key, default, label, scope = _HOTKEYS[name]
+            key, label, scope = _HOTKEYS[name]
             row, button, clear = self._make_hotkey_row(
-                key, self.cfg.get(key, default), self.save_hotkeys, allow_mouse=True)
+                key, self.cfg.get(key, config.DEFAULT_HOTKEYS[key]), self.save_hotkeys, allow_mouse=True)
             setattr(self, f'btn_{name}', button)
             setattr(self, f'btn_{name}_none', clear)
             line = self._hotkey_line(i18n.tr(label), row, button, clear, scope, detail)
@@ -354,9 +354,9 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self._refresh_workspace_pages()
         
         # 1. Hotkeys
-        for name, (key, default, _, _) in _HOTKEYS.items():
+        for name, (key, _, _) in _HOTKEYS.items():
             button = getattr(self, f'btn_{name}')
-            self._set_key(button, self.cfg.get(key, default))
+            self._set_key(button, self.cfg.get(key, config.DEFAULT_HOTKEYS[key]))
         self.cb_follow_mouse.blockSignals(True)
         self.cb_follow_mouse.setChecked(self.cfg.get("followMouseEnabled", False))
         self.cb_follow_mouse.blockSignals(False)
@@ -517,7 +517,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
     def _collect_hotkey_slots(self) -> list[tuple[str, str, object]]:
         slots: list[tuple[str, str, object]] = []
         group_keys = {btn.val for btn in self._group_hotkey_buttons}
-        for name, (_, _, label, _) in _HOTKEYS.items():
+        for name, (_, label, _) in _HOTKEYS.items():
             btn = getattr(self, f'btn_{name}')
             val = btn.val or ''
             if name in ('lab_local', 'lab_toggle') and is_mouse_hotkey(val):
@@ -855,7 +855,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
     def save_hotkeys(self, new_val=None):
         active = self.sender()
-        for name, (key, _, _, _) in _HOTKEYS.items():
+        for name, (key, _, _) in _HOTKEYS.items():
             self.cfg[key] = getattr(self, f'btn_{name}').val
         self.cfg['popupBlockOutsideClick'] = self.cb_popup_block_click.isChecked()
         self._sync_hotkey_none_buttons()

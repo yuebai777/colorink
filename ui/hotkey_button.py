@@ -17,7 +17,6 @@ from core import i18n
 # ── Canonical mouse-button hotkey names ────────────────────────────────
 
 MOUSE_BUTTON_NAME_BY_QT = {
-    Qt.MouseButton.LeftButton: "LeftButton",
     Qt.MouseButton.RightButton: "RightButton",
     Qt.MouseButton.MiddleButton: "MiddleButton",
     Qt.MouseButton.XButton1: "X1",
@@ -25,7 +24,6 @@ MOUSE_BUTTON_NAME_BY_QT = {
 }
 
 MOUSE_BUTTON_DISPLAY = {
-    "LeftButton": "鼠标左键",
     "RightButton": "鼠标右键",
     "MiddleButton": "鼠标中键",
     "X1": "鼠标侧键1",
@@ -106,14 +104,15 @@ def parse_key_event(event: QKeyEvent) -> str:
         key_str = "Down"
     elif Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
         key_str = chr(key)
+    elif modifiers & Qt.KeyboardModifier.ShiftModifier and 0x30 <= event.nativeVirtualKey() <= 0x39:
+        # On Windows Qt may report "!" for Shift+1. Bind the underlying
+        # number-row key so the keyboard hook and settings agree.
+        key_str = chr(event.nativeVirtualKey())
 
-    # Ignore standalone modifier press
-    if not key_str and key in [Qt.Key.Key_Control, Qt.Key.Key_Shift, Qt.Key.Key_Alt, Qt.Key.Key_Meta]:
+    if not key_str:
         return ""
 
-    if key_str:
-        parts.append(key_str)
-
+    parts.append(key_str)
     return "+".join(parts)
 
 
@@ -135,6 +134,10 @@ class HotkeyButton(QPushButton):
 
     def mousePressEvent(self, event):
         if self.waiting_for_key:
+            # Mouse capture redirects even clicks outside this button here.
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._cancel_capture()
+                return
             # Capturing: record the pressed mouse button (when allowed) or
             # keep waiting for a keyboard key.
             if self.allow_mouse:
@@ -145,7 +148,7 @@ class HotkeyButton(QPushButton):
         if event.button() == Qt.MouseButton.LeftButton:
             self.waiting_for_key = True
             _set_capture_active(True)
-            self.setText(i18n.tr("请按键盘或鼠标键...") if self.allow_mouse
+            self.setText(i18n.tr("请按键，左键取消") if self.allow_mouse
                          else i18n.tr("请按键盘..."))
             self.grabKeyboard()
             self.grabMouse()

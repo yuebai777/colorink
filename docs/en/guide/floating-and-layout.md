@@ -119,9 +119,9 @@ Drag **Background Opacity** in **Settings → Interface**:
 ## 3. Pen-Tip Popup & Menu Auto-Hide
 
 - **CSP-Style Pen-Tip Popup**: Bind a temporary popup hotkey for the main window or any floating panel under **Settings → Hotkeys**. Press to summon centered at your pen tip; **click outside onto your canvas to auto-hide** and snap back;
-- **Move to cursor (`Ctrl + Alt + J`)**: Summons and moves Colorink straight to your cursor in one press even if hidden;
+- **Move to cursor (`Ctrl + Shift + 2`)**: Summons and moves Colorink straight to your cursor in one press even if hidden;
 - **Auto-Hide on App Menus (`hideOnPopupMenu`)**: Enable in **Settings → Window** so Colorink automatically steps aside whenever Photoshop, CSP, PhotoCraft, or SAI2 opens a top or right-click dropdown menu, then reappears once closed;
-- **No-Focus Mode & Title Bar Toggle**: Enabled by default (`WS_EX_NOACTIVATE`) so painting hotkeys never lose focus; press **`Ctrl + Alt + K`** to hide or show the title bar.
+- **No-Focus Mode & Title Bar Toggle**: Enabled by default (`WS_EX_NOACTIVATE`) so painting hotkeys never lose focus; press **`Ctrl + Shift + 4`** to hide or show the title bar.
 
 ---
 

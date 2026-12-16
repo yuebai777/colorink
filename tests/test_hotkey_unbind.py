@@ -12,7 +12,7 @@ import pytest
 from PyQt6.QtCore import QEvent
 
 from core import i18n
-from core.config import load_hotkey_config
+from core.config import DEFAULT_HOTKEYS, load_hotkey_config
 
 # config key → the sidebar attribute stem holding its widgets
 HOTKEY_WIDGETS = {
@@ -214,6 +214,66 @@ def test_delete_and_backspace_unbind_during_capture(sidebar):
     assert sidebar.cfg["pickKey"] == ""
 
 
+def test_left_click_cancels_capture_and_side_button_still_binds(sidebar):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    from ui.hotkey_button import capture_active
+
+    button = sidebar.btn_grayscale
+    changed = []
+    button.hotkeyChanged.connect(changed.append)
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert capture_active()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert not capture_active() and not button.waiting_for_key
+    assert not changed
+    assert button.val == sidebar.cfg["grayscaleFilterKey"] == DEFAULT_HOTKEYS["grayscaleFilterKey"]
+
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(button, Qt.MouseButton.XButton1)
+    assert changed == ["X1"]
+
+
+def test_legacy_left_click_hotkeys_are_unbound(tmp_path, monkeypatch):
+    from core import config
+    from ui.panels import flip
+
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    cfg = config.default_hotkey_config()
+    cfg.update(grayscaleFilterKey="LeftButton", toggleLabKey=" leftbutton ",
+               regionGrayscaleKey="MiddleButton", pickKey="Left",
+               floatingWindowHotkeys={"wheel": {"tab_key": "LeftButton", "popup_key": "X2"}})
+    config.save_hotkey_config(cfg)
+    for loaded in (config.load_startup_config(), config.load_hotkey_config(),
+                   config.import_settings(config.export_settings(cfg))):
+        assert loaded["grayscaleFilterKey"] == loaded["toggleLabKey"] == ""
+        assert loaded["regionGrayscaleKey"] == "MiddleButton"
+        assert loaded["pickKey"] == "Left"
+        prefs = config.get_floating_window_hotkeys(loaded, "wheel")
+        assert prefs["tab_key"] == "" and prefs["popup_key"] == "X2"
+    group = {"front": ["wheel"], "back": [], "hotkey": "LeftButton"}
+    assert flip.hotkey_target(group) is None
+    flip.clean_group_options([group])
+    assert "hotkey" not in group
+
+
+def test_left_button_never_registers_but_still_dismisses_popups(monkeypatch):
+    from core import global_hotkeys
+    from ui.window.hotkey_mixin import HotkeyMixin
+
+    calls = []
+    monkeypatch.setattr(global_hotkeys, "_bound_mouse_names", {})
+    monkeypatch.setattr(global_hotkeys, "_bound_mouse_hotkeys", {})
+    monkeypatch.setattr(global_hotkeys._win_hooks, "ensure_hooks_alive", lambda **kw: None)
+    monkeypatch.setattr(global_hotkeys._mouse, "on_button", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(global_hotkeys.keyboard, "add_hotkey", lambda *a, **kw: calls.append(a))
+    HotkeyMixin._bind_global_slot("grayscaleFilterKey", "LeftButton")
+    global_hotkeys.bind_mouse_hotkey("regionGrayscaleKey", "LeftButton")
+    assert not calls
+    assert global_hotkeys.is_outside_click_button("LeftButton")
+
+
 def test_escape_cancels_capture_without_unbinding(sidebar):
     """Escape must never destroy a binding — it only cancels the recording."""
     from PyQt6.QtCore import Qt
@@ -225,8 +285,22 @@ def test_escape_cancels_capture_without_unbinding(sidebar):
         QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape,
         Qt.KeyboardModifier.NoModifier))
 
-    assert button.val == "Ctrl+Alt+Q"
+    assert button.val == DEFAULT_HOTKEYS["pickKey"]
     assert button.waiting_for_key is False
+
+
+def test_shifted_digit_capture_uses_windows_number_key(sidebar):
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    button = sidebar.btn_grayscale
+    button.waiting_for_key = True
+    mods = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+    button.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Home, mods))
+    assert button.waiting_for_key
+    button.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Percent, mods, 6, 0x35, 0, "%"))
+    assert not button.waiting_for_key
+    assert button.val == sidebar.cfg["grayscaleFilterKey"] == "Ctrl+Shift+5"
 
 
 def test_unbound_values_survive_a_real_disk_round_trip(tmp_path, monkeypatch):

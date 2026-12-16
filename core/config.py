@@ -110,22 +110,40 @@ def save_window_config(cfg):
     except Exception:
         pass
 
+
+_HOTKEY_DEFAULTS_VERSION = 2
+DEFAULT_HOTKEYS = {
+    "pickKey": "Ctrl+Shift+1",
+    "followMouseKey": "Ctrl+Shift+2",
+    "hideWindowKey": "Ctrl+Shift+3",
+    "toggleTitleBarKey": "Ctrl+Shift+4",
+    "grayscaleFilterKey": "Ctrl+Shift+5",
+    "regionGrayscaleKey": "Ctrl+Shift+6",
+    "toggleLabGlobalKey": "Ctrl+Shift+7",
+    "toggleLabKey": "Space",          # 悬停时切换标签页
+    "toggleLabLocalKey": "",          # 翻转悬停分组
+    "popupMainWindowKey": "",         # 主窗口笔尖弹出
+    "toggleWheelTabGlobalKey": "",
+    "toggleSliderTabGlobalKey": "",
+}
+
+_PREVIOUS_GLOBAL_HOTKEYS = {
+    "pickKey": "Ctrl+Alt+Q",
+    "followMouseKey": "Ctrl+Alt+J",
+    "hideWindowKey": "Ctrl+Alt+Y",
+    "toggleTitleBarKey": "Ctrl+Alt+K",
+    "grayscaleFilterKey": "Ctrl+Alt+D",
+    "regionGrayscaleKey": "Ctrl+Alt+G",
+    "toggleLabGlobalKey": "Ctrl+Alt+L",
+}
+
+
 def default_hotkey_config():
     """Return a fresh copy of the default hotkey/settings config."""
     return {
-        "pickKey": "Ctrl+Alt+Q",
-        "followMouseKey": "Ctrl+Alt+J",
-        "popupMainWindowKey": "",         # 全局快捷键: 主窗口 CSP 式笔尖弹出/弹回
+        **DEFAULT_HOTKEYS,
+        "hotkeyDefaultsVersion": _HOTKEY_DEFAULTS_VERSION,
         "popupBlockOutsideClick": False,   # 弹回时拦截面板外的整次点击或落笔
-        "hideWindowKey": "Ctrl+Alt+Y",
-        "toggleTitleBarKey": "Ctrl+Alt+K",  # 全局快捷键: 切换标题栏（设置/最小化/关闭那一栏）显隐
-        "grayscaleFilterKey": "Ctrl+Alt+D",
-        "regionGrayscaleKey": "Ctrl+Alt+G",  # 全局快捷键: 开关窗口/区域灰度滤镜
-        "toggleLabKey": "Space",          # 局域快捷键: 悬停色轮/LAB或滑条标签页区域切换到下一个标签页
-        "toggleWheelTabGlobalKey": "",    # 全局快捷键: 任意位置切换色轮/LAB标签页（及跟随的浮窗）
-        "toggleSliderTabGlobalKey": "",   # 全局快捷键: 任意位置切换滑条标签页（及跟随的浮窗）
-        "toggleLabLocalKey": "",          # 局域快捷键: 翻转悬停分组，未分组时仅主取色区在色轮/LAB 间切换
-        "toggleLabGlobalKey": "Ctrl+Alt+L",   # 全局快捷键: 任意位置切换主取色区的色轮/LAB视图
         "floatingWindowHotkeys": {},      # 各独立浮窗的跟随设置与独立快捷键: {panel_id: {...}}
         "showLabToggleButton": True,      # 主取色区未分组时的色轮/LAB 切换按钮
         "showLabShapeButton": True,       # 显示/隐藏 LAB 视图形状切换按钮
@@ -563,11 +581,62 @@ def migrate_config(cfg: dict) -> dict:
     return cfg
 
 
+def normalize_hotkey(value: object) -> str:
+    """Discard legacy left-click bindings without changing the keyboard Left arrow."""
+    if not isinstance(value, str) or value.strip().casefold() == "leftbutton":
+        return ""
+    return value
+
+
+def _upgrade_default_hotkeys(cfg: dict) -> None:
+    """Move unchanged bindings once, without taking a custom shortcut."""
+    version = cfg.get("hotkeyDefaultsVersion")
+    if isinstance(version, int) and version >= _HOTKEY_DEFAULTS_VERSION:
+        return
+
+    def shortcut(value):
+        return frozenset(part.strip() for part in normalize_hotkey(value).casefold().split("+"))
+
+    occupied = {shortcut(cfg.get(key)) for key in DEFAULT_HOTKEYS}
+    for prefs in cfg.get("floatingWindowHotkeys", {}).values():
+        if isinstance(prefs, dict):
+            occupied.update(shortcut(prefs.get(k)) for k in ("tab_key", "popup_key"))
+
+    def reserve_groups(groups):
+        if isinstance(groups, list):
+            occupied.update(shortcut(g.get("hotkey")) for g in groups if isinstance(g, dict))
+
+    def reserve_workspace(workspace):
+        reserve_groups(workspace.get("workspaceFlips"))
+        floats = workspace.get("floatingWorkspaces")
+        if isinstance(floats, dict):
+            for window in floats.values():
+                if isinstance(window, dict):
+                    reserve_groups(window.get("groups"))
+
+    reserve_workspace(cfg)
+    presets = cfg.get("workspacePresets")
+    if isinstance(presets, dict):
+        for preset in presets.values():
+            if isinstance(preset, dict):
+                reserve_workspace(preset)
+
+    for key, old in _PREVIOUS_GLOBAL_HOTKEYS.items():
+        new = DEFAULT_HOTKEYS[key]
+        if shortcut(new) in occupied:
+            cfg.setdefault(key, "")
+        elif cfg.get(key) == old:
+            cfg[key] = new
+    cfg["hotkeyDefaultsVersion"] = _HOTKEY_DEFAULTS_VERSION
+
+
 def _merge_with_defaults(loaded: dict) -> dict:
     """Back-fill missing keys from the default config, preserving user values."""
     for key, value in default_hotkey_config().items():
         if key not in loaded:
             loaded[key] = value
+        elif key.endswith("Key"):
+            loaded[key] = normalize_hotkey(loaded[key])
     return loaded
 
 
@@ -696,15 +765,12 @@ def get_floating_window_hotkeys(cfg: dict | None, window_id: str) -> dict:
     raw = ((cfg or {}).get("floatingWindowHotkeys") or {}).get(window_id)
     if not isinstance(raw, dict):
         raw = {}
-    tab_key = raw.get("tab_key", "")
-    lab_key = raw.get("lab_key", "")
-    popup_key = raw.get("popup_key", "")
     return {
         "follow_global_wheel_tab": bool(raw.get("follow_global_wheel_tab", False)),
         "follow_global_slider_tab": bool(raw.get("follow_global_slider_tab", False)),
-        "tab_key": tab_key if isinstance(tab_key, str) else "",
-        "lab_key": lab_key if isinstance(lab_key, str) else "",
-        "popup_key": popup_key if isinstance(popup_key, str) else "",
+        "tab_key": normalize_hotkey(raw.get("tab_key")),
+        "lab_key": normalize_hotkey(raw.get("lab_key")),
+        "popup_key": normalize_hotkey(raw.get("popup_key")),
     }
 
 
@@ -864,7 +930,9 @@ def merge_imported_config(imported: dict) -> dict:
     if legacy_lab_tabs and "labVisualizerTabs" not in merged:
         merged["labVisualizerTabs"] = normalize_lab_visualizer_order(
             merged.get("labVisualizerOrder"))
-    return normalize_slider_orders(_normalize_window_hotkeys(_merge_with_defaults(merged)))
+    _normalize_window_hotkeys(merged)
+    _upgrade_default_hotkeys(merged)
+    return normalize_slider_orders(_merge_with_defaults(merged))
 
 
 def import_settings(data) -> dict:
