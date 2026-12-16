@@ -1,3 +1,17 @@
+## v1.9.5
+
+进一步加固无焦点浮层与数位板焦点归还逻辑以彻底避免干扰 Photoshop Wintab 压感，同时修复 Windows 11 下设置页数字输入框裁剪与工作区滑块高度不足的问题。
+
+### 修复
+
+- **Photoshop / Wintab 无焦点浮层与笔尖焦点归还加固（`ui/color_picker_overlay.py`、`ui/panels/floating.py`、`ui/window/popup_shield.py`、`ui/widgets/slider_value_label.py`、`ui/widgets/gradient_slider.py`、`ui/window/layout.py`）**：
+  - 为 `SetWindowPos` 补齐 `SWP_NOACTIVATE` 标志，避免刷新浮窗与吸管覆盖层扩展样式时抢占绘画软件焦点。
+  - 为弹窗点击遮罩 `_ShieldWindow` 与滑块数值微调器 `_ValueStepper` 增加 `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` 拦截，并为渐变滑块与遮罩设置 `NoFocus`；拖动滑块期间不再误弹出数值微调器。
+  - 在 `TabletPress` 阶段当 `focus_guard.capture()` 未命中前台窗口时回退调用 `capture_drawing_app_fallback()`，确保抬笔后稳定将 Wintab 上下文还给绘画软件。
+- **Windows 11 数字输入框与工作区滑块尺寸修复（`ui/settings/settings_helpers.py`、`ui/settings/workspace_properties.py`、`ui/workspace_float_pages.py`）**：
+  - 修复 `NonScrollSpinBox` 在 Windows 11 原生样式下的上下箭头定位，并在 `sizeHint()` 中补足原生输入框内边距宽度，解决带 `px` / `%` 后缀的数值显示被截断的问题；浮窗布局页的间距输入框改为 `setMinimumWidth(72)` 避免硬裁剪。
+  - 为工作区属性页水平滑块设置 `18px` 最小高度，避免 Windows 下滑块手柄上下边缘被裁切。
+
 ## v1.9.4
 
 为各色轮与 LAB/OKLab 视图新增按模块独立保存的取色器选项，新增独立前景/背景色条可视化图解编辑器与加宽前景色块选项，并将 SV 锁定统一升级为「太阳锁」体验。
