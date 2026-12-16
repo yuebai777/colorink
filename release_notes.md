@@ -1,3 +1,21 @@
+## v1.9.3
+
+全面升级 Rust DComp 硬件灰度滤镜以支持竖屏/旋转显示器并消除分层窗口自激重绘，同时将默认全局快捷键统一调整为 `Ctrl+Shift+1~7` 并禁止鼠标左键误绑定。
+
+### 修复
+
+- **DComp 硬件灰度引擎竖屏旋转适配与性能优化（`native_dcomp/src/lib.rs`、`native_dcomp/dcomp_filter.dll`、`core/dcomp_grayscale.py`、`core/region_grayscale.py`）**：
+  - 新增 `OutputTransform` 支持 90°/180°/270° 旋转屏幕与竖屏显示器的 DXGI 桌面复制坐标变换与像素边缘裁剪，彻底修复竖屏下灰度画面方向错位或区域偏移。
+  - 新增 `changed_gray_band` 差异行带更新以打破分层窗口自激脏区循环，合并挂起的多帧捕获并避免静止副屏阻塞共享 D3D11 设备，同时修复快速开关灰度时陈旧帧残留问题。
+- **防止鼠标左键误绑为快捷键（`core/config.py`、`core/global_hotkeys.py`、`ui/hotkey_button.py`、`ui/panels/flip.py`、`ui/window/popup_shield.py`）**：
+  - 彻底拦截并清理 `LeftButton`（鼠标左键）误绑定，同时保留键盘左方向键及弹窗外部左键点击弹回功能。
+
+### 变更
+
+- **默认全局快捷键升级为 `Ctrl+Shift+1~7`（`core/config.py`、`tools/reset-colorink-hotkeys.bat`）**：
+  - 7 项默认全局快捷键（取色、跟随鼠标、显隐窗口、显隐标题栏、全屏灰度、区域灰度、全局切换色轮/LAB）调整为 `Ctrl+Shift+1` 至 `Ctrl+Shift+7`，避开常见软件冲突；老用户自定义的快捷键原样保留，未改过的旧默认项会自动一次性安全迁移（跳过已被占用的按键）。
+  - 同步更新 `README.md`、中英文文档站各指南页与 FAQ 中的快捷键说明。
+
 ## v1.9.2
 
 为应用内自动更新新增多镜像并发测速与自动线路回退，同时精修滑块数值读数缩放、边框主题与 SAI 风格色轮渲染细节。
