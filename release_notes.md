@@ -1,13 +1,13 @@
 ## v1.9.5
 
-进一步加固无焦点浮层与数位板焦点归还逻辑以彻底避免干扰 Photoshop Wintab 压感，同时修复 Windows 11 下设置页数字输入框裁剪与工作区滑块高度不足的问题。
+全面加固无焦点浮层与数位板焦点归还逻辑，防止浮窗、吸管遮罩与控件误抢焦点导致优动漫（UDM）/ CSP / Photoshop 触发失焦并影响联动同步与 Wintab 压感，同时修复 Windows 11 下设置页数字输入框裁剪与工作区滑块高度不足的问题。
 
 ### 修复
 
-- **Photoshop / Wintab 无焦点浮层与笔尖焦点归还加固（`ui/color_picker_overlay.py`、`ui/panels/floating.py`、`ui/window/popup_shield.py`、`ui/widgets/slider_value_label.py`、`ui/widgets/gradient_slider.py`、`ui/window/layout.py`）**：
-  - 为 `SetWindowPos` 补齐 `SWP_NOACTIVATE` 标志，避免刷新浮窗与吸管覆盖层扩展样式时抢占绘画软件焦点。
+- **优动漫 / CSP / Photoshop 无焦点浮层与笔尖焦点归还加固（`ui/color_picker_overlay.py`、`ui/panels/floating.py`、`ui/window/popup_shield.py`、`ui/widgets/slider_value_label.py`、`ui/widgets/gradient_slider.py`、`ui/window/layout.py`）**：
+  - 为 `SetWindowPos` 补齐 `SWP_NOACTIVATE` 标志，避免刷新浮窗与吸管覆盖层扩展样式时向优动漫 / CSP / Photoshop 发送 `WM_NCACTIVATE(0)` / `WM_KILLFOCUS` 导致失焦与颜色联动/窗口状态异常。
   - 为弹窗点击遮罩 `_ShieldWindow` 与滑块数值微调器 `_ValueStepper` 增加 `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` 拦截，并为渐变滑块与遮罩设置 `NoFocus`；拖动滑块期间不再误弹出数值微调器。
-  - 在 `TabletPress` 阶段当 `focus_guard.capture()` 未命中前台窗口时回退调用 `capture_drawing_app_fallback()`，确保抬笔后稳定将 Wintab 上下文还给绘画软件。
+  - 在 `TabletPress` 阶段当 `focus_guard.capture()` 未命中前台窗口时回退调用 `capture_drawing_app_fallback()`，确保抬笔后稳定将激活与 Wintab 上下文归还给绘画软件。
 - **Windows 11 数字输入框与工作区滑块尺寸修复（`ui/settings/settings_helpers.py`、`ui/settings/workspace_properties.py`、`ui/workspace_float_pages.py`）**：
   - 修复 `NonScrollSpinBox` 在 Windows 11 原生样式下的上下箭头定位，并在 `sizeHint()` 中补足原生输入框内边距宽度，解决带 `px` / `%` 后缀的数值显示被截断的问题；浮窗布局页的间距输入框改为 `setMinimumWidth(72)` 避免硬裁剪。
   - 为工作区属性页水平滑块设置 `18px` 最小高度，避免 Windows 下滑块手柄上下边缘被裁切。
