@@ -1,0 +1,28 @@
+[package]
+name = "colorink-watcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "ColorinkWatcher"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading", "Win32_Security", "Win32_System_RemoteDesktop",
+    "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming"
+] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+

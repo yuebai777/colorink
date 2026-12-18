@@ -1,8 +1,36 @@
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+
+WATCHER_EXE = Path("native_watcher/target/release/ColorinkWatcher.exe")
+
+
+def _build_watcher():
+    try:
+        # The watcher survives a onefile exit. Loading VCRUNTIME140.dll from
+        # PyInstaller's temporary directory would block the parent's cleanup.
+        subprocess.run([
+            "cargo", "rustc", "--release", "--locked",
+            "--manifest-path", "native_watcher/Cargo.toml",
+            "--", "-C", "target-feature=+crt-static",
+        ], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Cannot build ColorinkWatcher.exe: {exc}") from exc
+    if not WATCHER_EXE.is_file() or not WATCHER_EXE.stat().st_size:
+        raise SystemExit(f"Missing or empty build output: {WATCHER_EXE}")
+
+
+def watcher_datas(spec_dir, work_dir):
+    """Both PyInstaller specs require the unmodified EXE and its SHA-256."""
+    exe = Path(spec_dir) / WATCHER_EXE
+    checksum = Path(work_dir) / "ColorinkWatcher.sha256"
+    checksum.write_text(hashlib.sha256(exe.read_bytes()).hexdigest(), encoding="ascii")
+    return [(str(exe), "watcher"), (str(checksum), "watcher")]
 
 
 def _strip_dist(dist_dir: str):
@@ -197,6 +225,7 @@ def build(skip_installer: bool = False):
         subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller"], check=True)
 
     version = _verify_version_consistency()
+    _build_watcher()
 
     # Clean
     for d in ["build", "dist"]:

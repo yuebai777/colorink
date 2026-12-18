@@ -40,7 +40,7 @@ def _layout():
         slidersTabs=True, historyRows=4, mixerRowSpacing=7, mixerColorSpace="oklab",
         panelTopGap=0, showSlidersSwatchBar=True, orderSlidersMixer=1,
         orderSlidersRGB=9, wheelModuleTabs=["hsv", "lch"], hideHueRing=True,
-        labVisualizerOrder=["oklab", "lab"], labViewShape="disc", svLockSpace="vhsv",
+        labVisualizerOrder=["oklab", "lab"], labViewShape="disc", svLockSpace="lch",
         pickerDocks={"left": store.dump(tree.Leaf("sliders.rgb"))},
         floatingWheelPageOptions={"wheel.lch": {"view": "lab", "buttons": False}},
     )
@@ -51,6 +51,19 @@ def _layout():
         "mixer": store.FloatingState(rect, group_id="history", user_resized=True),
     })
     return cfg
+
+
+@pytest.mark.parametrize("old", ["hsv", "vhsv", "hls"])
+def test_legacy_lock_mode_preserves_layout_and_uses_oklch(old):
+    from ui.panels.layout_codec import valid_snapshot
+
+    snapshot = capture(_layout()) | {"svLockSpace": old}
+    assert valid_snapshot(snapshot)
+    dst = {"svLockEnabled": True}
+    restore(dst, snapshot)
+    assert dst["svLockSpace"] == "oklch"
+    assert dst["svLockEnabled"]
+    assert dst["wheelModuleTabs"] == ["hsv", "lch"]
 
 
 def test_round_trip_is_deep_and_limited_to_workspace():

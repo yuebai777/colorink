@@ -1,0 +1,23 @@
+{
+  "valid": [
+    ["\\\\?\\D:\\画 图\\SaI2.EXE", "d:\\画 图\\sai2.exe"],
+    ["D:/Art Tools/墨.exe", "d:\\art tools\\墨.exe"]
+  ],
+  "invalid": [
+    "C:sai2.exe", "sai2.exe", "\\\\server\\share\\sai2.exe",
+    "\\\\?\\UNC\\host\\share\\sai2.exe", "\\\\.\\C:\\sai2.exe",
+    "D:\\sai2.exe --open", "D:\\a:stream.exe", "D:\\sai2.lnk",
+    "D:\\COLORINK.exe", "D:\\ColorinkWatcher.exe",
+    "D:\\..\\paint.exe", "D:\\tools.\\paint.exe", "D:\\paint\u0000.exe",
+    "D:\\tools\\*.exe", "D:\\tools\\paint?.exe", "D:\\tools\\\"paint.exe",
+    "D:\\tools\\paint\u0085.exe"
+  ],
+  "invalid_config": [
+    {},
+    {"schemaVersion":11, "openAtLogin":false, "drawingStartupPaths":["D:\\sai2.exe"]},
+    {"schemaVersion":10, "openAtLogin":true, "drawingStartupPaths":["D:\\sai2.exe"]},
+    {"schemaVersion":10, "openAtLogin":false, "drawingStartupPaths":"D:\\sai2.exe"},
+    {"schemaVersion":10, "openAtLogin":false, "drawingStartupPaths":[null]},
+    {"schemaVersion":10, "openAtLogin":false, "drawingStartupPaths":[]}
+  ]
+}

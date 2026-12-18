@@ -9,7 +9,7 @@ reopened on activation, making the next stylus stroke start without pressure.
 """
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 
 
@@ -21,13 +21,20 @@ def qapp():
 
 @pytest.fixture(scope="module")
 def win(qapp):
+    from core import global_hotkeys
     from ui.main_window import MainWindow
     w = MainWindow()
     w.sync_thread.sync_enabled = False
     yield w
+    for timer in w.findChildren(QTimer):
+        timer.stop()
     w.sync_thread.stop()
     w.sync_thread.wait(500)
-    w.close()
+    w.hide()
+    w.deleteLater()
+    qapp.sendPostedEvents(w, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    global_hotkeys.unbind_all()
 
 
 def test_no_focus_flags_kept_while_settings_are_open(win, monkeypatch):

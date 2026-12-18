@@ -4,7 +4,7 @@ import math
 import time
 
 import numpy as np
-from PyQt6.QtCore import QPointF, QRectF, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -1261,23 +1261,45 @@ class LabSlider(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255) if self.L < 50.0 else QColor(0, 0, 0), 2))
         painter.drawLine(0, cy, w, cy)
 
+    def _begin_drag(self, pos):
+        self.dragging = True
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self.interactionStarted.emit()
+        self.handle_mouse(pos)
+
+    def _end_drag(self):
+        was_dragging = self.dragging
+        self.dragging = False
+        self.unsetCursor()
+        if was_dragging:
+            self.interactionFinished.emit()
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.dragging = True
-            self.setCursor(Qt.CursorShape.BlankCursor)
-            self.interactionStarted.emit()
-            self.handle_mouse(event.position())
+            self._begin_drag(event.position())
 
     def mouseMoveEvent(self, event):
         if self.dragging:
             self.handle_mouse(event.position())
 
     def mouseReleaseEvent(self, event):
-        was_dragging = self.dragging
-        self.dragging = False
-        self.unsetCursor()
-        if was_dragging:
-            self.interactionFinished.emit()
+        self._end_drag()
+
+    def tabletEvent(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.TabletPress and event.button() == Qt.MouseButton.LeftButton:
+            self._begin_drag(event.position())
+            event.accept()
+            return
+        if kind == QEvent.Type.TabletMove and self.dragging:
+            self.handle_mouse(event.position())
+            event.accept()
+            return
+        if kind == QEvent.Type.TabletRelease and self.dragging:
+            self._end_drag()
+            event.accept()
+            return
+        event.ignore()
 
     def handle_mouse(self, pos):
         top, h = self.track_band()

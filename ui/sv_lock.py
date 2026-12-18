@@ -30,19 +30,15 @@ from __future__ import annotations
 import math
 
 from core import i18n
+from core.color_modules import (
+    DEFAULT_SV_LOCK_SPACE,
+    SV_LOCK_SPACES,
+    normalize_sv_lock_space,
+)
 from ui import color_conversions as cc
 from ui.color_model import Color
 
-SV_LOCK_SPACES: tuple[str, ...] = ("hsv", "vhsv", "hls", "oklch", "lch")
-DEFAULT_SV_LOCK_SPACE = "oklch"
-
-SV_LOCK_SPACE_LABELS: dict[str, str] = {
-    "hsv": "HSV",
-    "vhsv": "VHSV",
-    "hls": "HSL",
-    "oklch": "OKLCh",
-    "lch": "CIE LCh",
-}
+SV_LOCK_SPACE_LABELS = {"oklch": "OKLCh", "lch": "CIELAB"}
 
 _HSV_FAMILY = frozenset({"hsv", "vhsv", "hls"})
 
@@ -94,24 +90,16 @@ def channel_edit_kind(channel: str) -> str:
     return SLIDER_CHANNEL_EDIT_KINDS.get(channel, "free")
 
 
-def normalize_sv_lock_space(raw: object) -> str:
-    """Return a valid SV-lock space key, falling back to ``oklch``."""
-    if isinstance(raw, str):
-        key = raw.strip().lower()
-        if key == "hsl":
-            return "hls"
-        if key in SV_LOCK_SPACES:
-            return key
-    return DEFAULT_SV_LOCK_SPACE
+def _source_space(raw: str) -> str:
+    """All wheels and slider groups remain valid inputs to either lock."""
+    key = raw.strip().lower()
+    if key == "hsl":
+        return "hls"
+    return key if key in _HSV_FAMILY or key in SV_LOCK_SPACES else DEFAULT_SV_LOCK_SPACE
 
 
 def sun_lock_hint(space: str) -> str:
-    """Describe the two channels kept steady during a hue edit."""
-    key = normalize_sv_lock_space(space)
-    if key in ("hsv", "vhsv"):
-        return i18n.tr("换色相时保持亮度和饱和度不变。")
-    if key == "hls":
-        return i18n.tr("换色相时保持明度和饱和度不变。")
+    """Both perceptual spaces lock lightness and target chroma."""
     return i18n.tr("换色相时尽量保持明度和色度不变。")
 
 
@@ -124,7 +112,7 @@ def extract_sv_components(color: Color, space: str) -> tuple[float, float]:
     * ``oklch``: ``(L, C)``
     * ``lch``: ``(L*, C*)``
     """
-    key = normalize_sv_lock_space(space)
+    key = _source_space(space)
     if key == "hsv":
         return float(color.hsv[1]), float(color.hsv[2])
     if key == "vhsv":
@@ -141,7 +129,7 @@ def extract_sv_components(color: Color, space: str) -> tuple[float, float]:
 
 def lightness_of(color: Color, space: str) -> float:
     """Return the lightness/value component of *color* in *space*."""
-    key = normalize_sv_lock_space(space)
+    key = _source_space(space)
     c1, c2 = extract_sv_components(color, key)
     if key in ("hsv", "vhsv"):
         return c2  # V
@@ -150,7 +138,7 @@ def lightness_of(color: Color, space: str) -> float:
 
 def chroma_of(color: Color, space: str) -> float:
     """Return the saturation/chroma component of *color* in *space*."""
-    key = normalize_sv_lock_space(space)
+    key = _source_space(space)
     c1, c2 = extract_sv_components(color, key)
     if key in ("hsv", "vhsv"):
         return c1  # S
@@ -159,7 +147,7 @@ def chroma_of(color: Color, space: str) -> float:
 
 def hue_of(color: Color, space: str) -> float:
     """Return the hue angle (degrees, 0..360) of *color* in *space*."""
-    key = normalize_sv_lock_space(space)
+    key = _source_space(space)
     if key == "hsv":
         return float(color.hsv[0]) % 360.0
     if key == "vhsv":
@@ -176,7 +164,7 @@ def hue_of(color: Color, space: str) -> float:
 
 
 def _is_achromatic_in_space(color: Color, space: str) -> bool:
-    key = normalize_sv_lock_space(space)
+    key = _source_space(space)
     if key == "oklch":
         return color.oklch[1] < _CHROMA_EPS_OKLCH
     if key == "lch":
@@ -196,15 +184,19 @@ def convert_hue(hue_deg: float, from_space: str, to_space: str) -> float:
     to/from OKLCh or CIE LCh projects a vivid reference colour at *hue_deg* so
     the perceived colour family on the ring/slider matches across spaces.
     """
-    src = normalize_sv_lock_space(from_space)
-    dst = normalize_sv_lock_space(to_space)
+    src = _source_space(from_space)
+    dst = _source_space(to_space)
     h = float(hue_deg) % 360.0
     if src == dst or (src in _HSV_FAMILY and dst in _HSV_FAMILY):
         return h
 
     if src in _HSV_FAMILY:
+        if dst == "oklch":
+            return cc.hsv_ring_oklch_hue(h)
         ref_rgb = cc.hsv_to_rgb(h, 100.0, 100.0)
     elif src == "oklch":
+        if dst in _HSV_FAMILY:
+            return cc.oklch_ring_hsv_hue(h)
         L_m, C_m, h_m = cc.map_oklch_to_gamut(0.68, 0.22, h)
         ref_rgb = cc.clamp_rgb(*cc.oklch_to_rgb(L_m, C_m, h_m))
     else:  # lch
@@ -229,30 +221,6 @@ def _build_color_in_space(
 ) -> Color:
     """Construct an in-gamut :class:`Color` in *space* from ``(target_h, c1, c2)``."""
     h = float(target_h) % 360.0
-    if space in ("hsv", "vhsv"):
-        resolved_oklch = (
-            float(hue_oklch) % 360.0
-            if hue_oklch is not None
-            else convert_hue(h, space, "oklch")
-        )
-        return Color.from_space(
-            space,
-            (h, c1, c2),
-            hue_hsv=h,
-            hue_oklch=resolved_oklch,
-        )
-    if space == "hls":
-        resolved_oklch = (
-            float(hue_oklch) % 360.0
-            if hue_oklch is not None
-            else convert_hue(h, "hls", "oklch")
-        )
-        return Color.from_space(
-            "hls",
-            (h, c1, c2),
-            hue_hsv=h,
-            hue_oklch=resolved_oklch,
-        )
     if space == "oklch":
         resolved_hsv = (
             float(hue_hsv) % 360.0
@@ -305,12 +273,6 @@ def _measure_sat_in_space(rgb_f: tuple[float, float, float], sat_space: str) -> 
 
 def _rgb_at_lock_chroma(lock_space: str, lightness: float, chroma: float, h: float) -> tuple[float, float, float]:
     """Evaluate clamped sRGB at ``(lightness, chroma, h)`` in *lock_space*."""
-    if lock_space == "hsv":
-        return cc.clamp_rgb(*cc.hsv_to_rgb(h, chroma, lightness))
-    if lock_space == "vhsv":
-        return cc.clamp_rgb(*cc.vhsv_to_rgb(h, chroma, lightness))
-    if lock_space == "hls":
-        return cc.clamp_rgb(*cc.hsl_to_rgb(h, lightness, chroma))
     if lock_space == "oklch":
         return cc.clamp_rgb(*cc.oklch_to_rgb(lightness, chroma, h))
     # lch
@@ -319,8 +281,6 @@ def _rgb_at_lock_chroma(lock_space: str, lightness: float, chroma: float, h: flo
 
 def _max_chroma_in_lock_space(lock_space: str, lightness: float, h: float) -> float:
     """Return the maximum in-gamut saturation/chroma at ``(lightness, h)``."""
-    if lock_space in ("hsv", "vhsv", "hls"):
-        return 100.0
     if lock_space == "oklch":
         return float(cc.find_max_oklch_c(lightness, h))
     # lch
@@ -412,30 +372,17 @@ class SvLockState:
         if self._anchor is None or self._anchor[0] != self.space:
             self.capture(fallback_color)
         if self._anchor is None:
-            if self.space in _HSV_FAMILY:
-                return 70.0, 70.0
             if self.space == "oklch":
                 return 0.65, 0.14
             return 65.0, 45.0
         return self._anchor[1], self._anchor[2]
 
-    def _anchor_lightness(self, fallback_color: Color | None) -> float:
-        c1, c2 = self._ensure_anchor(fallback_color)
-        if self.space in ("hsv", "vhsv"):
-            return c2
-        return c1
-
     def _update_anchor_chroma(self, new_chroma: float, fallback_color: Color | None) -> tuple[float, float]:
-        """Update only the saturation/chroma component of the anchor, preserving lightness."""
-        c1, c2 = self._ensure_anchor(fallback_color)
-        if self.space in ("hsv", "vhsv"):
-            c1 = max(0.0, min(100.0, float(new_chroma)))
-        elif self.space == "hls":
-            c2 = max(0.0, min(100.0, float(new_chroma)))
-        else:
-            c2 = max(0.0, float(new_chroma))
-        self._anchor = (self.space, c1, c2)
-        return c1, c2
+        """Update target chroma while preserving the locked lightness."""
+        lightness, _ = self._ensure_anchor(fallback_color)
+        chroma = max(0.0, float(new_chroma))
+        self._anchor = (self.space, lightness, chroma)
+        return lightness, chroma
 
     def _current_hue_in_lock_space(
         self,
@@ -446,12 +393,7 @@ class SvLockState:
         """Resolve the active hue in ``self.space``, honouring hue memory on grays."""
         if fallback_color is not None and not _is_achromatic_in_space(fallback_color, self.space):
             return hue_of(fallback_color, self.space)
-        if self.space in _HSV_FAMILY:
-            if hue_hsv is not None:
-                return float(hue_hsv) % 360.0
-            if hue_oklch is not None:
-                return convert_hue(hue_oklch, "oklch", self.space)
-        elif self.space == "oklch":
+        if self.space == "oklch":
             if hue_oklch is not None:
                 return float(hue_oklch) % 360.0
             if hue_hsv is not None:
@@ -474,7 +416,7 @@ class SvLockState:
         hue_hsv: float | None = None,
         hue_oklch: float | None = None,
     ) -> Color:
-        """Build a new in-gamut Color at *hue_deg* while keeping anchored S/V (or L/C).
+        """Build a new in-gamut Color at *hue_deg* while keeping anchored lightness and chroma.
 
         The anchor itself is never overwritten by gamut-clamped output values.
         Even for achromatic (gray) colours, the returned Color carries the
@@ -482,7 +424,7 @@ class SvLockState:
         responsive.
         """
         c1, c2 = self._ensure_anchor(fallback_color)
-        src = normalize_sv_lock_space(hue_space)
+        src = _source_space(hue_space)
         h_in = float(hue_deg) % 360.0
         target_h = convert_hue(h_in, src, self.space)
 
@@ -514,14 +456,12 @@ class SvLockState:
         Updates only the chroma/saturation half of the anchor so the locked
         lightness remains invariant across subsequent hue/saturation edits.
         """
-        src = normalize_sv_lock_space(sat_space)
-        lightness = self._anchor_lightness(fallback_color)
+        src = _source_space(sat_space)
+        lightness = self._ensure_anchor(fallback_color)[0]
         target_h = self._current_hue_in_lock_space(fallback_color, hue_hsv, hue_oklch)
 
         if src == self.space:
             new_chroma = max(0.0, float(sat_val))
-            if self.space in _HSV_FAMILY:
-                new_chroma = min(100.0, new_chroma)
         else:
             new_chroma = _solve_chroma_for_target_saturation(
                 self.space,

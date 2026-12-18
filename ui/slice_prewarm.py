@@ -1,19 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
 from ui.color_conversions import (
     find_max_lab_c,
-    find_max_oklch_c,
     lab_to_linear_array,
     oklab_to_linear_array,
     rgb_to_lab,
     srgb_encode_u8,
 )
+from ui.color_wheel_geometry import oklch_slice, square_half
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,12 +24,9 @@ class SlicePrewarmRequest:
     center_y: float
     radius: float
     pixel_ratio: float
-    # Horizontal extent of the OKLCh slice box; None falls back to radius.
-    # The box can be wider than the radius in ringless mode so the gamut
-    # region has more pixels to pick from.
+    # Fixed width in ringless mode. None fits OKLCh to the HSV corner circle.
     width: float | None = None
-    # Pre-computed C→pixel scale for the OKLCh slice. When provided, the
-    # per-hue boundary scan is skipped (the caller already computed it).
+    # Optional C→pixel scale supplied by the foreground renderer.
     scale: float | None = None
     # Render at 1/subsample of the device resolution. The caller upscales
     # the returned image to the logical size for interactive paints.
@@ -175,7 +171,7 @@ def _hls_to_rgb(h: float, lightness: np.ndarray, saturation: np.ndarray) -> tupl
 
 
 def _render_square(request: SlicePrewarmRequest, mode: str) -> SlicePrewarmResult:
-    half = int(request.radius / 1.414) - 2
+    half = square_half(request.radius)
     width = max(1, half * 2)
     height = width
     ratio = max(1.0, request.pixel_ratio)
@@ -287,11 +283,10 @@ def _render_rgb_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
 
 
 def _render_oklch_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
-    radius = request.radius
-    hy = radius * 0.866
-    box_w = request.width or radius
-    min_x = int(np.floor(request.center_x - box_w * 0.5))
-    max_x = int(np.ceil(request.center_x + box_w * 0.5))
+    shape = oklch_slice(request.center_x, request.radius, request.hue, request.width)
+    hy = shape.half_height
+    min_x = int(np.floor(shape.left))
+    max_x = int(np.ceil(shape.left + shape.width))
     min_y = int(np.floor(request.center_y - hy))
     max_y = int(np.ceil(request.center_y + hy))
     width = max(1, max_x - min_x)
@@ -301,20 +296,11 @@ def _render_oklch_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     image_width = max(1, int(round(width * ratio)) // subsample)
     image_height = max(1, int(round(height * ratio)) // subsample)
     hue = request.hue % 360.0
-    # Per-hue scale (same 201-point C_max scan as ColorWheel.
-    # _oklch_boundary_data): each hue's gamut fills the box width, and the
-    # prewarmed image matches the widget's outline and indicator exactly.
-    # A caller-supplied scale skips the scan — the interactive fallback
-    # already computed the boundary for the outline in the same paint.
-    if request.scale is not None and request.scale > 0.0:
-        scale = float(request.scale)
-    else:
-        max_c = max(find_max_oklch_c(v, hue) for v in np.linspace(0.0, 1.0, 201))
-        scale = box_w / max(max_c, 0.001)
-    x = np.linspace(min_x, min_x + width, image_width, endpoint=False, dtype=np.float32)[None, :]
-    y = np.linspace(min_y, min_y + height, image_height, endpoint=False, dtype=np.float32)[:, None]
+    # Sample pixel centres relative to the exact (subpixel) neutral axis.
+    x = min_x + (np.arange(image_width, dtype=np.float32)[None, :] + 0.5) * (width / image_width)
+    y = min_y + (np.arange(image_height, dtype=np.float32)[:, None] + 0.5) * (height / image_height)
     lightness = np.clip((request.center_y + hy - y) / (2.0 * hy), 0.0, 1.0)
-    chroma = np.maximum(0.0, (x - min_x) / scale)
+    chroma = np.maximum(0.0, (x - shape.left) / (request.scale or shape.scale))
     angle = np.deg2rad(hue)
     a = chroma * np.cos(angle)
     b = chroma * np.sin(angle)

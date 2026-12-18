@@ -1381,6 +1381,9 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
     def showEvent(self, event):
         """The palette is on screen again: its windows come back too."""
         super().showEvent(event)
+        # A pen-tip summon of the manually hidden palette is main-only.
+        if getattr(self, "_user_hidden", False):
+            return
         self.set_floating_foreground_visible(True)
 
     def hideEvent(self, event):

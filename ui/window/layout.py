@@ -1528,12 +1528,10 @@ class LayoutMixin:
             is_down = True
             
         if not is_down:
-            is_slider_down = False
             if hasattr(self, 'slider_widgets'):
                 for chan, (slider, _) in self.slider_widgets.items():
                     if slider.isSliderDown():
-                        slider.setDown(False)
-                        is_slider_down = True
+                        slider.setSliderDown(False)
             
             wheel_dragging = hasattr(self, 'color_wheel') and bool(self.color_wheel.dragging)
             for _wp in (getattr(self, 'wheel_panels', None) or {}).values():
@@ -1544,7 +1542,7 @@ class LayoutMixin:
             if lab_drags:
                 lab_dragging = True
             
-            if is_slider_down or wheel_dragging or lab_dragging:
+            if wheel_dragging or lab_dragging:
                 if wheel_dragging:
                     try:
                         if hasattr(self, 'color_wheel') and self.color_wheel.dragging:
@@ -1565,7 +1563,8 @@ class LayoutMixin:
                             control.mouseReleaseEvent(None)
                         except (RuntimeError, AttributeError):
                             continue
-                self.on_interaction_finished()
+                    # Wheel and slider releases already commit via their Qt signals.
+                    self.on_interaction_finished()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and not self.cfg.get("lockWindowSize", False):
@@ -1902,11 +1901,19 @@ class LayoutMixin:
             # (next page) or the color wheel / LAB pane (wheel ⇄ LAB).
             # Skipped while a settings hotkey capture is active so the
             # recorded press wins.
-            if not capture_active():
+            if not capture_active() and not getattr(self, "_onboarding_open", False):
                 if event.type() == QEvent.Type.KeyPress and self._maybe_handle_local_view_key(event):
                     return True
-                if event.type() == QEvent.Type.MouseButtonPress and self._maybe_handle_local_view_mouse(event):
-                    return True
+                if event.type() == QEvent.Type.MouseButtonPress:
+                    if self._maybe_handle_local_view_mouse(event):
+                        return True
+                    if (event.button() == Qt.MouseButton.LeftButton
+                            and event.modifiers() == Qt.KeyboardModifier.AltModifier
+                            and isinstance(watched, QWidget) and watched.window() is self
+                            and self.title_bar.isHidden()
+                            and not self.cfg.get("lockWindowPosition", False)
+                            and getattr(getattr(self, "_active_popup", None), "window", None) is not self):
+                        return self.title_bar.start_native_drag()
                 # Pen (tablet) button presses — e.g. a pen side-button bound
                 # to right-click — arrive as tablet events. Same handling as
                 # mouse buttons; the synthetic mouse twin is deduplicated.

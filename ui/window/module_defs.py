@@ -21,8 +21,9 @@ _LAB_VIZ_NAMES = {"lab": "LAB", "oklab": "OKLab"}
 _LAB_VIZ_ORDER = list(color_modules.LAB_MODES)
 
 # ── Normalized chroma scale for the C_oklch slider ────────────────────────
-# The C slider keeps its handle stable while L/H changes by representing a
-# fraction of the current in-gamut chroma boundary. L-only drags still use
-# the absolute C/H snapshot for authentic OKLCh coordinates.
+# With Sun lock off, hue edits keep the fraction of the current row fixed.
+# L-only drags retain the absolute C/H target. With Sun lock on, the C
+# slider and readout both use absolute chroma.
+_C_FRACTION_STEPS = 1000  # unlocked track, 0..100% of the current row
 _C_SCALE = 1000          # 0.001 chroma resolution (absolute C slider)
 _C_SLIDER_MAX = 321      # C slider range → 0..0.321 absolute chroma (sRGB max C ≈ 0.3215)

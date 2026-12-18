@@ -122,6 +122,15 @@ class Color:
         return cls.from_space("rgb", (r, g, b), hue_hsv, hue_oklch)
 
     @classmethod
+    def from_hue_edit(cls, space: str, values, hue: float) -> "Color":
+        """An explicit hue edit also selects a new direction on neutral colors."""
+        hue %= 360.0
+        if space == "oklch":
+            return cls.from_space(space, values, cc.oklch_ring_hsv_hue(hue), hue)
+        ok_hue = cc.hsv_ring_oklch_hue(hue)
+        return cls.from_space(space, values, hue, ok_hue)
+
+    @classmethod
     def from_space(
         cls,
         space: str,
@@ -171,7 +180,9 @@ class Color:
             hsv = (hue_hsv, hsv[1], hsv[2])
             vhsv = (hue_hsv, vhsv[1], vhsv[2])
             hls = (hue_hsv, hls[1], hls[2])
-        if oklch[1] < 0.002 and hue_oklch is not None:
+        # A relative hue sweep can pass through a row with almost no chroma.
+        # Preserve explicit nonzero C so the next gesture can recover its ratio.
+        if oklch[1] < 0.002 and hue_oklch is not None and not (space == "oklch" and oklch[1] > 0):
             oklch = (oklch[0], 0.0, hue_oklch)
 
         return cls((r8, g8, b8), rgb_f, hsv, vhsv, hls, lab, oklab, oklch, space, values)
@@ -207,18 +218,24 @@ class ColorState:
         self._hue_hsv: float | None = None
         self._hue_oklch: float | None = None
 
+    def preview(self, space: str, values) -> Color:
+        """Build an edit using both remembered hues, without committing it."""
+        return Color.from_space(space, values, self._hue_hsv, self._hue_oklch)
+
     def set_from(self, space: str, values) -> Color:
         """Build a Color from *space* coords, remember hue, return it."""
-        color = Color.from_space(space, values, self._hue_hsv, self._hue_oklch)
-        self._remember(color)
-        self.current = color
-        return color
+        return self.apply(self.preview(space, values))
 
     def apply(self, color: Color) -> Color:
         """Adopt an already-built Color (external source) and remember its hue."""
         self._remember(color)
         self.current = color
         return color
+
+    def remember_hue_edit(self, color: Color) -> None:
+        """Only explicit hue gestures replace the remembered hues on gray."""
+        self._hue_hsv = color.hsv[0]
+        self._hue_oklch = color.oklch[2]
 
     def _remember(self, color: Color) -> None:
         if color.source_space == "vhsv":

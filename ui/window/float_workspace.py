@@ -141,7 +141,7 @@ class FloatScope:
 
 
 _SETTINGS = {
-    registry.SWATCH_BAR: ('swatchBarWideForeground', BAR_ELEMENTS, 'svLockSpace'),
+    registry.SWATCH_BAR: ('swatchBarWideForeground', BAR_ELEMENTS),
     registry.HISTORY: ('historyRecordOnStroke', 'historyColumns', 'historyRows'),
     registry.MIXER: ('mixerRows', 'mixerRowHeight', 'mixerRowSpacing', 'mixerSteps',
                      'mixerStepped', 'mixerColorSpace'),
@@ -193,6 +193,10 @@ class FloatSession:
     def reset_workspace_edits(self) -> bool:
         return self.owner.reset_workspace_edits(self._workspace_window)
 
+    def workspace_set_option(self, key, value):
+        if key == 'svLockSpace' and self.owner.editor_for(self._workspace_window) is not None:
+            self.owner.workspace_set_option(key, value, source=self)
+
     def workspace_set_wheel_option(self, pid, key, value):
         window = self._workspace_window
         editor = self.owner.editor_for(window)
@@ -225,6 +229,9 @@ class FloatSession:
         if snap is None:
             return None, {}, None
         keys = float_settings(self.claimed)
+        # The shared mode can be edited from any wheel or the swatch bar.
+        # Keep it separate from the settings owned exclusively by a panel.
+        keys.add('svLockSpace')
         pages = {p: capture_picker(window.panel(p)) for p in window.panel_ids
                  if registry.is_lab_panel(p)}
         extras = {'settings': deepcopy({k: self.cfg.get(k) for k in keys}), 'pages': pages,

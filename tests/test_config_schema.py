@@ -235,12 +235,63 @@ def test_file_round_trip(tmp_path):
 # ── Per-app appearance (schema v8) and picker visibility (v9) ──────────────
 
 
-def test_schema_version_is_9_and_v8_migration_is_registered():
+def test_schema_version_is_10_and_migrations_are_registered():
     from core.config import _CONFIG_MIGRATIONS
 
-    assert CONFIG_SCHEMA_VERSION == 9
+    assert CONFIG_SCHEMA_VERSION == 10
     assert 8 in _CONFIG_MIGRATIONS
     assert 9 in _CONFIG_MIGRATIONS
+    assert 10 in _CONFIG_MIGRATIONS
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_legacy_configs_never_opt_in_to_watcher(enabled):
+    old = {"schemaVersion": 9, "openAtLogin": enabled,
+           "drawingStartupPaths": [r"D:\sai2.exe"]}
+    upgraded = config.merge_imported_config(old)
+    assert upgraded["openAtLogin"] is enabled
+    assert upgraded["drawingStartupPaths"] == []
+    assert config.default_hotkey_config()["drawingStartupPaths"] == []
+
+
+def test_startup_conflict_is_reported_without_persisting_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    path = tmp_path / config.HOTKEY_CFG_NAME
+    raw = {"schemaVersion": 10, "workspaceView": "wheel", "openAtLogin": True,
+           "drawingStartupPaths": [r"D:\offline\sai2.exe"]}
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    cfg = config.load_startup_config()
+    assert cfg["openAtLogin"] and cfg["drawingStartupPaths"] == []
+    assert config.startup_conflict_detected()
+    assert json.loads(path.read_bytes()) == raw
+    config.save_hotkey_config(cfg)
+    assert config.load_startup_config() == cfg
+    assert not config.startup_conflict_detected()
+
+
+def test_local_targets_are_normalized_even_when_offline_and_never_exported():
+    raw = {"schemaVersion": 10, "openAtLogin": False,
+           "drawingStartupPaths": [r"D:\OFFLINE\Sai2.exe", "d:/offline/sai2.exe",
+                                   "invalid.exe", None]}
+    cfg = config.merge_imported_config(raw)
+    assert cfg["drawingStartupPaths"] == [r"D:\OFFLINE\Sai2.exe"]
+    payload = export_settings(cfg)
+    assert "drawingStartupPaths" not in payload["config"]
+    assert "offline" not in json.dumps(payload)
+    assert cfg["drawingStartupPaths"] == [r"D:\OFFLINE\Sai2.exe"]
+    payload["config"]["drawingStartupPaths"] = [r"C:\foreign.exe"]
+    assert import_settings(payload)["drawingStartupPaths"] == []
+
+
+def test_checked_save_propagates_io_failure_and_preserves_original(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    path = tmp_path / config.HOTKEY_CFG_NAME
+    path.write_bytes(b"{}")
+    with patch("core.config.os.replace", side_effect=PermissionError):
+        with pytest.raises(PermissionError):
+            config.save_hotkey_config_checked({"openAtLogin": True})
+    assert path.read_bytes() == b"{}"
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_migrate_v7_to_v8_preserves_overrides():

@@ -32,6 +32,32 @@ Because Colorink is a 100% free, independent open-source project without a comme
 
 ---
 
+### First launch
+
+Click **Preferences**, **Shortcuts** or **Finding your way** at the top to go straight to that page. Your edits stay in the guide as you switch pages. Drag the Colorink logo or the empty space in the header to move the window.
+
+When you first open Colorink manually, choose when the panel appears and whether your drawing app keeps keyboard focus. You can also enable startup with selected drawing apps, hide the panel when menus open, or bring it back at the cursor. Hover over an option to see a demo.
+
+Under **Shortcuts**, hover over any row to preview its action on the right. The **Region Grayscale Filter** demo shows two areas in black and white while the rest of the image stays in color. To change a binding, click it and press a key, mouse side button or pen button mapped to either. Press Esc to cancel recording. The last page shows where to find the workspace editor, Settings and the system tray icon.
+
+**Save and start** applies your changes. **Skip setup** discards them. If you already use Colorink, go to **Settings → System → About and updates → Reopen getting started**. When the panel is hidden, right-click the Colorink tray icon and choose **Open settings**.
+
+### Optional · Start Colorink when you open SAI2
+
+Open a packaged Windows build of Colorink once to set this up. At your next Windows sign-in, only the small helper `ColorinkWatcher.exe` will wait in the background. It starts Colorink when you open a selected drawing app, then exits.
+
+1. Open SAI2. In Colorink, go to **Settings → System** and select **Start with drawing apps**.
+2. Check the folder shown under `sai2.exe`. If you cannot find it, click **Refresh** or **Browse for .exe**. You can select several apps. Opening any one of them starts Colorink.
+3. Click **Confirm**. This turns off **Start on login**. Keep using your usual shortcuts and associated drawing files.
+
+**Try it now**　Click **×** on the main Colorink window or choose **Quit** in the tray menu. The helper keeps waiting in the background. The next time you open SAI2, Colorink starts automatically. If SAI2 is already running, the helper ignores that instance so Colorink stays closed. Save your work and reopen SAI2 to test it.
+
+**Pause temporarily**　Choose **Quit and pause automatic startup** in the tray menu to close both Colorink and the helper. Your app selections are saved. Automatic startup resumes the next time you sign in to Windows or open Colorink manually and quit normally.
+
+**Manage or turn off**　Use **Edit apps** to reselect a program that moved. Clear **Start with drawing apps** to turn it off and remove the list. If Windows disabled startup, click **Restore autostart**. Selected paths stay on this computer and are excluded from settings exports. Custom apps can trigger startup. Foreground visibility and color sync still depend on built-in app support.
+
+Keep the filename `Colorink.exe`. The single-file edition creates a `Colorink.watcher` folder next to it when enabled. After moving a portable build, open Colorink manually once at its new location.
+
 ## 3. Core Workspace Overview
 
 1. **Title Bar & Workspace**: Click the **workspace icon** in the upper-left corner of the main window or choose **Edit workspace** from the system tray menu. Panel grips appear alongside a sidebar with **Modules**, **Faces**, **Layout**, and **Presets**. Combine any of the 17 modules and undo / redo as you go. Click **Done** to finish editing. Press `Ctrl + Shift + 4` anytime to hide the entire title bar for ultra-clean floating.

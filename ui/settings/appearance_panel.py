@@ -4,7 +4,7 @@ Extracted from ``ui.settings_sidebar``: interface/picker appearance controls,
 theme resolution and the dual-point eyedropper workflow.
 """
 
-from PyQt6.QtCore import QPoint, Qt, QTimer
+from PyQt6.QtCore import QPoint, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -13,13 +13,14 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from core import autostart, i18n
+from core import autostart, drawing_startup, drawing_targets, i18n
 from core.config import (
     APP_APPEARANCE_IDS,
     DEFAULT_HOTKEYS,
@@ -46,6 +47,7 @@ from ui.settings.settings_helpers import (
     _step_value_label,
 )
 from ui.settings.workspace_properties import WorkspaceProperties  # noqa: F401
+from ui.settings.drawing_picker import STARTUP_ERRORS, DrawingPicker
 from ui.slider_themes import list_slider_theme_names
 from ui.theme_contrast import DARK_INK, muted_ink, readable_ink
 from ui.theme_point_picker import (
@@ -621,6 +623,14 @@ class AppearancePanelMixin:
                 background-color: {card_bg};
                 border: 1px solid {card_border};
                 border-radius: 6px;
+            }}
+            QDialog#DrawingPicker {{
+                background-color: {barBg};
+            }}
+            QDialog#DrawingPicker QScrollArea {{
+                border: 1px solid {card_border};
+                border-radius: 4px;
+                background-color: {card_bg};
             }}
             QFrame#TipBanner {{
                 background-color: {tip_bg};
@@ -1856,12 +1866,12 @@ class AppearancePanelMixin:
         # ── Card 1: 取色交互与焦点 ──
         card_focus, cl_focus = self._begin_card(page_window, i18n.tr("取色交互与焦点"))
 
-        self.cb_no_focus = QCheckBox(i18n.tr("无焦点取色模式"))
-        self.cb_no_focus.setToolTip(i18n.tr("开启后不会抢占绘画软件的键盘焦点，适合边画边取色"))
+        self.cb_no_focus = QCheckBox(i18n.tr("取色时保持绘画软件激活"))
+        self.cb_no_focus.setToolTip(i18n.tr("在 Colorink 中调整颜色后，键盘快捷键仍然作用于绘画软件。"))
         self.cb_no_focus.clicked.connect(self.on_no_focus_clicked)
         cl_focus.addWidget(self._make_setting_row(
-            i18n.tr("无焦点取色模式"),
-            i18n.tr("开启后不会抢占绘画软件键盘焦点，边画边取色更顺畅"),
+            i18n.tr("取色时保持绘画软件激活"),
+            i18n.tr("在 Colorink 中调整颜色后，键盘快捷键仍然作用于绘画软件。"),
             self.cb_no_focus
         ))
 
@@ -1891,11 +1901,12 @@ class AppearancePanelMixin:
         card_frame, cl_frame = self._begin_card(page_window, i18n.tr("窗口显示与锁定"))
 
         self.cb_show_title_bar = QCheckBox(i18n.tr("显示标题栏"))
-        self.cb_show_title_bar.setToolTip(i18n.tr("隐藏后顶部边框与四周一致；可通过快捷键或托盘菜单恢复"))
+        title_hint = i18n.tr("隐藏后按住 Alt 用左键拖动主窗口，可通过快捷键或托盘恢复标题栏")
+        self.cb_show_title_bar.setToolTip(title_hint)
         self.cb_show_title_bar.stateChanged.connect(self.save_settings)
         cl_frame.addWidget(self._make_setting_row(
             i18n.tr("显示标题栏"),
-            i18n.tr("隐藏后顶部边框与四周一致；可通过快捷键或托盘恢复"),
+            title_hint,
             self.cb_show_title_bar
         ))
 
@@ -1945,12 +1956,34 @@ class AppearancePanelMixin:
 
         self.cb_autostart = QCheckBox(i18n.tr("开机自启动"))
         self.cb_autostart.setToolTip(i18n.tr("开机后自动启动 Colorink（仅当前用户，不需要管理员权限）"))
-        self.cb_autostart.stateChanged.connect(self.save_settings)
+        self.cb_autostart.toggled.connect(self._toggle_login)
         cl_env.addWidget(self._make_setting_row(
             i18n.tr("开机自启动"),
             i18n.tr("开机登录系统后自动在后台启动 Colorink"),
             self.cb_autostart
         ))
+
+        self.cb_drawing_startup = QCheckBox()
+        self.cb_drawing_startup.setAccessibleName(i18n.tr("随绘画软件启动"))
+        self.cb_drawing_startup.toggled.connect(self._toggle_drawing)
+        cl_env.addWidget(self._make_setting_row(
+            i18n.tr("随绘画软件启动"),
+            i18n.tr("打开所选绘画软件时自动启动 Colorink"),
+            self.cb_drawing_startup,
+        ))
+        self.lbl_drawing_details = QLabel()
+        self.lbl_drawing_details.setWordWrap(True)
+        self.lbl_drawing_details.setObjectName("StatusHint")
+        cl_env.addWidget(self.lbl_drawing_details)
+        actions = QHBoxLayout()
+        self.btn_edit_drawing = QPushButton()
+        self.btn_edit_drawing.clicked.connect(self._edit_drawing)
+        actions.addWidget(self.btn_edit_drawing)
+        self.btn_wait_drawing = QPushButton(i18n.tr("退出并等待绘画软件"))
+        self.btn_wait_drawing.clicked.connect(self._wait_for_drawing)
+        actions.addWidget(self.btn_wait_drawing)
+        actions.addStretch()
+        cl_env.addLayout(actions)
 
         self._autostart_status_row = QWidget()
         autostart_status_layout = QHBoxLayout(self._autostart_status_row)
@@ -1971,7 +2004,7 @@ class AppearancePanelMixin:
         cl_env.addWidget(self._autostart_status_row)
 
         self.cmb_language = NonScrollComboBox()
-        self.cmb_language.addItem("自动 (Auto)", "auto")
+        self.cmb_language.addItem(i18n.tr("自动 (Auto)"), "auto")
         self.cmb_language.addItem("中文", "zh")
         self.cmb_language.addItem("English", "en")
         self.cmb_language.setToolTip(i18n.tr("切换界面语言"))
@@ -1990,44 +2023,90 @@ class AppearancePanelMixin:
         parent_layout.addWidget(card_env)
         return card_env
 
-    def _refresh_autostart_status(self):
+    def _refresh_autostart_status(self, error=None):
         if not hasattr(self, "_autostart_status_row"):
             return
-        enabled = bool(self.cfg.get("openAtLogin", False))
-        blocked = enabled and autostart.is_autostart_blocked_by_windows()
-        supported = autostart.is_autostart_supported()
+        mode = drawing_startup.startup_mode(self.cfg)
+        drawing = mode == "drawing"
+        paths = self.cfg.get("drawingStartupPaths", [])
+        unsupported = drawing_startup.support_error()
+        blocked = mode != "manual" and autostart.is_autostart_blocked_by_windows()
+        with QSignalBlocker(self.cb_autostart), QSignalBlocker(self.cb_drawing_startup):
+            self.cb_autostart.setChecked(mode == "login")
+            self.cb_drawing_startup.setChecked(drawing)
+        self.cb_autostart.setEnabled(autostart.is_autostart_supported())
+        self.cb_drawing_startup.setEnabled(unsupported != "unsupported" and (drawing or not unsupported))
+        self.btn_edit_drawing.setText(i18n.tr("管理软件 ({n})", n=len(paths)))
+        self.btn_edit_drawing.setVisible(drawing)
+        self.btn_edit_drawing.setEnabled(not unsupported)
+        self.btn_wait_drawing.setVisible(drawing)
+        self.btn_wait_drawing.setEnabled(not (blocked or unsupported or error == "rollback"))
+        self.lbl_drawing_details.setVisible(drawing or bool(unsupported))
+        self.lbl_drawing_details.setText(i18n.tr(
+            "点主窗口的 × 或选择「退出」后，助手会继续等待。要暂停联动，请在托盘菜单中选择「完全退出（暂停联动）」。"))
 
-        if blocked and supported:
-            self.lbl_autostart_status.setText(
-                i18n.tr("已被 Windows 启动管理禁用，当前不会随开机启动")
+        if drawing and not unsupported and not error:
+            for path in paths:
+                try:
+                    drawing_targets.validate_target(path)
+                except (ValueError, OSError):
+                    error = "invalid"
+                    break
+        notices = []
+        if error or unsupported:
+            messages = STARTUP_ERRORS
+            if unsupported:
+                self.lbl_drawing_details.setText(i18n.tr(messages[unsupported]))
+            if error and error != unsupported:
+                notices.append(i18n.tr(messages.get(error, messages["registry"])))
+        if blocked:
+            notices.append(i18n.tr("已被 Windows 启动管理禁用，当前不会随开机启动"))
+        self.lbl_autostart_status.setText("\n".join(notices))
+        self._set_label_state(self.lbl_autostart_status, "warning")
+        repair = (blocked or error == "rollback") and autostart.is_autostart_supported()
+        self.btn_autostart_repair.setVisible(bool(repair and not (drawing and unsupported)))
+        self._autostart_status_row.setVisible(bool(notices))
+
+    def _toggle_login(self, checked):
+        with QSignalBlocker(self.cb_autostart):
+            self.cb_autostart.setChecked(not checked)
+        if checked and drawing_startup.startup_mode(self.cfg) == "drawing":
+            answer = QMessageBox.question(
+                self, i18n.tr("开机自启动"),
+                i18n.tr("开启后将关闭随绘画软件启动，并清空已选软件。继续吗？"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
             )
-            self._set_label_state(self.lbl_autostart_status, "warning")
-            self.btn_autostart_repair.setVisible(True)
-            self._autostart_status_row.setVisible(True)
-        elif blocked:
-            self.lbl_autostart_status.setText(
-                i18n.tr("已被 Windows 启动管理禁用，请运行打包版并点击恢复或在任务管理器中重新启用")
-            )
-            self._set_label_state(self.lbl_autostart_status, "warning")
-            self.btn_autostart_repair.setVisible(False)
-            self._autostart_status_row.setVisible(True)
-        elif not supported:
-            self.lbl_autostart_status.setText(
-                i18n.tr("当前为源码运行模式，开机自启动仅在打包版中可用")
-            )
-            self._set_label_state(self.lbl_autostart_status, "hint")
-            self.btn_autostart_repair.setVisible(False)
-            self._autostart_status_row.setVisible(True)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._commit_startup(drawing_startup.set_startup, open_at_login=checked, paths=[])
+
+    def _toggle_drawing(self, checked):
+        with QSignalBlocker(self.cb_drawing_startup):
+            self.cb_drawing_startup.setChecked(not checked)
+        if checked:
+            self._edit_drawing()
         else:
-            self.btn_autostart_repair.setVisible(False)
-            self._autostart_status_row.setVisible(False)
+            self._commit_startup(drawing_startup.set_startup, open_at_login=False, paths=[])
+
+    def _edit_drawing(self):
+        dialog = DrawingPicker(
+            self, self.cfg.get("drawingStartupPaths", []),
+            login=self.cfg.get("openAtLogin", False), onefile=drawing_startup.is_onefile(),
+        )
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.accepted.connect(self._apply_drawing_selection)
+        dialog.open()
+
+    def _apply_drawing_selection(self):
+        self._commit_startup(drawing_startup.set_startup, open_at_login=False,
+                             paths=self.sender().selected_paths())
+
+    def _wait_for_drawing(self):
+        self._parent.exit_and_wait_for_drawing_app()
 
     def _on_repair_autostart(self):
-        if autostart.apply_autostart(True):
-            self.cfg["openAtLogin"] = True
-            if hasattr(self, "_persist_config"):
-                self._persist_config()
-        self._refresh_autostart_status()
+        self._commit_startup(drawing_startup.repair_startup, cfg=self.cfg)
 
     def _make_grayscale_switch_row(
         self,

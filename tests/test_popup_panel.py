@@ -134,6 +134,71 @@ def test_popup_main_window_centers_clamps_and_snaps_back(qapp, tmp_path, monkeyp
     assert win.y() == geom.y() + geom.height() - win.height()
 
 
+@pytest.mark.parametrize("action", ["outside", "repeat", "hide", "tray", "close", "switch", "shield"])
+def test_manually_hidden_main_stays_hidden_after_popup(qapp, monkeypatch, action):
+    monkeypatch.setattr(global_hotkeys, "set_outside_click_watch_enabled", lambda _: None)
+    host = _PopupHarness({"popupBlockOutsideClick": action == "shield"})
+    host.follow_mouse_active = False
+    host.move(40, 50)
+    host.show()
+    home = host.pos()
+    host.toggle_visibility()
+    center = qapp.primaryScreen().availableGeometry().center()
+    assert host.toggle_popup_target(MAIN_POPUP_TARGET, center)
+    assert host.isVisible() and host.pos() != home
+
+    if action == "outside":
+        host._on_global_mouse_clicked("LeftButton", QPoint(5, 5))
+    elif action == "repeat":
+        host.toggle_popup_target(MAIN_POPUP_TARGET)
+    elif action == "hide":
+        host.on_hotkey_triggered("hideWindowKey")
+    elif action == "tray":
+        host.toggle_visibility()
+    elif action == "close":
+        host.close()
+    elif action == "switch":
+        other = _make_floating(host, "wheel.hsv", QLabel("Wheel"), home)
+        other.show()
+        assert host.toggle_popup_target("wheel.hsv", center)
+        assert other.isVisible() and host.isHidden()
+        host.dismiss_active_popup()
+        other.hide()
+    else:
+        shield = host._active_popup.shield.windows[0]
+        QTest.mouseClick(shield, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+
+    assert host.isHidden() and host._user_hidden
+    assert host._active_popup is None
+    assert host.pos() == home
+    host.toggle_visibility()
+    assert host.isVisible() and not host._user_hidden and host.pos() == home
+    host.hide()
+
+
+@pytest.mark.parametrize("restore", ["toggle", "follow"])
+def test_temporary_main_popup_does_not_wake_parked_floaters(qapp, monkeypatch, restore):
+    monkeypatch.setattr(global_hotkeys, "set_outside_click_watch_enabled", lambda _: None)
+    host = _PopupHarness({})
+    host.follow_mouse_active = False
+    host.show()
+    other = _make_floating(host, "wheel.hsv", QLabel("Wheel"), QPoint(30, 40))
+    other.show()
+    host.toggle_visibility()
+    assert other.isHidden()
+    host.toggle_popup_target(MAIN_POPUP_TARGET)
+    assert host.isVisible() and other.isHidden()
+    if restore == "toggle":
+        host.dismiss_active_popup()
+        host.toggle_visibility()
+    else:
+        host.follow_mouse_active = True
+        host.on_hotkey_triggered("followMouseKey")
+    assert host._active_popup is None and not host._user_hidden
+    assert other.isVisible()
+    host.hide()
+
+
 def test_multiple_floating_panels_popup_inside_stay_outside_snap_and_switch(
     qapp, tmp_path, monkeypatch
 ):

@@ -18,6 +18,13 @@ from ui.panels import registry, wheel_elements
 from ui.panels.edit_controls import on_language_change
 from ui.picker_panes import LabPane
 from ui.ringless_mode import RinglessConfig, resolve_ringless_layout
+from ui.settings.tooltips import _WORKSPACE_TOOLTIPS
+from ui.sv_lock import (
+    DEFAULT_SV_LOCK_SPACE,
+    SV_LOCK_SPACE_LABELS,
+    SV_LOCK_SPACES,
+    sun_lock_hint,
+)
 from ui.theme_contrast import blend_colors
 from ui.widgets.color_value_readout import ColorValueReadout
 from ui.widgets.picker_icon_button import PickerIconButton
@@ -30,7 +37,8 @@ from ui.window.module_defs import (
 )
 from ui.window.picker_elements import docked_planes, docked_wheels, switch_state
 from ui.workspace_float_picker import floating_picker
-from ui.workspace_theme import tr_bi as _tr, workspace_theme
+from ui.workspace_theme import tr_bi as _tr
+from ui.workspace_theme import workspace_theme
 
 _COLORS = {
     'showPickerSwatches': ('前景 / 背景双色槽', 'Foreground / background'),
@@ -56,6 +64,7 @@ _BUTTON = 22
 _GAP = 3
 _PITCH = _BUTTON + _GAP
 _SWATCH_WIDTH = 42
+LOCK_SPACES = tuple((SV_LOCK_SPACE_LABELS[key], key) for key in SV_LOCK_SPACES)
 _CHOICES = {
     'previewBoxPosition': (('色块', 'Swatches'), {'top-left': ('左上', 'Top'), 'bottom-left': ('左下', 'Bottom')}),
     'ringlessControlsSide': (('色块', 'Swatches'), {'left': ('左侧', 'Left'), 'right': ('右侧', 'Right')}),
@@ -219,7 +228,57 @@ def paint_readout(readout, p, box):
     readout.render(p, QPoint(), flags=QWidget.RenderFlag.DrawChildren)
 
 
-class ElementsEditor(QWidget):
+class PreviewWithSunLock(QWidget):
+    """Shared footer for the wheel and swatch bar appearance previews."""
+
+    LOCK_HEIGHT = 87
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.spaces = {space: PreviewChoice(self, 'svLockSpace', space) for _, space in LOCK_SPACES}
+        self.lock_help = QLabel(self)
+        self.lock_help.setObjectName('RowSubtitle')
+        self.lock_help.setWordWrap(True)
+        self._lock_top = None
+
+    def refresh_lock_mode(self, cfg, *, visible=True):
+        self.lock_help.setVisible(visible)
+        self.lock_help.setText(i18n.tr(_WORKSPACE_TOOLTIPS['combo_sv_lock_space']))
+        for label, space in LOCK_SPACES:
+            button = self.spaces[space]
+            button.setVisible(visible)
+            button.setText(label)
+            button.setChecked(cfg.get('svLockSpace', DEFAULT_SV_LOCK_SPACE) == space)
+            button.setToolTip(f'{label} · {sun_lock_hint(space)}')
+            button.setAccessibleName(i18n.tr('太阳锁模式') + ' · ' + label)
+
+    def place_lock_mode(self, x, y, width):
+        self._lock_top = x, y, width
+        self.lock_help.setGeometry(x, y + 52, width, 34)
+        n = len(self.spaces)
+        for i, button in enumerate(self.spaces.values()):
+            start = i * (width + 3) // n
+            button.setGeometry(x + start, y + 25, (i + 1) * (width + 3) // n - start - 3, 25)
+
+    def paint_lock_mode(self, p):
+        if self.lock_help.isHidden() or self._lock_top is None:
+            return
+        x, y, width = self._lock_top
+        p.setPen(self.edge)
+        p.drawLine(x, y, x + width, y)
+        p.setPen(self.ink)
+        font = self.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.drawText(x, y + 18, i18n.tr('太阳锁模式'))
+        font.setPixelSize(10)
+        p.setFont(font)
+        p.setPen(QColor(self._theme['muted']))
+        p.drawText(QRectF(x, y + 3, width, 21), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   _tr('色轮和双色条共用', 'Shared by wheels and swatch bar'))
+
+
+class ElementsEditor(PreviewWithSunLock):
     """Preview a specific wheel in its owning session, or the main picker/LAB."""
 
     def __init__(self, session, parent=None, *, pid=registry.PICKER):
@@ -230,7 +289,6 @@ class ElementsEditor(QWidget):
         self.hovered_key = None
         self._theme = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self.setMinimumHeight(350)
         self._wheel = ColorWheel(self)
         self._grid = LabPane(self)
         self._plane = _PreviewPlane(self._grid)
@@ -255,15 +313,18 @@ class ElementsEditor(QWidget):
         self.set_panel(pid)
 
     def sizeHint(self):
-        return QSize(310, 400)
+        return QSize(310, 400 + (0 if self._lab else self.LOCK_HEIGHT))
 
     def set_panel(self, pid):
         self._pid = pid
         self._lab = registry.is_lab_panel(pid)
+        self.setMinimumHeight(350 if self._lab else 400)
         self.refresh()
 
     def set_option(self, key, value):
-        if registry.is_wheel_panel(self._pid) and key in wheel_elements.KEYS:
+        if key == 'svLockSpace':
+            self.session.workspace_set_option(key, value)
+        elif registry.is_wheel_panel(self._pid) and key in wheel_elements.KEYS:
             self.session.workspace_set_wheel_option(self._pid, key, value)
         elif registry.is_lab_panel(self._pid) or registry.is_wheel_panel(self._pid):
             changes = picker_changes(self.main.cfg, self._pid, **{key: value})
@@ -349,6 +410,7 @@ class ElementsEditor(QWidget):
         show_switch, can_switch = switch_state(self.main, cfg, self._pid)
         options = self._options(cfg, show_switch and not separate, separate)
         self._sync_choices(cfg, separate)
+        self.refresh_lock_mode(cfg, visible=not self._lab)
         for key, spot in self._spots.items():
             visible = key in options
             spot.setVisible(visible)
@@ -532,8 +594,11 @@ class ElementsEditor(QWidget):
         w = self.width()
         # Let a short sidebar scroll, but use extra space for a larger plane.
         extra = 0 if self._floating else 32
-        base = min(self.height() - 42 - extra, w + 80)
+        footer = 0 if self._lab else self.LOCK_HEIGHT
+        base = min(self.height() - 42 - extra - footer, w + 80)
         self._help.setGeometry(4, base + extra + 4, w - 8, 38)
+        if not self._lab:
+            self.place_lock_mode(4, base + extra + 42, w - 8)
         # Older compact workspaces can put LAB controls on a single edge too.
         compact_lab = self._lab and self._ring.enabled
         top = 28
@@ -622,6 +687,7 @@ class ElementsEditor(QWidget):
             p.setPen(self.edge)
             p.drawLine(4, 24, self.width() - 5, 24)
             paint_visibility_legend(self, p)
+            self.paint_lock_mode(p)
 
     def paint_element(self, p, key, box):
         if key == 'showModuleSwitchButton':

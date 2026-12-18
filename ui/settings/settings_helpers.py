@@ -78,6 +78,12 @@ class NonScrollSlider(QSlider):
             return
         super().mousePressEvent(event)
 
+    def tabletEvent(self, event):
+        from ui.widgets.gradient_slider import handle_slider_tablet_event
+        if handle_slider_tablet_event(self, event):
+            return
+        super().tabletEvent(event)
+
 
 class NonScrollSpinBox(QSpinBox):
     def __init__(self, parent=None):

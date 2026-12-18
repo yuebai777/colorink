@@ -55,12 +55,12 @@ def _scaled_hsv(h, s, v):
 
 
 def test_schema_v9_forward_migration_and_defaults():
-    assert config.CONFIG_SCHEMA_VERSION == 9
+    assert config.CONFIG_SCHEMA_VERSION >= 9
     assert config.CONFIG_SCHEMA_KEY in config.default_hotkey_config()
 
     old = {"schemaVersion": 8, "showColorWheel": False, "custom": "keep"}
     migrated = config.migrate_config(dict(old))
-    assert migrated["schemaVersion"] == 9
+    assert migrated["schemaVersion"] == config.CONFIG_SCHEMA_VERSION
     assert migrated["custom"] == "keep"
     assert migrated["showColorWheel"] is False
 

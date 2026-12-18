@@ -17,7 +17,7 @@ from ui.border_themes import (
     get_border_theme,
     resolve_border_theme,
 )
-from ui.window.color_updates import apply_slider_bleed, slider_unit, slider_value_formatter
+from ui.window.color_updates import apply_slider_bleed, slider_readout_value, slider_unit, slider_value_formatter
 from ui.window.lab_pages import standalone_lab_pages
 from ui.window.picker_elements import lab_config, primary_config
 from ui.chrome_opacity import (
@@ -90,7 +90,7 @@ def _apply_floating_panel_chrome(owner, chrome) -> None:
 
 @lru_cache(maxsize=128)
 def _readout_text_width(font, minimum, maximum, formatter):
-    # At most 361 values per range. Measure once per font, including signs,
+    # Measure once per font and range, including signs,
     # fractional digits and proportional numerals, never during a slider drag.
     metrics = QFontMetricsF(font)
     return max(metrics.horizontalAdvance(formatter(n)) for n in range(minimum, maximum + 1))
@@ -113,7 +113,7 @@ def _fit_slider_columns(owner, scale, theme):
     for channel, (slider, label) in owner.slider_widgets.items():
         label.ensurePolished()
         formatter = slider_value_formatter(channel, style)
-        label.setText(formatter(slider.value()))
+        label.setText(formatter(slider_readout_value(channel, slider)))
         text_width = _readout_text_width(
             label.font(), slider.minimum(), slider.maximum(), formatter)
         margins = label.contentsMargins()

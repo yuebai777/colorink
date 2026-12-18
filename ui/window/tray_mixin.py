@@ -2,12 +2,20 @@
 
 import os
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon
-from PyQt6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
 
-from core import config, global_hotkeys, i18n
+from core import autostart, config, global_hotkeys, i18n
 from ui.window.placements import undocked_width
+
+
+def _can_wait_for_drawing_app(cfg):
+    from core import drawing_startup
+
+    return (autostart.is_autostart_supported()
+            and drawing_startup.startup_mode(cfg) == "drawing"
+            and not autostart.is_autostart_blocked_by_windows())
 
 
 class TrayMixin:
@@ -104,12 +112,77 @@ class TrayMixin:
 
         tray_menu.addSeparator()
 
-        quit_action = QAction(i18n.tr("退出"), self)
+        self.tray_full_quit_action = QAction(i18n.tr("完全退出（暂停联动）"), tray_menu)
+        self.tray_full_quit_action.triggered.connect(self._finish_quit)
+        tray_menu.addAction(self.tray_full_quit_action)
+        tray_menu.aboutToShow.connect(self._refresh_tray_quit_actions)
+        self._refresh_tray_quit_actions()
+
+        quit_action = QAction(i18n.tr("退出"), tray_menu)
         quit_action.triggered.connect(self.close_application)
         tray_menu.addAction(quit_action)
 
         self.tray_menu = tray_menu
         self.tray_icon.setContextMenu(tray_menu)
+
+    def _refresh_tray_quit_actions(self):
+        self.tray_full_quit_action.setVisible(_can_wait_for_drawing_app(self.cfg))
+
+    def close_application(self):
+        """Both the title bar and ordinary tray Quit honor drawing startup."""
+        if _can_wait_for_drawing_app(self.cfg):
+            self.exit_and_wait_for_drawing_app()
+        else:
+            self._finish_quit()
+
+    def exit_and_wait_for_drawing_app(self):
+        """Shared by the tray and the opt-in action in Settings."""
+        from core import drawing_startup, watcher_handoff
+
+        if getattr(self, "_watcher_handoff", None):
+            return
+        if _can_wait_for_drawing_app(self.cfg):
+            try:
+                self._watcher_handoff = watcher_handoff.WatcherHandoff()
+            except (drawing_startup.StartupError, OSError):
+                pass
+            else:
+                self._watcher_targets = list(self.cfg["drawingStartupPaths"])
+                self._watcher_timer = QTimer(self)
+                self._watcher_timer.timeout.connect(self._poll_watcher_handoff)
+                self._watcher_timer.start(50)
+                return
+        self._warn_handoff_failed()
+
+    def _poll_watcher_handoff(self):
+        pending = getattr(self, "_watcher_handoff", None)
+        if pending is None:
+            return
+        ready = pending.poll()
+        if self._watcher_targets != self.cfg.get("drawingStartupPaths"):
+            ready = False
+        if ready is None:
+            return
+        if ready and not _can_wait_for_drawing_app(self.cfg):
+            ready = False
+        self._finish_watcher_handoff(ready)
+        if ready:
+            self._finish_quit()
+        else:
+            self._warn_handoff_failed()
+
+    def _finish_watcher_handoff(self, ready):
+        self._watcher_timer.stop()
+        self._watcher_timer.deleteLater()
+        pending, self._watcher_handoff = self._watcher_handoff, None
+        self._watcher_targets = None
+        pending.finish(ready)
+
+    def _warn_handoff_failed(self):
+        QMessageBox.warning(
+            self, "Colorink",
+            i18n.tr("助手未能启动，Colorink 将继续运行。请检查「随绘画软件启动」设置，或在托盘菜单中选择「完全退出（暂停联动）」。"),
+        )
 
     def retranslate(self):
         """Re-apply the active language to tray + settings window chrome."""
@@ -226,21 +299,30 @@ class TrayMixin:
         import webbrowser as _wb
         _wb.open(result.get("release_url") or "https://github.com/yuebai777/colorink")
 
+    def _hide_main_to_tray(self):
+        self._user_hidden = True
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.window is self:
+            self.dismiss_active_popup()
+        else:
+            self.hide()
+
     def toggle_visibility(self):
         """Toggle window visibility — same logic as hotkey hide/show."""
         minimized = callable(getattr(self, "isMinimized", None)) and self.isMinimized()
         if self.isVisible() and not minimized:
-            self.hide()
-            self._user_hidden = True
+            self._hide_main_to_tray()
+        elif self.follow_mouse_active:
+            self.show_window_at_cursor()
         else:
+            active = getattr(self, "_active_popup", None)
+            if active is not None and active.window is self:
+                self.dismiss_active_popup()
             self._user_hidden = False
-            if self.follow_mouse_active:
-                self.show_window_at_cursor()
-            else:
-                if minimized:
-                    self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
-                self.show()
-                self.raise_()
+            if minimized:
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.show()
+            self.raise_()
 
     def set_title_bar_visible(self, visible: bool):
         """Show or hide the title bar and keep the top border aligned."""
@@ -296,8 +378,7 @@ class TrayMixin:
 
     def closeEvent(self, event):
         """Override: hide to tray instead of closing the application."""
-        self.hide()
-        self._user_hidden = True
+        self._hide_main_to_tray()
         event.ignore()
 
     def save_window_geometry(self):
@@ -323,7 +404,11 @@ class TrayMixin:
         }
         config.save_window_config(cfg)
 
-    def close_application(self):
+    def _finish_quit(self):
+        # Full Quit can interrupt a pending handoff. A successful one is
+        # detached before we get here so its watcher survives our exit.
+        if getattr(self, "_watcher_handoff", None):
+            self._finish_watcher_handoff(False)
         if getattr(self, "_workspace_active", False):
             self.finish_all_workspaces()
         # Flush coalesced module state before writing the final window config.

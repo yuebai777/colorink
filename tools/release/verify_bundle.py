@@ -12,13 +12,14 @@
    （``_add_if_exists`` 找不到会静默跳过 —— ``mag_overlay/build/mag_filter.exe``
    就是这种"构建日志干净、发行包缺东西"的典型）。
 2. ``APP_VERSION`` / ``file_version_info.txt`` / ``release_notes.md`` 三者一致。
-3. 两个 EXE 的 Windows FileVersion / ProductVersion 都是 ``X.Y.Z.0``。
+3. 主程序、安装器和助手的 Windows FileVersion / ProductVersion 都是 ``X.Y.Z.0``。
 4. 每个声明资源都真的进了 onedir 的 ``_internal`` 与 onefile 的内嵌归档。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -42,6 +43,8 @@ _DECL_RE = re.compile(r"_add_if_exists\('([^']+)'")
 # 让 `import core.updater` 在任何入口下都可用。
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from build_pyqt import WATCHER_EXE
 
 _failures: list[str] = []
 
@@ -81,6 +84,10 @@ def declared_resources() -> list[str]:
 
 def check_inputs(resources: list[str]) -> None:
     print("\n[1/4] 构建输入（磁盘）")
+    for source in ("Cargo.toml", "Cargo.lock", "build.rs", "src/main.rs"):
+        rel = f"native_watcher/{source}"
+        if not (PROJECT_ROOT / rel).is_file():
+            _fail(f"缺少助手构建输入：{rel}")
     missing = []
     for rel in resources:
         if (PROJECT_ROOT / rel).is_file():
@@ -148,7 +155,8 @@ def _exe_versions(exe: Path) -> tuple[str, str]:
 def check_exe_versions(version: str) -> None:
     print("\n[3/4] EXE 版本资源")
     want = f"{version}.0"
-    for exe in (ONEDIR_DIR / "Colorink.exe", ONEFILE_EXE, INSTALLER_EXE):
+    for exe in (ONEDIR_DIR / "Colorink.exe", ONEFILE_EXE, INSTALLER_EXE,
+                ONEDIR_DIR / "_internal/watcher/ColorinkWatcher.exe"):
         if not exe.is_file():
             _fail(f"缺少 {exe.relative_to(PROJECT_ROOT)}（还没构建？）")
             continue
@@ -167,6 +175,22 @@ def check_exe_versions(version: str) -> None:
             )
 
 
+def _check_watcher(label, read_resource):
+    try:
+        source = (PROJECT_ROOT / WATCHER_EXE).read_bytes()
+        watcher = read_resource("watcher/ColorinkWatcher.exe")
+        checksum = read_resource("watcher/ColorinkWatcher.sha256")
+    except (OSError, KeyError) as exc:
+        _fail(f"{label} 助手或校验文件缺失：{exc}")
+        return
+    if not source or source != watcher:
+        _fail(f"{label} 助手与本次编译结果不一致")
+    elif checksum.strip() != hashlib.sha256(watcher).hexdigest().encode("ascii"):
+        _fail(f"{label} 助手 SHA-256 校验失败")
+    else:
+        _ok(f"{label} ColorinkWatcher.exe 与本次编译结果及 SHA-256 一致")
+
+
 def check_onedir(resources: list[str]) -> None:
     print("\n[4/4] 产物资源")
     if not ONEDIR_DIR.is_dir():
@@ -179,6 +203,7 @@ def check_onedir(resources: list[str]) -> None:
             _fail(f"dist/Onedir/Colorink/{extra} 缺失")
 
     internal = ONEDIR_DIR / "_internal"
+    _check_watcher("onedir", lambda rel: (internal / rel).read_bytes())
     missing = [rel for rel in resources if not (internal / rel).is_file()]
     if missing:
         for rel in missing:
@@ -196,7 +221,8 @@ def check_onefile(resources: list[str]) -> None:
     from PyInstaller.archive.readers import CArchiveReader  # noqa: PLC0415
 
     reader = CArchiveReader(str(ONEFILE_EXE))
-    embedded = {name.replace("\\", "/") for name in reader.toc}
+    embedded = {name.replace("\\", "/"): name for name in reader.toc}
+    _check_watcher("onefile", lambda rel: reader.extract(embedded[rel]))
     missing = [rel for rel in resources if rel not in embedded]
     if missing:
         for rel in missing:

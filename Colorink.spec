@@ -3,6 +3,7 @@
 import os
 import sys
 import site
+from build_pyqt import watcher_datas
 
 spec_root = os.path.dirname(os.path.abspath(SPECPATH))
 
@@ -83,8 +84,10 @@ for _zbar_name in ('libzbar-64.dll', 'libiconv.dll'):
     else:
         print(f"  WARNING: {_zbar_name} not found — QR scanning may be unavailable")
 
-_datas = []
+_datas = watcher_datas(SPECPATH, workpath)
 _add_if_exists('icons/icon.ico', 'icons', _datas, 'app icon')
+_add_if_exists('icons/onboarding-landscape.png', 'icons', _datas, 'onboarding photo')
+_add_if_exists('icons/onboarding-landscape.txt', 'icons', _datas, 'onboarding photo license')
 _add_if_exists('icons/checkbox_check.png', 'icons', _datas, 'checkbox check icon')
 _add_if_exists('icons/arrow_down_dark.png', 'icons', _datas, 'arrow down dark icon')
 _add_if_exists('icons/arrow_down_light.png', 'icons', _datas, 'arrow down light icon')
@@ -186,6 +189,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=['ColorinkWatcher.exe'],
     name='Colorink',
 )

@@ -9,6 +9,7 @@ from typing import TypedDict
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage
 
+from ui.color_wheel_geometry import square_half
 from ui.slice_prewarm import (
     SlicePrewarmRequest,
     SlicePrewarmResult,
@@ -30,22 +31,28 @@ class _PrewarmedSlice(TypedDict):
 
 class ColorWheelPrewarmMixin:
 
+    def _slice_hue(self, mode: str) -> float:
+        if mode == "oklch-slice":
+            return self._oklch_hue_for_ring()
+        if mode == "rgb-slice" and self._rgb_slice_hue is not None:
+            return self._rgb_slice_hue
+        return self.h
+
     def schedule_slice_prewarm(self, delay_ms: int = 250) -> None:
         """Warm full-resolution slices after the UI has settled."""
         self._prewarm_timer.start(max(0, delay_ms))
 
     def _slice_cache_key(self, mode: str, center_x: float, center_y: float, radius: float,
-                         width: float | None = None) -> tuple[object, ...]:
+                         width: float | None = None, hue: float | None = None) -> tuple[object, ...]:
         if mode in {"hsv-square", "hsl-square"}:
-            half = int(radius / 1.414) - 2
+            half = square_half(radius)
             tag = "hsv-square" if mode == "hsv-square" else "square"
             return (int(self.h), half * 2, half * 2, tag)
         if mode == "oklch-slice":
-            hue = self._oklch_h if self._oklch_h is not None else self.h
-            return (round(hue, 1), radius, round(center_x, 3), round(center_y, 3),
-                    round(width or radius, 3), "oklch")
+            return (self._slice_hue(mode) if hue is None else hue, radius,
+                    center_x, center_y, width, "oklch")
         tag = "hls" if mode == "hls-triangle" else "rgb"
-        return (self.h, radius, round(center_x, 3), round(center_y, 3), tag)
+        return (self._slice_hue(mode), radius, round(center_x, 3), round(center_y, 3), tag)
 
     def _invalidate_slice_caches(self) -> None:
         self._prewarm_generation += 1
@@ -70,7 +77,7 @@ class ColorWheelPrewarmMixin:
             if mode not in self._PREWARM_MODES:
                 continue
             geometry = self.get_slice_geometry(mode)
-            hue = self._oklch_h if mode == "oklch-slice" and self._oklch_h is not None else self.h
+            hue = self._slice_hue(mode)
             box_w = self._oklch_slice_box_width(geometry.radius) if mode == "oklch-slice" else None
             request = SlicePrewarmRequest(
                 generation=generation, mode=mode, hue=hue,
@@ -97,7 +104,7 @@ class ColorWheelPrewarmMixin:
         self._prewarmed_slices[request.mode] = {
             "key": self._slice_cache_key(
                 request.mode, request.center_x, request.center_y, request.radius,
-                request.width,
+                request.width, request.hue,
             ),
             "image": image,
             "min_x": result.min_x,

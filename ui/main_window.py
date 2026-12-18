@@ -448,6 +448,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         for _module_key in _MODULE_ORDER:
             _panel = WheelModulePanel(_module_key, _MODULE_DEFS[_module_key]["wheel"])
             _panel.wheel.cfg = picker_config(_panel.wheel.cfg, registry.wheel_panel_id(_module_key))
+            _panel.wheel.color_state = self.color_state
+            _panel.wheel.sv_lock = self.sv_lock
             _panel.shown.connect(self._on_wheel_panel_shown)
             _panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
             _panel.wheel.interactionFinished.connect(self.on_interaction_finished)

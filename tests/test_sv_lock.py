@@ -5,7 +5,7 @@ import os
 import tempfile
 
 import pytest
-from PyQt6.QtCore import QEvent, Qt, QThreadPool, QTimer
+from PyQt6.QtCore import QEvent, QThreadPool, QTimer
 from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 
@@ -73,7 +73,7 @@ def test_map_lch_to_gamut_preserves_lightness_and_hue():
 # ── Pure SvLockState math & wide-gamut memory ─────────────────────────────
 
 
-@pytest.mark.parametrize("space", ["hsv", "vhsv", "hls", "oklch", "lch"])
+@pytest.mark.parametrize("space", ["oklch", "lch"])
 def test_sv_lock_preserves_components_for_in_gamut_hue_sweep(space):
     start = Color.from_space("hsv", (30.0, 45.0, 65.0))
     lock = SvLockState(enabled=True, space=space)
@@ -131,7 +131,7 @@ def test_lch_lock_remembers_target_chroma_across_narrow_gamut_hues():
 
 def test_gray_stays_achromatic_during_hue_sweep():
     gray = Color.from_space("hsv", (20.0, 0.0, 50.0))
-    lock = SvLockState(enabled=True, space="hsv")
+    lock = SvLockState(enabled=True, space="oklch")
     lock.capture(gray)
 
     out = lock.apply_hue(210.0, "hsv", fallback_color=gray)
@@ -145,7 +145,11 @@ def test_cross_space_hue_mapping_preserves_color_family():
     # Red on HSV ring (0 deg) maps near OKLCh red (~29 deg), not magenta (0 deg)
     ok_h = convert_hue(0.0, "hsv", "oklch")
     assert 20.0 < ok_h < 40.0
-    assert normalize_sv_lock_space("HSL") == "hls"
+    assert SV_LOCK_SPACES == ("oklch", "lch")
+    assert convert_hue(12, "HSL", "hsv") == 12
+    for old in ("HSL", "hls", "hsv", "vhsv"):
+        assert normalize_sv_lock_space(old) == "oklch"
+        assert SvLockState(space=old).space == "oklch"
     assert normalize_sv_lock_space("invalid") == "oklch"
 
 
@@ -165,7 +169,7 @@ def test_config_defaults_and_sanitization(tmp_path, monkeypatch):
     )
     sanitized = config.load_hotkey_config()
     assert sanitized["showSvLockButton"] is True
-    assert sanitized["svLockSpace"] == "hls"
+    assert sanitized["svLockSpace"] == "oklch"
 
     (tmp_path / config.HOTKEY_CFG_NAME).write_text(
         '{"svLockSpace": "bogus", "schemaVersion": 7}',
@@ -305,19 +309,18 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             after_square = win.color_state.current
             assert win.sv_lock.anchor[1] == pytest.approx(after_square.oklch[0], abs=1e-4)
 
-            # 3) Switch lock space to HSV, adjust H_hsv slider -> S and V stay locked
+            # 3) HSV stays available as a hue source under a CIELAB lock.
             props = win.settings_sidebar.workspace_properties("layout", win.settings_sidebar)
-            props.combo_sv_lock_space.setCurrentIndex(
-                props.combo_sv_lock_space.findData("hsv")
-            )
-            assert win.sv_lock.space == "hsv"
-            assert i18n.tr("换色相时保持亮度和饱和度不变。") in win.btn_sv_lock.toolTip()
+            combo = props.combo_sv_lock_space
+            assert [combo.itemText(i) for i in range(combo.count())] == ["OKLCh", "CIELAB"]
+            combo.setCurrentIndex(combo.findData("lch"))
+            assert win.sv_lock.space == "lch"
+            assert "CIELAB" in win.btn_sv_lock.toolTip()
             assert win.swatch_bar.btn_sv_lock.toolTip() == win.btn_sv_lock.toolTip()
-            s_before, v_before = win.color_state.current.hsv[1], win.color_state.current.hsv[2]
-            h_slider = win.slider_widgets["H_hsv"][0]
-            h_slider.setValue(40)
-            assert win.color_state.current.hsv[1] == pytest.approx(s_before, abs=0.5)
-            assert win.color_state.current.hsv[2] == pytest.approx(v_before, abs=0.5)
+            before = win.sv_lock.anchor
+            win.slider_widgets["H_hsv"][0].setValue(40)
+            assert win.color_state.current.lab[0] == pytest.approx(before[1], abs=0.1)
+            assert win.sv_lock.anchor == before
 
             # 4) Toggle visibility in the workspace -> btn_sv_lock hides and re-shows
             win.workspace_set_option("showSvLockButton", False)
@@ -483,6 +486,7 @@ def test_gray_hue_sweep_updates_remembered_hues(lock_space):
 
 def test_mainwindow_full_slider_matrix_and_sync_anchor_protection(qapp, monkeypatch):
     from unittest.mock import patch
+
     from ui.sv_lock import lightness_of
 
     tmp = tempfile.mkdtemp(prefix="colorink-svlock-matrix-")

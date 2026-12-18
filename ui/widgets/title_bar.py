@@ -240,7 +240,7 @@ class TitleBar(QWidget):
             act_follow.setChecked(cast(bool, p.cfg.get("followMouseEnabled", False)))
             act_follow.triggered.connect(lambda checked: self._toggle_follow_mouse(checked))
 
-        act_no_focus = menu.addAction(i18n.tr("无焦点取色模式"))
+        act_no_focus = menu.addAction(i18n.tr("取色时保持绘画软件激活"))
         if act_no_focus is not None:
             act_no_focus.setCheckable(True)
             act_no_focus.setChecked(cast(bool, p.cfg.get("noFocusMode", True)))
@@ -398,24 +398,30 @@ class TitleBar(QWidget):
         self.btn_panels.setChecked(bool(enabled))
         self.btn_panels.blockSignals(False)
 
+    def start_native_drag(self) -> bool:
+        """Share the Windows move loop and geometry save with titleless Alt-drag."""
+        import sys
+        if sys.platform == "win32":
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = int(self._parent.winId())
+            user32.ReleaseCapture()
+            user32.SendMessageW(hwnd, 0x0112, 0xF012, 0)  # WM_SYSCOMMAND, SC_MOVE + HTCAPTION
+            cfg = config.load_window_config()
+            cfg["x"] = self._parent.x()
+            cfg["y"] = self._parent.y()
+            config.save_window_config(cfg)
+            schedule_settle = getattr(self._parent, "_schedule_settle", None)
+            if callable(schedule_settle):
+                schedule_settle(width_changed=False)
+            return True
+        return False
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             if not self._parent.cfg.get("lockWindowPosition", False):
-                import sys
-                if sys.platform == "win32":
-                    import ctypes
-                    user32 = ctypes.windll.user32
-                    hwnd = int(self._parent.winId())
-                    user32.ReleaseCapture()
-                    user32.SendMessageW(hwnd, 0x0112, 0xF012, 0)  # WM_SYSCOMMAND, SC_MOVE + HTCAPTION
+                if self.start_native_drag():
                     event.accept()
-                    cfg = config.load_window_config()
-                    cfg["x"] = self._parent.x()
-                    cfg["y"] = self._parent.y()
-                    config.save_window_config(cfg)
-                    schedule_settle = getattr(self._parent, "_schedule_settle", None)
-                    if callable(schedule_settle):
-                        schedule_settle(width_changed=False)
                     return
                 self.drag_position = event.globalPosition().toPoint() - self._parent.frameGeometry().topLeft()
             event.accept()

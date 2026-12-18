@@ -1,0 +1,455 @@
+"""Real wheel/slider gestures across picker, docked and floating pages."""
+
+# ruff: noqa: F811  -- parameters request shared pytest fixtures by name.
+
+import math
+
+import pytest
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QEnterEvent
+from PyQt6.QtTest import QSignalSpy, QTest
+
+from ui.color_conversions import (
+    OklchPosition,
+    find_max_oklch_c,
+    is_in_gamut,
+    oklch_to_rgb,
+)
+from ui.color_wheel import ColorWheel
+from ui.color_wheel_geometry import oklch_slice
+from ui.panels import rearrange
+
+from .test_docked_wheel_sync import app, w  # noqa: F401
+from .test_picker_decoupling import _FakeSyncThread, _scaled_hsv
+
+
+def _ring_point(wheel, hue):
+    cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+    angle = math.radians(150 - hue if wheel.cfg.get('flipColorWheelHorizontally') else hue + 30)
+    radius = (outer + inner) / 2
+    return QPoint(round(cx + radius * math.cos(angle)), round(cy - radius * math.sin(angle)))
+
+
+def _peak(hue):
+    return max(oklch_slice(100, 90, hue).boundary)
+
+
+def _assert_green_position(color, locked):
+    light, chroma, hue = color.oklch
+    if locked:
+        assert light == pytest.approx(0.78)
+        assert chroma == pytest.approx(0.114, abs=0.003)
+    else:
+        assert light == pytest.approx(0.78)
+        assert chroma / find_max_oklch_c(light, hue) == pytest.approx(0.23 / find_max_oklch_c(light, 145))
+
+
+def _green(w):
+    w._project_color(w.color_state.set_from('oklch', (0.78, 0.23, 145)), source='picker')
+
+
+@pytest.mark.parametrize('flip', [False, True])
+def test_oklch_ring_uses_the_same_spectrum_at_smoothed_hue_angles(app, flip):
+    wheel = ColorWheel()
+    wheel.resize(480, 480)
+    wheel.cfg['flipColorWheelHorizontally'] = flip
+    wheel.set_oklch(0.7, 0.1, 80)
+    wheel.set_hsv(80, 60, 90)
+    samples = []
+    for mode in ('hsv-square', 'oklch-slice'):
+        wheel.set_wheel_mode(mode)
+        img = wheel.grab().toImage()
+        colors = []
+        # Primary and secondary angles stay fixed. The six intermediate
+        # samples follow the smoothed display spacing on the OKLCh ring.
+        for hue, angle in [(0, 29.23), (30, 62.56), (60, 109.77), (90, 131.43),
+                           (120, 142.50), (150, 158.66), (180, 194.77), (210, 242.37),
+                           (240, 264.05), (270, 295.25), (300, 328.36), (330, 0.29)]:
+            pos = _ring_point(wheel, angle if mode == 'oklch-slice' else hue)
+            pos = pos * img.devicePixelRatio()
+            colors.append([img.pixelColor(pos + QPoint(x, y)).getRgb()[:3]
+                           for x in (-1, 0, 1) for y in (-1, 0, 1)])
+        samples.append(colors)
+    for hsv, oklch in zip(*samples):
+        assert any(pixel == pytest.approx(hsv[4], abs=7) for pixel in oklch)
+
+
+@pytest.mark.parametrize('host', ['primary', 'docked', 'floating'])
+def test_hue_drag_projects_one_mapped_color_to_every_view(w, app, host):
+    if host == 'primary':
+        w._apply_module('lch')
+        assert w.picker_drop.apply_panel_drop(('wheel.hsv',), rearrange.RIGHT)
+    elif host == 'floating':
+        assert w.float_wheel_module('lch')
+    else:
+        assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    app.processEvents()
+    wheel = w.wheel_panels['lch'].wheel
+    hsv = w.wheel_panels['hsv'].wheel
+    assert wheel.isVisible() and hsv.isVisible()
+    changes = QSignalSpy(wheel.colorChanged)
+    _green(w)
+    for enabled in (False, True):
+        if enabled:
+            w.toggle_sv_lock()
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 255))
+        color = w.color_state.current
+        _assert_green_position(color, enabled)
+        assert tuple(w.slider_widgets[k + '_hsv'][0].value() for k in 'HSV') == tuple(map(round, color.hsv))
+        assert wheel.get_color() == hsv.get_color() == color.rgb == tuple(changes[-1])
+        assert wheel.native_color_values()[1] == color.oklch
+        assert w.preview_box.fg_color.getRgb()[:3] == color.rgb
+        _green(w)
+    if host == 'floating':
+        assert w.dock_panel('wheel.lch')
+
+
+def test_hue_gestures_keep_relative_position_or_locked_lightness(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    wheel = w.wheel_panels['lch'].wheel
+    for locked in (False, True):
+        _green(w)
+        if locked:
+            w.toggle_sv_lock()
+        green, blue = (_ring_point(wheel, h) for h in (145, 255))
+        QTest.mousePress(wheel, Qt.MouseButton.LeftButton, pos=blue)
+        _assert_green_position(w.color_state.current, locked)
+        QTest.mouseMove(wheel, green)
+        QTest.mouseRelease(wheel, Qt.MouseButton.LeftButton, pos=green)
+        restored = w.color_state.current.oklch
+        assert restored[:2] == pytest.approx((0.78, 0.23), abs=0.006)
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=blue)
+        _assert_green_position(w.color_state.current, locked)
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=green)
+        assert w.color_state.current.oklch == pytest.approx(restored, abs=1e-5)
+        hsv = w.color_wheel
+        QTest.mouseClick(hsv, Qt.MouseButton.LeftButton, pos=_ring_point(hsv, 214))
+        light, chroma, hue = w.color_state.current.oklch
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=green)
+        ratio = chroma / find_max_oklch_c(light, hue)
+        expected = 0.23 if locked else ratio * find_max_oklch_c(light, restored[2])
+        assert w.color_state.current.oklch[1] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("light, ratio", [(0.66, 0.10 / 0.17), (0.78, 1), (0.69, 0.46), (0.99, 0.25)])
+def test_hue_changes_keep_both_slider_centers_on_full_tracks(w, light, ratio):
+    assert w.picker_drop.apply_panel_drop(("wheel.lch",), rearrange.RIGHT)
+    wheel = w.wheel_panels["lch"].wheel
+    init = (light, ratio * find_max_oklch_c(light, 145), 145)
+    w._project_color(w.color_state.set_from("oklch", init), source="picker")
+    l_slider = w.slider_widgets["L_oklch"][0]
+    c_slider, label = w.slider_widgets["C_oklch"]
+    h_slider = w.slider_widgets["h_oklch"][0]
+
+    def check():
+        l_now, c_now, hue = w.color_state.current.oklch
+        assert l_now == pytest.approx(light)
+        assert c_now == pytest.approx(ratio * find_max_oklch_c(light, hue))
+        assert l_slider.value_anchor_x(width=480) == l_slider.value_anchor_x(light, width=480)
+        assert c_slider.value_anchor_x(width=480) == c_slider.value_anchor_x(round(ratio, 3), width=480)
+        assert label.text() == f"{c_now:.3f}"
+
+    check()
+    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 255))
+    check()
+    h_slider.setSliderDown(True)
+    for hue in (190, 90, 300):
+        h_slider.setValue(hue)
+        check()
+    h_slider.setSliderDown(False)
+    check()
+    h_slider.setValue(145)
+    check()
+    assert w.color_state.current.oklch == pytest.approx(init)
+
+
+@pytest.mark.parametrize("hue", [0, 109.77, 264.07, 264.15, 264.205, 359.99])
+def test_relative_position_uses_only_the_current_lightness_row(hue):
+    for fraction in (0.25, 0.93, 0.98, 0.9999, 1):
+        for light in (0, 0.05, 0.45, 0.78, 0.998, 1):
+            pos = OklchPosition(light, fraction)
+            values = pos.at_hue(hue)
+            assert is_in_gamut(*oklch_to_rgb(*values), epsilon=1e-6)
+            assert values[0] == light
+            assert values[1] == pytest.approx(fraction * find_max_oklch_c(light, hue))
+            expected = fraction if 0 < light < 1 else 0
+            assert OklchPosition.from_values(*values).fraction == pytest.approx(expected)
+
+
+def test_chroma_track_and_readout_switch_without_changing_color(w):
+    hue = 109.77
+    chroma, light = _peak(hue)
+    w._project_color(w.color_state.set_from("oklch", (light, chroma, hue)), source="picker")
+    w._update_oklch_slider_gradients()
+    slider, label = w.slider_widgets["C_oklch"]
+    assert slider.value() == slider.maximum()
+    assert slider.gradient_colors[-1][0] == 1
+    assert w._compute_oklch_L_gamut_range() == (round(light * 100),) * 2
+    slider.setValue(slider.maximum() // 2)
+    color = w.color_state.current
+    assert color.oklch == pytest.approx((light, chroma / 2, hue))
+    for locked in (True, False):
+        w.toggle_sv_lock()
+        assert w.color_state.current == color
+        assert label.text() == f"{chroma / 2:.3f}"
+        if locked:
+            assert slider.value() == round(chroma * 500)
+        else:
+            assert slider.value() == slider.maximum() // 2
+
+
+def test_relative_chroma_click_and_theme_refresh_keep_absolute_readout(w, app):
+    _green(w)
+    slider, label = w.slider_widgets["C_oklch"]
+    slider.resize(380, slider.height())
+    x = round(slider.value_anchor_x(0.37))
+    QTest.mouseClick(slider, Qt.MouseButton.LeftButton, pos=QPoint(x, slider.height() // 2))
+    light, chroma, hue = w.color_state.current.oklch
+    assert chroma / find_max_oklch_c(light, hue) == pytest.approx(0.37, abs=0.01)
+    assert label.text() == f"{chroma:.3f}"
+    w.apply_theme(is_resize_event=True)
+    app.processEvents()
+    assert label.text() == f"{chroma:.3f}"
+    label._step(True)
+    assert w.color_state.current.oklch[1] == pytest.approx(chroma + 0.001, abs=0.0002)
+
+
+def test_hue_preview_tracks_lock_and_relative_position(w):
+    _green(w)
+    slider = w.slider_widgets["h_oklch"][0]
+    w._update_oklch_slider_gradients()
+
+    def sample():
+        return dict(slider.gradient_colors)[2 / 3].getRgb()[:3]
+
+    preview = sample()
+    w.toggle_sv_lock()
+    assert sample() == w.sv_lock.apply_hue(240, "oklch").rgb
+    assert sample() != preview
+    w.toggle_sv_lock()
+    assert sample() == preview
+    slider.setValue(240)
+    assert w.current_rgb == preview
+
+
+def test_oklch_hue_slider_uses_one_anchor_per_drag(w):
+    _green(w)
+    slider = w.slider_widgets['h_oklch'][0]
+    slider.setSliderDown(True)
+    slider.setValue(255)
+    _assert_green_position(w.color_state.current, False)
+    slider.setValue(145)
+    assert w.color_state.current.oklch[1] == pytest.approx(0.23)
+    slider.setValue(255)
+    slider.setSliderDown(False)
+    _assert_green_position(w.color_state.current, False)
+    slider.setValue(145)
+    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, 0.23))
+
+
+def test_gray_hue_edit_updates_both_rings_and_survives_release(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    wheel = w.wheel_panels['lch'].wheel
+    _green(w)
+    w._project_color(w.color_state.set_from('rgb', (128, 128, 128)), source='picker')
+    for locked in (False, True):
+        if locked:
+            w.toggle_sv_lock()
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 255))
+        assert w.current_rgb == (128, 128, 128)
+        assert w.color_state.current.oklch[2] == pytest.approx(255, abs=0.5)
+        assert w.color_wheel.h == pytest.approx(224.65, abs=1)
+        assert w.color_state._hue_hsv == pytest.approx(w.color_wheel.h)
+        w.slider_widgets['H_hsv'][0].setValue(120)
+        assert wheel.native_color_values()[1][2] == pytest.approx(142.5, abs=0.1)
+
+
+@pytest.mark.parametrize("key", ["hls", "rgb", "lch"])
+def test_inner_gray_keeps_both_hues_until_an_explicit_hue_edit(w, key):
+    assert w.picker_drop.apply_panel_drop(("wheel.lch",), rearrange.RIGHT)
+    if key != "lch":
+        assert w.picker_drop.apply_panel_drop((f"wheel.{key}",), rearrange.BOTTOM)
+    wheel = w.wheel_panels[key].wheel
+    lch = w.wheel_panels["lch"].wheel
+    for locked in (False, True):
+        _green(w)
+        hsv_h = w.color_state.current.hsv[0]
+        if locked:
+            w.toggle_sv_lock()
+        cx, cy, _, _, _, radius = wheel.get_wheel_geometry()
+        pos = QPoint(round(cx - 0.62 * radius), round(cy))
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=pos)
+        gray = w.current_rgb
+        assert len(set(gray)) == 1
+        assert lch.native_color_values()[1][2] == pytest.approx(145)
+        assert w.color_wheel.h == pytest.approx(hsv_h)
+        QTest.mouseClick(lch, Qt.MouseButton.LeftButton, pos=_ring_point(lch, 255))
+        assert w.current_rgb == gray
+        assert lch.native_color_values()[1][2] == pytest.approx(255, abs=0.5)
+        w.slider_widgets["h_oklch"][0].setValue(130)
+        assert w.current_rgb == gray
+        assert w.color_state.current.oklch[2] == 130
+
+
+def test_oklch_gray_round_trips_half_steps_without_tint_or_brightness_change():
+    from ui.color_model import Color
+
+    for step in range(255):
+        value = step + 0.5
+        gray = Color.from_rgb(value, value, value)
+        edited = Color.from_hue_edit("oklch", (*gray.oklch[:2], 255), 255)
+        assert edited.rgb == gray.rgb
+
+
+def test_companion_release_uses_unrounded_color_even_with_cross_space_lock(w, monkeypatch):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    _green(w)
+    w.toggle_sv_lock()
+    sync = _FakeSyncThread()
+    monkeypatch.setattr(w, 'sync_thread', sync, raising=False)
+    wheel = w.color_wheel
+    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 210))
+    color = w.color_state.current
+    assert len(sync.calls) == 1
+    assert sync.calls[0]['hsv_u32'] == _scaled_hsv(*color.hsv)
+    assert wheel.get_color() == color.rgb
+    assert wheel.h == pytest.approx(color.hsv[0])
+
+
+def test_external_pick_replaces_lock_target_but_sync_echo_does_not(w):
+    _green(w)
+    w.toggle_sv_lock()
+    w.slider_widgets['h_oklch'][0].setValue(255)
+    r, g, b = w.current_rgb
+    w.on_external_color_changed(r - 1, g, b, 0)
+    assert w.sv_lock.anchor[1:] == pytest.approx((0.78, 0.23))
+    w.on_external_color_changed(120, 60, 54, 0)
+    picked = w.color_state.current
+    assert w.sv_lock.anchor[1:] == pytest.approx(picked.oklch[:2])
+    w.slider_widgets['h_oklch'][0].setValue(145)
+    assert w.color_state.current.oklch[:2] == pytest.approx(picked.oklch[:2])
+
+
+def test_companion_black_keeps_hue_and_saturation_when_changing_hue(w, monkeypatch):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    sync = _FakeSyncThread()
+    sync.companion_hsv = (120.0, 71.25, 0.0)
+    monkeypatch.setattr(w, 'sync_thread', sync, raising=False)
+    w.on_external_color_changed(0, 0, 0, 0)
+    assert w._get_hsv_u32_for_sync(0) == _scaled_hsv(120, 71.25, 0)
+    assert w.wheel_panels['lch'].wheel.native_color_values()[1][2] == pytest.approx(142.5, abs=0.1)
+    w.slider_widgets['H_hsv'][0].setValue(220)
+    assert w.color_state.current.hsv == pytest.approx((220, 71.25, 0))
+    assert sync.calls[-1]['hsv_u32'] == _scaled_hsv(220, 71.25, 0)
+
+
+def test_companion_does_not_read_an_unrelated_visible_wheel(w, monkeypatch):
+    _green(w)
+    color = w.color_state.current
+    sync = _FakeSyncThread()
+    monkeypatch.setattr(w, 'sync_thread', sync, raising=False)
+    w.color_wheel.set_hsv(30, 40, 50)
+    w._push_color_to_sync(*color.rgb, 'wheel', None)
+    assert sync.calls[-1]['hsv_u32'] == _scaled_hsv(*color.hsv)
+
+
+def test_missed_mouse_release_ends_hue_drag_and_commits_once(w, monkeypatch):
+    _green(w)
+    sync = _FakeSyncThread()
+    monkeypatch.setattr(w, 'sync_thread', sync, raising=False)
+    monkeypatch.setattr('win32api.GetKeyState', lambda key: 0)
+    slider = w.slider_widgets['h_oklch'][0]
+    slider.setSliderDown(True)
+    slider.setValue(255)
+    w.enterEvent(QEnterEvent(QPointF(), QPointF(), QPointF()))
+    assert not slider.isSliderDown()
+    assert len(sync.calls) == 1
+    slider.setValue(145)
+    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, 0.23))
+    sync.calls.clear()
+    QTest.mousePress(w.color_wheel, Qt.MouseButton.LeftButton, pos=_ring_point(w.color_wheel, 210))
+    w.enterEvent(QEnterEvent(QPointF(), QPointF(), QPointF()))
+    assert not w.color_wheel.dragging
+    QTest.mouseRelease(w.color_wheel, Qt.MouseButton.LeftButton, pos=_ring_point(w.color_wheel, 210))
+    assert len(sync.calls) == 1
+
+
+def test_sync_during_drag_reconciles_source_on_release(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    wheel = w.wheel_panels['lch'].wheel
+    _green(w)
+    blue = _ring_point(wheel, 255)
+    QTest.mousePress(wheel, Qt.MouseButton.LeftButton, pos=blue)
+    w.on_external_color_changed(120, 60, 54, 0)
+    assert wheel.native_color_values()[1][2] == pytest.approx(255, abs=0.5)
+    QTest.mouseRelease(wheel, Qt.MouseButton.LeftButton, pos=blue)
+    assert wheel.get_color() == w.color_wheel.get_color() == (120, 60, 54)
+    assert wheel.native_color_values()[1] == w.color_state.current.oklch
+
+
+def test_cross_space_hue_slider_settles_to_actual_angle(w):
+    _green(w)
+    w.toggle_sv_lock()
+    slider = w.slider_widgets['H_hsv'][0]
+    slider.setSliderDown(True)
+    slider.setValue(210)
+    assert slider.value() == 210
+    slider.setSliderDown(False)
+    assert slider.value() == round(w.color_state.current.hsv[0])
+
+
+def test_vhsv_ring_keeps_native_hue_when_hsv_clips(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.vhsv',), rearrange.RIGHT)
+    wheel = w.wheel_panels['vhsv'].wheel
+    w._project_color(w.color_state.set_from("vhsv", (35, 100, 50)), source="picker")
+    pos = _ring_point(wheel, 103)
+    QTest.mousePress(wheel, Qt.MouseButton.LeftButton, pos=pos)
+    assert wheel.native_color_values()[1][0] == pytest.approx(103, abs=0.5)
+    assert w.color_state.current.hsv[0] == pytest.approx(120)
+    QTest.mouseRelease(wheel, Qt.MouseButton.LeftButton, pos=pos)
+    slider = w.slider_widgets["H_vhsv"][0]
+    slider.setSliderDown(True)
+    slider.setValue(104)
+    slider.setSliderDown(False)
+    assert slider.value() == 104
+    assert w.slider_widgets["H_hsv"][0].value() == 120
+
+
+@pytest.mark.parametrize("key", ["lch", "hls", "rgb"])
+def test_inner_edit_replaces_locked_color_and_reports_the_same_rgb(w, key):
+    assert w.picker_drop.apply_panel_drop((f"wheel.{key}",), rearrange.RIGHT)
+    wheel = w.wheel_panels[key].wheel
+    _green(w)
+    w.toggle_sv_lock()
+    before = w.sv_lock.anchor
+    changes = QSignalSpy(wheel.colorChanged)
+    cx, cy, *_ = wheel.get_wheel_geometry()
+    for dx in (0, -9, -18):
+        pos = QPoint(round(cx) + dx, round(cy))
+        QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=pos)
+        assert tuple(changes[-1]) == w.current_rgb == wheel.get_color()
+        assert w.sv_lock.anchor != before
+        assert w.sv_lock.anchor[1:] == w.color_state.current.oklch[:2]
+        if key == "rgb":
+            from ui.color_conversions import lab_to_rgb
+            rgb = lab_to_rgb(wheel._drag_L, wheel._drag_C * wheel._drag_a_dir,
+                             wheel._drag_C * wheel._drag_b_dir)
+            assert w.current_rgb == tuple(round(v) for v in rgb)
+
+
+def test_all_wheels_share_mapped_color_and_lock_on_alternating_hue_edits(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.hls',), rearrange.RIGHT)
+    assert w.picker_drop.apply_panel_drop(('wheel.lch', 'wheel.vhsv', 'wheel.rgb'), rearrange.BOTTOM)
+    wheels = [panel.wheel for panel in w.wheel_panels.values()]
+    _green(w)
+    w.toggle_sv_lock()
+    for space in ('oklch', 'lch'):
+        w.sv_lock.set_space(space, w.color_state.current)
+        _green(w)
+        anchor = w.sv_lock.anchor
+        for wheel, hue in zip(wheels, (210, 65, 170, 40, 255)):
+            QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, hue))
+            assert w.sv_lock.anchor == anchor
+            for peer in wheels:
+                assert peer.get_color() == w.current_rgb, (space, wheel.wheel_mode, peer.wheel_mode)
+            assert w.wheel_panels['lch'].wheel.native_color_values()[1] == w.color_state.current.oklch

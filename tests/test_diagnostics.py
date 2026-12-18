@@ -76,6 +76,19 @@ class TestCollectDiagnostics:
         assert "Photoshop: connected=True" in report
         assert "Companion: session=有" in report
 
+    def test_missing_ps_heartbeat_is_explicit(self):
+        thread = _fake_sync_thread()
+        thread.software_mode = "ps"
+        mixin = FakeMixin()
+        mixin._sync_status = ("ps", True)
+        thread.ps_sync.status_lite = lambda: {
+            "connected": False, "bridgeAlive": False, "backend": "script-bridge",
+        }
+        report = diagnostics.collect_diagnostics(thread, {}, mixin, include_log=False)
+        assert "连接状态: Photoshop 未连接" in report
+        line = next(line for line in report.splitlines() if line.startswith("Photoshop:"))
+        assert "connected=False" in line and "bridgeAlive=False" in line
+
     def test_includes_sync_error(self):
         mixin = FakeMixin()
         mixin._sync_error = ("csp", "权限不足，无法访问进程", True)

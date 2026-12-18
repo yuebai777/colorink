@@ -874,6 +874,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             else:
                 config.save_hotkey_config(self.cfg)
         self._update_sv_lock_button()
+        self._refresh_oklch_lock_mode()
 
     def _sync_wheel_compare(self):
         compare = getattr(self, 'color_compare', None)
@@ -1400,6 +1401,12 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self._adjust_content_height()
 
     def show_window_at_cursor(self):
+        active = getattr(self, "_active_popup", None)
+        if active is not None and active.window is self:
+            self.dismiss_active_popup(restore_pos=False)
+            # Promoting an already visible popup won't trigger showEvent.
+            if getattr(self, "_user_hidden", False) and self.isVisible():
+                self.set_floating_foreground_visible(True)
         self._user_hidden = False
         if callable(getattr(self, "isMinimized", None)) and self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
@@ -1597,11 +1604,14 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 ro.set_mode(readout_mode, emit=False)
         sv_lock = getattr(self, "sv_lock", None)
         if sv_lock is not None:
+            previous_space = sv_lock.space
             sv_lock.set_space(
                 self.cfg.get("svLockSpace", "oklch"),
                 getattr(getattr(self, "color_state", None), "current", None),
             )
             self._update_sv_lock_button()
+            if sv_lock.enabled and previous_space != sv_lock.space:
+                self._update_oklch_hue_gradient()
 
         sync_hist = getattr(self, "_sync_history_commit_mode", None)
         if callable(sync_hist):

@@ -101,8 +101,8 @@ class PopupPanelMixin:
                 return True
             self.dismiss_active_popup(restore_pos=True)
 
-        if win is self:
-            self._user_hidden = False
+        # A temporary summon must not change the user's persistent visibility
+        # choice (also used by foreground and floating-window tracking).
         if callable(getattr(win, "isMinimized", None)) and win.isMinimized():
             win.setWindowState(win.windowState() & ~Qt.WindowState.WindowMinimized)
 
@@ -141,6 +141,9 @@ class PopupPanelMixin:
             active.shield.disarm()
         win = active.window
         if restore_pos and not self._is_popup_window_dead(win):
+            if win is self and getattr(self, "_user_hidden", False):
+                # Hide before moving so the home position never flashes.
+                win.hide()
             win.move(active.orig_pos)
         return True
 

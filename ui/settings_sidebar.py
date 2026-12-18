@@ -16,13 +16,15 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core import autostart, config, i18n
+from core import autostart as autostart  # Compatibility for callers patching the old API.
+from core import config, drawing_startup, i18n
 from ui.chrome_opacity import (
     CHROME_OPACITY_KEY,
     clamp_chrome_opacity,
     resolve_chrome_opacity,
 )
-from ui.hotkey_button import display_hotkey, is_mouse_hotkey
+from ui.hotkey_button import HOTKEY_ACTIONS as _HOTKEYS
+from ui.hotkey_button import display_hotkey, is_mouse_hotkey, refresh_hotkey_conflicts
 from ui.panels import registry, store
 from ui.settings.appearance_panel import AppearancePanelMixin
 from ui.settings.group_hotkeys import GroupHotkeysMixin, GroupNameLabel
@@ -36,24 +38,6 @@ from ui.window.lab_pages import offers_picker_tabs
 
 if TYPE_CHECKING:
     from ui.main_window import MainWindow
-
-
-# UI name → (stored key, action, scope). Keep the existing config keys
-# even though a local flip now works on groups of arbitrary modules.
-_HOTKEYS = {
-    'hide': ('hideWindowKey', '显示 / 隐藏窗口', ''),
-    'follow': ('followMouseKey', '移到鼠标位置', ''),
-    'title_bar': ('toggleTitleBarKey', '标题栏显示/隐藏', ''),
-    'lab_local': ('toggleLabLocalKey', '翻转当前组', '指针处'),
-    'lab_toggle': ('toggleLabKey', '切换标签页', '指针处'),
-    'lab_global': ('toggleLabGlobalKey', '主取色区翻面', '全局'),
-    'wheel_tab_global': ('toggleWheelTabGlobalKey', '切换色轮标签', '全局'),
-    'slider_tab_global': ('toggleSliderTabGlobalKey', '切换滑条标签', '全局'),
-    'pick': ('pickKey', '全局取色', ''),
-    'grayscale': ('grayscaleFilterKey', '全屏灰度滤镜', ''),
-    'region_grayscale': ('regionGrayscaleKey', '区域灰度滤镜', ''),
-    'popup_main': ('popupMainWindowKey', '主窗口', ''),
-}
 
 
 class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
@@ -444,7 +428,6 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             (self.cb_taskbar_icon, "showTaskbarIcon", False),
             (self.cb_lock_size, "lockWindowSize", False),
             (self.cb_lock_position, "lockWindowPosition", False),
-            (self.cb_autostart, "openAtLogin", False),
             (self.cb_only_drawing, "onlyShowInCsp", True),
             (self.cb_hide_on_menu, "hideOnPopupMenu", False),
             (self.cb_no_focus, "noFocusMode", True)
@@ -568,45 +551,9 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         banner = getattr(self, "_conflict_banner", None)
         if lbl is None:
             return
-        slots = self._collect_hotkey_slots()
-
-        by_key: dict[str, tuple[str, list[tuple[str, object]]]] = {}
-        for name, raw, btn in slots:
-            norm = raw.lower().strip()
-            if not norm:
-                continue
-            if norm not in by_key:
-                by_key[norm] = (display_hotkey(raw), [(name, btn)])
-            else:
-                by_key[norm][1].append((name, btn))
-
-        conflicting_btns: set[int] = set()
-        conflicts: list[str] = []
-        for disp, entries in by_key.values():
-            if len(entries) > 1:
-                names = [n for n, _b in entries]
-                for _n, b in entries:
-                    if b is not None:
-                        conflicting_btns.add(id(b))
-                conflicts.append(
-                    i18n.tr(
-                        "快捷键冲突：{key} 已用于 {slots}。请清除或更换重复的按键。",
-                        key=i18n.tr(disp),
-                        slots=" / ".join(names),
-                    )
-                )
-
-        self._update_visibility_hint(id(self.btn_hide) in conflicting_btns
-                                     or id(self.btn_follow) in conflicting_btns)
-        for _name, _raw, btn in slots:
-            if btn is None:
-                continue
-            is_conf = id(btn) in conflicting_btns
-            if bool(btn.property("hotkeyConflict")) != is_conf:
-                btn.setProperty("hotkeyConflict", is_conf)
-                st = btn.style()
-                st.unpolish(btn)
-                st.polish(btn)
+        conflicts = refresh_hotkey_conflicts(self._collect_hotkey_slots())
+        self._update_visibility_hint(bool(
+            self.btn_hide.property("hotkeyConflict") or self.btn_follow.property("hotkeyConflict")))
 
         if conflicts:
             lbl.setText("\n".join(conflicts))
@@ -926,27 +873,6 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         if refresh_visibility:
             self._refresh_hotkey_conflict_ui()
         
-        old_autostart = self.cfg.get("openAtLogin", False)
-        new_autostart = self.cb_autostart.isChecked()
-        if old_autostart != new_autostart:
-            ok = autostart.apply_autostart(new_autostart)
-            if not ok:
-                # 注册表写入失败（windowed 下 print 不可见）：回滚配置与勾选
-                self.cfg["openAtLogin"] = old_autostart
-                self.cb_autostart.blockSignals(True)
-                try:
-                    self.cb_autostart.setChecked(old_autostart)
-                finally:
-                    self.cb_autostart.blockSignals(False)
-            else:
-                # 注册表写入成功后才把新状态落进配置；否则下次 refresh_ui()
-                # 会重新加载旧值，勾选看起来"保存不生效"，也无法通过再勾一次
-                # 触发注册表同步。
-                self.cfg["openAtLogin"] = new_autostart
-        else:
-            # 配置与勾选本来一致：保持 cfg 同步（幂等，避免脏值残留）。
-            self.cfg["openAtLogin"] = new_autostart
-            
         self.cfg["onlyShowInCsp"] = self.cb_only_drawing.isChecked()
         self.cfg["hideOnPopupMenu"] = self.cb_hide_on_menu.isChecked()
         self.cfg["showTaskbarIcon"] = self.cb_taskbar_icon.isChecked()
@@ -984,7 +910,6 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self._rebuild_appearance_combos_for_target(target_app)
         self._refresh_theme_status()
         self.apply_theme()
-        self._refresh_autostart_status()
 
     def _workspace_config(self):
         # Dragging and docking can update the live model before it is flushed.
@@ -1033,13 +958,16 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cfg = config.load_hotkey_config()
         self._loaded_cfg = deepcopy(self.cfg)
 
-    def _write_config(self, cfg):
-        config.save_hotkey_config(cfg)
+    def _write_config(self, cfg, *, checked=False):
+        if checked:
+            config.save_hotkey_config_checked(cfg)
+        else:
+            config.save_hotkey_config(cfg)
         self.cfg = cfg
         self._loaded_cfg = deepcopy(cfg)
         self._last_persisted = json.dumps(cfg, sort_keys=True, ensure_ascii=False, indent=2)
 
-    def _persist_config(self):
+    def _persist_config(self, *, checked=False):
         """Patch only edits since refresh onto the current on-disk configuration.
 
         The preferences window is modeless. A list of protected workspace keys
@@ -1053,7 +981,33 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             latest.update(changes)
             for key in removed:
                 latest.pop(key, None)
-            self._write_config(latest)
+            self._write_config(latest, checked=checked)
+
+    def _commit_startup(self, operation, **kwargs):
+        """Flush pending edits, then let one transaction own both startup fields."""
+        try:
+            # A modeless panel may outlive its on-disk snapshot. Never let a
+            # pending edit overwrite a damaged or newer file with defaults.
+            config._checked_settings()
+            flush = getattr(self._parent, "_flush_module_config_save", None)
+            if callable(flush):
+                flush()
+            self._persist_config(checked=True)
+            operation(**kwargs)
+        except drawing_startup.StartupError as exc:
+            error = exc.code
+        except (config.StartupConfigError, OSError, TypeError, ValueError):
+            error = "save"
+        else:
+            error = None
+        if error != "save":
+            # A failed rollback may have left a different mode on disk.
+            self.refresh_ui()
+            self.settingChanged.emit()
+        if error:
+            self._refresh_autostart_status(error)
+            self.stack.currentWidget().ensureWidgetVisible(self.lbl_autostart_status)
+        return error is None
 
     def _persist_and_emit(self):
         self._persist_config()

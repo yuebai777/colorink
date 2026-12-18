@@ -177,7 +177,7 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
 
     def _lock_space(self):
         from ui.sv_lock import sun_lock_hint
-        from ui.workspace_swatch_bar import LOCK_SPACES
+        from ui.workspace_elements import LOCK_SPACES
         card = self._card("取色辅助")
         self.combo_sv_lock_space = self._combo(card, "太阳锁模式", "svLockSpace", LOCK_SPACES)
         for i, (_, space) in enumerate(LOCK_SPACES):

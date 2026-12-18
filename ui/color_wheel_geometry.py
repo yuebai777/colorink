@@ -6,16 +6,19 @@ helpers and ringless layout propagation.
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QPointF
 
-from ui.window_layout import resolve_picker_geometry
 from ui.color_conversions import (
-    find_max_oklch_c,
     hsl_to_hsv,
+    oklch_boundary,
+)
+from ui.color_conversions import (
     hsv_to_rgb as _hsv_to_rgb_float,
 )
+from ui.window_layout import resolve_picker_geometry
 
 if TYPE_CHECKING:
     from ui.ringless_mode import RinglessLayout
@@ -27,6 +30,44 @@ class SliceGeometry:
     center_x: float
     center_y: float
     radius: float
+
+
+def square_half(radius: float) -> int:
+    """Half the HSV square side, including its clearance from the ring."""
+    return max(1, int(radius / 1.414) - 2)
+
+
+@dataclass(frozen=True, slots=True)
+class OklchSlice:
+    left: float
+    half_height: float
+    width: float
+    scale: float
+    boundary: tuple[tuple[float, float], ...]  # (C, L), black to white
+
+    def point(self, cy, chroma, lightness):
+        return (self.left + self.scale * chroma,
+                cy + self.half_height * (1.0 - 2.0 * lightness))
+
+
+@lru_cache(maxsize=32)
+def oklch_slice(cx, radius, hue, ringless_width=None):
+    """One linear L/C transform for painting, background renders and picking."""
+    points = oklch_boundary(hue)
+    peak_c = max(points)[0]
+    if ringless_width is not None:
+        return OklchSlice(math.floor(cx - ringless_width / 2), radius * 0.866,
+                          ringless_width, ringless_width / peak_c, points)
+
+    # The neutral endpoints lie at ±120° on the HSV corner circle.
+    # Each row can extend to the right-hand intersection with that circle.
+    # Use the largest *single* C scale that fits all rows so the tip touches
+    # the same circle while preserving the hue's actual lightness profile.
+    limit = math.sqrt(2) * square_half(radius)
+    hy = math.sqrt(3) * limit / 2
+    scale = min((limit / 2 + math.sqrt(limit**2 - (hy * (1 - 2 * light))**2)) / c
+                for c, light in points if c > 0)
+    return OklchSlice(cx - limit / 2, hy, peak_c * scale, scale, points)
 
 
 def hsv_to_rgb(h, s, v):
@@ -100,8 +141,6 @@ class ColorWheelGeometryMixin:
         # Ring caches
         if hasattr(self, "_cached_ring_key"):
             delattr(self, "_cached_ring_key")
-        if hasattr(self, "_cached_oklch_ring_key"):
-            delattr(self, "_cached_oklch_ring_key")
 
         # Slice-image caches (square / HLS / RGB / OKLCh)
         self._cached_img_key = None
@@ -178,71 +217,11 @@ class ColorWheelGeometryMixin:
 
         return SliceGeometry(center_x=center_x, center_y=cy, radius=max(1.0, radius))
 
-    def _oklch_slice_box_width(self, r: float) -> float:
-        """Horizontal extent of the OKLCh slice box (the C axis).
-
-        Full mode: the box height (1.732r) is fixed by the L axis and the
-        ring's inner circle (radius r + 3) caps the corners, so the box is
-        widened horizontally to that circle limit — the slice graphic gets
-        as wide as the ring allows without touching the ring itself.  The
-        C axis stays fixed, so colour VALUES are unaffected — only the
-        pixel scale grows.
-        Ringless: the box uses the full available width, making the gamut
-        region as wide as possible for easier colour picking.
-        """
-        layout = getattr(self, "_ringless_layout", None)
-        if layout is not None and layout.wheel_enabled:
-            return max(1.0, float(self.width() - 2 * layout.margin))
-        # Circle limit: (0.5*box_w)^2 + (0.866*r)^2 <= (r + 3)^2
-        half_w = math.sqrt(max(0.0, (r + 3.0) ** 2 - (0.866 * r) ** 2))
-        return max(float(r), 2.0 * half_w)
-
-    def _oklch_boundary_data(self, h):
-        """Pre-compute gamut boundary curve for a given hue.
-
-        Returns (scale, boundary_points) where *boundary_points* is a list
-        of 201 (C_max, L) pairs (L from 0 to 1, step 0.005) and *scale*
-        maps chroma to pixels so the widest part of THIS hue's gamut fills
-        the slice box width — each hue is adapted separately, so the
-        coloured region is always as wide as the box.  The result is
-        cached so repeated calls at the same hue are free.
-        """
-        cache_h = getattr(self, '_bdry_h', None)
-        if cache_h is not None and abs(cache_h - h) < 0.05:
-            return self._bdry_scale, self._bdry_points
-
-        points = []  # (C_max, L)  — L from 0 → 1
-        max_c = 0.0
-        for i in range(201):
-            _l = i / 200.0
-            _c = find_max_oklch_c(_l, h)
-            points.append((_c, _l))
-            if _c > max_c:
-                max_c = _c
-
-        self._bdry_h = h
-        self._bdry_points = points
-        # Per-hue scale: this hue's widest chroma fills the slice box.
-        r = getattr(self, '_bdry_slice_r', None)
-        if r is None:
-            r = 130  # sensible default before first layout
-        self._bdry_scale = (self._oklch_slice_box_width(r) * 1.0) / max(max_c, 0.001)
-        return self._bdry_scale, points
-
-    def _oklch_scale_for_hue(self, h, r):
-        """Compute the C→pixel scale used by slice, indicator, and drag.
-
-        Per-hue: every hue's gamut is stretched to fill the slice box
-        width, so the coloured region is always as wide as possible (the
-        indicator therefore slides horizontally when the hue changes —
-        the tradeoff for the wide slice).
-        """
-        _, points = self._oklch_boundary_data(h)
-        self._bdry_slice_r = r
-        box_w = self._oklch_slice_box_width(r)
-        self._bdry_scale = (box_w * 1.0) / max(
-            max((c for c, _ in points), default=0.001), 0.001)
-        return self._bdry_scale
+    def _oklch_slice_box_width(self, r: float) -> float | None:
+        """Only a ringless panel has a rectangular width constraint."""
+        if self._is_ringless():
+            return max(1.0, float(self.width() - 2 * self._ringless_layout.margin))
+        return None
 
     def get_wheel_geometry(self):
         """Ring geometry for the current widget size.
@@ -303,24 +282,18 @@ class ColorWheelGeometryMixin:
         """
         match self.wheel_mode:
             case "hsv-square" | "hsl-square" | "vhsv-square":
-                half = int(r / 1.414) - 2
+                half = square_half(r)
                 return abs(px - cx) <= half and abs(py - cy) <= half
             case "triangle" | "hls-triangle":
                 v0, v1, v2 = self.get_triangle_vertices(cx, cy, r)
                 return self.is_point_in_triangle(px, py, v0, v1, v2)
             case "oklch-slice":
-                hy = r * 0.866
-                box_w = self._oklch_slice_box_width(r)
-                min_x = cx - box_w * 0.5
-                max_x = cx + box_w * (0.5 if self._is_ringless() else 1.5)
-                min_y = cy - hy
-                max_y = cy + hy
-                if not (min_x <= px <= max_x and min_y <= py <= max_y):
-                    return False
-                L_coord = (cy + hy - py) / (2.0 * hy)
-                if L_coord < 0.0 or L_coord > 1.0:
-                    return False
-                return px >= min_x
+                # Full mode accepts clicks beyond the tip to snap to the
+                # nearest gamut point. Ringless stays inside the panel.
+                width = self._oklch_slice_box_width(r)
+                if width is None:
+                    return cx - r / 2 <= px <= cx + r * 1.5 and abs(py - cy) <= r * 0.866
+                return abs(px - cx) <= width / 2 and abs(py - cy) <= r * 0.866
             case "rgb-slice":
                 hy = r * 0.866
                 min_x = cx - r * 0.5

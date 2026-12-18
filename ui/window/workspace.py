@@ -375,6 +375,9 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             return bool(current[0] and initial[0] and current[:2] != initial[:2])
         if not self._main_workspace_open or self._main_edit is None:
             return False
+        drafts = self.workspace_editor.switcher.session
+        if drafts and drafts.choices:
+            return self.workspace_editor.presets._current_snapshot() != drafts.current.baseline
         current = self._workspace_state()
         return current[:2] != self._main_edit.initial[:2]
 
@@ -398,7 +401,11 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             editor.changed()
         if not self.can_reset_workspace_edits():
             return False
-        self._restore_workspace_state(self._main_edit.initial)
+        drafts = editor.switcher.session
+        if drafts and drafts.choices:
+            self.workspace_apply(drafts.current.baseline)
+        else:
+            self._restore_workspace_state(self._main_edit.initial)
         if editor is not None:
             editor.changed()
         return True
@@ -424,6 +431,8 @@ class WorkspaceMixin(FloatWorkspaceMixin):
     def finish_workspace(self, window=None, *, cancel=False):
         editor = self.editor_for(window)
         if editor is None:
+            return
+        if window is None and not cancel and not editor.switcher.session.finish():
             return
         editor.end()
         if window is not None:
@@ -664,7 +673,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         self._workspace_changed()
         return True
 
-    def workspace_set_option(self, key, value):
+    def workspace_set_option(self, key, value, *, source=None):
         before = self._is_wheel_enabled(), self._is_lab_enabled()
         if key == 'slidersTabs':
             set_slider_tabs(self.cfg, value)
@@ -674,12 +683,14 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self.refresh_slider_visibility_and_order()
         else:
             self._apply_workspace_settings(*before)
-        self._workspace_changed()
+        self._workspace_changed(source=source)
 
     def _workspace_changed(self, *, source=None):
         config.save_hotkey_config(self.cfg)
         if not self._workspace_active:
             return
+        if self._float_editors:
+            self._sync_lock_mode_history(source)
         self.settings_sidebar.notify_module_changed()
         if source is not None:
             self._sync_float_presets(source)
@@ -688,6 +699,22 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 editor.changed()
         if self._float_editors:
             self._refresh_editor_libraries()
+
+    def _sync_lock_mode_history(self, source):
+        """Only the window that changed the shared mode should undo it."""
+        mode = self.cfg.get('svLockSpace')
+        if source is not None and self._main_workspace_open:
+            states = [self._main_edit.initial, *self.workspace_editor.history_states()]
+            if states[-1][0].get('svLockSpace') != mode:
+                for snapshot, _, _ in states:
+                    snapshot['svLockSpace'] = mode
+        for editor in self._float_editors.values():
+            if editor.session is source:
+                continue
+            states = [editor.session.initial, *editor.history_states()]
+            if states[-1][1]['settings'].get('svLockSpace') != mode:
+                for _, extras, _ in states:
+                    extras['settings']['svLockSpace'] = mode
 
     def _sync_float_presets(self, source):
         # A shared library, but Undo/Cancel only owns names edited here.
@@ -891,3 +918,4 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             snapshot = presets_by_id(self.cfg).get(key)
             if snapshot:
                 self.workspace_apply(snapshot)
+                self._workspace_loaded_app = self._workspace_pending_app

@@ -228,6 +228,8 @@ class HotkeyMixin:
 
     @pyqtSlot(str)
     def on_hotkey_triggered(self, hotkey_type):
+        if getattr(self, "_onboarding_open", False):
+            return
         if hotkey_type.startswith(FLIP_HOTKEY_PREFIX):
             target = getattr(self, '_flip_hotkey_targets', {}).get(hotkey_type)
             if not target or capture_active() or self._workspace_restoring or self._float_mutating:
@@ -252,19 +254,7 @@ class HotkeyMixin:
         if hotkey_type in ("hideWindowKey", "followMouseKey"):
             if capture_active():
                 return
-            is_visible = callable(getattr(self, "isVisible", None)) and self.isVisible()
-            minimized = callable(getattr(self, "isMinimized", None)) and self.isMinimized()
-            showing = not is_visible or minimized
-            summon = hotkey_type == "followMouseKey" or (
-                showing and getattr(self, "follow_mouse_active", False)
-            )
-            active = getattr(self, "_active_popup", None)
-            if active is not None and active.window is self and (summon or is_visible):
-                dismiss = getattr(self, "dismiss_active_popup", None)
-                if callable(dismiss):
-                    dismiss(restore_pos=not summon)
             if hotkey_type == "hideWindowKey":
-                # Preserve _user_hidden so the foreground tracker respects a manual hide.
                 self.toggle_visibility()
                 return
 

@@ -3,9 +3,9 @@ import os
 import struct
 import sys
 
-from PyQt6.QtCore import QSharedMemory
+from PyQt6.QtCore import QEvent, QObject, QSharedMemory, Qt
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QWidget
 
 # Ensure working directory is set to script directory
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -72,12 +72,12 @@ def _is_process_running(pid: int) -> bool:
     # instead of allowing a second instance to take over the lock.
     return ctypes.get_last_error() == ERROR_ACCESS_DENIED
 
-def _acquire_instance_lock() -> QSharedMemory | None:
+def _acquire_instance_lock(*, activate_existing=True) -> QSharedMemory | None:
     """
     Acquire single-instance lock via QSharedMemory.
     Returns the QSharedMemory instance if this is the first instance (MUST keep alive),
     or None if the lock could not be acquired (caller should exit).
-    On duplicate, focuses the existing window before returning None.
+    Only a manual duplicate should bring the existing window forward.
     """
     shared_mem = QSharedMemory(SINGLE_INSTANCE_KEY)
 
@@ -100,7 +100,8 @@ def _acquire_instance_lock() -> QSharedMemory | None:
     shared_mem.detach()
 
     if _is_process_running(existing_pid):
-        bring_process_to_foreground(existing_pid)
+        if activate_existing:
+            bring_process_to_foreground(existing_pid)
         return None  # Duplicate — exit
 
     # Dead process from previous crash — take over
@@ -203,6 +204,29 @@ def _prompt_startup_config_error(error):
     QMessageBox.critical(None, "Colorink", f"{stopped}\n{hint}\n\n{error.path}")
 
 
+class _StartupFocusGuard(QObject):
+    """Cover floating panels shown inside MainWindow.__init__ as well."""
+
+    def __init__(self):
+        super().__init__()
+        self.changed = set()
+
+    def eventFilter(self, widget, event):
+        if (event.type() == QEvent.Type.Show and isinstance(widget, QWidget)
+                and widget.isWindow()
+                and not widget.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)):
+            widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.changed.add(widget)
+        return False
+
+    def restore(self):
+        from PyQt6 import sip
+        for widget in self.changed:
+            if not sip.isdeleted(widget):
+                widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self.changed.clear()
+
+
 def main():
     # Install global exception hook early
     sys.excepthook = _log_exception
@@ -214,13 +238,20 @@ def main():
         except Exception:
             pass
 
+    # Consume the one-shot argument before Qt or an elevated restart can
+    # forward it. In particular, a manual restart should activate normally.
+    automatic = "--from-drawing-app" in sys.argv[1:]
+    if automatic:
+        sys.argv[1:] = [arg for arg in sys.argv[1:] if arg != "--from-drawing-app"]
+
     # Initialize QApplication (needed before QSharedMemory)
     app = QApplication(sys.argv)
+    app.started_from_drawing_app = automatic
     app.setApplicationName("Colorink")
     app.setQuitOnLastWindowClosed(False)
 
     # Single-instance guard — lock MUST stay alive for app lifetime
-    lock = _acquire_instance_lock()
+    lock = _acquire_instance_lock(activate_existing=not automatic)
     if lock is None:
         sys.exit(0)
 
@@ -230,6 +261,18 @@ def main():
     except _config.StartupConfigError as exc:
         _prompt_startup_config_error(exc)
         sys.exit(1)
+
+    from core import drawing_startup, onboarding, watcher_handoff
+
+    first_run = (drawing_startup.startup_mode(startup_cfg) == "manual"
+                 and onboarding.should_offer(automatic=automatic))
+    conflict = _config.startup_conflict_detected()
+    sync_failed = False
+    try:
+        # Keep the event alive alongside the lock until the process exits.
+        app.main_ready_event = watcher_handoff.signal_main_ready()
+    except OSError:
+        sync_failed = True
 
     # Hard crashes (native access violation, Qt teardown) bypass the
     # excepthook: also enable faulthandler so they leave a thread-stack log.
@@ -241,35 +284,57 @@ def main():
         startup_cfg["panelDrag"] = False
         _config.save_hotkey_config(startup_cfg)
 
-    # Re-assert the HKCU Run entry so it always matches the persisted
-    # "openAtLogin" setting. The portable EXE may have been re-downloaded/moved
-    # since the entry was written, which leaves Windows pointing at a stale
-    # path and "开机自启动" silently stops working; conversely a stale entry
-    # must not survive when the user has the setting off. apply_autostart() is
-    # idempotent and no-ops outside a frozen Windows build.
-    from core import autostart as _autostart
-    _autostart.apply_autostart(
-        bool(startup_cfg.get("openAtLogin", False)),
-        clear_disabled_approval=False,
-    )
+    # Repair moved installations in all three modes, respecting Windows'
+    # Startup Manager. A broken helper must not prevent manual repair.
+    if not first_run:
+        try:
+            drawing_startup.sync_startup(startup_cfg)
+        except drawing_startup.StartupError:
+            sync_failed = True
 
     # Load and apply window icon
     icon_path = os.path.join("icons", "icon.ico")
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
 
+    if first_run:
+        from core import i18n
+        from ui.onboarding import OnboardingDialog
+        i18n.set_language(i18n.resolve_language(startup_cfg.get("language")))
+        guide = OnboardingDialog(startup_cfg, first_run=True)
+        guide.exec()
+        guide.deleteLater()
+
     # Launch main window.  With "仅在绘画软件前台时显示" enabled, the
     # foreground tracker may have already decided the window should stay
     # hidden (no drawing app is in the foreground); don't override that
     # decision with an unconditional show().
-    window = MainWindow()
-    if not getattr(window, "auto_hidden", False):
-        window.show()
+    guard = _StartupFocusGuard() if automatic else None
+    if guard:
+        app.installEventFilter(guard)
+    try:
+        window = MainWindow()
+        if not getattr(window, "auto_hidden", False):
+            window.show()
+    finally:
+        if guard:
+            app.removeEventFilter(guard)
+            guard.restore()
+
+    if conflict or sync_failed:
+        from core import i18n
+        notices = []
+        if conflict:
+            notices.append(i18n.tr("开机自启动和随绘画软件启动设置冲突，已保留开机自启动。"))
+        if sync_failed:
+            notices.append(i18n.tr("无法同步 Windows 启动设置，请在设置中检查自启动选项。"))
+        window.tray_icon.showMessage("Colorink", "\n".join(notices))
 
     # If the previous run crashed (uncaught exception), offer to inspect the
     # log once, then clear the marker so it is never announced twice.
     from core import crash_report
-    crash = crash_report.detect_previous_crash()
+    # Leave the marker for the next manual launch instead of taking focus.
+    crash = None if automatic else crash_report.detect_previous_crash()
     if crash:
         crash_report.clear_crash_marker()
         from PyQt6.QtCore import QTimer

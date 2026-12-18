@@ -25,7 +25,8 @@ from ui.panels.edit_history import EditHistory
 from ui.settings.settings_helpers import NonScrollComboBox
 from ui.theme_contrast import blend_colors
 from ui.workspace_library import ModuleLibrary
-from ui.workspace_presets import PresetsPage, preset_names
+from ui.workspace_presets import PresetsPage, preset_names, sync_preset_settings
+from ui.workspace_switcher import WorkspaceSwitcher
 from ui.workspace_theme import tr_bi as _tr
 from ui.workspace_theme import workspace_theme
 
@@ -34,7 +35,10 @@ _FLOAT_MIME = 'application/x-colorink-local-module'
 
 def _fit_editor(widget, screen):
     area = screen.availableGeometry().adjusted(6, 6, -6, -6)
-    widget.resize(min(330, area.width()), min(552, area.height()))
+    height = 552
+    if widget.switcher:
+        height += widget.switcher.sizeHint().height() + widget.layout().spacing()
+    widget.resize(min(330, area.width()), min(height, area.height()))
     return area
 
 
@@ -131,9 +135,8 @@ class WorkspaceEditor(QWidget):
             self.library.customize.connect(main.workspace_customize)
             self.library.hovered.connect(main.workspace_highlight)
             self.library.dragStarted.connect(main.workspace_drag)
-            self.presets = PresetsPage(main)
+            self.presets = PresetsPage(main, save_as=lambda: self.switcher.duplicate())
             self.pages.addWidget(self.presets)
-            self.presets.applied.connect(main.workspace_apply)
             self.presets.presetsChanged.connect(self._refresh_binding)
             self.presets.presetsChanged.connect(self.changed)
         create = QHBoxLayout()
@@ -159,9 +162,16 @@ class WorkspaceEditor(QWidget):
         self.hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hint.setWordWrap(True)
         box.addWidget(self.hint)
+        self.switcher = None
+        if not session:
+            self.nav_buttons[2].hide()
+            self.switcher = WorkspaceSwitcher(self)
+            box.addWidget(self.switcher)
+            self.presets.selected.connect(self.switcher.select_preset)
+            self.presets.presetsChanged.connect(self.switcher.refresh)
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self._undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, activated=self._redo)
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self.cancel.click)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._escape)
         # Native docking gestures, tab reorders and window moves don't all pass
         # through buttons. Coalesce those changes at rest, only while editing.
         self._settle = QTimer(self)
@@ -241,6 +251,8 @@ class WorkspaceEditor(QWidget):
             QPushButton#finishWorkspace {{ color: {c['bar_accent']}; font-weight: bold; }}
         ''')
         self.caption.setStyleSheet(f'color: {ink}; font-weight: bold;')
+        if self.switcher:
+            self.switcher.apply_theme(c)
         self._update_target()
         self.create_float.setText(_tr('＋ 新建浮窗', '＋ New floating window'))
         for button, label, key in ((self.undo, _tr('撤销', 'Undo'), QKeySequence.StandardKey.Undo),
@@ -327,13 +339,17 @@ class WorkspaceEditor(QWidget):
         self.create_float.setVisible(self._target is None)
         self._style()
         self.select(0)
-        self._reattach()
         self._edit_history.reset(self.session._workspace_state())
+        if self.switcher:
+            self.switcher.begin()
+        self._reattach()
         self._sync_history_buttons()
         self._settle.start()
 
     def end(self):
         self._settle.stop()
+        if self.switcher:
+            self.switcher.end()
         self._drag_origin = None
         if self._target is not None:
             self._target.removeEventFilter(self)
@@ -356,6 +372,12 @@ class WorkspaceEditor(QWidget):
         self._manual_position = False
         self._anchor_position = None
         self._position()
+
+    def fit_switcher(self):
+        """Grow below the current page, moving up only at the screen edge."""
+        self.layout().activate()
+        area = _fit_editor(self, self.screen())
+        self.move(self.x(), max(area.top(), min(self.y(), area.bottom() + 1 - self.height())))
 
     def _position(self):
         if self._manual_position:
@@ -476,7 +498,13 @@ class WorkspaceEditor(QWidget):
 
     def closeEvent(self, event):
         self.main.finish_workspace(self._target)
-        event.accept()
+        event.setAccepted(not self._settle.isActive())
+
+    def _escape(self):
+        if self.switcher and not self.switcher.drawer.isHidden():
+            self.switcher.toggle()
+        else:
+            self.cancel.click()
 
     def select(self, index):
         self.nav_buttons[index].setChecked(True)
@@ -501,6 +529,10 @@ class WorkspaceEditor(QWidget):
         elif index == 1:
             self._properties('layout')
         else:
+            if not self.switcher.drawer.isHidden():
+                self.switcher.toggle()
+            if self.switcher.session and self.switcher.session.app:
+                self.app.setCurrentIndex(self.app.findData(self.switcher.session.app))
             self.presets.refresh()
             self.pages.setCurrentWidget(self.presets)
             self._refresh_binding()
@@ -589,6 +621,8 @@ class WorkspaceEditor(QWidget):
             self.assignment.addItem(label, key)
         settings = self.main.cfg.get('workspaceByApp')
         value = settings.get(self.app.currentData()) if isinstance(settings, dict) else None
+        if self.switcher and self.switcher.session:
+            value = self.switcher.session.choices.get(self.app.currentData(), value)
         self.assignment.setCurrentIndex(max(0, self.assignment.findData(value)))
 
     def _bind(self, index):
@@ -600,6 +634,9 @@ class WorkspaceEditor(QWidget):
         else:
             bindings.pop(app, None)
         self.main.cfg['workspaceByApp'] = bindings
+        sync_preset_settings(self.main)
+        if self.switcher and self.switcher.session:
+            self.switcher.session.choices.pop(app, None)
         self.main._workspace_pending_app = None
         config.save_hotkey_config(self.main.cfg)
         self.changed()
@@ -610,6 +647,7 @@ class WorkspaceEditor(QWidget):
 
     def _history_active(self):
         return (self._settle.isActive() and not self._edit_history.replaying
+                and not (self.switcher and self.switcher.session and self.switcher.session.switching)
                 and not self.session._workspace_restoring and not self.session._workspace_dragging)
 
     def _sync_history_buttons(self):
@@ -625,6 +663,7 @@ class WorkspaceEditor(QWidget):
         self._sync_history_buttons()
         if not recorded:
             if previous is not None and previous[2] != state[2]:
+                self._refresh_switcher()
                 page = self.pages.currentWidget()
                 if self.flips is not None and page is self.flips:
                     self.flips.refresh()
@@ -643,6 +682,7 @@ class WorkspaceEditor(QWidget):
             self._elements.refresh()
 
     def _refresh_after_change(self):
+        self._refresh_switcher()
         page = self.pages.currentWidget()
         if self._target is not None:
             self._update_target()
@@ -654,6 +694,11 @@ class WorkspaceEditor(QWidget):
         if self.binding.isVisible():
             self._refresh_binding()
         self.main.settings_sidebar.refresh_floating_panel_list()
+
+    def _refresh_switcher(self):
+        if self.switcher and self.switcher.session:
+            self.switcher.session.capture()
+            self.switcher.refresh()
 
     def _undo(self):
         self._replay(self._edit_history.undo)

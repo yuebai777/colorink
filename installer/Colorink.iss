@@ -20,6 +20,8 @@
 #define MyAppPublisher "yuebai777"
 #define MyAppURL "https://github.com/yuebai777/colorink"
 #define MyAppExeName "Colorink.exe"
+#define WatcherExe "_internal\watcher\ColorinkWatcher.exe"
+#define WatcherHash "_internal\watcher\ColorinkWatcher.sha256"
 #define MyAppId "{{8F7E3D5A-4B2C-4A91-9E12-6C5B4A8D3F1E}"
 
 [Setup]
@@ -80,6 +82,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 chinesesimplified.CreateDesktopIcon=创建桌面快捷方式(&D)
 english.CreateDesktopIcon=Create a &desktop shortcut
+chinesesimplified.CloseColorink=请退出此目录下的 Colorink 和启动助手后再试。
+english.CloseColorink=Please close Colorink and its startup helper in this installation and try again.
 chinesesimplified.RemoveUserDataPrompt=卸载已完成。是否同时删除您的个人配置、色板与历史颜色记录？%n（位于 %APPDATA%\Colorink，选择「否」可在重装后保留所有设置）
 english.RemoveUserDataPrompt=Uninstall is complete. Do you also want to delete your personal settings, palettes, and color history?%n(Stored in %APPDATA%\Colorink; choose No to keep them for future installs.)
 
@@ -87,7 +91,9 @@ english.RemoveUserDataPrompt=Uninstall is complete. Do you also want to delete y
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#SourceDir}\{#WatcherExe}"; DestDir: "{app}\_internal\watcher"; Flags: ignoreversion
+Source: "{#SourceDir}\{#WatcherHash}"; DestDir: "{app}\_internal\watcher"; Flags: ignoreversion
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "\{#WatcherExe},\{#WatcherHash}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -113,33 +119,116 @@ begin
   Result := WizardSilent and (ExpandConstant('{param:RESTARTCOLORINK|0}') = '1');
 end;
 
-procedure StopRunningColorink(GraceMs: Integer);
+function GetCurrentProcessId: DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(Pid: DWORD; var Session: DWORD): Boolean;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+function OpenProcess(Access: DWORD; Inherit: Boolean; Pid: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function QueryImage(Process: THandle; Flags: DWORD; Buffer: String; var Size: DWORD): Boolean;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+function GetProcessId(Process: THandle): DWORD;
+  external 'GetProcessId@kernel32.dll stdcall';
+
+// PROCESSENTRY32W layout of the Inno Setup 6 (32-bit) engine.
+type
+  TProcessEntry = record
+    Size, Usage, Pid, Heap, Module, Threads, Parent, Priority, Flags: DWORD;
+    Exe: array[0..259] of Char;
+  end;
+function Snapshot(Flags, Pid: DWORD): THandle;
+  external 'CreateToolhelp32Snapshot@kernel32.dll stdcall';
+function ProcessFirst(Snap: THandle; var Entry: TProcessEntry): Boolean;
+  external 'Process32FirstW@kernel32.dll stdcall';
+function ProcessNext(Snap: THandle; var Entry: TProcessEntry): Boolean;
+  external 'Process32NextW@kernel32.dll stdcall';
+
+// Return an open, verified handle so PID reuse cannot redirect a stop.
+function FindInstalledProcess(Expected: String; AllowTerminate: Boolean): THandle;
 var
-  ResultCode: Integer;
+  Snap, Process: THandle;
+  Entry: TProcessEntry;
+  Image, Name: String;
+  Access, Size, Session, ProcessSession: DWORD;
+  I: Integer;
 begin
-  if GraceMs > 0 then
-    Sleep(GraceMs);
-  // Colorink hides to tray on WM_CLOSE; force-stop any lingering packaged instance
-  // so file replacement during upgrade or uninstall never hits sharing violations.
-  Exec(
-    ExpandConstant('{sys}\taskkill.exe'),
-    '/F /IM {#MyAppExeName}',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  );
-  // Give the OS a brief moment to release file handles and shared-memory locks.
-  Sleep(250);
+  Result := 0;
+  if not ProcessIdToSessionId(GetCurrentProcessId(), Session) then Exit;
+  Access := $101000; // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+  if AllowTerminate then Access := Access or 1;
+  Snap := Snapshot(2, 0); // TH32CS_SNAPPROCESS
+  if Snap = $FFFFFFFF then Exit; // INVALID_HANDLE_VALUE
+  try
+    Entry.Size := SizeOf(Entry);
+    if not ProcessFirst(Snap, Entry) then Exit;
+    repeat
+      Name := '';
+      for I := 0 to 259 do begin
+        if Entry.Exe[I] = #0 then Break;
+        Name := Name + Entry.Exe[I];
+      end;
+      if CompareText(Name, ExtractFileName(Expected)) <> 0 then Continue;
+      Process := OpenProcess(Access, False, Entry.Pid);
+      if Process = 0 then Continue;
+      Size := 32768;
+      SetLength(Image, Size);
+      if ProcessIdToSessionId(Entry.Pid, ProcessSession) and (ProcessSession = Session)
+        and QueryImage(Process, 0, Image, Size) and (CompareText(Copy(Image, 1, Size), Expected) = 0) then begin
+        Result := Process;
+        Exit;
+      end;
+      CloseHandle(Process);
+    until not ProcessNext(Snap, Entry);
+  finally
+    CloseHandle(Snap);
+  end;
+end;
+
+function OpenEvent(Access: DWORD; Inherit: Boolean; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(Event: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Timeout: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function TerminateProcess(Process: THandle; ExitCode: DWORD): Boolean;
+  external 'TerminateProcess@kernel32.dll stdcall';
+
+function StopInstalledProcess(Expected: String; Watcher: Boolean): Boolean;
+var
+  Process, StopEvent: THandle;
+begin
+  Result := True;
+  Process := FindInstalledProcess(Expected, not Watcher);
+  if Process = 0 then Exit;
+  try
+    if Watcher then begin
+      StopEvent := OpenEvent(2, False, 'Local\ColorinkWatcherStop_v1_' + IntToStr(GetProcessId(Process)));
+      if StopEvent <> 0 then begin
+        SetEvent(StopEvent);
+        CloseHandle(StopEvent);
+      end;
+    end else
+      // As before, the main app hides to the tray on WM_CLOSE.
+      TerminateProcess(Process, 0);
+    Result := WaitForSingleObject(Process, 5000) = 0;
+  finally
+    CloseHandle(Process);
+  end;
+end;
+
+function StopRunningColorink(): Boolean;
+begin
+  Result := StopInstalledProcess(ExpandConstant('{app}\{#WatcherExe}'), True)
+    and StopInstalledProcess(ExpandConstant('{app}\{#MyAppExeName}'), False);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  if WizardSilent then
-    StopRunningColorink(600)
-  else
-    StopRunningColorink(0);
+  if WizardSilent then Sleep(600);
   Result := '';
+  if not StopRunningColorink() then Result := CustomMessage('CloseColorink');
 end;
 
 procedure WriteInstallMarker();
@@ -181,23 +270,17 @@ end;
 procedure CleanupAutostartIfPointingHere();
 var
   RegVal: String;
-  InstalledExe: String;
 begin
   if RegQueryStringValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME, RegVal) then
   begin
-    InstalledExe := LowerCase(ExpandConstant('{app}\{#MyAppExeName}'));
-    if StripQuotesAndLower(RegVal) = InstalledExe then
+    RegVal := StripQuotesAndLower(RegVal);
+    if (RegVal = LowerCase(ExpandConstant('{app}\{#MyAppExeName}'))) or
+       (RegVal = LowerCase(ExpandConstant('{app}\{#WatcherExe}'))) then
     begin
-      RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME);
-      RegDeleteValue(HKEY_CURRENT_USER, STARTUP_APPROVED_PATH, AUTOSTART_VALUE_NAME);
+      if RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME) then
+        RegDeleteValue(HKEY_CURRENT_USER, STARTUP_APPROVED_PATH, AUTOSTART_VALUE_NAME);
     end;
   end;
-end;
-
-function InitializeUninstall(): Boolean;
-begin
-  StopRunningColorink(0);
-  Result := True;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -206,6 +289,7 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    if not StopRunningColorink() then RaiseException(CustomMessage('CloseColorink'));
     CleanupAutostartIfPointingHere();
   end
   else if CurUninstallStep = usPostUninstall then

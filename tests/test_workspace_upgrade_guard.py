@@ -28,6 +28,7 @@ def entry(data_dir, monkeypatch):
     monkeypatch.setattr(main, "_install_faulthandler_log", Mock())
     monkeypatch.setattr(main, "_acquire_instance_lock", Mock())
     monkeypatch.setattr(main, "QApplication", Mock())
+    monkeypatch.setattr("ui.onboarding.OnboardingDialog", Mock())
     monkeypatch.setattr(main, "QIcon", Mock())
     monkeypatch.setattr(main, "MainWindow", Mock(side_effect=SystemExit(0)))
     monkeypatch.setattr(autostart, "apply_autostart", Mock())
@@ -73,10 +74,16 @@ def test_snapshot_precedes_panel_drag_reset(entry, data_dir, version, encoding):
 
 @pytest.mark.parametrize("raw", [None, b'{"workspaceView":"wheel"}'])
 def test_fresh_or_workspace_install_needs_no_backup(entry, data_dir, raw):
+    from ui.onboarding import OnboardingDialog
     if raw is not None:
         (data_dir / config.HOTKEY_CFG_NAME).write_bytes(raw)
     assert _run(entry) == 0
     entry.MainWindow.assert_called_once()
+    if raw is None:
+        OnboardingDialog.return_value.exec.assert_called_once()
+        autostart.apply_autostart.assert_not_called()
+    else:
+        OnboardingDialog.assert_not_called()
     assert not (data_dir / "before-workspace").exists()
 
 

@@ -23,11 +23,12 @@ from PyQt6.QtGui import (
 from ui.color_conversions import (
     find_max_lab_c,
     find_max_oklch_c,
-    oklch_to_rgb,
+    oklch_ring_hsv_hue,
+    oklch_ring_stops,
     rgb_to_lab,
     rgb_to_oklch,
 )
-from ui.color_wheel_geometry import hsv_to_rgb
+from ui.color_wheel_geometry import hsv_to_rgb, oklch_slice, square_half
 
 
 class ColorWheelRenderingMixin:
@@ -88,108 +89,47 @@ class ColorWheelRenderingMixin:
                 ring_outline_color.name(QColor.NameFormat.HexArgb),
             )
 
-            # 1) Draw Hue Ring with Caching (skip in oklch-slice mode — it has no ring)
+            # Shared spectrum, with smoothed spacing between OKLCh anchors.
             dpr = max(1.0, float(self.devicePixelRatioF()))
             ring_width = outer_radius - inner_radius
             # SAI leaves a narrow panel-coloured gap inside both outlines.
             if wheel_style == "sai":
                 ring_width -= min(3.0, ring_width * 0.2)
             r_mid = (outer_radius + inner_radius) / 2.0
-            if self.wheel_mode != "oklch-slice":
-                flip_h = self.cfg.get("flipColorWheelHorizontally", False)
-                ring_key = (int(cx), int(cy), int(outer_radius), int(inner_radius), flip_h, round(dpr, 2), ring_outline_key)
-                if not hasattr(self, "_cached_ring_key") or self._cached_ring_key != ring_key or not hasattr(self, "_cached_ring_img") or self._cached_ring_img is None:
-                    w = self.width()
-                    h = self.height()
-                    self._cached_ring_img = QImage(
-                        max(1, int(round(w * dpr))),
-                        max(1, int(round(h * dpr))),
-                        QImage.Format.Format_ARGB32_Premultiplied,
-                    )
-                    self._cached_ring_img.setDevicePixelRatio(dpr)
-                    self._cached_ring_img.fill(0)
+            oklch = self.wheel_mode == "oklch-slice"
+            flip_h = self.cfg.get("flipColorWheelHorizontally", False)
+            ring_key = (cx, cy, outer_radius, inner_radius, flip_h, dpr, ring_outline_key, oklch)
+            if getattr(self, "_cached_ring_key", None) != ring_key:
+                self._cached_ring_img = QImage(
+                    max(1, round(self.width() * dpr)),
+                    max(1, round(self.height() * dpr)),
+                    QImage.Format.Format_ARGB32_Premultiplied,
+                )
+                self._cached_ring_img.setDevicePixelRatio(dpr)
+                self._cached_ring_img.fill(0)
+                p = QPainter(self._cached_ring_img)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                gradient = QConicalGradient(QPointF(cx, cy), 150.0 if flip_h else 30.0)
+                if oklch:
+                    seam = oklch_ring_hsv_hue(0)
+                    stops = ((0, seam), *oklch_ring_stops(), (360, seam))
+                else:
+                    stops = ((h, h) for h in range(361))
+                for angle, hue in stops:
+                    pos = (360 - angle if flip_h else angle) / 360.0
+                    gradient.setColorAt(pos, QColor.fromHsvF(hue / 360.0, 1.0, 1.0))
 
-                    p = QPainter(self._cached_ring_img)
-                    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-                    if flip_h:
-                        gradient = QConicalGradient(QPointF(cx, cy), 150.0)
-                        for i in range(361):
-                            gradient.setColorAt(i / 360.0, QColor.fromHsvF((360 - i) / 360.0, 1.0, 1.0))
-                    else:
-                        gradient = QConicalGradient(QPointF(cx, cy), 30.0)
-                        for i in range(361):
-                            gradient.setColorAt(i / 360.0, QColor.fromHsvF(i / 360.0, 1.0, 1.0))
-
-                    # Draw ring using a thick pen with the conical gradient
-                    pen = QPen(QBrush(gradient), ring_width)
-                    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-                    p.setPen(pen)
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawEllipse(QPointF(cx, cy), r_mid, r_mid)
-
-                    # Draw thin outlines to eliminate aliasing/jagged edges
-                    p.setPen(QPen(ring_outline_color, 1.0))
-                    p.drawEllipse(QPointF(cx, cy), outer_radius, outer_radius)
-                    p.drawEllipse(QPointF(cx, cy), inner_radius, inner_radius)
-                    p.end()
-
-                    self._cached_ring_key = ring_key
-
-                painter.drawImage(0, 0, self._cached_ring_img)
-            else:
-                # OKLCh mode: hue ring with fixed L=85%, C=0.4
-                #（色环固定明度和彩度，仅响应色相变化）
-                L_ring = 0.85
-                C_ring = 0.4
-                flip_h = self.cfg.get("flipColorWheelHorizontally", False)
-                ring_key = (int(cx), int(cy), int(outer_radius), int(inner_radius), flip_h, round(dpr, 2), ring_outline_key)
-                if not hasattr(self, "_cached_oklch_ring_key") or self._cached_oklch_ring_key != ring_key or not hasattr(self, "_cached_oklch_ring_img"):
-                    w = self.width()
-                    h = self.height()
-                    self._cached_oklch_ring_img = QImage(
-                        max(1, int(round(w * dpr))),
-                        max(1, int(round(h * dpr))),
-                        QImage.Format.Format_ARGB32_Premultiplied,
-                    )
-                    self._cached_oklch_ring_img.setDevicePixelRatio(dpr)
-                    self._cached_oklch_ring_img.fill(0)
-                    p = QPainter(self._cached_oklch_ring_img)
-                    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-                    # Build OKLCh conical gradient
-                    if flip_h:
-                        gradient = QConicalGradient(QPointF(cx, cy), 150.0)
-                        for i in range(361):
-                            hue = (360 - i) % 360
-                            c_safe = min(C_ring, find_max_oklch_c(L_ring, hue))
-                            rr, gg, bb = oklch_to_rgb(L_ring, c_safe, hue)
-                            gradient.setColorAt(i / 360.0, QColor(
-                                max(0, min(255, int(rr))),
-                                max(0, min(255, int(gg))),
-                                max(0, min(255, int(bb)))))
-                    else:
-                        gradient = QConicalGradient(QPointF(cx, cy), 30.0)
-                        for i in range(361):
-                            hue = i
-                            # Gamut-clamp C at this hue so ring colours match the
-                            # in-gamut slice (oklch.com's range strips do the same).
-                            c_safe = min(C_ring, find_max_oklch_c(L_ring, hue))
-                            rr, gg, bb = oklch_to_rgb(L_ring, c_safe, hue)
-                            gradient.setColorAt(i / 360.0, QColor(
-                                max(0, min(255, int(rr))),
-                                max(0, min(255, int(gg))),
-                                max(0, min(255, int(bb)))))
-                    pen = QPen(QBrush(gradient), ring_width)
-                    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-                    p.setPen(pen)
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawEllipse(QPointF(cx, cy), r_mid, r_mid)
-                    p.setPen(QPen(ring_outline_color, 1.0))
-                    p.drawEllipse(QPointF(cx, cy), outer_radius, outer_radius)
-                    p.drawEllipse(QPointF(cx, cy), inner_radius, inner_radius)
-                    p.end()
-                    self._cached_oklch_ring_key = ring_key
-                painter.drawImage(0, 0, self._cached_oklch_ring_img)
+                pen = QPen(QBrush(gradient), ring_width)
+                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), r_mid, r_mid)
+                p.setPen(QPen(ring_outline_color, 1.0))
+                p.drawEllipse(QPointF(cx, cy), outer_radius, outer_radius)
+                p.drawEllipse(QPointF(cx, cy), inner_radius, inner_radius)
+                p.end()
+                self._cached_ring_key = ring_key
+            painter.drawImage(0, 0, self._cached_ring_img)
 
             # 3) Draw Hue Indicator on Ring
             self.draw_hue_indicator(painter, cx, cy, inner_radius, outer_radius)
@@ -290,7 +230,7 @@ class ColorWheelRenderingMixin:
         painter.restore()
 
     def draw_hsl_square(self, painter, cx, cy, r):
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         width = half * 2
         height = half * 2
         if width <= 0 or height <= 0:
@@ -319,7 +259,7 @@ class ColorWheelRenderingMixin:
         self._draw_square_outline(painter, cx, cy, half, width, height)
 
     def draw_hsv_square(self, painter, cx, cy, r):
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         width = half * 2
         height = half * 2
         if width <= 0 or height <= 0:
@@ -348,7 +288,7 @@ class ColorWheelRenderingMixin:
         self._draw_square_outline(painter, cx, cy, half, width, height)
 
     def draw_vhsv_square(self, painter, cx, cy, r):
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         width = half * 2
         height = half * 2
         if width <= 0 or height <= 0:
@@ -398,7 +338,11 @@ class ColorWheelRenderingMixin:
         # HSV ones, so the marker must use the OKLCh hue too. Falling back to
         # self.h (the HSV hue) left the dot several degrees off the ring it is
         # drawn on until the first drag or colour change.
-        hue = self._oklch_hue_for_ring() if self.wheel_mode == "oklch-slice" else self.h
+        # Across lock spaces the actual hue can differ from the pointer.
+        # Pin only the ring marker until release, never the colour itself.
+        hue = self._drag_ring_hue
+        if hue is None:
+            hue = self._oklch_hue_for_ring() if self.wheel_mode == "oklch-slice" else self.h
         if self.cfg.get("flipColorWheelHorizontally", False):
             angle_deg = (150.0 - hue) % 360.0
         else:
@@ -506,7 +450,7 @@ class ColorWheelRenderingMixin:
         else:
             hsl_s = 0.0
             
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         
         pos_x = cx - half + hsl_s * (half * 2)
         pos_y = cy - half + (1.0 - l_val) * (half * 2)
@@ -515,7 +459,7 @@ class ColorWheelRenderingMixin:
         self.draw_indicator_ring(painter, pos)
 
     def draw_hsv_square_indicator(self, painter, cx, cy, r):
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         
         pos_x = cx - half + (self.s / 100.0) * (half * 2)
         pos_y = cy - half + (1.0 - self.v / 100.0) * (half * 2)
@@ -524,7 +468,7 @@ class ColorWheelRenderingMixin:
         self.draw_indicator_ring(painter, pos)
 
     def draw_vhsv_square_indicator(self, painter, cx, cy, r):
-        half = int(r / 1.414) - 2
+        half = square_half(r)
         s_val = getattr(self, "_vhsv_s", 100.0)
         v_val = getattr(self, "_vhsv_v", 100.0)
         pos_x = cx - half + (s_val / 100.0) * (half * 2)
@@ -587,7 +531,8 @@ class ColorWheelRenderingMixin:
         self.draw_indicator_ring(painter, pos)
 
     def draw_rgb_slice(self, painter, cx, cy, r):
-        cache_key = (self.h, r, round(cx, 3), round(cy, 3), "rgb")
+        hue = self._slice_hue("rgb-slice")
+        cache_key = (hue, r, round(cx, 3), round(cy, 3), "rgb")
         prewarmed = self._prewarmed_slices.get("rgb-slice")
         if prewarmed is not None and prewarmed.get("key") == cache_key:
             edge_x = prewarmed.get("edge_x")
@@ -605,7 +550,7 @@ class ColorWheelRenderingMixin:
         # slightly coarser active preview to keep the indicator under one frame.
         subsample = self._slice_subsample(coarse=5)
         result, img = self._render_slice_timed(
-            "rgb-slice", self.h, cx, cy, r, subsample=subsample)
+            "rgb-slice", hue, cx, cy, r, subsample=subsample)
 
         self._cached_rgb_key = cache_key
         self._cached_rgb_img = img
@@ -641,7 +586,8 @@ class ColorWheelRenderingMixin:
     def draw_rgb_indicator(self, painter, cx, cy, r):
         hy = r * 0.866
         min_x = int(math.floor(cx - r * 0.5))
-        pure_r, pure_g, pure_b = hsv_to_rgb(self.h, 100.0, 100.0)
+        hue = self._slice_hue("rgb-slice")
+        pure_r, pure_g, pure_b = hsv_to_rgb(hue, 100.0, 100.0)
         _, a_pure, b_pure = rgb_to_lab(pure_r, pure_g, pure_b)
         C_pure = math.sqrt(a_pure * a_pure + b_pure * b_pure)
         a_dir = a_pure / C_pure if C_pure > 0.001 else 0.0
@@ -668,81 +614,36 @@ class ColorWheelRenderingMixin:
         self.draw_indicator_ring(painter, pos)
 
     def draw_oklch_slice(self, painter, cx, cy, r):
-        # Derive OKLCh hue from drag cache, stored state, or current RGB color
-        oklch_h = self._oklch_hue_for_ring()
-
-        hy = r * 0.866
-        box_w = self._oklch_slice_box_width(r)
-        min_x = int(math.floor(cx - box_w * 0.5))
-        max_x = int(math.ceil(cx + box_w * 0.5))
-        min_y = int(math.floor(cy - hy))
-        max_y = int(math.ceil(cy + hy))
-        width = max_x - min_x
-        height = max_y - min_y
-        if width <= 0 or height <= 0:
-            return
-
-        cache_key = (round(oklch_h, 1), r, round(cx, 3), round(cy, 3), round(box_w, 3), "oklch")
-        prewarmed = self._prewarmed_slices.get("oklch-slice")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            painter.drawImage(int(prewarmed["min_x"]), int(prewarmed["min_y"]), prewarmed["image"])
-            # The prewarmed image replaces the fallback render, but the gamut
-            # outline must still be drawn (mirrors draw_rgb_slice).  Without
-            # it the stroke vanishes after a hue change once prewarming lands.
-            self._draw_oklch_outline(painter, min_x, cy, hy, r, oklch_h)
-            return
-        img_ready = (hasattr(self, "_cached_oklch_key")
-                     and self._cached_oklch_key == cache_key
-                     and hasattr(self, "_cached_oklch_img"))
-
-        if not img_ready:
-            # Keep every active drag responsive; end_drag() invalidates the cache
-            # so the next paint restores the full-quality image.
-            subsample = self._slice_subsample()
-            scale = self._oklch_scale_for_hue(oklch_h, r)
-            result, img = self._render_slice_timed(
-                "oklch-slice", oklch_h, cx, cy, r,
-                width=box_w, scale=scale, subsample=subsample)
-
-            self._cached_oklch_key = cache_key
-            self._cached_oklch_img = img
-            self._cached_oklch_minx = result.min_x
-            self._cached_oklch_miny = result.min_y
-
-        painter.drawImage(int(self._cached_oklch_minx),
-                          int(self._cached_oklch_miny),
-                          self._cached_oklch_img)
-
-        # ── sRGB gamut boundary outline ──
-        self._draw_oklch_outline(painter, min_x, cy, hy, r, oklch_h)
-
-    def _draw_oklch_outline(self, painter, min_x, cy, hy, r, oklch_h):
-        """Draw the sRGB gamut boundary around the OKLCh slice.
-
-        Traces the max-C curve rightward, then closes along C=0 (the
-        neutral axis).  The 201-point boundary gives a sharp peak.
-        """
-        scale = self._oklch_scale_for_hue(oklch_h, r)
-        _, bdry = self._oklch_boundary_data(oklch_h)
+        hue = self._oklch_hue_for_ring()
+        width = self._oklch_slice_box_width(r)
+        shape = oklch_slice(cx, r, hue, width)
+        key = self._slice_cache_key("oklch-slice", cx, cy, r, width, hue)
+        warmed = self._prewarmed_slices.get("oklch-slice")
+        if warmed is not None and warmed["key"] == key:
+            x, y, img = warmed["min_x"], warmed["min_y"], warmed["image"]
+        else:
+            if getattr(self, "_cached_oklch_key", None) != key:
+                result, img = self._render_slice_timed(
+                    "oklch-slice", hue, cx, cy, r, width=width,
+                    scale=shape.scale, subsample=self._slice_subsample())
+                self._cached_oklch_key = key
+                self._cached_oklch_img = img
+                self._cached_oklch_minx = result.min_x
+                self._cached_oklch_miny = result.min_y
+            x, y = self._cached_oklch_minx, self._cached_oklch_miny
+            img = self._cached_oklch_img
 
         path = QPainterPath()
-        # 1) Gamut edge: L=0 → L=1 (left to right along the max-C curve)
-        for i, (C_max, L_val) in enumerate(bdry):
-            px_b = min_x + C_max * scale
-            py_b = cy + hy * (1.0 - 2.0 * L_val)
-            if i == 0:
-                path.moveTo(px_b, py_b)
-            else:
-                path.lineTo(px_b, py_b)
-        # 2) Return along C=0 (neutral axis) — L=1 → L=0
-        px_c0_top = min_x  # C=0, L=1
-        py_c0_top = cy + hy * (1.0 - 2.0 * 1.0)  # cy - hy
-        px_c0_bot = min_x  # C=0, L=0
-        py_c0_bot = cy + hy * (1.0 - 2.0 * 0.0)  # cy + hy
-        path.lineTo(px_c0_top, py_c0_top)
-        path.lineTo(px_c0_bot, py_c0_bot)
+        path.moveTo(*shape.point(cy, *shape.boundary[0]))
+        for point in shape.boundary[1:]:
+            path.lineTo(*shape.point(cy, *point))
         path.closeSubpath()
 
+        # Keep even a coarse drag preview inside the same crisp outline.
+        painter.save()
+        painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
+        painter.drawImage(int(x), int(y), img)
+        painter.restore()
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(self._slice_outline_pen(fallback_alpha=100))
@@ -751,14 +652,8 @@ class ColorWheelRenderingMixin:
         painter.restore()
 
     def draw_oklch_indicator(self, painter, cx, cy, r):
-        hy = r * 0.866
-        box_w = self._oklch_slice_box_width(r)
-        min_x = int(math.floor(cx - box_w * 0.5))
-
-        # Hue from drag cache or stored OKLCh state (avoids round-trip drift)
         oklch_h = self._oklch_hue_for_ring()
-
-        scale = self._oklch_scale_for_hue(oklch_h, r)
+        shape = oklch_slice(cx, r, oklch_h, self._oklch_slice_box_width(r))
 
         if (getattr(self, '_drag_slice', '') == "oklch"
                 and hasattr(self, '_drag_C') and self._drag_C is not None
@@ -775,13 +670,7 @@ class ColorWheelRenderingMixin:
             C = min(C_ok, find_max_oklch_c(L_ok, oklch_h))
             L = L_ok
 
-        # Keep the indicator inside the gamut at the current hue.  After a
-        # hue change the stored (L, C) can exceed the new hue's max chroma
-        # (the hue ring keeps L/C fixed and clamps the colour instead), so
-        # without this the dot would float outside the coloured region.
+        # A direct set_oklch() can still provide an out-of-gamut point.
         C = min(C, find_max_oklch_c(L, oklch_h))
 
-        px = min_x + C * scale
-        py = cy + hy * (1.0 - 2.0 * L)
-
-        self.draw_indicator_ring(painter, QPointF(px, py))
+        self.draw_indicator_ring(painter, QPointF(*shape.point(cy, C, L)))

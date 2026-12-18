@@ -17,6 +17,7 @@ import time
 
 import psutil
 
+from core import i18n
 from core.photoshop_instances import (
     SCRIPT_BRIDGE_KIND,
     PhotoshopInstance,
@@ -110,10 +111,8 @@ class PhotoshopSync:
     # -- connect -----------------------------------------------------------------
 
     def connect(self) -> bool:
-        """Connect to a running Photoshop instance via the user-level CEP bridge."""
-        # Re-use healthy bridge (deployed + PS running)
-        if (self._bridge is not None and self._bridge.is_deployed()
-                and self._is_process_alive()):
+        """Prepare the bridge for I/O. Only status() confirms a live panel."""
+        if self._has_target():
             return True
 
         self._reset()
@@ -156,7 +155,7 @@ class PhotoshopSync:
             return True
         # Deployed but the panel is not running yet — it loads when
         # Photoshop restarts. Writes are queued into cmd.txt meanwhile.
-        self.last_error = "同步桥已部署：重启 Photoshop 后生效"
+        self.last_error = i18n.tr("等待同步扩展响应")
         log("Script bridge deployed, awaiting Photoshop restart")
         return True
 
@@ -436,32 +435,19 @@ class PhotoshopSync:
 
     # -- status / meta -----------------------------------------------------------
 
+    def _has_target(self) -> bool:
+        return (self.backend == SCRIPT_BRIDGE_KIND and self._bridge is not None
+                and self._bridge.is_deployed() and self._is_process_alive())
+
     def status(self) -> dict[str, object]:
-        # Event-driven bridge: the heartbeat only refreshes while the user is
-        # interacting with Photoshop, so "connected" means "deployed + PS running".
-        connected = (self._bridge is not None
-                     and self._bridge.is_deployed()
-                     and self._is_process_alive())
-        if not connected:
+        # A missing heartbeat is not a reason to redeploy the panel or reset
+        # the colour slots. Keep polling the same target while it starts up.
+        snapshot = self.status_lite()
+        if snapshot["pid"] is None:
             self.connect()
-            connected = (self._bridge is not None
-                         and self._bridge.is_deployed()
-                         and self._is_process_alive())
-        return {
-            "connected": connected,
-            "pid": self._pid if connected else None,
-            "version": self.current_version,
-            "processName": self.process_name,
-            "backend": self.backend,
-            "bridgeAlive": bool(self._bridge is not None
-                                and self._bridge.is_alive(self._pid)),
-            # True when the deployed panel file is newer than the panel
-            # actually running inside Photoshop (user must restart PS).
-            "panelStale": bool(self._bridge is not None
-                               and self._bridge.panel_version(self._pid)
-                               != PANEL_VERSION),
-            "lastError": self.last_error,
-        }
+            snapshot = self.status_lite()
+        self.last_error = str(snapshot["lastError"])
+        return snapshot
 
     @property
     def pid(self) -> int | None:
@@ -520,21 +506,21 @@ class PhotoshopSync:
         Safe to call from the UI thread: never blocks on detection or
         deployment. The sync loop keeps the real state fresh via :meth:`status`.
         """
-        bridge_ok = (self._bridge is not None
-                     and self._bridge.is_deployed()
-                     and self._is_process_alive())
+        bridge = self._bridge
+        pid = self._pid if self._has_target() else None
+        alive = pid is not None and bridge is not None and bridge.is_alive(pid)
+        error = self.last_error
+        if pid is not None:
+            error = "" if alive else i18n.tr("等待同步扩展响应")
         return {
-            "connected": bridge_ok,
-            "pid": self._pid if bridge_ok else None,
+            "connected": alive,
+            "pid": pid,
             "version": self.current_version,
             "processName": self.process_name,
             "backend": self.backend,
-            "bridgeAlive": bool(self._bridge is not None
-                                and self._bridge.is_alive(self._pid)),
-            "panelStale": bool(self._bridge is not None
-                               and self._bridge.panel_version(self._pid)
-                               != PANEL_VERSION),
-            "lastError": self.last_error,
+            "bridgeAlive": alive,
+            "panelStale": alive and bridge.panel_version(pid) != PANEL_VERSION,
+            "lastError": error,
         }
 
     def dump(self) -> dict[str, object]:

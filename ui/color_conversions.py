@@ -29,6 +29,9 @@ from __future__ import annotations
 
 import colorsys
 import math
+from bisect import bisect_right
+from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -126,6 +129,11 @@ def rgb_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
     g_lin = srgb_gamma_decode(max(0.0, min(255.0, g)) / 255.0)
     b_lin = srgb_gamma_decode(max(0.0, min(255.0, b)) / 255.0)
 
+    # Exact neutrals have L = cbrt(linear gray). Rounded matrix
+    # coefficients can otherwise lower an RGB half-step on a hue edit.
+    if r_lin == g_lin == b_lin:
+        return (r_lin ** (1.0 / 3.0), 0.0, 0.0)
+
     # M1: linear sRGB → LMS
     m1 = _M1
     l_ = m1[0][0] * r_lin + m1[0][1] * g_lin + m1[0][2] * b_lin
@@ -156,17 +164,7 @@ def rgb_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
     return (L, a, b_ok)
 
 
-def oklab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
-    """
-    Convert OKLab to sRGB (0-255 floats, may be out of gamut).
-
-    Pipeline: OKLab → LMS' (M2_inv) → (LMS')^3 → linear RGB (M1_inv) → sRGB gamma encode → 0-255
-    """
-    # Snap near-achromatic to exact gray — prevents HSV hue noise
-    if abs(a) < 0.002 and abs(b) < 0.002:
-        a = 0.0
-        b = 0.0
-
+def _oklab_to_linear(L, a, b):
     m2i = _M2_INV
     l_ = m2i[0][0] * L + m2i[0][1] * a + m2i[0][2] * b
     m_ = m2i[1][0] * L + m2i[1][1] * a + m2i[1][2] * b
@@ -183,6 +181,25 @@ def oklab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
     g_lin = m1i[1][0] * l_cubed + m1i[1][1] * m_cubed + m1i[1][2] * s_cubed
     b_lin = m1i[2][0] * l_cubed + m1i[2][1] * m_cubed + m1i[2][2] * s_cubed
 
+    return r_lin, g_lin, b_lin
+
+
+def oklab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
+    """
+    Convert OKLab to sRGB (0-255 floats, may be out of gamut).
+
+    Pipeline: OKLab → LMS' (M2_inv) → (LMS')^3 → linear RGB (M1_inv) → sRGB gamma encode → 0-255
+    """
+    # Snap near-achromatic to exact gray — prevents HSV hue noise
+    if abs(a) < 0.002 and abs(b) < 0.002:
+        # Keep all channels identical and remove sub-picounit noise
+        # before 8-bit rounding (e.g. HSL lightness 50% = 127.5).
+        gray = round(srgb_gamma_encode(L * L * L) * 255.0, 12)
+        if not math.isfinite(gray):
+            gray = 0.0
+        return (gray, gray, gray)
+
+    r_lin, g_lin, b_lin = _oklab_to_linear(L, a, b)
     r8 = srgb_gamma_encode(r_lin) * 255.0
     g8 = srgb_gamma_encode(g_lin) * 255.0
     b8 = srgb_gamma_encode(b_lin) * 255.0
@@ -318,30 +335,107 @@ def find_max_lab_c(L_val: float, a_dir: float, b_dir: float) -> float:
     return low
 
 
-def find_max_oklch_c(L: float, h: float) -> float:
-    """Binary search for max OKLCh chroma at given L, h within sRGB gamut.
+@lru_cache(maxsize=512)
+def _oklch_peak(hue: float) -> tuple[float, float]:
+    """Find the tip (C, L) of the continuous sRGB slice starting at gray.
 
-    Uses the same gamut test as oklch.com / @colordx/core: accept a colour
-    when every linear-sRGB channel is in [0, 1] (here approximated as
-    [-0.5, 255.5] for the gamma-encoded return of oklch_to_rgb).
-
-    Returns the TRUE mathematical gamut boundary.  Very-dark in-gamut
-    colours at low L are handled by the render loop's alpha blending,
-    mirroring oklch.com's GPU shader where near-black pixels are
-    indistinguishable from the dark page background.
+    Along a ray with fixed C/L, linear RGB scales as L cubed. Find where
+    the first channel reaches zero at L=1, then scale the largest to one.
     """
-    if L <= 0.0:
-        return 0.0
+    angle = math.radians(hue)
+    a, b = math.cos(angle), math.sin(angle)
+    lo, hi = 0.0, 1.0
 
-    lo, hi = 0.0, 0.6
-    for _ in range(16):
-        mid = (lo + hi) / 2.0
-        r, g, b = oklch_to_rgb(L, mid, h)
-        if 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= b <= 255.0:
+    # Near blue, red can dip below zero and re-enter the gamut. Bracket
+    # the first crossing before bisecting, so all rows follow the same edge.
+    # Each linear channel is sum(w * (1 + k * C/L)^3). Its derivative
+    # divided by three is p + 2*q*t + r*t^2, with t = C/L.
+    slopes = [row[1] * a + row[2] * b for row in _M2_INV]
+    for weights in _M1_INV:
+        p, q, r = (sum(w * k**n for w, k in zip(weights, slopes)) for n in (1, 2, 3))
+        discriminant = q * q - r * p
+        if discriminant > 0.0 and r != 0.0:
+            minimum = (math.sqrt(discriminant) - q) / r
+            if 0.0 < minimum < hi and min(_oklab_to_linear(1.0, minimum * a, minimum * b)) < 0:
+                hi = minimum
+    for _ in range(32):
+        mid = (lo + hi) * 0.5
+        if min(_oklab_to_linear(1.0, mid * a, mid * b)) >= 0.0:
+            lo = mid
+        else:
+            hi = mid
+    peak_l = max(_oklab_to_linear(1.0, lo * a, lo * b)) ** (-1 / 3)
+    return lo * peak_l, peak_l
+
+
+def find_max_oklch_c(L: float, h: float) -> float:
+    """Maximum chroma on the continuous sRGB row from neutral at L and h."""
+    if L <= 0.0 or L >= 1.0:
+        return 0.0
+    peak_c, peak_l = _oklch_peak(h)
+    if L <= peak_l:
+        return peak_c * (L / peak_l)
+
+    # Only the curved edge from the tip to white needs a search.
+    lo, hi = 0.0, peak_c
+    angle = math.radians(h)
+    a, b = math.cos(angle), math.sin(angle)
+    for _ in range(22):
+        mid = (lo + hi) * 0.5
+        if max(_oklab_to_linear(L, mid * a, mid * b)) <= 1.0:
             lo = mid
         else:
             hi = mid
     return lo
+
+
+@lru_cache(maxsize=64)
+def oklch_boundary(hue):
+    """Use the exact tip and sample the curved edge for drawing and picking."""
+    peak = _oklch_peak(hue)
+    points = [(0.0, 0.0), peak]
+    points.extend((find_max_oklch_c(i / 200, hue), i / 200)
+                  for i in range(math.floor(peak[1] * 200) + 1, 200))
+    points.append((0.0, 1.0))
+    return tuple(points)
+
+
+def oklch_lightness_range(chroma: float, hue: float) -> tuple[float, float]:
+    """Lightness interval of a vertical column, collapsing to the tip at peak C."""
+    if chroma <= 0.0:
+        return 0.0, 1.0
+    peak_c, peak_l = _oklch_peak(hue)
+    if chroma >= peak_c:
+        return peak_l, peak_l
+
+    # The lower edge is the straight line from black to the tip.
+    angle = math.radians(hue)
+    a, b = chroma * math.cos(angle), chroma * math.sin(angle)
+    inside, outside = peak_l, 1.0
+    for _ in range(26):
+        mid = (inside + outside) * 0.5
+        if max(_oklab_to_linear(mid, a, b)) <= 1.0:
+            inside = mid
+        else:
+            outside = mid
+    return (chroma / peak_c) * peak_l, inside
+
+
+@dataclass(frozen=True, slots=True)
+class OklchPosition:
+    """Full-track coordinates for unlocked OKLCh hue edits."""
+
+    lightness: float
+    fraction: float
+
+    @classmethod
+    def from_values(cls, lightness, chroma, hue):
+        maximum = find_max_oklch_c(lightness, hue)
+        fraction = chroma / maximum if maximum > 0 else 0.0
+        return cls(lightness, min(1.0, max(0.0, fraction)))
+
+    def at_hue(self, hue):
+        return self.lightness, self.fraction * find_max_oklch_c(self.lightness, hue), hue
 
 
 def map_oklch_to_gamut(L: float, C: float, h: float) -> tuple[float, float, float]:
@@ -355,7 +449,7 @@ def map_oklch_to_gamut(L: float, C: float, h: float) -> tuple[float, float, floa
         return (max(0.0, min(1.0, L)), 0.0, h)
     max_c = find_max_oklch_c(L, h)
     if C <= max_c + 1e-5:
-        # epsilon absorbs the binary-search resolution (~9e-6) so exact
+        # Tolerate small numerical errors so exact
         # in-gamut colours round-trip unchanged
         return (L, C, h)
     return (L, max_c, h)
@@ -540,6 +634,51 @@ def hsv_to_rgb(h: float, s: float, v: float) -> tuple[float, float, float]:
     """Convert HSV (h 0–360, s 0–100, v 0–100) to sRGB (0–255 floats)."""
     r, g, b = colorsys.hsv_to_rgb((h % 360.0) / 360.0, s / 100.0, v / 100.0)
     return r * 255.0, g * 255.0, b * 255.0
+
+
+@lru_cache(maxsize=1)
+def _oklch_ring_angles() -> tuple[float, ...]:
+    """Continuous display angles for HSV 0..360, unwrapped from red."""
+    native = [rgb_to_oklch(*hsv_to_rgb(h, 100, 100))[2] for h in range(360)]
+    # Full-S/V colours bunch up near green and even reverse near blue.
+    # Fit a periodic monotone cubic through the six RGB/CMY anchors. The
+    # harmonic mean gives neighbouring sectors the same slope at the join.
+    anchors = native[::60] + [native[0] + 360.0]
+    widths = [b - a for a, b in zip(anchors, anchors[1:])]
+    slopes = [2 * a * b / (a + b) for a, b in zip(widths[-1:] + widths[:-1], widths)]
+    slopes.append(slopes[0])
+    angles = []
+    for h, actual in enumerate(native):
+        i, offset = divmod(h, 60)
+        t = offset / 60
+        smooth = (anchors[i] + widths[i] * t * t * (3 - 2 * t)
+                  + t * (1 - t) * ((1 - t) * slopes[i] - t * slopes[i + 1]))
+        # Split the spacing evenly between the native and smooth curves.
+        # This keeps the anchors exact and gives HSV 220..240 about 12°.
+        angles.append(smooth + 0.5 * math.remainder(actual - smooth, 360.0))
+    return (*angles, anchors[-1])
+
+
+def hsv_ring_oklch_hue(hue: float) -> float:
+    """Map hue-only edits to the same angles used by the OKLCh ring."""
+    angles = _oklch_ring_angles()
+    hue %= 360.0
+    i = int(hue)
+    return (angles[i] + (hue - i) * (angles[i + 1] - angles[i])) % 360.0
+
+
+@lru_cache(maxsize=1)
+def oklch_ring_stops() -> tuple[tuple[float, float], ...]:
+    """Pairs of OKLCh display angle and HSV hue for the full-S/V spectrum."""
+    return tuple(sorted((a % 360.0, h) for h, a in enumerate(_oklch_ring_angles()[:-1])))
+
+
+def oklch_ring_hsv_hue(angle: float) -> float:
+    """Read the HSV hue at a point on the OKLCh ring, including the seam."""
+    angles = _oklch_ring_angles()
+    angle = (angle - angles[0]) % 360.0 + angles[0]
+    i = min(359, bisect_right(angles, angle) - 1)
+    return (i + (angle - angles[i]) / (angles[i + 1] - angles[i])) % 360.0
 
 
 def rgb_to_hsl(r: float, g: float, b: float) -> tuple[float, float, float]:

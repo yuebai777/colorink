@@ -3,6 +3,79 @@
 from tests.test_workspace_drop import _run
 
 
+def test_all_wheel_previews_edit_the_same_sun_lock_as_the_bar(tmp_path):
+    _run(tmp_path, r'''
+    from PyQt6.QtWidgets import QAbstractButton
+    w.workspace_toggle(registry.SWATCH_BAR)
+    w.workspace_customize(registry.SWATCH_BAR)
+    settle()
+    bar = editor.pages.currentWidget().bar_preview
+    assert tuple(bar.spaces) == ('oklch', 'lch')
+    settle()
+    original = w.current_rgb, w.active_slot, w.sv_lock.enabled
+    for pid in registry.WHEEL_PANELS:
+        w.workspace_customize(pid)
+        settle()
+        page = editor._elements
+        modes = {s: page.findChild(QAbstractButton, 'svLockSpace.' + s)
+                 for s in ('oklch', 'lch')}
+        assert all(b and b.isVisible() and b.isEnabled() for b in modes.values()), pid
+        assert [s for s, b in modes.items() if b.isChecked()] == ['oklch']
+        assert editor._preview.horizontalScrollBar().maximum() == 0
+    page._spots['showSvLockButton'].click()
+    settle()
+    assert not page._spots['showSvLockButton'].isChecked()
+    modes['lch'].click()
+    settle()
+    assert w.sv_lock.space == config.load_hotkey_config()['svLockSpace'] == 'lch'
+    assert modes['lch'].isChecked() and bar.spaces['lch'].isChecked()
+    assert not page._spots['showSvLockButton'].isChecked()
+    assert original == (w.current_rgb, w.active_slot, w.sv_lock.enabled)
+    editor.undo.click()
+    settle()
+    assert modes['oklch'].isChecked() and bar.spaces['oklch'].isChecked()
+    editor.redo.click()
+    settle()
+    w.workspace_customize('wheel.hsv')
+    settle()
+    assert modes['lch'].isChecked() and w.sv_lock.space == 'lch'
+    w.workspace_customize(registry.LAB_FLOAT_ID)
+    settle()
+    assert not any(b.isVisible() for b in modes.values())
+''')
+
+
+def test_floating_wheel_and_main_wheel_share_mode_but_undo_in_the_editing_window(tmp_path):
+    _run(tmp_path, r'''
+    from PyQt6.QtWidgets import QAbstractButton
+    win = w.create_floating_workspace()
+    local = w.editor_for(win)
+    local.library._cards['wheel.rgb'].edit.click()
+    w.workspace_customize('wheel.hsv')
+    settle()
+    def mode(e, key):
+        return e._elements.findChild(QAbstractButton, 'svLockSpace.' + key)
+    assert mode(local, 'lch') and mode(local, 'lch').isVisible()
+    mode(local, 'lch').click()
+    settle()
+    assert mode(editor, 'lch').isChecked() and w.sv_lock.space == 'lch'
+    local.undo.click()
+    settle()
+    assert mode(editor, 'oklch').isChecked() and mode(local, 'oklch').isChecked()
+    mode(editor, 'lch').click()
+    settle()
+    assert mode(local, 'lch').isChecked()
+    editor.undo.click()
+    settle()
+    assert mode(local, 'oklch').isChecked() and w.sv_lock.space == 'oklch'
+    editor.redo.click()
+    settle()
+    local.cancel.click()
+    settle()
+    assert w.sv_lock.space == 'lch'
+''')
+
+
 def test_edit_bar_elements_in_place_without_changing_the_picker(tmp_path):
     _run(tmp_path, r'''
     from itertools import combinations
@@ -72,9 +145,9 @@ def test_floating_bar_appearance_undo_stays_with_its_window(tmp_path):
     local.library._cards[pid].edit.click()
     settle()
     bar = local.pages.currentWidget().bar_preview
-    bar.spaces['hsv'].click()
+    bar.spaces['lch'].click()
     settle()
-    assert w.cfg['svLockSpace'] == 'hsv'
+    assert w.cfg['svLockSpace'] == 'lch'
     local.undo.click()
     settle()
     assert w.cfg['svLockSpace'] == 'oklch'

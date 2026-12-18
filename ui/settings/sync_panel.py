@@ -72,8 +72,6 @@ class SyncPanelMixin:
         if selected == "csp":
             self._refresh_csp_version_hint()
         self._refresh_sync_status()
-        self._refresh_ps_bridge_status()
-        self._refresh_photocraft_bridge_status()
 
     def _refresh_csp_mode_tip(self, selected):
         """标注 CSP 各连接模式的问题与推荐（内存同步 vs 手机 Companion）。"""
@@ -106,6 +104,7 @@ class SyncPanelMixin:
     def _refresh_sync_status(self):
         if not hasattr(self, "lbl_sync_status"):
             return
+        self.lbl_sync_status.setToolTip("")
         selected = self.combo_software.currentData() or "auto"
         software_names = {
             "auto": i18n.tr("自动识别"),
@@ -135,6 +134,19 @@ class SyncPanelMixin:
                     name = software_names.get(status[0], status[0])
                 elif status[0] == self.cfg.get("syncSoftware"):
                     connected = status[1]
+
+        # Use one live snapshot for the heading and the bridge notice. The
+        # last worker signal can predate a heartbeat timeout or a restart.
+        ps_status = None
+        if active_mode == "ps":
+            ps_sync = self._ps_sync()
+            if ps_sync is not None:
+                try:
+                    ps_status = ps_sync.status_lite()
+                except Exception:
+                    ps_status = {}
+                connected = bool(ps_status.get("connected"))
+                name = software_names["ps"]
 
         if selected == "auto":
             prefix = i18n.tr("自动识别：")
@@ -184,7 +196,7 @@ class SyncPanelMixin:
                 }.get(mode, "")
                 self.lbl_sync_status.setText(i18n.tr("当前同步：{name} {version}", name=name, version=version).strip())
                 self._set_label_state(self.lbl_sync_status, "muted")
-        self._refresh_ps_bridge_status()
+        self._refresh_ps_bridge_status(ps_status)
         self._refresh_photocraft_bridge_status()
 
     def _on_copy_diagnostics(self):
@@ -445,46 +457,31 @@ class SyncPanelMixin:
         )
         self._refresh_photocraft_bridge_status()
 
-    def _refresh_ps_bridge_status(self):
-        """Show / hide the green-edition notice row with the current
-        script-bridge state (deployed-pending / alive / deploy failed)."""
+    def _refresh_ps_bridge_status(self, st):
+        """Show bridge details in PS mode and warnings while auto follows PS."""
         if not hasattr(self, "row_ps_bridge_widget"):
             return
-        if self.combo_software.currentData() != "ps":
-            self.row_ps_bridge_widget.hide()
-            return
-        ps_sync = self._ps_sync()
-        if ps_sync is None:
-            self.row_ps_bridge_widget.hide()
-            return
-        try:
-            # UI thread: use the non-connecting snapshot — status() can
-            # block on a flaky COM registration attempt.
-            st = ps_sync.status_lite()
-        except Exception:
-            self.row_ps_bridge_widget.hide()
-            return
-        if st.get("backend") != "script-bridge":
+        selected = self.combo_software.currentData() or "auto"
+        if (not st or st.get("backend") != "script-bridge" or not st.get("pid")
+                or (selected == "auto" and st.get("connected") and not st.get("panelStale"))):
             self.row_ps_bridge_widget.hide()
             return
         self.row_ps_bridge_widget.show()
-        if st.get("bridgeAlive"):
+        if st.get("connected"):
             if st.get("panelStale"):
                 self.lbl_ps_bridge_status.setText(
-                    i18n.tr("已连接（同步桥），但 Photoshop 内运行的仍是旧版同步面板："
-                    "拖动颜色可能跳动。请重启 Photoshop 一次后点击右侧按钮。"))
+                    i18n.tr("Photoshop 已连接，但同步扩展版本不一致。请保存文档并重启 Photoshop。"))
                 self._set_label_state(self.lbl_ps_bridge_status, "warning")
                 self.btn_ps_bridge_restart.show()
             else:
                 self.lbl_ps_bridge_status.setText(
-                    i18n.tr("Photoshop 已连接（同步桥）：前景 / 背景色双槽同步已启用。"))
+                    i18n.tr("Photoshop 同步扩展已连接。"))
                 self._set_label_state(self.lbl_ps_bridge_status, "success")
                 self.btn_ps_bridge_restart.hide()
         else:
             self.lbl_ps_bridge_status.setText(
-                i18n.tr("已自动部署同步桥（正版 / 绿色版 / 便携版均适用），"
-                "重启 Photoshop 后生效；"
-                "之后在 PS 中有操作时颜色即会同步。"))
+                i18n.tr("已部署 Photoshop 同步扩展，正在等待响应。"
+                        "如果一直未连接，请保存文档并重启 Photoshop。"))
             self._set_label_state(self.lbl_ps_bridge_status, "warning")
             self.btn_ps_bridge_restart.show()
 
@@ -496,7 +493,7 @@ class SyncPanelMixin:
                 ps_sync.recheck()
             except Exception:
                 pass
-        self._refresh_ps_bridge_status()
+        self._refresh_sync_status()
 
     def _on_ps_restart(self):
         """Confirm, then restart the selected Photoshop instance so the
@@ -537,7 +534,7 @@ class SyncPanelMixin:
             QMessageBox.warning(self, i18n.tr("重启 Photoshop"), i18n.tr("启动失败：{e}", e=exc))
             return
         # The bridge script reports heartbeats a few seconds after startup.
-        QTimer.singleShot(8000, self._refresh_ps_bridge_status)
+        QTimer.singleShot(8000, self._refresh_sync_status)
 
     def _on_ps_bridge_remove(self):
         """Remove the deployed bridge extension from the green Photoshop.
@@ -563,7 +560,7 @@ class SyncPanelMixin:
             i18n.tr("已移除 Photoshop 的同步扩展。\n\n"
             "如果 Photoshop 正在运行，需要重启 Photoshop 后才会"
             "完全生效（不再占用其脚本引擎）。"))
-        self._refresh_ps_bridge_status()
+        self._refresh_sync_status()
 
     def _on_software_changed(self, _text):
         """When the user picks Photoshop/PhotoCraft/CSP, offer the one-time setup helper."""
@@ -667,6 +664,7 @@ class SyncPanelMixin:
         row_sync_status = QHBoxLayout()
         row_sync_status.setSpacing(8)
         self.lbl_sync_status = QLabel("")
+        self.lbl_sync_status.setWordWrap(True)
         self.lbl_sync_status.setObjectName("StatusHint")
         row_sync_status.addWidget(self.lbl_sync_status, 1)
         self.btn_copy_diagnostics = QPushButton(i18n.tr("复制诊断信息"))

@@ -13,13 +13,15 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
 )
 
-from core import autostart, config, i18n, updater
+from core import autostart as autostart  # Compatibility for callers patching the old API.
+from core import config, drawing_startup, i18n, updater
 
 
 class UpdatePanelMixin:
@@ -385,40 +387,57 @@ class UpdatePanelMixin:
         except Exception as e:
             QMessageBox.warning(self, i18n.tr("导入配置"), i18n.tr("读取失败：{e}", e=e))
             return
-        old_autostart = self.cfg.get("openAtLogin", False)
-        new_autostart = imported.get("openAtLogin", False)
-        if old_autostart != new_autostart:
-            if not autostart.apply_autostart(new_autostart):
-                imported["openAtLogin"] = old_autostart
         # Older backups stored the grip switch. Import the layout, not an
         # active edit session without its editor.
         imported["panelDrag"] = False
-        self.cfg = imported
-        config.save_hotkey_config(self.cfg)
-        self.refresh_ui()
-        self.settingChanged.emit()
-        QMessageBox.information(self, i18n.tr("导入配置"), i18n.tr("配置已导入并生效。"))
+        if self._commit_startup(drawing_startup.import_config, imported=imported):
+            message = (i18n.tr("配置已导入。已保留本机的随绘画软件启动设置。")
+                       if drawing_startup.startup_mode(self.cfg) == "drawing"
+                       else i18n.tr("配置已导入并生效。"))
+            QMessageBox.information(self, i18n.tr("导入配置"), message)
 
     def reset_config(self):
         answer = QMessageBox.question(
             self,
             i18n.tr("恢复默认"),
-            i18n.tr("确定要恢复所有设置为默认值吗？"),
+            (i18n.tr("恢复默认设置将关闭随绘画软件启动，并清空已选软件。继续吗？")
+             if drawing_startup.startup_mode(self.cfg) == "drawing"
+             else i18n.tr("确定要恢复所有设置为默认值吗？")),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        old_autostart = self.cfg.get("openAtLogin", False)
-        defaults = config.default_hotkey_config()
-        if old_autostart and not autostart.apply_autostart(False):
-            defaults["openAtLogin"] = old_autostart
-        self.cfg = defaults
-        config.save_hotkey_config(self.cfg)
-        self.refresh_ui()
-        self.settingChanged.emit()
-        QMessageBox.information(self, i18n.tr("恢复默认"), i18n.tr("设置已恢复为默认值。"))
+        if self._commit_startup(drawing_startup.reset_config):
+            QMessageBox.information(self, i18n.tr("恢复默认"), i18n.tr("设置已恢复为默认值。"))
 
+
+    def _show_onboarding(self):
+        from ui.onboarding import OnboardingDialog
+
+        owner = self._parent
+        try:
+            config._checked_settings()
+            flush = getattr(owner, "_flush_module_config_save", None)
+            if callable(flush):
+                flush()
+            self._persist_config(checked=True)
+            cfg, _ = drawing_startup._latest()
+        except (config.StartupConfigError, drawing_startup.StartupError, OSError, TypeError, ValueError):
+            QMessageBox.warning(self, i18n.tr("新手引导"), i18n.tr("无法保存配置。请检查磁盘空间和写入权限。"))
+            return
+        guide = OnboardingDialog(cfg, self.window())
+        if owner is not None:
+            owner._onboarding_open = True
+        try:
+            saved = guide.exec()
+        finally:
+            guide.deleteLater()
+            if owner is not None:
+                owner._onboarding_open = False
+        if saved:
+            self.refresh_ui()
+            self.settingChanged.emit()
 
     def _build_about_card(self, parent_layout):
         card_about, cl_about = self._begin_card(parent_layout, i18n.tr("关于与更新"))
@@ -431,7 +450,7 @@ class UpdatePanelMixin:
         row_version.addWidget(self.lbl_version_value)
         cl_about.addLayout(row_version)
 
-        row_about_actions = QHBoxLayout()
+        row_about_actions = QGridLayout()
         row_about_actions.setSpacing(8)
         self.btn_check_update = QPushButton(i18n.tr("检查更新"))
         self.btn_check_update.clicked.connect(self.on_check_update)
@@ -445,12 +464,13 @@ class UpdatePanelMixin:
         # tests/test_settings_tooltips.py asserts the two stay identical.
         self.btn_sponsors = QPushButton(i18n.tr("鸣谢赞助者"))
         self.btn_sponsors.clicked.connect(self.on_open_sponsors)
-        row_about_actions.addWidget(self.btn_check_update)
-        row_about_actions.addWidget(self.btn_about_author)
-        row_about_actions.addWidget(self.btn_view_source)
-        row_about_actions.addWidget(self.btn_sponsors)
-        row_about_actions.addStretch()
+        for i, button in enumerate((self.btn_check_update, self.btn_about_author,
+                                    self.btn_view_source, self.btn_sponsors)):
+            row_about_actions.addWidget(button, i // 2, i % 2)
         cl_about.addLayout(row_about_actions)
+        self.btn_onboarding = QPushButton(i18n.tr("重新打开新手引导"))
+        self.btn_onboarding.clicked.connect(self._show_onboarding)
+        cl_about.addWidget(self.btn_onboarding)
 
         self.cb_check_updates = QCheckBox(i18n.tr("启动时自动检查更新"))
         self.cb_check_updates.setChecked(self.cfg.get("checkUpdatesOnStartup", True))
@@ -466,7 +486,7 @@ class UpdatePanelMixin:
 
     def _build_config_card(self, parent_layout):
         card_config, cl_config = self._begin_card(parent_layout, i18n.tr("配置管理"))
-        row_config_actions = QHBoxLayout()
+        row_config_actions = QGridLayout()
         row_config_actions.setSpacing(8)
         self.btn_export_config = QPushButton(i18n.tr("导出配置"))
         self.btn_export_config.setToolTip(i18n.tr("把当前设置保存为 JSON 文件"))
@@ -477,9 +497,12 @@ class UpdatePanelMixin:
         self.btn_reset_config = QPushButton(i18n.tr("恢复默认"))
         self.btn_reset_config.setToolTip(i18n.tr("恢复全部设置为出厂默认值"))
         self.btn_reset_config.clicked.connect(self.reset_config)
-        row_config_actions.addWidget(self.btn_export_config)
-        row_config_actions.addWidget(self.btn_import_config)
-        row_config_actions.addWidget(self.btn_reset_config)
+        row_config_actions.addWidget(self.btn_export_config, 0, 0)
+        row_config_actions.addWidget(self.btn_import_config, 0, 1)
+        if i18n.get_language() == i18n.LANG_EN:
+            row_config_actions.addWidget(self.btn_reset_config, 1, 0, 1, 2)
+        else:
+            row_config_actions.addWidget(self.btn_reset_config, 0, 2)
         cl_config.addLayout(row_config_actions)
         parent_layout.addWidget(card_config)
         return card_config

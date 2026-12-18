@@ -146,6 +146,49 @@ def test_suppressed_external_push_returns_early(qapp):
     assert sync.sync_thread.writes == []
 
 
+@pytest.mark.parametrize("mode", ["auto", "ps"])
+def test_ps_bridge_warning_tracks_active_target_and_clears_on_recovery(qapp, mode):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
+    from ui.settings.settings_helpers import SettingsHelpersMixin
+    from ui.settings.sync_panel import SyncPanelMixin
+
+    class Panel(SyncPanelMixin, SettingsHelpersMixin):
+        pass
+
+    state = dict(backend="script-bridge", pid=42, connected=False, bridgeAlive=False)
+    worker = SimpleNamespace(software_mode="ps", ps_sync=SimpleNamespace(status_lite=state.copy))
+    panel = Panel()
+    panel.cfg = {"syncSoftware": mode}
+    # The sidebar can reopen just before the next worker status signal.
+    panel._parent = SimpleNamespace(sync_thread=worker, _sync_status=("ps", True),
+                                    _sync_error=("ps", "waiting", False))
+    panel.combo_software = SimpleNamespace(currentData=lambda: mode)
+    panel.lbl_sync_status = QLabel()
+    panel.row_ps_bridge_widget = QWidget()
+    panel.lbl_ps_bridge_status = QLabel()
+    panel.btn_ps_bridge_restart = QPushButton()
+    panel._refresh_sync_status()
+    assert panel.lbl_sync_status.objectName() != "StatusSuccess"
+    assert not panel.row_ps_bridge_widget.isHidden()
+    assert panel.lbl_ps_bridge_status.objectName() == "StatusWarning"
+
+    state.update(connected=True, bridgeAlive=True)
+    panel._parent._sync_status = ("ps", True)
+    panel._parent._sync_error = None
+    panel._refresh_sync_status()
+    assert panel.lbl_sync_status.objectName() == "StatusSuccess"
+    assert not panel.lbl_sync_status.toolTip()
+    assert panel.row_ps_bridge_widget.isHidden() or panel.lbl_ps_bridge_status.objectName() == "StatusSuccess"
+
+    if mode == "auto":
+        state.update(connected=False, bridgeAlive=False)
+        worker.software_mode = "sai"
+        panel._parent._sync_status = ("sai", True)
+        panel._refresh_sync_status()
+        assert panel.row_ps_bridge_widget.isHidden()
+
+
 def test_switch_sync_software_mode_pushes_initial_palette(qapp):
     class FakeSyncThread:
         def __init__(self):

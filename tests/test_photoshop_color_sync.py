@@ -207,6 +207,44 @@ def _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230)):
     return ps, bridge
 
 
+def test_connection_tracks_heartbeat_without_redeploying_or_losing_target(tmp_path):
+    import os
+    import time
+    from core.photoshop_script_bridge import PhotoshopScriptBridge, PANEL_VERSION
+
+    ps, _ = _wired_ps()
+    bridge = PhotoshopScriptBridge()
+    bridge.dir = str(tmp_path)
+    ps._bridge = bridge
+    (tmp_path / "CSXS").mkdir()
+    (tmp_path / "CSXS" / "manifest.xml").touch()
+    ps.connect = MagicMock(side_effect=AssertionError("already deployed"))
+
+    def check(connected):
+        for snapshot in (ps.status_lite(), ps.status()):
+            assert snapshot["connected"] is connected
+            assert snapshot["bridgeAlive"] is connected
+            assert snapshot["pid"] == 4242
+            assert snapshot["panelStale"] is False
+            assert bool(snapshot["lastError"]) is not connected
+        assert bool(ps.last_error) is not connected
+
+    check(False)
+    # Portable hosts can only publish the shared heartbeat.
+    beat = tmp_path / "heartbeat.txt"
+    (tmp_path / "panel_version.txt").write_text(str(PANEL_VERSION))
+    beat.touch()
+    check(True)
+    old = time.time() - 10
+    os.utime(beat, (old, old))
+    check(False)
+    beat.touch()
+    check(True)
+    ps._is_process_alive = lambda: False
+    assert ps.status_lite()["connected"] is False
+    assert ps.status_lite()["bridgeAlive"] is False
+
+
 class TestPhotoshopSwapSlotCoordinator:
     """Photoshop shares the exact same virtual active-slot UX as SAI2 & PhotoCraft:
     clicking BG paints with BG immediately, and pressing X in PS moves only

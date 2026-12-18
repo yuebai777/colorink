@@ -96,7 +96,7 @@ def sync_preset_settings(main):
     sidebar_cfg = getattr(getattr(main, "settings_sidebar", None), "cfg", None)
     if not isinstance(sidebar_cfg, dict) or sidebar_cfg is main.cfg:
         return
-    for key in PRESET_SETTINGS_KEYS:
+    for key in (*PRESET_SETTINGS_KEYS, "workspaceRecentPresets"):
         if key in main.cfg:
             sidebar_cfg[key] = deepcopy(main.cfg[key])
         else:
@@ -295,11 +295,13 @@ def _summary(name, snapshot):
 
 class PresetsPage(QWidget):
     applied = pyqtSignal(dict)
+    selected = pyqtSignal(str)
     presetsChanged = pyqtSignal()
 
-    def __init__(self, main, parent=None):
+    def __init__(self, main, parent=None, *, save_as=None):
         super().__init__(parent)
         self._main = main
+        self._save_as = save_as
         self.setObjectName("workspacePresets")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QVBoxLayout(self)
@@ -402,7 +404,7 @@ class PresetsPage(QWidget):
                 card.setToolTip(_summary(name, preview))
                 self._cards[card] = layout_codec.normalized_snapshot(snapshot)
                 card.setProperty("active", current == self._cards[card])
-                card.clicked.connect(partial(self._apply, snapshot))
+                card.clicked.connect(partial(self._apply, key, snapshot))
                 box = QVBoxLayout()
                 box.setSpacing(1)
                 box.addWidget(card)
@@ -441,7 +443,8 @@ class PresetsPage(QWidget):
                 card.style().polish(card)
                 card.update()
 
-    def _apply(self, snapshot):
+    def _apply(self, key, snapshot):
+        self.selected.emit(key)
         self.applied.emit(deepcopy(snapshot))
         # Only the host can confirm a match. Don't mark an unhandled click.
         self.refresh_active()
@@ -472,9 +475,22 @@ class PresetsPage(QWidget):
         return snapshot
 
     def _save(self):
+        if self._save_as is not None:
+            self._save_as()
+            return
+        name = self.new_name()
+        if name:
+            self._add(name, self._current_snapshot())
+
+    def new_name(self):
         name, ok = QInputDialog.getText(self, _tr("保存工作区", "Save workspace"), _tr("名称", "Name"))
-        if ok:
-            self._add(name.strip(), self._current_snapshot())
+        if not ok:
+            return None
+        name = name.strip()
+        if _valid_name(name) and name not in _custom(self._main.cfg):
+            return name
+        QMessageBox.warning(self, _tr("工作区", "Workspace"), _tr(
+            "请输入未使用的名称（1–48 个字符）。", "Enter an unused name (1–48 characters)."))
 
     def _delete(self, key, name):
         cfg = self._main.cfg

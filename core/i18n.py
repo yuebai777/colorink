@@ -22,6 +22,91 @@ _listeners: list = []
 
 # English catalog: Chinese source text → English translation.
 _EN: dict[str, str] = {
+    # First-run guide
+    "新手引导": "Getting started",
+    "重新打开新手引导": "Reopen getting started",
+    "跳过引导": "Skip setup",
+    "上一步": "Back",
+    "下一步": "Next",
+    "保存并开始": "Save and start",
+    "保存更改": "Save changes",
+    "使用习惯": "Preferences",
+    "常用快捷键": "Shortcuts",
+    "认识工作区": "Finding your way",
+    "欢迎使用 Colorink": "Welcome to Colorink",
+    "选择画画时的面板行为。移到选项上可查看演示。": (
+        "Choose how the panel behaves. Hover over an option to see a demo."
+    ),
+    "切到浏览器等其他软件时隐藏面板": "Hide the panel when you switch to another app",
+    "调色后，快捷键仍由绘画软件响应": "Shortcuts still go to your drawing app",
+    "自动避让绘画软件菜单": "Hide the panel for menus",
+    "打开菜单时隐藏，关闭后恢复": "Hide while a menu is open and return when it closes",
+    "隐藏后再呼出，面板出现在鼠标或笔尖附近": "Restore the hidden panel near the cursor or pen tip",
+    "登录 Windows 或退出 Colorink 后，助手会在后台等待。下次打开所选软件时，Colorink 会一起启动。": (
+        "A helper waits after you sign in or quit Colorink. Colorink starts the next time you open a selected app."
+    ),
+    "切回支持的绘画软件时，面板会自动出现。暂时找不到面板时，可从系统托盘打开设置。": (
+        "The panel returns when you switch back to a supported drawing app. You can always open Settings from the system tray."
+    ),
+    "例如，在 Colorink 中调色后，按 B 仍能切换到 Photoshop 的画笔工具。": (
+        "For example, after adjusting a color in Colorink, press B to switch to the Brush tool in Photoshop."
+    ),
+    "展开绘画软件的下拉菜单或右键菜单时，面板会暂时隐藏，方便你选择菜单项。": (
+        "The panel steps aside so you can see the items in a dropdown or right-click menu."
+    ),
+    "用快捷键隐藏面板，再次呼出时它会移到笔尖附近。继续移动笔尖，面板会留在原地。": (
+        "Hide the panel with its shortcut, then bring it back at the pen tip. It stays there as you move the pen."
+    ),
+    "移到任意一行查看演示。点击按键框可录制键盘、鼠标侧键或数位笔按键，按 Esc 取消。": (
+        "Hover over a row to preview it. Click a shortcut to record a key, mouse side button or pen button. Press Esc to cancel."
+    ),
+    "移到鼠标或笔尖位置": "Move to cursor or pen tip",
+    "显示 / 隐藏面板": "Show / hide panel",
+    "全屏黑白滤镜": "Full-screen grayscale",
+    "在「设置 → 灰度滤镜」中框选一个或多个区域。开启区域灰度后，框内变成黑白，框外保留彩色。": (
+        "Select one or more areas in Settings → Grayscale filter. Turn on region grayscale to see "
+        "only those areas in black and white. Everything else stays in color."
+    ),
+    "笔尖临时弹出面板": "Pop up panel at pen tip",
+    "请按键…": "Press a key…",
+    "按下快捷键，移动放大镜查看细节，点击屏幕上的颜色即可取样。": (
+        "Press the shortcut, move the magnifier to inspect the pixels, then click to sample a color."
+    ),
+    "面板显示时也能直接移到笔尖附近，同时开启「重新显示时移到鼠标位置」。": (
+        "Move the panel to the pen tip even when visible. This also turns on “Move to cursor when showing”."
+    ),
+    "按一次收起面板，给画布腾出空间。再按一次，面板重新出现。": (
+        "Press once to clear space on the canvas. Press again to bring the panel back."
+    ),
+    "按一次用黑白画面检查明暗关系，再按一次恢复彩色。画作本身的颜色不会改变。": (
+        "Check light and shadow in grayscale. Press again to restore color. The artwork itself stays unchanged."
+    ),
+    "绑定后按一下，在笔尖旁临时调色。再按一次或点击面板外，面板就会回到原位或重新隐藏。": (
+        "After binding, press once to adjust colors at the pen tip. Press again or click outside to return or hide the panel."
+    ),
+    "记住这三个入口": "Three places to know",
+    "随时可以调整布局和偏好设置。": "You can change your layout and preferences at any time.",
+    "主窗口左上角，紧挨着菜单的双框图标": "The overlapping squares next to the top-left menu",
+    "点击主窗口左上角的菜单按钮": "Click the menu at the top left of the panel",
+    "系统托盘": "System tray",
+    "在 Windows 任务栏右侧找到 Colorink 图标": "Find Colorink on the right of the Windows taskbar",
+    "点击双框图标进入「编辑工作区」，可以添加模块、创建浮窗或拖动模块调整布局。": (
+        "Click the overlapping squares to edit your workspace. Add modules, create floating windows or drag modules into place."
+    ),
+    "点击左上角的菜单按钮打开设置。在「系统」中可以重新打开新手引导。": (
+        "Open Settings from the top-left menu. Go to System to run this guide again."
+    ),
+    "右键点击托盘图标，可以显示面板、编辑工作区或打开设置。图标也可能收在向上的小箭头里。": (
+        "Right-click the tray icon to show the panel, edit the workspace or open Settings. Look under the up arrow if the icon is hidden."
+    ),
+    "已裁切、缩放和调色。改编照片沿用原授权。": (
+        "Cropped, resized and color adjusted. Adapted photo under the same license."
+    ),
+    "未能完整还原启动设置。请在「设置 → 系统」检查启动项。": (
+        "Startup settings could not be fully restored. Check Settings → System."
+    ),
+    "完成后可在「设置 → 系统」重新打开引导。": "Reopen this guide in Settings → System.",
+    "未保存的更改将被放弃。": "Unsaved changes will be discarded.",
     # ── Navigation / sections ──
     "快捷键": "Hotkeys",
     "界面": "Interface",
@@ -73,6 +158,7 @@ _EN: dict[str, str] = {
     "显示标题栏": "Show title bar",
     "显示窗口边框": "Show window border",
     "退出": "Quit",
+    "完全退出（暂停联动）": "Quit and pause automatic startup",
     "设置": "Settings",
     # ── Hotkeys ──
     "鼠标左键": "Left click",
@@ -170,6 +256,71 @@ _EN: dict[str, str] = {
     "固定窗口大小": "Lock window size",
     "锁定窗口位置": "Lock window position",
     "开机自启动": "Start on login",
+    "随绘画软件启动": "Start with drawing apps",
+    "系统与环境": "System preferences",
+    "在任务栏显示独立图标；关闭后仅保留系统托盘图标": "Show Colorink in the taskbar. Turn off for tray only.",
+    "开机登录系统后自动在后台启动 Colorink": "Start Colorink in the background when you sign in.",
+    "打开所选绘画软件时自动启动 Colorink": "Start Colorink when you open a selected drawing app.",
+    "管理软件 ({n})": "Edit apps ({n})",
+    "点主窗口的 × 或选择「退出」后，助手会继续等待。要暂停联动，请在托盘菜单中选择「完全退出（暂停联动）」。": (
+        "The helper keeps waiting after you click × or choose Quit. To pause it, choose Quit and pause automatic startup in the tray menu."
+    ),
+    "自动启动仅适用于 Windows 打包版。": "Automatic startup requires a packaged Windows build.",
+    "请将主程序改回 Colorink.exe 后再启用联动。": "Rename the app back to Colorink.exe to enable this option.",
+    "Windows 启动路径过长。请将 Colorink 移到路径较短的文件夹。": "The Windows startup path is too long. Move Colorink to a shorter path.",
+    "助手缺失或损坏。请重新安装完整的 Colorink。": "The helper is missing or damaged. Reinstall the full Colorink package.",
+    "无法安装助手。请检查 Colorink 所在文件夹是否允许写入。": "Could not install the helper. Check write access to the Colorink folder.",
+    "无法保存配置。请检查磁盘空间和写入权限。": "Could not save settings. Check free space and write access.",
+    "无法更新 Windows 启动项，请检查系统启动设置后重试。": "Could not update Windows startup. Check startup settings and try again.",
+    "无法停止助手，请重新登录 Windows 后重试。": "Could not stop the helper. Sign in to Windows again and retry.",
+    "未能完整还原。当前显示已保存的设置，请点击恢复自启动并检查任务管理器。": (
+        "Rollback failed. Saved settings are shown. Use Restore autostart and check Task Manager."
+    ),
+    "开启后将关闭随绘画软件启动，并清空已选软件。继续吗？": "This turns off Start with drawing apps and clears your selection. Continue?",
+    "配置已导入。已保留本机的随绘画软件启动设置。": "Settings imported. Your local drawing app startup settings were kept.",
+    "恢复默认设置将关闭随绘画软件启动，并清空已选软件。继续吗？": (
+        "Resetting all settings turns off Start with drawing apps and clears your selection. Continue?"
+    ),
+    "自动 (Auto)": "Auto",
+    "切换 Colorink 显示的语言": "Choose the language for Colorink.",
+    "关于与更新": "About and updates",
+    "启动自动检查更新": "Check for updates on startup",
+    "启动软件时在后台检查 GitHub 最新版本": "Check GitHub for the latest release in the background.",
+    "退出并等待绘画软件": "Quit and wait for drawing apps",
+    "助手未能启动，Colorink 将继续运行。请检查「随绘画软件启动」设置，或在托盘菜单中选择「完全退出（暂停联动）」。": (
+        "The helper could not start. Colorink will stay open. Check Start with drawing apps in Settings or choose Quit and pause automatic startup in the tray menu."
+    ),
+    "开机自启动和随绘画软件启动设置冲突，已保留开机自启动。": (
+        "Both startup modes were selected. Colorink kept Start on login."
+    ),
+    "无法同步 Windows 启动设置，请在设置中检查自启动选项。": (
+        "Could not update Windows startup settings. Check the startup options in Settings."
+    ),
+    "登录 Windows 或退出 Colorink 后，助手会在后台等待。下次打开任一所选软件时，Colorink 会自动启动。已在运行的软件不会触发重启。": (
+        "A helper waits after you sign in or quit Colorink. The next time you open a selected app, Colorink starts automatically. "
+        "Apps already running when you quit won't restart Colorink."
+    ),
+    "确认后将关闭「开机自启动」。": "Confirming will turn off Start on login.",
+    "单文件版会在 Colorink 旁创建助手文件。": "The single-file edition adds a helper file next to Colorink.",
+    "从正在运行的软件选择": "Choose from running apps",
+    "刷新": "Refresh",
+    "浏览并选择 .exe": "Browse for .exe",
+    "自定义或改名的软件仅用于启动。前台显隐和颜色同步仍限于原本支持的软件。": (
+        "Custom or renamed apps only trigger startup. Automatic visibility and color sync still require a supported app."
+    ),
+    "正在查找绘画软件…": "Looking for drawing apps…",
+    "取消勾选即可移除软件。": "Uncheck an app to remove it.",
+    "未找到正在运行的绘画软件。请打开软件后刷新，或浏览选择改名版等程序。": (
+        "No running drawing apps found. Open an app and refresh, or browse for a renamed or unlisted program."
+    ),
+    "位置已变更，请重新选择": "Location changed. Select the app again.",
+    "已选择 {n} 个软件": "Selected apps: {n}",
+    "关闭联动": "Disable startup",
+    "确认": "Confirm",
+    "程序文件 (*.exe)": "Applications (*.exe)",
+    "请选择本机的绘画程序 .exe 文件。不能选择快捷方式、Colorink 或助手。": (
+        "Select a local drawing app .exe. Shortcuts, Colorink and its helper cannot be selected."
+    ),
     "仅在画图软件前台时显示": "Show only in drawing app foreground",
     "仅在绘画软件前台时显示": "Show only when drawing app is in foreground",
     "下拉菜单展开时自动隐藏": "Auto-hide when dropdown menu opens",
@@ -177,9 +328,9 @@ _EN: dict[str, str] = {
         "Temporarily hide the panel while a drawing app menu or dropdown is open, and restore it when closed",
     "开启后，在 CSP 等绘画软件点开顶部下拉菜单、右键菜单或下拉列表时自动隐藏色环与浮窗，避免遮挡菜单项":
         "When enabled, automatically hides the color wheel and floating panels while a menu bar dropdown, context menu, or dropdown list is open in CSP or other drawing apps so menu items are not covered",
-    "无焦点取色模式": "No-focus pick mode",
+    "取色时保持绘画软件激活": "Keep the drawing app active while picking",
     "绘画软件不在前台时自动隐藏悬浮面板": "Auto-hide the floating panel when the drawing app is not in the foreground",
-    "开启后不会抢占绘画软件的键盘焦点，适合边画边取色": "Does not steal keyboard focus from the drawing app — ideal for picking while drawing",
+    "在 Colorink 中调整颜色后，键盘快捷键仍然作用于绘画软件。": "After you adjust a color in Colorink, keyboard shortcuts still go to your drawing app.",
     "选择灰度滤镜作用在哪个屏幕，默认作用于全部屏幕": "Choose which screen the grayscale filter applies to (default: all screens)",
     "自动匹配绘画软件主题": "Auto: match drawing app theme",
     "按绘画软件独立外观": "Per-app appearance",
@@ -392,6 +543,18 @@ _EN: dict[str, str] = {
     "手机": "Phone",
     "{name} 已连接": "{name} connected",
     "{name} 未连接": "{name} not connected",
+    "自动识别：": "Auto: ",
+    "当前跟随 {name}（已连接）": "Following {name} (connected)",
+    "当前跟随 {name}（未连接）": "Following {name} (not connected)",
+    "等待同步扩展响应": "Waiting for the sync extension",
+    "Photoshop 同步扩展已连接。": "Photoshop sync extension connected.",
+    "Photoshop 已连接，但同步扩展版本不一致。请保存文档并重启 Photoshop。": (
+        "Photoshop is connected, but the sync extension version differs. Save your work and restart Photoshop."
+    ),
+    "已部署 Photoshop 同步扩展，正在等待响应。如果一直未连接，请保存文档并重启 Photoshop。": (
+        "Waiting for the installed Photoshop sync extension to respond. "
+        "If it stays disconnected, save your work and restart Photoshop."
+    ),
     "当前同步：{name} {version}": "Syncing: {name} {version}",
     # ── Theme status ──
     "自动匹配画图软件主题": "Auto: match drawing app theme",
@@ -427,7 +590,9 @@ _EN: dict[str, str] = {
     "把当前设置保存为 JSON 文件": "Save current settings as a JSON file",
     "从 JSON 文件恢复设置": "Restore settings from a JSON file",
     "恢复全部设置为出厂默认值": "Reset all settings to defaults",
-    "隐藏后顶部边框与四周一致；可通过快捷键或托盘菜单恢复": "Hides the top border to match the other edges; restore via hotkey or tray menu",
+    "隐藏后按住 Alt 用左键拖动主窗口，可通过快捷键或托盘恢复标题栏": (
+        "When hidden, hold Alt and left-drag to move the main window. Restore the title bar via hotkey or tray menu."
+    ),
     "显示或隐藏主窗口与浮窗外边框（不影响分组框与滑块边框样式）": (
         "Show or hide the outer frame around the main window and floating panels "
         "(group frames and slider borders remain styled)"
@@ -515,11 +680,10 @@ _EN: dict[str, str] = {
     "点击后窗口隐藏3秒，移鼠标到目标位置": "Hides the window for 3 seconds, then move the mouse to the target",
     # Long tooltips
     "鼠标悬停在有标签页的色轮/LAB区域或滑条分组上时，按此键/鼠标键切换到下一个标签页（循环切换）；"
-    "支持键盘、鼠标按键或数位板笔按键；无需聚焦本窗口，无焦点取色模式下也可用":
+    "支持键盘、鼠标按键或数位板笔按键；无需激活 Colorink 窗口":
         "While hovering a tabbed wheel/LAB pane or slider tab stack, press this key/mouse button "
         "to advance to the next tab. Supports keyboard, mouse buttons and pen buttons. No focus "
-        "required; also works in no-focus pick mode.",
-    "显示或隐藏标题栏（设置/最小化/关闭按钮那一栏）；隐藏后顶部边框与四周一致": "Show or hide the title bar (settings/minimize/close buttons). When hidden the top border matches the other edges.",
+        "required.",
     # ── Settings hover tooltips ──
     "设置全局取色快捷键；按快捷键后在屏幕任意位置取色": "Set the global color-pick hotkey; pressing it picks a color anywhere on the screen",
     "设置开关全屏灰度滤镜的快捷键": "Set the hotkey that toggles the fullscreen grayscale filter",
@@ -766,8 +930,8 @@ _EN: dict[str, str] = {
     "新建浮窗": "New floating window",
     "主窗口": "Main Window",
     "浮窗 · {title}": "Float · {title}",
-    "CSP 式笔尖弹出：按下后将主窗口居中弹出到当前笔尖位置；取色后再次按快捷键或点击窗口外区域瞬间弹回原位": (
-        "CSP-style pop-up: summon the main window centered at the pen tip; press again or click outside to snap back"
+    "在笔尖临时显示主窗口。再次按快捷键或点击窗口外，原本隐藏的窗口会重新隐藏，原本显示的窗口会返回原位。": (
+        "Show the main window at the pen tip. Press again or click outside to hide it if it was hidden, or return it to its original position."
     ),
     "主窗口笔尖弹出": "Main Window Pen-Tip Pop-up",
     "标签切换": "Tab Switch",

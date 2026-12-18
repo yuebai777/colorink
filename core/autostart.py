@@ -1,144 +1,111 @@
+"""Current-user login registration. All changes keep the two values in sync."""
 import sys
-
 
 _RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _STARTUP_APPROVED_KEY_PATH = (
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 )
 _VALUE_NAME = "Colorink"
-# Windows StartupApproved\Run uses a 12-byte REG_BINARY where bit 0 of byte 0
-# indicates disabled (e.g. 0x01 / 0x03) and 0x02 followed by 11 zero bytes
-# represents an enabled entry without a disable timestamp.
+# Bit 0 of the first byte of StartupApproved\Run means disabled.
 _STARTUP_APPROVED_ENABLED = b"\x02" + b"\x00" * 11
 
 
+class RegistryRollbackError(Exception):
+    """The previous Run or StartupApproved value could not be restored."""
+
+
 def is_autostart_supported() -> bool:
-    """Return True when the current runtime can manage HKCU Run autostart."""
-    return sys.platform == 'win32' and bool(getattr(sys, 'frozen', False))
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
 
 
 def _is_approval_disabled(raw_value) -> bool:
-    if not isinstance(raw_value, (bytes, bytearray, memoryview)) or len(raw_value) < 1:
-        return False
-    return bool(raw_value[0] & 0x01)
+    return (isinstance(raw_value, (bytes, bytearray, memoryview))
+            and len(raw_value) > 0 and bool(raw_value[0] & 1))
+
+
+def _read_value(winreg, path):
+    try:
+        key = winreg.OpenKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_QUERY_VALUE)
+        try:
+            return winreg.QueryValueEx(key, _VALUE_NAME)
+        finally:
+            winreg.CloseKey(key)
+    except FileNotFoundError:
+        return None
+
+
+def _write_value(winreg, path, record):
+    if record is None:
+        try:
+            key = winreg.OpenKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE)
+            try:
+                winreg.DeleteValue(key, _VALUE_NAME)
+            finally:
+                winreg.CloseKey(key)
+        except FileNotFoundError:
+            pass
+    else:
+        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE)
+        try:
+            value, kind = record
+            winreg.SetValueEx(key, _VALUE_NAME, 0, kind, value)
+        finally:
+            winreg.CloseKey(key)
 
 
 def is_autostart_blocked_by_windows() -> bool:
-    """Return True if Windows Startup Manager disabled the HKCU Run entry."""
-    if sys.platform != 'win32':
+    """Check Task Manager's disabled marker, even if Run is currently missing."""
+    if sys.platform != "win32":
         return False
-
     import winreg
-
-    key = None
     try:
-        key = winreg.OpenKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            _STARTUP_APPROVED_KEY_PATH,
-            0,
-            winreg.KEY_QUERY_VALUE,
-        )
-        val, _ = winreg.QueryValueEx(key, _VALUE_NAME)
-        return _is_approval_disabled(val)
+        record = _read_value(winreg, _STARTUP_APPROVED_KEY_PATH)
+        return record is not None and _is_approval_disabled(record[0])
     except OSError:
         return False
-    finally:
-        if key is not None:
-            try:
-                winreg.CloseKey(key)
-            except Exception:
-                pass
 
 
-def _clear_disabled_startup_approval(winreg) -> None:
-    key = None
-    try:
-        key = winreg.OpenKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            _STARTUP_APPROVED_KEY_PATH,
-            0,
-            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
-        )
-        val, _ = winreg.QueryValueEx(key, _VALUE_NAME)
-        if _is_approval_disabled(val):
-            winreg.SetValueEx(
-                key, _VALUE_NAME, 0, winreg.REG_BINARY, _STARTUP_APPROVED_ENABLED
-            )
-    except OSError:
-        pass
-    finally:
-        if key is not None:
-            try:
-                winreg.CloseKey(key)
-            except Exception:
-                pass
+def apply_autostart(enabled: bool, *, clear_disabled_approval: bool = True,
+                    watcher_path: str | None = None) -> bool:
+    """Apply a single quoted program path, with no caller-supplied arguments.
 
-
-def _delete_startup_approval(winreg) -> None:
-    key = None
-    try:
-        key = winreg.OpenKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            _STARTUP_APPROVED_KEY_PATH,
-            0,
-            winreg.KEY_SET_VALUE,
-        )
-        winreg.DeleteValue(key, _VALUE_NAME)
-    except OSError:
-        pass
-    finally:
-        if key is not None:
-            try:
-                winreg.CloseKey(key)
-            except Exception:
-                pass
-
-
-def apply_autostart(enabled: bool, *, clear_disabled_approval: bool = True) -> bool:
-    """Register/unregister the HKCU Run entry. Returns True on success.
-
-    ``print`` 在 --windowed 打包下不可见，调用方必须拿返回值决定
-    是否回滚 UI 勾选状态。
-
-    When ``clear_disabled_approval`` is True and ``enabled`` is True, any
-    Windows ``StartupApproved\\Run`` disabled marker is reset to enabled so
-    explicit user opt-in takes effect immediately.
+    Keep the normal one-argument login toggle API. Ordinary startup and target
+    edits leave Windows' disabled marker alone. Report incomplete rollback
+    separately so the UI can offer repair instead of showing a false success.
     """
-    if sys.platform != 'win32':
+    if not is_autostart_supported():
         return False
-
-    is_packaged = getattr(sys, 'frozen', False)
-    if not is_packaged:
-        print("Skip autostart registration in development mode")
-        return False
-
     import winreg
-    exe_path = sys.executable
 
-    key = None
+    changed = []
     try:
-        # Run 键可能不存在（精简系统）——CreateKeyEx 保证存在
-        key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0,
-                                 winreg.KEY_SET_VALUE)
+        run = _read_value(winreg, _RUN_KEY_PATH)
+        approval = _read_value(winreg, _STARTUP_APPROVED_KEY_PATH)
+        desired_run = desired_approval = None
         if enabled:
-            winreg.SetValueEx(key, _VALUE_NAME, 0, winreg.REG_SZ, f'"{exe_path}"')
-            if clear_disabled_approval:
-                _clear_disabled_startup_approval(winreg)
-            print("Successfully registered autostart registry key")
-        else:
-            try:
-                winreg.DeleteValue(key, _VALUE_NAME)
-                print("Successfully unregistered autostart registry key")
-            except FileNotFoundError:
-                pass
-            _delete_startup_approval(winreg)
+            executable = watcher_path or sys.executable
+            if '"' in executable or "\0" in executable:
+                return False
+            desired_run = (f'"{executable}"', winreg.REG_SZ)
+            desired_approval = approval
+            if clear_disabled_approval and approval and _is_approval_disabled(approval[0]):
+                desired_approval = (_STARTUP_APPROVED_ENABLED, winreg.REG_BINARY)
+        for path, old, new in (
+            (_RUN_KEY_PATH, run, desired_run),
+            (_STARTUP_APPROVED_KEY_PATH, approval, desired_approval),
+        ):
+            if old != new:
+                changed.append((path, old))
+                _write_value(winreg, path, new)
         return True
-    except Exception as e:
-        print("Failed to apply autostart registry key:", e)
-        return False
-    finally:
-        if key is not None:
+    except (OSError, ValueError, TypeError):
+        failed = False
+        for path, old in reversed(changed):
             try:
-                winreg.CloseKey(key)
-            except Exception:
-                pass
+                if _read_value(winreg, path) != old:
+                    _write_value(winreg, path, old)
+            except (OSError, ValueError, TypeError):
+                failed = True
+        if failed:
+            raise RegistryRollbackError() from None
+        return False

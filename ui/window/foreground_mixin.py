@@ -196,6 +196,7 @@ class ForegroundMixin:
         # the foreground. Our own windows and non-drawing apps are sticky: the
         # last drawing app's look stays until another drawing app takes over.
         if detected_app is not None and not is_our_focused:
+            self._workspace_foreground_app = detected_app
             schedule = getattr(self, "_schedule_theme_app_switch", None)
             if callable(schedule):
                 schedule(detected_app)

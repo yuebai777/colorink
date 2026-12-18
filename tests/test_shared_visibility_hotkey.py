@@ -24,6 +24,41 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def test_alt_drag_only_moves_unlocked_titleless_main(qapp):
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QMouseEvent
+    from ui.window.layout import LayoutMixin
+
+    class Host(LayoutMixin, QWidget):
+        pass
+
+    host = Host()
+    host.cfg = {}
+    host.title_bar = QWidget(host)
+    host.title_bar.start_native_drag = Mock(return_value=True)
+    child = QWidget(host)
+    alt = Qt.KeyboardModifier.AltModifier
+
+    def press(target, modifiers=alt):
+        left = Qt.MouseButton.LeftButton
+        event = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(), QPointF(),
+                            left, left, modifiers)
+        return host.eventFilter(target, event)
+
+    assert not press(child)
+    host.title_bar.hide()
+    assert not press(child, Qt.KeyboardModifier.NoModifier)
+    assert not press(QWidget())
+    host.cfg["lockWindowPosition"] = True
+    assert not press(child)
+    host.cfg["lockWindowPosition"] = False
+    host._active_popup = SimpleNamespace(window=host)
+    assert not press(child)
+    host._active_popup = None
+    assert press(child)
+    host.title_bar.start_native_drag.assert_called_once_with()
+
+
 def test_legacy_shared_keys_migrate_to_follow_mouse_enabled():
     migrated = config.merge_imported_config({
         "hideWindowKey": "J",

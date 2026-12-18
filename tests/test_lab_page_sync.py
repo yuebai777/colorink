@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt6.QtWidgets import QApplication
 
 from ui.color_model import ColorState
@@ -178,8 +178,16 @@ def test_color_projection_swatches_and_source_guard(app, request):
     owner.active_slot = 'fg'
     owner._fg_transparent = owner._bg_transparent = False
     owner.lab_square = SimpleNamespace(isVisible=lambda: False)
-    owner.slider_widgets = defaultdict(lambda: (SimpleNamespace(
-        setValue=Mock(), value=lambda: 0, blockSignals=Mock()), Mock()))
+    class _SliderStub(QObject):
+        def __init__(self):
+            super().__init__()
+            self.setValue = Mock()
+            self.setMaximum = Mock()
+            self.setSingleStep = Mock()
+            self.value = lambda: 0
+
+    owner.sv_lock = SimpleNamespace(enabled=False)
+    owner.slider_widgets = defaultdict(lambda: (_SliderStub(), Mock()))
     owner._schedule_deferred_color_updates = Mock()
     lab = FloatingLabPage(owner, pid=registry.LAB_FLOAT_ID)
     ok = FloatingLabPage(owner, pid=registry.OKLAB_FLOAT_ID)

@@ -293,9 +293,17 @@ def test_graphics_use_the_extra_height_in_a_full_sidebar(editor):
     page, _ = editor
     page.resize(350, 478)
     QApplication.processEvents()
-    assert page.findChild(ColorWheel).height() >= 275
+    wheel = page.findChild(ColorWheel)
+    assert wheel.height() >= 210
+    assert page.rect().contains(page.lock_help.geometry())
+    # With room for the new mode row, the diagram still expands to full size.
+    page.resize(350, 565)
+    QApplication.processEvents()
+    assert wheel.height() >= 275
     assert button(page, 'showColorValueReadout').y() >= 370
     page.set_panel(registry.LAB_FLOAT_ID)
+    page.resize(350, 478)
+    QApplication.processEvents()
     assert page.findChild(LabSquare).height() >= 260
 
 

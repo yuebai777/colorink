@@ -16,6 +16,7 @@ from core.color_modules import (
     clean_bar_elements,
     clean_picker_options,
     normalize_lab_visualizer_order,
+    normalize_sv_lock_space,
 )
 from ui.lab_harmony import HARMONY_MODE_OFFSETS
 from ui.panels import flip, registry, store, tree, wheel_elements
@@ -44,6 +45,7 @@ _RANGES = {
 }
 _MODES = {
     "workspaceView": ("wheel", "lab"),
+    # Accept previous modes on import. capture() migrates them on restore.
     "svLockSpace": ("hsv", "vhsv", "hls", "oklch", "lch"),
     "visualizerMode": ("lab", "oklab"), "labViewShape": ("square", "disc"),
     "labHarmonyMode": HARMONY_MODE_OFFSETS, "colorSpaceModule": registry.WHEEL_MODULES,
@@ -62,6 +64,7 @@ def capture(cfg: dict) -> dict:
     """Return a detached, JSON-ready snapshot, including defaults for sparse configs."""
     defaults = config.default_hotkey_config()
     result = {key: cfg.get(key, defaults[key]) for key in _KEYS}
+    result["svLockSpace"] = normalize_sv_lock_space(result["svLockSpace"])
     if "labVisualizerTabs" not in cfg and "visualizerMode" in cfg:
         mode = result["visualizerMode"]
         if mode in _MODES["visualizerMode"] and mode not in result["labVisualizerTabs"]:

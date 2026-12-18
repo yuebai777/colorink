@@ -3,11 +3,82 @@
 import math
 from typing import cast
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, QSize, Qt
-from PyQt6.QtGui import QColor, QLinearGradient, QMouseEvent, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt
+from PyQt6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QTabletEvent,
+)
 from PyQt6.QtWidgets import QSlider, QStyle, QStyleOptionSlider
 
 from ui.slider_themes import get_slider_theme
+
+
+def _slider_value_at(slider: QSlider, pos: QPoint, hr: QRect | None = None) -> int:
+    """Map a local widget point to a QSlider value along its track."""
+    if hr is None:
+        opt = QStyleOptionSlider()
+        slider.initStyleOption(opt)
+        hr = slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt,
+            QStyle.SubControl.SC_SliderHandle, slider,
+        )
+    if slider.orientation() == Qt.Orientation.Horizontal:
+        handle_w = hr.width()
+        span = max(1, slider.width() - handle_w)
+        pos_x = max(0, min(slider.width() - 1, pos.x()))
+        return QStyle.sliderValueFromPosition(
+            slider.minimum(), slider.maximum(),
+            int(pos_x - handle_w / 2),
+            span,
+            slider.invertedAppearance(),
+        )
+    handle_h = hr.height()
+    span = max(1, slider.height() - handle_h)
+    pos_y = max(0, min(slider.height() - 1, pos.y()))
+    return QStyle.sliderValueFromPosition(
+        slider.minimum(), slider.maximum(),
+        int(pos_y - handle_h / 2),
+        span,
+        not slider.invertedAppearance(),
+    )
+
+
+def handle_slider_tablet_event(
+    slider: QSlider, event: QTabletEvent, *, hide_cursor: bool = False,
+) -> bool:
+    """Drive a QSlider from direct tablet press/move/release events."""
+    kind = event.type()
+    if kind == QEvent.Type.TabletPress:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        if hide_cursor:
+            slider.setCursor(Qt.CursorShape.BlankCursor)
+        # setSliderDown transitions emit sliderPressed / sliderReleased once.
+        slider.setSliderDown(True)
+        slider.setValue(_slider_value_at(slider, event.position().toPoint()))
+        event.accept()
+        return True
+    if kind == QEvent.Type.TabletMove:
+        if not slider.isSliderDown():
+            return False
+        slider.setValue(_slider_value_at(slider, event.position().toPoint()))
+        event.accept()
+        return True
+    if kind == QEvent.Type.TabletRelease:
+        if not slider.isSliderDown():
+            return False
+        if hide_cursor:
+            slider.unsetCursor()
+        slider.setSliderDown(False)
+        event.accept()
+        return True
+    return False
 
 
 def handle_slider_jump_press(slider: QSlider, event: QMouseEvent) -> bool:
@@ -28,26 +99,7 @@ def handle_slider_jump_press(slider: QSlider, event: QMouseEvent) -> bool:
         )
         pos = event.position().toPoint()
         if not hr.contains(pos):
-            if slider.orientation() == Qt.Orientation.Horizontal:
-                handle_w = hr.width()
-                span = max(1, slider.width() - handle_w)
-                pos_x = max(0, min(slider.width() - 1, pos.x()))
-                val = QStyle.sliderValueFromPosition(
-                    slider.minimum(), slider.maximum(),
-                    int(pos_x - handle_w / 2),
-                    span,
-                    slider.invertedAppearance()
-                )
-            else:
-                handle_h = hr.height()
-                span = max(1, slider.height() - handle_h)
-                pos_y = max(0, min(slider.height() - 1, pos.y()))
-                val = QStyle.sliderValueFromPosition(
-                    slider.minimum(), slider.maximum(),
-                    int(pos_y - handle_h / 2),
-                    span,
-                    not slider.invertedAppearance()
-                )
+            val = _slider_value_at(slider, pos, hr)
             # Mark the slider down before setValue so downstream sync handlers
             # recognise an active drag and wait for sliderReleased instead of
             # pushing an immediate mid-drag sync echo.
@@ -142,7 +194,7 @@ class GradientSlider(QSlider):
             steps_to_move = -step
 
         old_val = self.value()
-        new_val = old_val + steps_to_move
+        new_val = old_val + steps_to_move * self.singleStep()
         new_val = max(self.minimum(), min(self.maximum(), new_val))
         if new_val != old_val:
             self.setValue(new_val)
@@ -161,6 +213,11 @@ class GradientSlider(QSlider):
     def mouseReleaseEvent(self, event):
         self.unsetCursor()
         super().mouseReleaseEvent(event)
+
+    def tabletEvent(self, event):
+        if handle_slider_tablet_event(self, event, hide_cursor=True):
+            return
+        super().tabletEvent(event)
 
     def _triangle_extent(self, scale=None):
         """Vertical space the triangle indicator needs below the groove."""

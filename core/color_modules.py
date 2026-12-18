@@ -6,6 +6,17 @@
 # default + adjustable" policy).
 SLIDER_SPACES = ("RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh")
 
+# Keep the historical "lch" setting for CIELAB expressed as L*, C*, h°.
+SV_LOCK_SPACES = ("oklch", "lch")
+DEFAULT_SV_LOCK_SPACE = "oklch"
+
+
+def normalize_sv_lock_space(raw: object) -> str:
+    """Older HSV-family locks fall back to the default perceptual space."""
+    key = raw.strip().lower() if isinstance(raw, str) else ""
+    return key if key in SV_LOCK_SPACES else DEFAULT_SV_LOCK_SPACE
+
+
 WHEEL_DEFS = {
     "hsv":   {"wheel": "hsv-square",    "sliders": SLIDER_SPACES},
     "vhsv":  {"wheel": "vhsv-square",   "sliders": SLIDER_SPACES},

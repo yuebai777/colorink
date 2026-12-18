@@ -5,6 +5,7 @@ import sys
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QColor
+from PyQt6.QtWidgets import QApplication
 
 from core import i18n, memory_sync
 from core.foreground import (
@@ -22,7 +23,16 @@ from ui.color_conversions import (
     rgb_to_hsv,
     vhsv_to_rgb,
 )
+from ui.color_model import Color
 from ui.window.lab_pages import standalone_lab_drags
+
+
+def _defer_setup_prompt(window) -> bool:
+    """Leave sync status visible, but keep dialogs out of an automatic launch."""
+    if not getattr(QApplication.instance(), "started_from_drawing_app", False):
+        return False
+    settings = getattr(window, "settings_sidebar", None)
+    return settings is None or not settings.isVisible()
 
 
 def _show_without_stealing_focus(widget, *, raise_win: bool = True) -> None:
@@ -198,7 +208,13 @@ class SyncMixin:
             on_settled("sync")
         else:
             self._record_color_history()
-        color = self.color_state.set_from("rgb", (r, g, b))
+        # _project_color compares the incoming sample to the previous one
+        # before updating the lock. Do not overwrite current in advance.
+        if hsv is not None and r == g == b:
+            color = Color.from_hue_edit("rgb", (r, g, b), hsv[0])
+            self.color_state.remember_hue_edit(color)
+        else:
+            color = self.color_state.preview("rgb", (r, g, b))
         self._project_color(color, source="sync", hsv=hsv)
 
     @pyqtSlot(int)
@@ -361,6 +377,8 @@ class SyncMixin:
             self.title_bar.title_label.setToolTip(error if error else "")
         if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
             self.settings_sidebar._refresh_sync_status()
+        if _defer_setup_prompt(self):
+            return
         # A UAC integrity mismatch is self-fixable: offer to relaunch
         # Colorink elevated. Prompt once per session to avoid nagging.
         if mode == 'ps' and permission_issue and not self._ps_perm_prompted:
@@ -718,7 +736,7 @@ class SyncMixin:
         """Prompt the user once per disconnect episode when CSP Companion needs
         reconnection and CSP is currently running/active."""
         self._companion_prompt_scheduled = False
-        if os.environ.get("PYTEST_CURRENT_TEST"):
+        if os.environ.get("PYTEST_CURRENT_TEST") or _defer_setup_prompt(self):
             return
         if getattr(self, "_companion_reconnect_prompted", False):
             return
@@ -773,7 +791,7 @@ class SyncMixin:
     def maybe_prompt_companion_connection(self):
         """Automatically prompt the user to connect CSP companion once per session
         when CSP is active/detected and no saved companion session exists."""
-        if os.environ.get("PYTEST_CURRENT_TEST"):
+        if os.environ.get("PYTEST_CURRENT_TEST") or _defer_setup_prompt(self):
             return
         if getattr(self, "_csp_companion_prompted", False):
             return
@@ -794,7 +812,7 @@ class SyncMixin:
     def maybe_prompt_photocraft_bridge(self):
         """One-time friendly setup prompt when PhotoCraft is running without its
         local control bridge enabled yet."""
-        if os.environ.get("PYTEST_CURRENT_TEST"):
+        if os.environ.get("PYTEST_CURRENT_TEST") or _defer_setup_prompt(self):
             return
         if getattr(self, "_photocraft_bridge_prompted", False):
             return
@@ -966,11 +984,8 @@ class SyncMixin:
         if color is not None:
             try:
                 if tuple(color.rgb) == target:
-                    h, s, v = color.to("hsv")
-                    hue_memory = getattr(state, "_hue_hsv", None)
-                    if s < 0.5 and hue_memory is not None:
-                        h = hue_memory
-                    return (float(h), float(s), float(v))
+                    from ui.window.color_updates import display_hsv
+                    return display_hsv(self, color)
             except (TypeError, ValueError, AttributeError):
                 pass
         h, s, v = rgb_to_hsv(r, g, b)
@@ -1025,22 +1040,7 @@ class SyncMixin:
                           round(hsv[1]/100*_U32),
                           round(hsv[2]/100*_U32))
             else:
-                # The wheel's h/s/v are only trustworthy while the wheel is
-                # actually driving and visible. A hidden wheel keeps the last
-                # colour it rendered, which is exactly the stale value this
-                # path used to push (sync truth bugs after hiding the pane).
-                wheel = getattr(self, "color_wheel", None)
-                is_visible = getattr(wheel, "isVisible", None)
-                wheel_truth = (
-                    source == "wheel"
-                    and wheel is not None
-                    and (bool(is_visible()) if callable(is_visible) else True)
-                    and getattr(wheel, "wheel_mode", None) != "vhsv-square"
-                )
-                if wheel_truth:
-                    h_act, s_act, v_act = self.color_wheel.h, self.color_wheel.s, self.color_wheel.v
-                else:
-                    h_act, s_act, v_act = self._resolve_active_hsv_for_sync(r, g, b)
+                h_act, s_act, v_act = self._resolve_active_hsv_for_sync(r, g, b)
                 hsv_ov = (round(h_act/360*_U32),
                           round(s_act/100*_U32),
                           round(v_act/100*_U32))
@@ -1080,7 +1080,7 @@ class SyncMixin:
                 # is hidden: its cached h/s/v are stale then.
                 color = getattr(state, "current", None)
                 if color is not None:
-                    h, s, v = color.to("hsv")
+                    h, s, v = self._resolve_active_hsv_for_sync(*color.rgb)
                     return (round(h / 360.0 * _U32),
                             round(s / 100.0 * _U32),
                             round(v / 100.0 * _U32))

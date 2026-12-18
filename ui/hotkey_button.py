@@ -14,6 +14,23 @@ from PyQt6.QtWidgets import QPushButton
 
 from core import i18n
 
+# UI name → (stored key, action, scope). Keep the existing config keys
+# even though a local flip now works on groups of arbitrary modules.
+HOTKEY_ACTIONS = {
+    'hide': ('hideWindowKey', '显示 / 隐藏窗口', ''),
+    'follow': ('followMouseKey', '移到鼠标位置', ''),
+    'title_bar': ('toggleTitleBarKey', '标题栏显示/隐藏', ''),
+    'lab_local': ('toggleLabLocalKey', '翻转当前组', '指针处'),
+    'lab_toggle': ('toggleLabKey', '切换标签页', '指针处'),
+    'lab_global': ('toggleLabGlobalKey', '主取色区翻面', '全局'),
+    'wheel_tab_global': ('toggleWheelTabGlobalKey', '切换色轮标签', '全局'),
+    'slider_tab_global': ('toggleSliderTabGlobalKey', '切换滑条标签', '全局'),
+    'pick': ('pickKey', '全局取色', ''),
+    'grayscale': ('grayscaleFilterKey', '全屏灰度滤镜', ''),
+    'region_grayscale': ('regionGrayscaleKey', '区域灰度滤镜', ''),
+    'popup_main': ('popupMainWindowKey', '主窗口', ''),
+}
+
 # ── Canonical mouse-button hotkey names ────────────────────────────────
 
 MOUSE_BUTTON_NAME_BY_QT = {
@@ -39,6 +56,39 @@ def is_mouse_hotkey(hotkey: str) -> bool:
 def display_hotkey(hotkey: str) -> str:
     """Human-readable label for a stored hotkey value."""
     return MOUSE_BUTTON_DISPLAY.get(hotkey, hotkey)
+
+
+def refresh_hotkey_conflicts(slots: list[tuple[str, str, object]]) -> list[str]:
+    """Highlight duplicates and report only conflicts editable on this page.
+
+    A slot without a button reserves its binding for another settings page.
+    """
+    by_key = {}
+    for name, raw, button in slots:
+        if norm := raw.lower().strip():
+            by_key.setdefault(norm, (display_hotkey(raw), []))[1].append((name, button))
+
+    conflicts = []
+    conflicting_buttons = set()
+    for display, entries in by_key.values():
+        if len(entries) < 2 or not any(button is not None for _, button in entries):
+            continue
+        conflicting_buttons.update(id(button) for _, button in entries if button is not None)
+        conflicts.append(i18n.tr(
+            "快捷键冲突：{key} 已用于 {slots}。请清除或更换重复的按键。",
+            key=i18n.tr(display), slots=" / ".join(name for name, _ in entries),
+        ))
+
+    for _, _, button in slots:
+        if button is None:
+            continue
+        conflict = id(button) in conflicting_buttons
+        if bool(button.property("hotkeyConflict")) != conflict:
+            button.setProperty("hotkeyConflict", conflict)
+            style = button.style()
+            style.unpolish(button)
+            style.polish(button)
+    return conflicts
 
 
 # ── Global capture state ───────────────────────────────────────────────
@@ -120,6 +170,7 @@ class HotkeyButton(QPushButton):
     """Push button that captures the next key/button press as a hotkey string."""
 
     hotkeyChanged = pyqtSignal(str)
+    recordingStarted = pyqtSignal()
 
     def __init__(self, hotkey_type, initial_val, parent=None, allow_mouse=False):
         super().__init__(parent)
@@ -146,17 +197,25 @@ class HotkeyButton(QPushButton):
                     self._finish_capture(name)
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            self.waiting_for_key = True
-            _set_capture_active(True)
-            self.setText(i18n.tr("请按键，左键取消") if self.allow_mouse
-                         else i18n.tr("请按键盘..."))
-            self.grabKeyboard()
-            self.grabMouse()
+            self._start_capture()
         else:
             super().mousePressEvent(event)
 
+    def _start_capture(self):
+        self.waiting_for_key = True
+        _set_capture_active(True)
+        self.setText(i18n.tr("请按键，左键取消") if self.allow_mouse
+                     else i18n.tr("请按键盘..."))
+        self.grabKeyboard()
+        self.grabMouse()
+        self.recordingStarted.emit()
+
     def keyPressEvent(self, event: QKeyEvent):
         if not self.waiting_for_key:
+            if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if not event.isAutoRepeat():
+                    self._start_capture()
+                return
             super().keyPressEvent(event)
             return
 

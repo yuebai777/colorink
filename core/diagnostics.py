@@ -11,9 +11,8 @@ Design rules:
   Photoshop reports via ``status_lite()`` (explicitly non-connecting), the
   memory-scan backends (CSP / SAI2 / UDM) report their cached version /
   process attributes instead of calling ``status()`` (which may connect and
-  would race the sync thread), and the live "connected" verdict comes from
-  the already-cached ``_sync_status`` / ``_sync_error`` / ``_last_error_text``
-  state.
+  would race the sync thread). Only Photoshop overrides the cached UI
+  connection verdict with its current heartbeat snapshot.
 - Never raises: every section is guarded, a failure degrades to a note in
   the report instead of an exception.
 """
@@ -68,11 +67,12 @@ def _tail(path: str, max_lines: int = 40, max_bytes: int = 8192) -> list[str] | 
         return None
 
 
-def _fmt_dict(d) -> str:
-    """Compact ``k=v`` rendering that skips empty/None/False values."""
+def _fmt_dict(d, *, keep_false=()) -> str:
+    """Compact ``k=v`` rendering, keeping selected negative status flags."""
     if not isinstance(d, dict):
         return repr(d)
-    parts = [f"{k}={v}" for k, v in d.items() if v not in (None, "", False, [], {})]
+    parts = [f"{k}={v}" for k, v in d.items()
+             if v not in (None, "", False, [], {}) or (v is False and k in keep_false)]
     return "; ".join(parts) if parts else "(空)"
 
 
@@ -201,22 +201,35 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         except Exception:
             pass
 
-        # 缓存的连接状态（UI 侧）。
+        # 连接摘要与 Photoshop 详情使用同一次心跳检查，避免显示相反的结果。
         status = getattr(mixin, "_sync_status", None)
+        err = getattr(mixin, "_sync_error", None)
+        ps = getattr(sync_thread, "ps_sync", None)
+        ps_detail = None
+        if ps is not None:
+            try:
+                snapshot = ps.status_lite()
+                ps_detail = _fmt_dict(snapshot, keep_false=("connected", "bridgeAlive"))
+                if mode == "ps":
+                    status = ("ps", snapshot.get("connected", False))
+                    err = ("ps", snapshot.get("lastError"), getattr(ps, "permission_issue", False))
+            except Exception as exc:
+                ps_detail = f"<获取失败: {exc}>"
+                if mode == "ps":
+                    status = None
+
         if status and len(status) == 2:
             connected = "已连接 ✓" if status[1] else "未连接 ✗"
             add(f"连接状态: {_MODE_NAMES.get(status[0], status[0])} {connected}")
         else:
             add("连接状态: (尚未上报)")
 
-        err = getattr(mixin, "_sync_error", None)
         if err and len(err) >= 3 and err[1]:
             add(f"错误: {err[1]}  权限问题: {'是' if err[2] else '否'}")
 
         # 各后端非阻塞快照。
-        ps = getattr(sync_thread, "ps_sync", None)
-        if ps is not None:
-            _safe(lambda: _fmt_dict(ps.status_lite()), "Photoshop", lines)
+        if ps_detail is not None:
+            add(f"Photoshop: {ps_detail}")
         pc = getattr(sync_thread, "photocraft_sync", None)
         if pc is not None:
             _safe(lambda: _fmt_dict(pc.status_lite()), "PhotoCraft", lines)

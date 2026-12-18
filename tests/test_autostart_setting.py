@@ -7,15 +7,17 @@ succeeded. As a result the checkbox reverted to the old state on the next
 key. These tests pin the persist-on-success behavior.
 """
 
+import hashlib
 import json
 import os
 import sys
 import types
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from core import autostart
+from core import autostart, config
 from core.config import load_hotkey_config
 
 
@@ -380,3 +382,404 @@ class TestAutostartRegistryAndStartupApproved:
         assert autostart.is_autostart_supported() is False
         assert autostart.apply_autostart(True) is False
         assert store == {}
+
+
+RUN = autostart._RUN_KEY_PATH
+APPROVAL = autostart._STARTUP_APPROVED_KEY_PATH
+DISABLED = (bytes.fromhex("030000004d267d44c62add01"), 3)
+
+
+def test_failed_approval_write_restores_run(monkeypatch):
+    original = ('"D:\\old\\Colorink.exe"', 1)
+    reg, store = _make_fake_winreg({RUN: {"Colorink": original}, APPROVAL: {"Colorink": DISABLED}})
+    monkeypatch.setitem(sys.modules, "winreg", reg)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    write = reg.SetValueEx
+
+    def deny_approval(key, *args):
+        if key.path == APPROVAL:
+            raise PermissionError()
+        write(key, *args)
+
+    reg.SetValueEx = deny_approval
+    assert not autostart.apply_autostart(True)
+    assert store[RUN]["Colorink"] == original
+    assert store[APPROVAL]["Colorink"] == DISABLED
+
+
+@pytest.fixture
+def packaged(tmp_path, monkeypatch):
+    from core import drawing_startup as startup
+    reg, store = _make_fake_winreg()
+    monkeypatch.setitem(sys.modules, "winreg", reg)
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(startup, "stop_watcher", lambda: None)
+    exe = tmp_path / "画 图" / "Colorink.exe"
+    exe.parent.mkdir()
+    exe.touch()
+    monkeypatch.setattr(sys, "executable", str(exe))
+    root = tmp_path / "_MEI123"
+    monkeypatch.setattr(sys, "_MEIPASS", str(root), raising=False)
+    source = root / "watcher" / "ColorinkWatcher.exe"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"watcher1")
+    source.with_suffix(".sha256").write_text(hashlib.sha256(b"watcher1").hexdigest())
+    target = tmp_path / "SAI2.exe"
+    target.touch()
+    return types.SimpleNamespace(
+        api=startup, reg=reg, store=store, exe=exe, target=str(target),
+        cfg=tmp_path / config.HOTKEY_CFG_NAME, source=source,
+        app=exe.parent / "Colorink.watcher" / "ColorinkWatcher.exe",
+    )
+
+
+def test_onefile_switches_modes_preserves_workspace_and_cleans_owned_files(packaged):
+    p = packaged
+    p.cfg.write_bytes(b'{"schemaVersion":9,"openAtLogin":true,"newLayout":[7]}')
+    cfg = p.api.set_startup(open_at_login=False, paths=[p.target, p.target.lower()])
+    assert cfg["newLayout"] == [7] and cfg["openAtLogin"] is False
+    assert cfg["drawingStartupPaths"] == [p.target] and p.api.startup_mode(cfg) == "drawing"
+    assert cfg == load_hotkey_config()
+    assert p.api.watcher_path() == p.app
+    assert p.app.read_bytes() == b"watcher1"
+    assert p.store[RUN]["Colorink"] == (f'"{p.app}"', 1)
+    keep = p.app.parent / "notes.txt"
+    keep.write_text("mine")
+    cfg = p.api.set_startup(open_at_login=True, paths=[])
+    assert p.api.startup_mode(cfg) == "login" and cfg["drawingStartupPaths"] == []
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert not p.app.exists() and keep.read_text() == "mine"
+    cfg = p.api.reset_config()
+    assert p.api.startup_mode(cfg) == "manual" and "Colorink" not in p.store[RUN]
+
+
+def test_onedir_sync_offline_edit_and_repair_respect_windows_disable(packaged, monkeypatch):
+    p = packaged
+    internal = p.exe.parent / "_internal"
+    p.source.parent.parent.rename(internal)
+    monkeypatch.setattr(sys, "_MEIPASS", str(internal))
+    cfg = p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    p.store[RUN]["Colorink"] = ('"D:\\moved\\ColorinkWatcher.exe"', 1)
+    os.unlink(p.target)
+    p.api.sync_startup(cfg)
+    stable = internal / "watcher" / "ColorinkWatcher.exe"
+    assert p.store[RUN]["Colorink"] == (f'"{stable}"', 1)
+    assert p.store[APPROVAL]["Colorink"] == DISABLED
+    other = p.exe.parent / "绘画.exe"
+    other.touch()
+    cfg = p.api.set_startup(open_at_login=False, paths=[p.target, str(other)])
+    assert cfg["drawingStartupPaths"] == [p.target, str(other)]
+    assert p.store[APPROVAL]["Colorink"] == DISABLED
+    p.api.repair_startup(cfg)
+    assert not autostart.is_autostart_blocked_by_windows()
+    p.api.reset_config()
+    assert stable.exists() and not p.app.exists()
+    assert "Colorink" not in p.store[RUN] and "Colorink" not in p.store[APPROVAL]
+
+
+def test_import_preserves_local_drawing_mode_and_rejects_external_paths(packaged):
+    p = packaged
+    cfg = p.api.import_config({"drawingStartupPaths": [p.target], "uiScale": 120})
+    assert cfg["drawingStartupPaths"] == [] and cfg["uiScale"] == 120
+    assert not p.app.exists()
+    p.api.set_startup(open_at_login=False, paths=[p.target])
+    cfg = p.api.import_config({"drawingStartupPaths": [r"D:\foreign.exe"],
+                               "openAtLogin": True, "uiScale": 130})
+    assert cfg["openAtLogin"] is False and cfg["uiScale"] == 130
+    assert cfg["drawingStartupPaths"] == [p.target]
+    assert cfg == load_hotkey_config()
+
+
+@pytest.mark.parametrize("failure", ["save", "registry", "invalid", "missing", "renamed", "deploy"])
+def test_failed_enable_leaves_no_registration_or_sidecar(packaged, monkeypatch, failure):
+    p = packaged
+    original = b'\xef\xbb\xbf{"schemaVersion":9,"extension":[6]}'
+    p.cfg.write_bytes(original)
+    if failure == "save":
+        monkeypatch.setattr(config, "save_hotkey_config_checked", raise_denied)
+    elif failure == "registry":
+        p.reg.SetValueEx = raise_denied
+    elif failure == "invalid":
+        os.unlink(p.target)
+    elif failure == "missing":
+        p.source.write_bytes(b"wrong version")
+    elif failure == "renamed":
+        renamed = p.exe.rename(p.exe.with_name("renamed.exe"))
+        monkeypatch.setattr(sys, "executable", str(renamed))
+    else:
+        p.app.parent.mkdir()
+        p.app.write_bytes(b"mine")
+    with pytest.raises(p.api.StartupError) as err:
+        p.api.set_startup(open_at_login=False, paths=[p.target])
+    assert err.value.code == failure
+    assert p.cfg.read_bytes() == original
+    assert "Colorink" not in p.store.get(RUN, {})
+    if failure == "deploy":
+        assert p.app.read_bytes() == b"mine"
+    else:
+        assert not p.app.parent.exists()
+
+
+def raise_denied(*args):
+    raise PermissionError()
+
+
+def test_partial_unregister_rollback_restores_all_state(packaged):
+    p = packaged
+    p.api.set_startup(open_at_login=False, paths=[p.target])
+    original = p.cfg.read_bytes()
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    delete = p.reg.DeleteValue
+
+    def deny_approval(key, name):
+        if key.path == APPROVAL:
+            raise PermissionError()
+        delete(key, name)
+
+    p.reg.DeleteValue = deny_approval
+    with pytest.raises(p.api.StartupError, match="registry"):
+        p.api.reset_config()
+    assert p.cfg.read_bytes() == original
+    assert p.store[RUN]["Colorink"] == (f'"{p.app}"', 1)
+    assert p.store[APPROVAL]["Colorink"] == DISABLED
+    assert p.app.read_bytes() == b"watcher1"
+    p.reg.SetValueEx = raise_denied
+    with pytest.raises(p.api.StartupError, match="rollback"):
+        p.api.reset_config()
+
+
+def test_onefile_updates_only_owned_sidecar_and_checks_before_handoff(packaged):
+    p = packaged
+    cfg = p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.source.write_bytes(b"watcher2")
+    p.source.with_suffix(".sha256").write_text(hashlib.sha256(b"watcher2").hexdigest())
+    p.api.sync_startup(cfg)
+    assert p.app.read_bytes() == b"watcher2"
+    p.app.write_bytes(b"foreign")
+    with pytest.raises(p.api.StartupError):
+        p.api.watcher_path()
+    p.api.reset_config()
+    assert p.app.read_bytes() == b"foreign"
+
+
+def test_invalid_config_never_overwritten_by_edit(packaged):
+    p = packaged
+    p.cfg.write_bytes(b'{"schemaVersion":99}')
+    with pytest.raises(p.api.StartupError, match="save"):
+        p.api.set_startup(open_at_login=False, paths=[p.target])
+    assert p.cfg.read_bytes() == b'{"schemaVersion":99}'
+    assert not p.app.exists() and not p.store
+
+
+def test_source_mode_never_deploys_or_registers(packaged, monkeypatch):
+    p = packaged
+    monkeypatch.setattr(sys, "frozen", False)
+    assert p.api.support_error() == "unsupported"
+    with pytest.raises(p.api.StartupError, match="unsupported"):
+        p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.api.sync_startup({"openAtLogin": False, "drawingStartupPaths": [p.target]})
+    assert not p.cfg.exists() and not p.app.exists() and not p.store
+
+
+def test_manual_launch_and_stop_leave_preexisting_directory_untouched(packaged):
+    p = packaged
+    p.app.parent.mkdir()
+    p.api.sync_startup(config.default_hotkey_config())
+    assert p.app.parent.is_dir()
+    p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.api.reset_config()
+    assert p.app.parent.is_dir() and not list(p.app.parent.iterdir())
+
+
+def test_manual_launch_does_not_open_unrelated_sidecar(packaged):
+    p = packaged
+    p.app.mkdir(parents=True)
+    p.api.sync_startup(config.default_hotkey_config())
+    assert p.app.is_dir()
+
+
+def test_stop_removes_owned_directory_and_retries_temporary_file_lock(packaged, monkeypatch):
+    p = packaged
+    p.api.set_startup(open_at_login=False, paths=[p.target])
+    unlink = Path.unlink
+    held = [True]
+
+    def locked_once(path, *args, **kwargs):
+        if path == p.app and held:
+            held.pop()
+            raise PermissionError("still exiting")
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", locked_once)
+    p.api.set_startup(open_at_login=False, paths=[])
+    assert not p.app.parent.exists()
+    assert "Colorink" not in p.store[RUN]
+
+
+def test_update_retries_temporary_file_lock_and_restores_on_abort(packaged, monkeypatch):
+    p = packaged
+    cfg = p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.source.write_bytes(b"watcher2")
+    p.source.with_suffix(".sha256").write_text(hashlib.sha256(b"watcher2").hexdigest())
+    replace = os.replace
+    held = [True]
+
+    def locked_once(src, dest):
+        if dest == p.app and held:
+            held.pop()
+            raise PermissionError("still exiting")
+        return replace(src, dest)
+
+    monkeypatch.setattr(os, "replace", locked_once)
+    p.api.sync_startup(cfg)
+    assert p.app.read_bytes() == b"watcher2"
+    p.source.write_bytes(b"watcher3")
+    p.source.with_suffix(".sha256").write_text(hashlib.sha256(b"watcher3").hexdigest())
+    p.store[RUN]["Colorink"] = ('"D:\\prior.exe"', 1)
+    p.reg.SetValueEx = raise_denied
+    with pytest.raises(p.api.StartupError, match="registry"):
+        p.api.sync_startup(cfg)
+    assert p.app.read_bytes() == b"watcher2"
+    assert p.store[RUN]["Colorink"] == ('"D:\\prior.exe"', 1)
+
+
+def test_onefile_short_temp_alias_is_not_an_untrusted_link(packaged, monkeypatch):
+    p = packaged
+    resolve = Path.resolve
+
+    def expand_short_name(path, *args, **kwargs):
+        if path == p.source:
+            return path.parent.parent / "expanded" / "watcher" / p.source.name
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", expand_short_name)
+    assert p.api.support_error() is None
+    p.api.set_startup(open_at_login=False, paths=[p.target])
+    assert p.api.watcher_path() == p.app
+
+
+def test_overlong_run_command_is_rejected_in_utf16_units(packaged, monkeypatch):
+    p = packaged
+    monkeypatch.setattr(sys, "executable", "D:\\" + "🖌" * 125 + "\\Colorink.exe")
+    assert p.api.support_error() == "long"
+    with pytest.raises(p.api.StartupError, match="long"):
+        p.api.set_startup(open_at_login=True, paths=[])
+    assert not p.store
+    assert not p.cfg.exists()
+
+
+def test_shared_watcher_invalid_configs_cannot_arm_a_watcher(packaged):
+    cases = Path(__file__).parents[1] / "native_watcher" / "path_cases.json"
+    for bad in json.loads(cases.read_text(encoding="utf-8"))["invalid_config"]:
+        assert packaged.api.startup_mode(bad) != "drawing"
+
+
+def test_import_login_never_overrides_windows_disable(packaged):
+    p = packaged
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    p.api.import_config({"openAtLogin": True})
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert p.store[APPROVAL]["Colorink"] == DISABLED
+
+
+def test_drawing_startup_in_unsupported_runtime_has_no_platform_calls(packaged, monkeypatch):
+    p = packaged
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "win32file", None)
+    with pytest.raises(p.api.StartupError, match="unsupported"):
+        p.api.set_startup(open_at_login=False, paths=[p.target])
+    assert not p.cfg.exists() and not p.store and not p.app.exists()
+
+
+def test_repair_never_registers_a_stale_settings_snapshot(packaged):
+    p = packaged
+    stale = p.api.set_startup(open_at_login=False, paths=[p.target])
+    p.api.set_startup(open_at_login=True, paths=[])
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    p.api.repair_startup(stale)
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert not p.app.exists() and not autostart.is_autostart_blocked_by_windows()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows event API")
+def test_stop_event_is_transient_and_does_not_open_when_unpacked(monkeypatch):
+    import pywintypes
+
+    from core import drawing_startup
+    actions = []
+    event = types.SimpleNamespace(Close=lambda: actions.append("close"))
+    api = types.SimpleNamespace(
+        EVENT_MODIFY_STATE=2,
+        OpenEvent=lambda access, inherit, name: actions.append(name) or event,
+        SetEvent=lambda handle: actions.append("signal"),
+    )
+    monkeypatch.setitem(sys.modules, "win32event", api)
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    drawing_startup.stop_watcher()
+    assert not actions
+    monkeypatch.setattr(sys, "frozen", True)
+    drawing_startup.stop_watcher()
+    assert actions == [r"Local\ColorinkWatcherStop_v1", "signal", "close"]
+    with patch.object(api, "OpenEvent", side_effect=pywintypes.error(2, "OpenEvent", "absent")):
+        drawing_startup.stop_watcher()
+    with (patch.object(api, "SetEvent", side_effect=pywintypes.error(5, "SetEvent", "denied")),
+          pytest.raises(drawing_startup.StartupError, match="stop")):
+        drawing_startup.stop_watcher()
+    assert actions[-1] == "close"
+
+
+def test_startup_edit_with_pending_changes_preserves_damaged_config(sidebar, packaged):
+    p = packaged
+    p.cfg.write_bytes(b'{"damaged":')
+    sidebar.cfg["skippedUpdateVersion"] = "2.0.0"
+    assert not sidebar._commit_startup(p.api.set_startup, open_at_login=False, paths=[p.target])
+    assert p.cfg.read_bytes() == b'{"damaged":'
+    assert not p.app.exists() and not p.store
+
+
+def test_picker_to_onefile_registration_and_tray(sidebar, packaged, monkeypatch):
+    from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtGui import QAction
+    from PyQt6.QtWidgets import QApplication
+
+    from core import diagnostics, drawing_targets
+    from ui.settings.drawing_picker import DrawingPicker
+    from ui.window.picker_actions import PickerActionsMixin
+    from ui.window.tray_mixin import TrayMixin
+
+    p = packaged
+    owner = sidebar._parent
+    owner.tray_full_quit_action = QAction(owner)
+    owner.sync_thread = types.SimpleNamespace(update_versions=lambda: None, companion_sync=None)
+    owner.update_hotkey_bindings = lambda: None
+    monkeypatch.setattr(PickerActionsMixin, "_apply_grayscale_settings_from_cfg", lambda self: None)
+    monkeypatch.setattr(PickerActionsMixin, "_apply_workspace_settings", lambda *args: None)
+    sidebar.settingChanged.connect(lambda: PickerActionsMixin.on_settings_saved(owner))
+    monkeypatch.setattr(drawing_targets, "running_targets", lambda: [p.target])
+    sidebar.refresh_ui()
+    sidebar.cb_drawing_startup.click()
+    dialog = sidebar.findChild(DrawingPicker)
+    assert QThreadPool.globalInstance().waitForDone(3000)
+    QApplication.processEvents()
+    dialog.checks[p.target].click()
+    dialog.confirm.click()
+    TrayMixin._refresh_tray_quit_actions(owner)
+    assert owner.tray_full_quit_action.isVisible()
+    assert p.store[RUN]["Colorink"] == (f'"{p.app}"', 1)
+    assert p.app.read_bytes() == p.source.read_bytes()
+    assert owner.cfg["drawingStartupPaths"] == [p.target]
+    assert "drawingStartupPaths" not in config.export_settings(owner.cfg)["config"]
+    assert p.target not in diagnostics.collect_diagnostics(cfg=owner.cfg, include_log=False)
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    TrayMixin._refresh_tray_quit_actions(owner)
+    assert not owner.tray_full_quit_action.isVisible()
+    sidebar.refresh_ui()
+    assert not sidebar.btn_wait_drawing.isEnabled()
+    sidebar.cb_drawing_startup.click()
+    TrayMixin._refresh_tray_quit_actions(owner)
+    assert not owner.tray_full_quit_action.isVisible()
+    assert not p.app.exists() and "Colorink" not in p.store[RUN]

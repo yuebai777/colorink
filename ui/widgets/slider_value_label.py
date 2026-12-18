@@ -65,7 +65,7 @@ class SliderValueLabel(QLabel):
 
     def _step(self, upper):
         value = self.slider.value()
-        self.slider.setValue(value + (1 if upper else -1))
+        self.slider.setValue(value + (1 if upper else -1) * self.slider.singleStep())
         if self.slider.value() != value:
             self.slider.sliderReleased.emit()
 

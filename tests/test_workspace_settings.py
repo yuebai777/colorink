@@ -90,8 +90,8 @@ def test_wheel_appearance_is_local_and_lock_space_is_shared_with_bar(sidebar, ho
     wheel.ringless_settings.side_combo.setCurrentIndex(0)
     wheel.ringless_settings.control_bar_position_combo.setCurrentIndex(1)
     layout.cb_hide_wheel_affects_floating.click()
-    bar.bar_preview.spaces['hsv'].click()
-    assert layout.combo_sv_lock_space.currentData() == 'hsv'
+    bar.bar_preview.spaces['lch'].click()
+    assert layout.combo_sv_lock_space.currentData() == 'lch'
     cfg = config.load_hotkey_config()
     assert not cfg['hideHueRing'] and cfg['hideWheelAffectsFloating']
     assert cfg['pickerOptions']['wheel.hsv'] == {

@@ -18,6 +18,8 @@ Switch modules from the top **PickerTabBar** via click, drag-to-reorder, or scro
 | **RGB** | Red · Green · Blue Slice | Orthogonal RGB cube cross-section for direct channel control. |
 | **LCH (OKLCh)** | Perceptual Lightness · Chroma · Hue | Modern perceptually uniform space — ideal for disciplined concept-art palettes. |
 
+All five wheels use the same colors on the outer ring. OKLCh keeps red, yellow, green, cyan, blue and magenta at their native angles and spaces the colors between them more evenly for smoother transitions near blue and green. Use the ring to choose a hue and the preview swatch to check the selected color.
+
 > [!TIP] Customize tabs and create a floating picker
 > In the main window, open **Edit workspace → Modules** and click the adjustment icon at the bottom right of a wheel card. Choose **Global options → Modules shown as tabs**. Drag tabs to reorder them or scroll to switch tabs.
 >
@@ -74,13 +76,16 @@ Enable harmony on the LAB disc to display live color-theory skeletons:
 
 Click the sun on the wheel or swatch bar, then drag the hue ring or hue slider. Sun lock keeps brightness and vividness as steady as possible. Click the sun again to turn it off.
 
-Choose **Sun lock mode** under **Edit workspace → Layout → Picking assists** or below the swatch bar preview. The wheels and swatch bar share this setting. Changing the mode or hiding the button leaves the lock in its current state.
+With Sun lock off, dragging the OKLCh ring or hue slider leaves both the L and C slider handles in place. Lightness stays fixed. The right end of the C track represents the maximum chroma at the current lightness and hue. Chroma stays at the same fraction of that maximum, and the readout shows the actual chroma. The point inside the triangle can move horizontally along the same lightness row.
 
-- **OKLCh and CIE LCh** preserve lightness and chroma where possible. If a hue falls outside the display gamut, chroma drops temporarily and recovers when you return to the original hue.
-- **HSV and VHSV** keep value and saturation constant.
-- **HSL** keeps lightness and saturation constant.
+In **Edit workspace → Modules**, click the adjustment icon on any wheel card or the swatch bar card. Choose **Sun lock mode** below the preview or under **Layout → Picking assists**. All wheels and the swatch bar share this setting. Changing the mode or hiding the button leaves the lock in its current state.
 
-When you adjust saturation or chroma separately, Sun lock keeps the lightness or value steady.
+- **OKLCh** holds OKLab lightness L and aims to keep chroma C.
+- **CIELAB** holds CIELAB lightness `L*` and aims to keep chroma `C*`. Earlier versions called this mode **CIE LCh**, which expresses CIELAB `a*` and `b*` as chroma and hue angle.
+
+If the target chroma is outside sRGB at the locked lightness, chroma drops temporarily and recovers when you return. Picking inside the wheel sets a new lock target. Older settings and workspace presets that used HSV, VHSV or HSL locks now use OKLCh. Their wheels and sliders remain available.
+
+When you adjust saturation or chroma separately, Sun lock keeps lightness steady.
 
 ---
 

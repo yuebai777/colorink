@@ -3,11 +3,12 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Callable
 
 from core.color_modules import (
     BAR_ELEMENTS,
+    DEFAULT_SV_LOCK_SPACE,
     PICKER_OPTIONS,
     SLIDER_SPACES,
     WHEEL_ELEMENTS,
@@ -16,6 +17,7 @@ from core.color_modules import (
     clean_picker_options,
     clean_wheel_elements,
     normalize_lab_visualizer_order,
+    normalize_sv_lock_space,
 )
 
 CFG_NAME = "window-config.json"
@@ -25,7 +27,7 @@ HOTKEY_CFG_NAME = "hotkey-config.json"
 # when the shape of the config changes and register a migration below; old
 # configs are migrated forward on load instead of relying on ad-hoc key pops.
 CONFIG_SCHEMA_KEY = "schemaVersion"
-CONFIG_SCHEMA_VERSION = 9
+CONFIG_SCHEMA_VERSION = 10
 
 # Built-in drawing apps that may carry their own appearance override. This is
 # deliberately a closed list: per-app appearance is not arbitrary exe matching.
@@ -89,10 +91,17 @@ def get_user_data_dir():
 def _atomic_write_json(path, data):
     """Write JSON atomically (tmp + os.replace): a crash mid-write must not
     truncate the config and silently wipe all user settings on next load."""
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    _atomic_write_bytes(Path(path), json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def load_window_config():
@@ -155,7 +164,7 @@ def default_hotkey_config():
         "showSvLockButton": True,         # 显示/隐藏太阳锁按钮
         "showColorCompare": True,         # 显示/隐藏调色时的上一色对比月牙
         "svLockEnabled": False,           # 太阳锁开关状态
-        "svLockSpace": "oklch",           # 太阳锁模式 (hsv / vhsv / hls / oklch / lch)
+        "svLockSpace": DEFAULT_SV_LOCK_SPACE,  # OKLCh / CIELAB
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
         # 正交的取色器显隐开关：主窗口色轮 / LAB 视图 / 浮窗范围 / 色块。
         "showColorWheel": True,
@@ -184,6 +193,7 @@ def default_hotkey_config():
         "onlyShowInCsp": True,
         "hideOnPopupMenu": False,
         "openAtLogin": False,
+        "drawingStartupPaths": [],
         "checkUpdatesOnStartup": True,
         # Latest release tag the user chose to skip, so the startup tray
         # notification is not re-shown for that version ("" = never skipped).
@@ -555,6 +565,12 @@ def _migrate_8_to_9(cfg: dict) -> dict:
     return cfg
 
 
+def _migrate_9_to_10(cfg: dict) -> dict:
+    # Earlier versions had no UI through which a user could confirm a path.
+    cfg["drawingStartupPaths"] = []
+    return cfg
+
+
 # Registered migrations, keyed by the target schema version they produce.
 _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     1: _migrate_0_to_1,
@@ -566,6 +582,7 @@ _CONFIG_MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     7: _migrate_6_to_7,
     8: _migrate_7_to_8,
     9: _migrate_8_to_9,
+    10: _migrate_9_to_10,
 }
 
 
@@ -680,9 +697,6 @@ _VALID_READOUT_MODES = frozenset({
 _VALID_MIXER_SPACES = frozenset({
     "srgb", "oklab", "lab", "oklch",
 })
-_VALID_SV_LOCK_SPACES = frozenset({
-    "hsv", "vhsv", "hls", "oklch", "lch",
-})
 
 
 def _sanitize_types(cfg: dict) -> dict:
@@ -705,6 +719,11 @@ def _sanitize_types(cfg: dict) -> dict:
             cfg[key] = bool(value)
         elif key in cfg:
             cfg.pop(key, None)  # 非法值删除 → merge 回填默认
+    if cfg.get("drawingStartupPaths") and cfg.get("openAtLogin") is False:
+        from core.drawing_targets import normalize_paths
+        cfg["drawingStartupPaths"] = normalize_paths(cfg["drawingStartupPaths"])
+    else:
+        cfg["drawingStartupPaths"] = []
     for key in _INT_KEYS:
         value = cfg.get(key)
         if isinstance(value, bool):
@@ -729,15 +748,7 @@ def _sanitize_types(cfg: dict) -> dict:
         else:
             cfg.pop("mixerColorSpace", None)
     if "svLockSpace" in cfg:
-        raw_sv = cfg.get("svLockSpace")
-        if isinstance(raw_sv, str):
-            norm_sv = "hls" if raw_sv.strip().lower() == "hsl" else raw_sv.strip().lower()
-            if norm_sv in _VALID_SV_LOCK_SPACES:
-                cfg["svLockSpace"] = norm_sv
-            else:
-                cfg.pop("svLockSpace", None)
-        else:
-            cfg.pop("svLockSpace", None)
+        cfg["svLockSpace"] = normalize_sv_lock_space(cfg["svLockSpace"])
     if "mixerRows" in cfg:
         cfg["mixerRows"] = max(1, min(20, int(cfg["mixerRows"])))
     if "mixerRowHeight" in cfg:
@@ -843,15 +854,15 @@ def _backup_before_workspace(backup: Path, raw: bytes) -> None:
         pending.rename(backup)
 
 
-def load_startup_config() -> dict:
-    """Strict load for the lock holder only, before the first settings write."""
+def _checked_settings() -> tuple[Path, bytes | None, dict]:
+    """Read the original bytes and validated object together for atomic rollback."""
     path = None
     language = None
     try:
         path = Path(get_user_data_dir()) / HOTKEY_CFG_NAME
         raw = _read_if_present(path)
         if raw is None:
-            return merge_imported_config({})
+            return path, None, {}
         loaded = json.loads(raw.decode("utf-8-sig"))
         if not isinstance(loaded, dict):
             raise TypeError("Expected a settings object")
@@ -863,14 +874,33 @@ def load_startup_config() -> dict:
             raise ValueError("Invalid schema version")
         if version > CONFIG_SCHEMA_VERSION:
             raise StartupConfigError("newer", path, language)
-        # Pre-workspace releases also used schema 9. Inspect the original
-        # keys, not the result of back-filling defaults.
-        legacy = "workspaceView" not in loaded
-        cfg = merge_imported_config(loaded)
+        return path, raw, loaded
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise StartupConfigError("read", path or exc, language) from exc
 
-    if legacy:
+
+_startup_conflict = False
+
+
+def startup_conflict_detected() -> bool:
+    """Report the last strict startup read without persisting a warning flag."""
+    return _startup_conflict
+
+
+def load_startup_config() -> dict:
+    """Strict load for the lock holder only, before the first settings write."""
+    global _startup_conflict
+    _startup_conflict = False
+    path, raw, loaded = _checked_settings()
+    language = loaded.get("language")
+    try:
+        cfg = merge_imported_config(loaded)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        raise StartupConfigError("read", path, language) from exc
+    _startup_conflict = bool(cfg["openAtLogin"] and loaded.get("drawingStartupPaths"))
+    # Pre-workspace releases also used schema 9. Inspect the original
+    # keys, not the result of back-filling defaults.
+    if raw is not None and "workspaceView" not in loaded:
         backup = path.parent / "before-workspace"
         try:
             _backup_before_workspace(backup, raw)
@@ -892,11 +922,17 @@ def load_hotkey_config():
             pass
     return normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
 
-def save_hotkey_config(cfg):
+
+def save_hotkey_config_checked(cfg: dict) -> None:
+    """Save atomically and let callers handle I/O or serialization failures."""
     cfg.setdefault(CONFIG_SCHEMA_KEY, CONFIG_SCHEMA_VERSION)
     path = os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME)
+    _atomic_write_json(path, cfg)
+
+
+def save_hotkey_config(cfg):
     try:
-        _atomic_write_json(path, cfg)
+        save_hotkey_config_checked(cfg)
     except Exception:
         pass
 
@@ -915,7 +951,7 @@ def export_settings(cfg: dict) -> dict:
         "format": SETTINGS_EXPORT_FORMAT,
         "schemaVersion": CONFIG_SCHEMA_VERSION,
         "exportedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "config": dict(cfg),
+        "config": {k: v for k, v in cfg.items() if k != "drawingStartupPaths"},
     }
 
 
@@ -965,7 +1001,7 @@ def import_settings(data) -> dict:
     imported = data.get("config")
     if not isinstance(imported, dict):
         raise ValueError("备份文件中缺少设置内容")
-    return merge_imported_config(imported)
+    return merge_imported_config({k: v for k, v in imported.items() if k != "drawingStartupPaths"})
 
 
 def export_settings_to_file(cfg: dict, path: str) -> None:

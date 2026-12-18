@@ -68,6 +68,12 @@ class ColorWheel(
         self._oklch_h = None      # float 0-360 or None
 
         self.dragging = None
+        self.color_state = None
+        self.sv_lock = None
+        self._drag_ring_hue = None
+        self._rgb_slice_hue = None
+        self._drag_oklch_position = None
+        self.drag_color = None
 
         # Mode
         self.wheel_mode = "hsv-square"
@@ -135,11 +141,8 @@ class ColorWheel(
         self._wheel_style = style
         self._ring_border_color = ring_border_color
         self._slice_border_color = slice_border_color
-        if ring_changed:
-            if hasattr(self, "_cached_ring_key"):
-                delattr(self, "_cached_ring_key")
-            if hasattr(self, "_cached_oklch_ring_key"):
-                delattr(self, "_cached_oklch_ring_key")
+        if ring_changed and hasattr(self, "_cached_ring_key"):
+            delattr(self, "_cached_ring_key")
         self.update()
 
 

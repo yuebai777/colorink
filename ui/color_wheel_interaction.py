@@ -4,28 +4,31 @@ Extracted from ``ui.color_wheel``: mouse/pen drag handling, colour setters
 and native-space reporting.
 """
 
-import colorsys
 import math
 
 from PyQt6.QtCore import Qt
 
 from ui.color_conversions import (
+    OklchPosition,
     find_max_lab_c,
     find_max_oklch_c,
     hsv_to_hsl,
     hsv_to_vhsv,
     lab_to_rgb,
-    oklch_to_rgb,
     rgb_to_hsv,
     rgb_to_lab,
     rgb_to_oklch,
     rgb_to_vhsv,
     vhsv_to_rgb,
 )
-from ui.color_wheel_geometry import hls_to_hsv_floats, hsv_to_rgb, project_point_to_triangle
-
-
+from ui.color_model import Color
 from ui.color_session import session_of
+from ui.color_wheel_geometry import (
+    hsv_to_rgb,
+    oklch_slice,
+    project_point_to_triangle,
+    square_half,
+)
 
 
 class ColorWheelInteractionMixin:
@@ -50,12 +53,16 @@ class ColorWheelInteractionMixin:
                         return True
         return False
 
-    def _clear_drag_anchor(self) -> None:
+    def _clear_drag_anchor(self, *, keep_rgb_plane=False) -> None:
         """Forget the last exact slice coordinate after an external update."""
         self._drag_slice = ""
         self._drag_C = None
         self._drag_L = None
         self._drag_oklch_h = None
+        self._drag_oklch_position = None
+        self._drag_ring_hue = None
+        if not keep_rgb_plane:
+            self._rgb_slice_hue = None
 
     def set_color(self, r, g, b, block_signals=False, update_widget=True):
         old_hue = self.h
@@ -161,7 +168,7 @@ class ColorWheelInteractionMixin:
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self._clear_drag_anchor()  # reset indicator mode on new interaction
+            self._clear_drag_anchor(keep_rgb_plane=True)
             ringless = self._is_ringless()
 
             if ringless:
@@ -186,7 +193,7 @@ class ColorWheelInteractionMixin:
                     self.dragging = "oklch-slice"
                     self.handle_oklch_slice_drag(px, py, sg.center_x, sg.center_y, sg.radius)
                 else:
-                    half = int(sg.radius / 1.414) - 2
+                    half = square_half(sg.radius)
                     if self.wheel_mode == "vhsv-square":
                         self.dragging = "vhsv-square"
                         self.handle_vhsv_square_drag(px, py, sg.center_x, sg.center_y, half)
@@ -225,7 +232,7 @@ class ColorWheelInteractionMixin:
                     self.dragging = "oklch-slice"
                     self.handle_oklch_slice_drag(pos.x(), pos.y(), cx, cy, triangle_radius)
                 else:
-                    half = int(triangle_radius / 1.414) - 2
+                    half = square_half(triangle_radius)
                     if self.wheel_mode == "vhsv-square":
                         self.dragging = "vhsv-square"
                         self.handle_vhsv_square_drag(pos.x(), pos.y(), cx, cy, half)
@@ -264,20 +271,23 @@ class ColorWheelInteractionMixin:
             elif self.dragging == "oklch-slice":
                 self.handle_oklch_slice_drag(px, py, cx, cy, r)
             elif self.dragging == "square":
-                half = int(r / 1.414) - 2
+                half = square_half(r)
                 self.handle_square_drag(px, py, cx, cy, half)
             elif self.dragging == "hsv-square":
-                half = int(r / 1.414) - 2
+                half = square_half(r)
                 self.handle_hsv_square_drag(px, py, cx, cy, half)
             elif self.dragging == "vhsv-square":
-                half = int(r / 1.414) - 2
+                half = square_half(r)
                 self.handle_vhsv_square_drag(px, py, cx, cy, half)
 
     def mouseReleaseEvent(self, event):
-        self.end_drag()
+        if self.dragging:
+            self.end_drag()
 
     def end_drag(self):
         self.dragging = None
+        self._drag_oklch_position = None
+        self._drag_ring_hue = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         # Clear all caches to force a high-quality redraw on release
         self._cached_img_key = None
@@ -294,71 +304,58 @@ class ColorWheelInteractionMixin:
         self.update()
         self.interactionFinished.emit()
 
+    def resolve_hue_color(self, hue: float) -> Color:
+        """Resolve the ring edit once, before publishing RGB to any listener."""
+        oklch = self.wheel_mode == "oklch-slice"
+        if self.sv_lock is not None and self.sv_lock.enabled:
+            return self.sv_lock.apply_hue(hue, "oklch" if oklch else "hsv")
+        if oklch:
+            if self._drag_oklch_position is None:
+                values = (self._oklch_L, self._oklch_C, self._oklch_h)
+                if None in values:
+                    values = rgb_to_oklch(*self.get_color())
+                self._drag_oklch_position = OklchPosition.from_values(*values)
+            return Color.from_hue_edit("oklch", self._drag_oklch_position.at_hue(hue), hue)
+        self.h = hue
+        space, values = self.native_color_values()
+        return Color.from_hue_edit(space, values, hue)
+
     def handle_hue_drag(self, px, py, cx, cy):
-        # A hue change changes every prewarmed slice image; invalidate the
-        # current generation so an older worker result cannot be installed
-        # under the new hue key.
         self._invalidate_slice_caches()
-        dy = -(py - cy)
-        dx = px - cx
-        angle = math.atan2(dy, dx)
-        deg = math.degrees(angle)
-        if deg < 0:
-            deg += 360.0
+        deg = math.degrees(math.atan2(cy - py, px - cx))
+        flip = self.cfg.get("flipColorWheelHorizontally", False)
+        hue = (150.0 - deg if flip else deg - 30.0) % 360.0
+        self._drag_ring_hue = hue
+        self._rgb_slice_hue = None
+        self._drag_oklch_h = None
+        color = self.resolve_hue_color(hue)
+        self._emit_drag_color(color)
 
+    def _inner_color(self, space, values):
+        # Desaturation preserves both hue memories. Only a hue gesture
+        # replaces them, including when another wheel supplied the hue.
+        if self.color_state is not None:
+            return self.color_state.preview(space, values)
+        return Color.from_space(space, values, self._last_hue, self._oklch_h)
+
+    def _emit_drag_color(self, color: Color):
+        """Keep the local handle, RGB signal and every other view in sync."""
+        self.h, self.s, self.v = color.hsv
+        if self.wheel_mode == "vhsv-square":
+            self.h = color.vhsv[0]
+        self._last_hue = self.h
+        _, self._vhsv_s, self._vhsv_v = color.vhsv
         if self.wheel_mode == "oklch-slice":
-            # Mouse angle maps directly to OKLCh hue on the OKLCh ring
-            # (same mapping as the ConicalGradient which starts at 30°)
-            if self.cfg.get("flipColorWheelHorizontally", False):
-                oklch_h = (150.0 - deg) % 360.0
-            else:
-                oklch_h = (deg - 30.0) % 360.0
-            if oklch_h < 0:
-                oklch_h += 360.0
-            self._oklch_h = oklch_h
-            self._drag_oklch_h = None
-
-            # Derive ring L, C to compute the colour at this hue
-            if (hasattr(self, '_drag_L') and self._drag_L is not None
-                    and hasattr(self, '_drag_C') and self._drag_C is not None):
-                L_ring, C_ring = self._drag_L, self._drag_C
-            elif self._oklch_L is not None and self._oklch_C is not None:
-                L_ring, C_ring = self._oklch_L, self._oklch_C
-            else:
-                cr, cg, cb = self.get_color()
-                L_ring, C_ring, _ = rgb_to_oklch(cr, cg, cb)
-
-            # Keep _oklch_* triad in sync so on_wheel_color_changed can pass
-            # the exact OKLCh values to update_ui_colors without an RGB
-            # round-trip (which would shift the hue ~0.2° on the H slider).
-            self._oklch_L = L_ring
-            self._oklch_C = C_ring
-
-            rr, gg, bb = oklch_to_rgb(L_ring, C_ring, oklch_h)
-            r = max(0, min(255, int(rr)))
-            g = max(0, min(255, int(gg)))
-            b = max(0, min(255, int(bb)))
-            self.h, self.s, self.v = rgb_to_hsv(r, g, b)
-            if self.s > 0.5:
-                self._last_hue = self.h
-
-            if hasattr(self, "_cached_oklch_key"):
-                delattr(self, "_cached_oklch_key")
-            if hasattr(self, "_bdry_h"):
-                delattr(self, "_bdry_h")
-        else:
-            if self.cfg.get("flipColorWheelHorizontally", False):
-                self.h = (150.0 - deg) % 360.0
-            else:
-                self.h = (deg - 30.0) % 360.0
-            if self.h < 0:
-                self.h += 360.0
-            if self.s > 0.5:
-                self._last_hue = self.h
+            self._oklch_L, self._oklch_C, self._oklch_h = color.oklch
 
         self.update()
-        r, g, b = self.get_color()
-        self.colorChanged.emit(r, g, b)
+        # Share the exact snapshot for the synchronous Qt notification.
+        # No stale hue edit may be replayed by a later RGB or slice edit.
+        self.drag_color = color
+        try:
+            self.colorChanged.emit(*color.rgb)
+        finally:
+            self.drag_color = None
 
     def handle_triangle_drag(self, px, py, cx, cy, r):
         v0, v1, v2 = self.get_triangle_vertices(cx, cy, r)
@@ -386,22 +383,19 @@ class ColorWheelInteractionMixin:
         s_val = (px - px_left) / row_w if row_w > 0.001 else 0.0
         s_val = max(0.0, min(1.0, s_val))
         
-        red, green, blue = colorsys.hls_to_rgb(self.h / 360.0, l_val, s_val)
-        
-        # Calculate HSV using high-precision floats to bypass integer quantization
-        h_new, s_new, v_new = hls_to_hsv_floats(self.h, l_val, s_val)
-        self.s = s_new
-        self.v = v_new
-        self.update()
-        self.colorChanged.emit(int(red * 255), int(green * 255), int(blue * 255))
+        color = self._inner_color("hls", (self.h, l_val * 100, s_val * 100))
+        self._emit_drag_color(color)
 
     def handle_rgb_slice_drag(self, px, py, cx, cy, r):
         hy = r * 0.866
         min_x = int(math.floor(cx - r * 0.5))
 
-        # Cache scale during drag — self.h and r are constant while in slice
+        # The LAB plane keeps its original direction across inner edits,
+        # even when the sampled pixel has a different HSV hue.
         if not hasattr(self, '_drag_scale') or self._drag_scale is None:
-            pure_r, pure_g, pure_b = hsv_to_rgb(self.h, 100.0, 100.0)
+            if self._rgb_slice_hue is None:
+                self._rgb_slice_hue = self.h
+            pure_r, pure_g, pure_b = hsv_to_rgb(self._rgb_slice_hue, 100.0, 100.0)
             l_p, a_p, b_p = rgb_to_lab(pure_r, pure_g, pure_b)
             C_pure = math.sqrt(a_p * a_p + b_p * b_p)
             self._drag_a_dir = a_p / C_pure if C_pure > 0.001 else 0.0
@@ -436,21 +430,14 @@ class ColorWheelInteractionMixin:
         a_val = C * a_dir
         b_val = C * b_dir
         
-        rgb_r, rgb_g, rgb_b = lab_to_rgb(L_val, a_val, b_val)
-        rgb_r_clamped = max(0.0, min(255.0, rgb_r))
-        rgb_g_clamped = max(0.0, min(255.0, rgb_g))
-        rgb_b_clamped = max(0.0, min(255.0, rgb_b))
-        
-        # Calculate HSV using high-precision floats to bypass integer quantization
-        h_new, s_new, v_new = rgb_to_hsv(rgb_r_clamped, rgb_g_clamped, rgb_b_clamped)
-        self.s = s_new
-        self.v = v_new
+        # The LAB ray of this slice can differ from the HSV hue of the
+        # sampled pixel. Pin the ray during the drag, publish the pixel.
+        color = self._inner_color("rgb", lab_to_rgb(L_val, a_val, b_val))
         # Store exact C/L for pixel-perfect indicator positioning
         self._drag_C = C
         self._drag_L = L_val
         self._drag_slice = "rgb"
-        self.update()
-        self.colorChanged.emit(int(rgb_r_clamped), int(rgb_g_clamped), int(rgb_b_clamped))
+        self._emit_drag_color(color)
 
     def handle_square_drag(self, px, py, cx, cy, half):
         rel_x = px - (cx - half)
@@ -504,73 +491,26 @@ class ColorWheelInteractionMixin:
         self.colorChanged.emit(ri, gi, bi)
 
     def handle_oklch_slice_drag(self, px, py, cx, cy, r):
-        hy = r * 0.866
-        box_w = self._oklch_slice_box_width(r)
-        min_x = int(math.floor(cx - box_w * 0.5))
-        if not hasattr(self, '_drag_scale') or self._drag_scale is None:
-            # Lock in OKLCh hue from stored state — avoids RGB→OKLCh
-            # round-trip drift (~0.2° per interaction). Fall back to
-            # rgb_to_oklch only when _oklch_h has never been set.
-            oklch_h = self._oklch_h
-            if oklch_h is None:
-                cr, cg, cb = self.get_color()
-                _, _, oklch_h = rgb_to_oklch(cr, cg, cb)
-            self._drag_scale = self._oklch_scale_for_hue(oklch_h, r)
-            self._drag_oklch_h = oklch_h
-        scale = self._drag_scale
-        oklch_h = self._drag_oklch_h
-        if oklch_h is None:
-            oklch_h = self._oklch_h
-            if oklch_h is None:
-                cr, cg, cb = self.get_color()
-                _, _, oklch_h = rgb_to_oklch(cr, cg, cb)
+        oklch_h = self._oklch_hue_for_ring()
+        self._drag_oklch_h = oklch_h
+        shape = oklch_slice(cx, r, oklch_h, self._oklch_slice_box_width(r))
+        min_x, hy, scale = shape.left, shape.half_height, shape.scale
+        self._drag_scale = scale
 
         L_raw = (cy + hy - py) / (2.0 * hy)
         C_raw = (px - min_x) / scale
-        C_max_raw = find_max_oklch_c(max(0.0, min(1.0, L_raw)), oklch_h)
-        if 0.0 <= L_raw <= 1.0 and 0.0 <= C_raw <= C_max_raw:
-            # Inside the gamut — exact position under the mouse.
-            L, C = L_raw, max(0.0, C_raw)
+        C_max_raw = find_max_oklch_c(L_raw, oklch_h) if 0.0 < L_raw < 1.0 else 0.0
+        if 0.0 <= L_raw <= 1.0 and 0.0 <= C_raw <= C_max_raw + 1e-10:
+            # Avoid snapping a point already on the edge due to float noise.
+            L, C = L_raw, min(C_raw, C_max_raw)
         else:
-            # Mouse outside gamut — snap to the nearest boundary point.
-            L, C = self._snap_to_boundary_oklch(
-                px, py, cx, cy, hy, min_x, scale, oklch_h)
-            L = max(0.0, min(1.0, L))
-            C = max(0.0, min(C, find_max_oklch_c(L, oklch_h)))
+            L, C = self._snap_to_boundary_oklch(px, py, cy, shape, oklch_h)
 
-        rgb_r, rgb_g, rgb_b = oklch_to_rgb(L, C, oklch_h)
-        rgb_r_clamped = max(0.0, min(255.0, rgb_r))
-        rgb_g_clamped = max(0.0, min(255.0, rgb_g))
-        rgb_b_clamped = max(0.0, min(255.0, rgb_b))
-
-        h_new, s_new, v_new = rgb_to_hsv(rgb_r_clamped, rgb_g_clamped, rgb_b_clamped)
-        if s_new > 0.5:
-            self._last_hue = h_new
-            self.h = h_new
-        else:
-            # C ≈ 0: rgb_to_hsv returns h=0 for achromatic colors.
-            # Probe the hue direction at a fixed mid-gray point with just
-            # enough chroma to survive every noise filter and give atan2 a
-            # clean signal, without being so saturated that the hue mapping
-            # drifts noticeably from the C≈0 region (avoids a "colour jump"
-            # when the user barely crosses the C=0 boundary).
-            rr_eps, gg_eps, bb_eps = oklch_to_rgb(0.5, 0.02, oklch_h)
-            h_eps, _, _ = rgb_to_hsv(
-                max(0.0, min(255.0, rr_eps)),
-                max(0.0, min(255.0, gg_eps)),
-                max(0.0, min(255.0, bb_eps)))
-            self.h = h_eps
-        self.s = s_new
-        self.v = v_new
+        color = self._inner_color("oklch", (L, C, oklch_h))
         self._drag_C = C
         self._drag_L = L
         self._drag_slice = "oklch"
-        # Keep _oklch_* in sync so hue ring colors match live drag position
-        self._oklch_L = L
-        self._oklch_C = C
-        self._oklch_h = oklch_h
-        self.update()
-        self.colorChanged.emit(int(rgb_r_clamped), int(rgb_g_clamped), int(rgb_b_clamped))
+        self._emit_drag_color(color)
 
     def _snap_to_boundary_rgb(self, px, py, cx, cy, hy, min_x, scale, a_dir, b_dir):
         """Find the closest in-gamut (L_frac, C) when the mouse is outside
@@ -614,40 +554,26 @@ class ColorWheelInteractionMixin:
             return L_edge, 0.0
         return best_L, find_max_lab_c(best_L * 100.0, a_dir, b_dir)
 
-    def _snap_to_boundary_oklch(self, px, py, cx, cy, hy, min_x, scale, oklch_h):
-        """Find the closest in-gamut (L, C) when the mouse is outside the
-        OKLCh slice's gamut region.
+    @staticmethod
+    def _snap_to_boundary_oklch(px, py, cy, shape, hue):
+        """Project onto the drawn outline in pixels, including the exact cusp."""
+        light = max(0.0, min(1.0, (cy + shape.half_height - py) / (2 * shape.half_height)))
+        ex, ey = shape.point(cy, 0.0, light)
+        best_dist = (px - ex)**2 + (py - ey)**2
+        edge_light = None
+        x0, y0 = shape.point(cy, *shape.boundary[0])
+        l0 = 0.0
+        for chroma, l1 in shape.boundary[1:]:
+            x1, y1 = shape.point(cy, chroma, l1)
+            dx, dy = x1 - x0, y1 - y0
+            t = ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy)
+            t = max(0.0, min(1.0, t))
+            dist = (x0 + t * dx - px)**2 + (y0 + t * dy - py)**2
+            if dist < best_dist:
+                best_dist = dist
+                edge_light = l0 + t * (l1 - l0)
+            x0, y0, l0 = x1, y1, l1
 
-        Mirrors ``_snap_to_boundary_rgb``: coarse+fine scan of the max-C
-        curve plus the closed-form nearest point on the C=0 neutral axis,
-        measured in widget pixels.
-        """
-        def curve_point(t):
-            Cb = find_max_oklch_c(t, oklch_h)
-            return Cb, min_x + Cb * scale, cy + hy * (1.0 - 2.0 * t)
-
-        best_L, best_dist = 0.0, float('inf')
-        for t in [i / 25.0 for i in range(26)]:
-            Cb, bx, by = curve_point(t)
-            d = (bx - px) ** 2 + (by - py) ** 2
-            if d < best_dist:
-                best_dist = d
-                best_L = t
-        lo = max(0.0, best_L - 0.04)
-        hi = min(1.0, best_L + 0.04)
-        for i in range(21):
-            t = lo + (hi - lo) * i / 20.0
-            Cb, bx, by = curve_point(t)
-            d = (bx - px) ** 2 + (by - py) ** 2
-            if d < best_dist:
-                best_dist = d
-                best_L = t
-
-        # Left edge candidate: C = 0, L clamped to the slice's L range.
-        L_edge = max(0.0, min(1.0, (cy + hy - py) / (2.0 * hy)))
-        ex = min_x
-        ey = cy + hy * (1.0 - 2.0 * L_edge)
-        d_edge = (ex - px) ** 2 + (ey - py) ** 2
-        if d_edge < best_dist:
-            return L_edge, 0.0
-        return best_L, find_max_oklch_c(best_L, oklch_h)
+        if edge_light is None:
+            return light, 0.0
+        return edge_light, find_max_oklch_c(edge_light, hue) if edge_light < 1.0 else 0.0

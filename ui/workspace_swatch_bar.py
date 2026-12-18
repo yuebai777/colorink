@@ -2,20 +2,18 @@
 
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath
-from PyQt6.QtWidgets import QAbstractButton, QLabel, QWidget
+from PyQt6.QtWidgets import QAbstractButton, QLabel
 
-from core import i18n
 from core.color_modules import BAR_ELEMENT_KEYS, BAR_ELEMENTS, bar_elements
 from ui.color_compare import paint_rect_compare
 from ui.color_model import Color
-from ui.settings.tooltips import _WORKSPACE_TOOLTIPS
-from ui.sv_lock import sun_lock_hint
 from ui.theme_contrast import blend_colors
 from ui.transparent_swatch import draw_checker
 from ui.widgets.color_value_readout import ColorValueReadout
 from ui.workspace_elements import (
     PreviewChoice,
     PreviewHotspot,
+    PreviewWithSunLock,
     paint_readout,
     paint_visibility_legend,
 )
@@ -31,11 +29,10 @@ _NAMES = {
     'showSvLockButton': ('太阳锁', 'Lock'),
     'showColorCompare': ('对比', 'Prev.'),
 }
-LOCK_SPACES = (('OKLCh', 'oklch'), ('CIE LCh', 'lch'), ('HSV', 'hsv'), ('VHSV', 'vhsv'), ('HSL', 'hls'))
 _CENTER = Qt.AlignmentFlag.AlignCenter
 
 
-class SwatchBarEditor(QWidget):
+class SwatchBarEditor(PreviewWithSunLock):
     def __init__(self, sidebar):
         super().__init__()
         self.sidebar = sidebar
@@ -43,21 +40,20 @@ class SwatchBarEditor(QWidget):
         self.spots = {key: PreviewHotspot(self, key, visibility=key != _WIDE) for key in _NAMES}
         self.spots['showSvLockButton'].set_icon_kind('lock:sv')
         self.widths = {wide: PreviewChoice(self, _WIDE, wide) for wide in (False, True)}
-        self.spaces = {space: PreviewChoice(self, 'svLockSpace', space) for _, space in LOCK_SPACES}
         self._readout = ColorValueReadout(self)
         self._readout.hide()
         self._help = QLabel(self)
         self._help.setWordWrap(True)
         self._help.setAlignment(_CENTER)
-        self.lock_help = QLabel(i18n.tr(_WORKSPACE_TOOLTIPS['combo_sv_lock_space']), self)
-        self.lock_help.setObjectName('RowSubtitle')
-        self.lock_help.setWordWrap(True)
-        self.setFixedHeight(217)
+        self.setFixedHeight(130 + self.LOCK_HEIGHT)
         # A language change can show the replacement widget during setWidget().
         self.refresh(sidebar._workspace_config())
 
     def set_option(self, key, value):
-        if key in BAR_ELEMENT_KEYS:
+        session = getattr(self.window(), 'session', None)
+        if key == 'svLockSpace' and session is not None:
+            session.workspace_set_option(key, value)
+        elif key in BAR_ELEMENT_KEYS:
             current = self.sidebar._workspace_config().get(BAR_ELEMENTS, {})
             self.sidebar._save_workspace(**{BAR_ELEMENTS: current | {key: value}})
         else:
@@ -111,12 +107,7 @@ class SwatchBarEditor(QWidget):
             button.setChecked(self._wide == wide)
             button.setToolTip(_tr('前景色块 · ', 'Foreground · ') + label)
             button.setAccessibleName(button.toolTip())
-        for label, space in LOCK_SPACES:
-            button = self.spaces[space]
-            button.setText(label)
-            button.setChecked(cfg.get('svLockSpace', 'oklch') == space)
-            button.setToolTip(f'{label} · {sun_lock_hint(space)}')
-            button.setAccessibleName(i18n.tr('太阳锁模式') + ' · ' + label)
+        self.refresh_lock_mode(cfg)
         self._place()
         self.describe(next((b for b in self.findChildren(QAbstractButton) if b.underMouse()), None))
         self.update()
@@ -146,30 +137,23 @@ class SwatchBarEditor(QWidget):
         self.spots['showColorValueReadout'].setGeometry(w - side - 4 - width, 37, width, side)
         self._readout.resize(self._readout.fit_width(width - 8) or self._readout.minimumSizeHint())
         self._help.setGeometry(0, 95, w, 32)
-        self.lock_help.setGeometry(0, 182, w, 34)
-        n = len(self.spaces)
-        for i, button in enumerate(self.spaces.values()):
-            start = i * (w + 3) // n
-            button.setGeometry(start, 155, (i + 1) * (w + 3) // n - start - 3, 25)
+        self.place_lock_mode(0, 130, w)
 
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             paint_visibility_legend(self, p)
             p.setPen(self.edge)
-            for y in (29, 130):
-                p.drawLine(0, y, self.width(), y)
+            p.drawLine(0, 29, self.width(), 29)
             p.setPen(self.ink)
             font = self.font()
             font.setPixelSize(11)
             p.setFont(font)
             p.drawText(0, 16, _tr('前景色块', 'Foreground'))
-            p.drawText(0, 148, i18n.tr('太阳锁模式'))
+            self.paint_lock_mode(p)
             font.setPixelSize(10)
             p.setFont(font)
             p.setPen(QColor(self._theme['muted']))
-            p.drawText(QRectF(0, 133, self.width(), 21), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                       _tr('色轮和双色条共用', 'Shared by wheels and swatch bar'))
             for key, button in self.spots.items():
                 p.drawText(QRectF(button.x() - 2, 75, button.width() + 4, 17), _CENTER, _tr(*_NAMES[key]))
 

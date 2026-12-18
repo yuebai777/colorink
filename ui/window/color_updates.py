@@ -8,7 +8,7 @@ in sync.
 import colorsys
 from functools import lru_cache
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QSignalBlocker, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -20,9 +20,11 @@ from PyQt6.QtWidgets import (
 )
 
 from ui.color_conversions import (
-    hsv_to_hls_floats,
+    OklchPosition,
+    find_max_oklch_c,
     lab_to_rgb,
     oklab_to_rgb,
+    oklch_lightness_range,
     oklch_to_rgb,
     rgb_to_lab,
     rgb_to_oklab,
@@ -33,11 +35,11 @@ from ui.color_conversions import (
 from ui.color_history import ColorHistoryWidget
 from ui.color_mixer import ColorMixerWidget
 from ui.color_model import Color
-from ui.color_wheel import hsv_to_rgb, rgb_to_hsv
+from ui.color_wheel import ColorWheel, hsv_to_rgb, rgb_to_hsv
 from ui.swatch_bar import SwatchBarPanel
 from ui.widgets import GradientSlider, SliderValueLabel
 from ui.window.lab_pages import standalone_lab_pages, sync_lab_color
-from ui.window.module_defs import _C_SCALE, _C_SLIDER_MAX
+from ui.window.module_defs import _C_FRACTION_STEPS, _C_SCALE, _C_SLIDER_MAX
 from ui.window.picker_elements import decorated_wheels
 
 
@@ -101,6 +103,13 @@ def slider_value_formatter(channel, style="default"):
     if style == "csp" and slider_unit(channel) == "%":
         return "{}%".format
     return _chroma_text if channel == "C_oklch" else str
+
+
+def slider_readout_value(channel, slider):
+    """The unlocked C track uses a fraction, but its readout always shows absolute C."""
+    if channel == "C_oklch" and getattr(slider, "absolute_chroma", None) is not None:
+        return slider.absolute_chroma
+    return slider.value()
 
 
 def display_hsv(owner, color: Color) -> tuple[float, float, float]:
@@ -383,65 +392,32 @@ class ColorUpdatesMixin:
         wheel = self.sender()
         if not hasattr(wheel, "native_color_values"):
             wheel = self.color_wheel
-        sv_lock = getattr(self, "sv_lock", None)
-        if (sv_lock is not None and sv_lock.enabled
-                and getattr(wheel, "dragging", None) == "hue"):
-            hue_space = "oklch" if getattr(wheel, "wheel_mode", "") == "oklch-slice" else "hsv"
-            hue_deg = (
-                float(getattr(wheel, "_oklch_h", 0.0) or 0.0)
-                if hue_space == "oklch"
-                else float(getattr(wheel, "h", 0.0) or 0.0)
-            )
-            color = sv_lock.apply_hue(
-                hue_deg,
-                hue_space,
-                fallback_color=self.color_state.current,
-                hue_hsv=self.color_state._hue_hsv,
-                hue_oklch=self.color_state._hue_oklch,
-            )
-            self.color_state.apply(color)
-            self._sync_wheel_inner_for_sv_lock(wheel, color)
-            self._wheel_event_source = wheel
-            self._sv_lock_projection = True
-            try:
-                self._project_color(color, source="wheel")
-            finally:
-                self._sv_lock_projection = False
-                self._wheel_event_source = None
-            return
-        space, values = wheel.native_color_values()
-        # set_color(rgb) updates HSV but leaves the previous OKLCh intact.
-        # Trust RGB only for that idle edit, never over a fresh native value.
-        previous = self.color_state.current
-        if (space == "oklch" and not wheel.dragging and previous is not None
-                and values == previous.oklch and (r, g, b) != previous.rgb):
-            color = self.color_state.set_from("rgb", (r, g, b))
-            self._sync_wheel_page(wheel, color)
-        else:
-            color = self.color_state.set_from(space, values)
+        color = wheel.drag_color
+        hue_edit = wheel.dragging == "hue"
+        if color is None and hue_edit:
+            # Programmatic edits may emit colorChanged directly.
+            hue = wheel._oklch_h if wheel.wheel_mode == "oklch-slice" else wheel.h
+            color = wheel.resolve_hue_color(hue)
+        if color is None:
+            space, values = wheel.native_color_values()
+            # An idle RGB setter leaves the previous OKLCh intact.
+            previous = self.color_state.current
+            if (space == "oklch" and not wheel.dragging and previous is not None
+                    and values == previous.oklch and (r, g, b) != previous.rgb):
+                color = self.color_state.set_from("rgb", (r, g, b))
+                self._sync_wheel_page(wheel, color)
+            else:
+                color = self.color_state.set_from(space, values)
+        if hue_edit:
+            self.color_state.remember_hue_edit(color)
         self._wheel_event_source = wheel
         try:
-            self._project_color(color, source="wheel")
+            if hue_edit and self.sv_lock.enabled:
+                self._project_sv_locked_color(color, source="wheel")
+            else:
+                self._project_color(color, source="wheel")
         finally:
             self._wheel_event_source = None
-
-    @staticmethod
-    def _sync_wheel_inner_for_sv_lock(wheel, color: Color) -> None:
-        """Update *wheel*'s inner S/V or L/C indicator without shifting its dragged ring hue."""
-        if wheel is None:
-            return
-        wheel.s = float(color.hsv[1])
-        wheel.v = float(color.hsv[2])
-        if wheel.s > 0.5:
-            wheel._last_hue = wheel.h
-        wheel._vhsv_s = float(color.vhsv[1])
-        wheel._vhsv_v = float(color.vhsv[2])
-        if getattr(wheel, "wheel_mode", "") == "oklch-slice":
-            wheel._oklch_L = float(color.oklch[0])
-            wheel._oklch_C = float(color.oklch[1])
-            wheel._drag_L = float(color.oklch[0])
-            wheel._drag_C = float(color.oklch[1])
-        wheel.update()
 
     def _project_sv_locked_color(self, color: Color, source: str) -> None:
         self.color_state.apply(color)
@@ -451,19 +427,27 @@ class ColorUpdatesMixin:
         finally:
             self._sv_lock_projection = False
 
-    def _apply_sv_lock_slider_hue(self, space: str, hue_val: float, source: str) -> bool:
-        sv_lock = getattr(self, "sv_lock", None)
-        if sv_lock is None or not sv_lock.enabled:
-            return False
-        color = sv_lock.apply_hue(
-            hue_val,
-            space,
-            fallback_color=self.color_state.current,
-            hue_hsv=self.color_state._hue_hsv,
-            hue_oklch=self.color_state._hue_oklch,
-        )
-        self._project_sv_locked_color(color, source=source)
-        return True
+    def _apply_slider_hue(self, space, hue, values, source):
+        current = self.color_state.current
+        if self.sv_lock.enabled:
+            color = self.sv_lock.apply_hue(hue, space, fallback_color=current)
+            self.color_state.remember_hue_edit(color)
+            self._project_sv_locked_color(color, source)
+            return
+
+        # Use the unrounded color throughout the gesture.
+        if current is not None:
+            if space == "oklch":
+                position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
+                if self.slider_widgets["h_oklch"][0].isSliderDown():
+                    self._slider_hue_position = position
+                values = position.at_hue(hue)
+            else:
+                coords = display_hsv(self, current) if space == "hsv" else current.to(space)
+                values = (hue, *coords[1:])
+        color = Color.from_hue_edit(space, values, hue)
+        self.color_state.remember_hue_edit(color)
+        self._project_color(color, source=source)
 
     def _apply_sv_lock_slider_saturation(self, space: str, sat_val: float, source: str) -> bool:
         sv_lock = getattr(self, "sv_lock", None)
@@ -624,9 +608,10 @@ class ColorUpdatesMixin:
             h = self.slider_widgets["H_hsv"][0].value()
             s = self.slider_widgets["S_hsv"][0].value()
             v = self.slider_widgets["V_hsv"][0].value()
+            if edit_kind == "hue":
+                self._apply_slider_hue("hsv", h, (h, s, v), "sliders_hsv_H")
+                return
             if lock_active:
-                if edit_kind == "hue" and self._apply_sv_lock_slider_hue("hsv", h, "sliders_hsv_H"):
-                    return
                 if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("hsv", s, "sliders_hsv_S"):
                     return
             color = self.color_state.set_from("hsv", (h, s, v))
@@ -637,9 +622,10 @@ class ColorUpdatesMixin:
             h = self.slider_widgets["H_vhsv"][0].value()
             s = self.slider_widgets["S_vhsv"][0].value()
             v = self.slider_widgets["V_vhsv"][0].value()
+            if edit_kind == "hue":
+                self._apply_slider_hue("vhsv", h, (h, s, v), "sliders_vhsv_H")
+                return
             if lock_active:
-                if edit_kind == "hue" and self._apply_sv_lock_slider_hue("vhsv", h, "sliders_vhsv_H"):
-                    return
                 if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("vhsv", s, "sliders_vhsv_S"):
                     return
             color = self.color_state.set_from("vhsv", (h, s, v))
@@ -650,9 +636,10 @@ class ColorUpdatesMixin:
             h = self.slider_widgets["H_hsl"][0].value()
             l = self.slider_widgets["L_hsl"][0].value()
             s = self.slider_widgets["S_hsl"][0].value()
+            if edit_kind == "hue":
+                self._apply_slider_hue("hls", h, (h, l, s), "sliders_hsl_H")
+                return
             if lock_active:
-                if edit_kind == "hue" and self._apply_sv_lock_slider_hue("hls", h, "sliders_hsl_H"):
-                    return
                 if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("hls", s, "sliders_hsl_S"):
                     return
             color = self.color_state.set_from("hls", (h, l, s))
@@ -700,26 +687,33 @@ class ColorUpdatesMixin:
             return
 
         if group == "OKLCh":
-            # Absolute chroma: the C slider is a real OKLCh coordinate (0–0.4).
-            # Gamut mapping (chroma reduction) happens inside Color.from_space, so
-            # an out-of-gamut L/C pair clamps to the sRGB boundary automatically.
+            current = self.color_state.current
             L = self.slider_widgets["L_oklch"][0].value() / 100.0
-            C = self.slider_widgets["C_oklch"][0].value() / _C_SCALE
             h = self.slider_widgets["h_oklch"][0].value()
+            slider = self.slider_widgets["C_oklch"][0]
+            if current is not None and channel == "C_oklch":
+                L, _, h = current.oklch
             if lock_active:
-                if edit_kind == "hue" and self._apply_sv_lock_slider_hue("oklch", h, "sliders_oklch_h"):
-                    self._deferred_dynamic_gradients_pending = True
-                    return
-                if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("oklch", C, "sliders_oklch_C"):
-                    self._deferred_dynamic_gradients_pending = True
-                    return
+                C = slider.value() / _C_SCALE
+            else:
+                C = (slider.value() / slider.maximum()) * find_max_oklch_c(L, h)
+            if edit_kind == "hue":
+                self._apply_slider_hue("oklch", h, (L, C, h), "sliders_oklch_h")
+                self._deferred_dynamic_gradients_pending = True
+                return
+            if (lock_active and edit_kind == "saturation"
+                    and self._apply_sv_lock_slider_saturation("oklch", C, "sliders_oklch_C")):
+                self._deferred_dynamic_gradients_pending = True
+                return
+            if current is not None and channel == "L_oklch":
+                # Keep the requested C through a lightness sweep beyond the gamut.
+                coords = current.source_values if current.source_space == "oklch" else current.oklch
+                _, C, h = coords
             color = self.color_state.set_from("oklch", (L, C, h))
             if channel == "L_oklch":
                 source = "sliders_oklch_L"
             elif channel == "C_oklch":
                 source = "sliders_oklch_C"
-            elif channel == "h_oklch":
-                source = "sliders_oklch_h"
             else:
                 source = "sliders_oklch"
             self._project_color(color, source=source)
@@ -746,28 +740,54 @@ class ColorUpdatesMixin:
     def on_oklch_slider_changed(self):
         self._on_channel_slider_changed("OKLCh", self._sender_channel_for(("L_oklch", "C_oklch", "h_oklch")))
 
-    def _find_oklch_max_chroma(self, L, h):
-        """Binary search for max OKLCh chroma at given L, h within sRGB gamut."""
-        from ui.color_conversions import find_max_oklch_c
-        return find_max_oklch_c(L, h)
+    def _project_chroma_slider(self, oklch):
+        """Keep Qt hit testing, cursor position and readout on the same scale."""
+        slider = self.slider_widgets["C_oklch"][0]
+        light, chroma, hue = oklch
+        with QSignalBlocker(slider):
+            if self.sv_lock.enabled:
+                slider.absolute_chroma = None
+                slider.setMaximum(_C_SLIDER_MAX)
+                slider.setSingleStep(1)
+                slider.setValue(round(chroma * _C_SCALE))
+            else:
+                position = OklchPosition.from_values(light, chroma, hue)
+                maximum = find_max_oklch_c(light, hue)
+                slider.setMaximum(_C_FRACTION_STEPS)
+                # A wheel tick or readout arrow still edits about 0.001 C.
+                step = _C_FRACTION_STEPS / max(1, maximum * _C_SCALE)
+                slider.setSingleStep(max(1, round(step)))
+                slider.absolute_chroma = round(chroma * _C_SCALE)
+                # Repeated division can wobble either side of a half tick.
+                ticks = round(position.fraction * _C_FRACTION_STEPS, 9)
+                slider.setValue(round(ticks))
+
+    def _refresh_oklch_lock_mode(self):
+        color = self.color_state.current
+        if color is None or "C_oklch" not in self.slider_widgets:
+            return
+        self._project_chroma_slider(color.oklch)
+        slider, label = self.slider_widgets["C_oklch"]
+        label.setText(_chroma_text(slider_readout_value("C_oklch", slider)))
+        self._update_oklch_slider_gradients()
 
     def _update_oklch_slider_gradients(self):
-        """更新 OKLCh 三个滑块的背景渐变（绝对色度）。
+        """更新 OKLCh 三个滑块的背景渐变。
 
         - L 条: 固定 C 和 H，显示 L 从 0→100 的渐变
         - C 条: 固定 L 和 H，显示 C 从 0→max 的渐变
-        - H 条: 固定 L 和 C，显示 H 从 0→360 的渐变
+        - H 条: 按当前太阳锁模式预览换色结果
         """
-        from ui.color_conversions import find_max_oklch_c as _fmc
-        L_cur = self.slider_widgets["L_oklch"][0].value() / 100.0
-        C_cur = self.slider_widgets["C_oklch"][0].value() / _C_SCALE
-        h_cur = float(self.slider_widgets["h_oklch"][0].value())
-        max_c = self._find_oklch_max_chroma(L_cur, h_cur)
+        current = self.color_state.current
+        if current is None:
+            return
+        L_cur, C_cur, h_cur = current.oklch
+        max_c = find_max_oklch_c(L_cur, h_cur)
 
         # L slider — fixed C/h, L varies 0→1 (each step gamut-maps C)
-        c0 = min(C_cur, _fmc(0.0, h_cur))
-        cm = min(C_cur, _fmc(0.5, h_cur))
-        c1 = min(C_cur, _fmc(1.0, h_cur))
+        c0 = min(C_cur, find_max_oklch_c(0.0, h_cur))
+        cm = min(C_cur, find_max_oklch_c(0.5, h_cur))
+        c1 = min(C_cur, find_max_oklch_c(1.0, h_cur))
         okcl0_r, okcl0_g, okcl0_b = oklch_to_rgb(0.0, c0, h_cur)
         okcl_mid_r, okcl_mid_g, okcl_mid_b = oklch_to_rgb(0.5, cm, h_cur)
         okcl1_r, okcl1_g, okcl1_b = oklch_to_rgb(1.0, c1, h_cur)
@@ -777,39 +797,41 @@ class ColorUpdatesMixin:
             (1.0, QColor(int(max(0, min(255, okcl1_r))), int(max(0, min(255, okcl1_g))), int(max(0, min(255, okcl1_b))))),
         ])
 
-        # C slider — absolute chroma 0→0.4.  The sRGB gamut boundary sits at
-        # max_c (0.08…0.32 depending on L/h), so the gradient fills only up to
-        # that point and the out-of-gamut tail is grayed out — the slider
-        # honestly shows where C would exceed sRGB.
+        # Without a lock, the entire C track spans the current lightness row.
         c_slider = self.slider_widgets["C_oklch"][0]
-        c_slider_max = _C_SLIDER_MAX / _C_SCALE  # 0.4
-        frac_max = max(0.0, min(1.0, max_c / c_slider_max))
+        if self.sv_lock.enabled:
+            frac_max = min(1.0, max_c * _C_SCALE / _C_SLIDER_MAX)
+            c_slider.set_in_gamut_range(0, round(max_c * _C_SCALE))
+        else:
+            frac_max = 1.0
+            c_slider.clear_in_gamut_range()
         okcc0_r, okcc0_g, okcc0_b = oklch_to_rgb(L_cur, 0.0, h_cur)
         okcc1_r, okcc1_g, okcc1_b = oklch_to_rgb(L_cur, max_c, h_cur)
         c_slider.set_gradient([
             (0.0, QColor(int(max(0, min(255, okcc0_r))), int(max(0, min(255, okcc0_g))), int(max(0, min(255, okcc0_b))))),
             (frac_max, QColor(int(max(0, min(255, okcc1_r))), int(max(0, min(255, okcc1_g))), int(max(0, min(255, okcc1_b))))),
         ])
-        c_slider.set_in_gamut_range(0, int(round(max_c * _C_SCALE)))
 
-        # h slider — fixed L/C, h varies 0→360.  When OKLCh SV-lock is active,
-        # sample with the remembered un-clamped anchor (L, C) and gamut-map
-        # each stop so sweeping through narrow-gamut hues does not desaturate
-        # the whole groove preview.
-        from ui.color_conversions import map_oklch_to_gamut as _mog
-        L_h, C_h = L_cur, C_cur
-        sv_lock = getattr(self, "sv_lock", None)
-        if (sv_lock is not None and sv_lock.enabled
-                and sv_lock.space == "oklch" and sv_lock.anchor is not None):
-            L_h, C_h = sv_lock.anchor[1], sv_lock.anchor[2]
-        okch_stops = []
-        _h_steps = 12
-        for i in range(_h_steps + 1):
-            hue = i * (360.0 / _h_steps)
-            lm, cm, hm = _mog(L_h, C_h, hue)
-            r_h, g_h, b_h = oklch_to_rgb(lm, cm, hm)
-            okch_stops.append((i / float(_h_steps), QColor(int(max(0, min(255, round(r_h)))), int(max(0, min(255, round(g_h)))), int(max(0, min(255, round(b_h)))))))
-        self.slider_widgets["h_oklch"][0].set_gradient(okch_stops)
+        self._update_oklch_hue_gradient()
+
+    def _update_oklch_hue_gradient(self):
+        """Preview the same relative position or lock target as the hue gesture."""
+        current = getattr(getattr(self, "color_state", None), "current", None)
+        if current is None or "h_oklch" not in self.slider_widgets:
+            return
+        lock = getattr(self, "sv_lock", None)
+        locked = lock is not None and lock.enabled
+        if not locked:
+            position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
+        stops = []
+        for i in range(13):
+            hue = (i % 12) * 30.0
+            if locked:
+                rgb = lock.apply_hue(hue, "oklch", fallback_color=current).rgb
+            else:
+                rgb = (round(v) for v in oklch_to_rgb(*position.at_hue(hue)))
+            stops.append((i / 12, QColor(*rgb)))
+        self.slider_widgets["h_oklch"][0].set_gradient(stops)
 
     def _update_oklab_slider_gradients(self):
         """Update OKLab slider groove gradients synchronously.
@@ -861,7 +883,36 @@ class ColorUpdatesMixin:
             lightness
         )
 
+    def _settle_hue_slider(self, slider):
+        """After a cross-space lock, release the thumb to the actual hue."""
+        color = self.color_state.current
+        if color is None:
+            return
+        for channel in ("H_hsv", "H_vhsv", "H_hsl", "h_oklch"):
+            control, label = self.slider_widgets[channel]
+            if control is not slider:
+                continue
+            if channel == "h_oklch":
+                hue = color.oklch[2]
+            elif channel == "H_vhsv":
+                hue = color.vhsv[0]
+            else:
+                hue = display_hsv(self, color)[0]
+            with QSignalBlocker(control):
+                control.setValue(round(hue))
+            style = getattr(self, "_slider_readout_style", "default")
+            label.setText(slider_value_formatter(channel, style)(control.value()))
+            break
+
     def on_interaction_finished(self):
+        sender = self.sender() if hasattr(self, "sender") else None
+        if isinstance(sender, ColorWheel):
+            # External picks were held back from the active wheel while the
+            # pointer was down. Reconcile them before committing the result.
+            self._sync_wheel_page(sender)
+        elif isinstance(sender, GradientSlider):
+            self._slider_hue_position = None
+            self._settle_hue_slider(sender)
         if hasattr(self, "color_compare"):
             self.color_compare.finish_interaction(self.active_slot)
         self.color_wheel.schedule_slice_prewarm(350)
@@ -933,14 +984,7 @@ class ColorUpdatesMixin:
             color_index = 0 if self.active_slot == "fg" else 1
             hsv_override = None
             if self.sync_thread.software_mode == 'companion':
-                entry_h = self.slider_widgets.get("H_hsv")
-                entry_s = self.slider_widgets.get("S_hsv")
-                entry_v = self.slider_widgets.get("V_hsv")
-                if entry_h and entry_s and entry_v:
-                    MAX = 4294967295
-                    hsv_override = (int(entry_h[0].value()/360*MAX), int(entry_s[0].value()/100*MAX), int(entry_v[0].value()/100*MAX))
-                elif hasattr(self, "_get_hsv_u32_for_sync"):
-                    hsv_override = self._get_hsv_u32_for_sync(color_index)
+                hsv_override = self._get_hsv_u32_for_sync(color_index)
             # Source-space sync for CSP memory mode (source is already
             # recorded by _project_color from the unified Color).
             src_sp, src_v = self._resolve_sync_source()
@@ -1286,13 +1330,12 @@ class ColorUpdatesMixin:
         h_val = self._gamut_oklch_h
         if c_val is None or h_val is None or c_val < 0.001:
             return 0, 100
-        def in_gamut(L):
-            rr, gg, bb = oklch_to_rgb(L / 100.0, c_val, h_val)
-            return 0.0 <= rr <= 255.0 and 0.0 <= gg <= 255.0 and 0.0 <= bb <= 255.0
-        current_L = self.slider_widgets["L_oklch"][0].value()
-        return self._compute_L_gamut_range(
-            in_gamut, current_L=current_L, as_int=True,
-            include_current=include_current)
+        low, high = oklch_lightness_range(c_val, h_val)
+        mn, mx = round(low * 100), round(high * 100)
+        if include_current:
+            lightness = self.slider_widgets["L_oklch"][0].value()
+            mn, mx = min(mn, lightness), max(mx, lightness)
+        return mn, mx
 
     def _update_lab_slider_gamut_range(self, include_current=False):
         """Update the vertical LabSlider's out-of-gamut L range
@@ -1558,23 +1601,10 @@ class ColorUpdatesMixin:
             self.slider_widgets["G"][0].setValue(g_i)
             self.slider_widgets["B"][0].setValue(b_i)
         
-        # A floating wheel projects before the docked wheel catches up.
-        # In that case use the event's colour, not the docked wheel's cache.
-        use_wheel_cache = (
-            source == "wheel" and not getattr(self, "_sv_lock_projection", False)
-            and getattr(self, "_wheel_event_source", None) is self.color_wheel
-        )
-
-        # HSV Values
+        # The originating widget may be in a different window or using a
+        # cross-space lock. All channels describe the same mapped snapshot.
         if source != "sliders_hsv":
-            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
-                h_hsv = self.color_wheel.h
-                s_hsv = self.color_wheel.s
-                v_hsv = self.color_wheel.v
-            elif hsv is not None:
-                h_hsv, s_hsv, v_hsv = hsv
-            else:
-                h_hsv, s_hsv, v_hsv = rgb_to_hsv(rf, gf, bf)
+            h_hsv, s_hsv, v_hsv = hsv if hsv is not None else rgb_to_hsv(rf, gf, bf)
             if source != "sliders_hsv_S":
                 self.slider_widgets["S_hsv"][0].setValue(round(s_hsv))
             self.slider_widgets["V_hsv"][0].setValue(round(v_hsv))
@@ -1583,47 +1613,28 @@ class ColorUpdatesMixin:
         
         # VHSV Values
         if source != "sliders_vhsv":
-            if use_wheel_cache and self.color_wheel.wheel_mode == "vhsv-square":
-                h_vhsv = self.color_wheel.h
-                s_vhsv = self.color_wheel._vhsv_s
-                v_vhsv = self.color_wheel._vhsv_v
-            elif vhsv is not None:
-                h_vhsv, s_vhsv, v_vhsv = vhsv
-            else:
-                h_vhsv, s_vhsv, v_vhsv = rgb_to_vhsv(rf, gf, bf)
+            h_vhsv, s_vhsv, v_vhsv = vhsv if vhsv is not None else rgb_to_vhsv(rf, gf, bf)
             if "S_vhsv" in self.slider_widgets and source != "sliders_vhsv_S":
                 self.slider_widgets["S_vhsv"][0].setValue(round(s_vhsv))
             if "V_vhsv" in self.slider_widgets:
                 self.slider_widgets["V_vhsv"][0].setValue(round(v_vhsv))
             if "H_vhsv" in self.slider_widgets:
-                if source != "sliders_vhsv_H" and (s_vhsv >= 0.5 or vhsv is not None or use_wheel_cache):
+                if source != "sliders_vhsv_H" and (s_vhsv >= 0.5 or vhsv is not None):
                     self.slider_widgets["H_vhsv"][0].setValue(round(h_vhsv))
         
         # HSL Values
         if source != "sliders_hsl":
-            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
-                h_hsl, l_hsl, s_hsl = hsv_to_hls_floats(self.color_wheel.h, self.color_wheel.s, self.color_wheel.v)
-                if source != "sliders_hsl_H":
-                    self.slider_widgets["H_hsl"][0].setValue(round(h_hsl * 360.0))
-            else:
-                h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(rf / 255.0, gf / 255.0, bf / 255.0)
-                h_deg = hsv[0] if hsv is not None else h_hsl * 360.0  # Reuse handler's locked hue
-                if source != "sliders_hsl_H":
-                    self.slider_widgets["H_hsl"][0].setValue(round(h_deg))
+            h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(rf / 255.0, gf / 255.0, bf / 255.0)
+            h_deg = hsv[0] if hsv is not None else h_hsl * 360.0
+            if source != "sliders_hsl_H":
+                self.slider_widgets["H_hsl"][0].setValue(round(h_deg))
             self.slider_widgets["L_hsl"][0].setValue(round(l_hsl * 100.0))
             if source != "sliders_hsl_S":
                 self.slider_widgets["S_hsl"][0].setValue(round(s_hsl * 100.0))
         
         # LAB Values
         if source != "sliders_lab":
-            if use_wheel_cache and self.color_wheel.wheel_mode not in ("vhsv-square",):
-                h_hsv = self.color_wheel.h
-                s_hsv = self.color_wheel.s
-                v_hsv = self.color_wheel.v
-                r_f, g_f, b_f = colorsys.hsv_to_rgb(h_hsv / 360.0, s_hsv / 100.0, v_hsv / 100.0)
-                l_lab, a_lab, b_lab = rgb_to_lab(r_f * 255.0, g_f * 255.0, b_f * 255.0)
-            else:
-                l_lab, a_lab, b_lab = rgb_to_lab(rf, gf, bf)
+            l_lab, a_lab, b_lab = lab if lab is not None else rgb_to_lab(rf, gf, bf)
             self.slider_widgets["L_lab"][0].setValue(round(l_lab))
             # An L-only drag must not overwrite the chroma handles: at L=0/100
             # the gamut maps the colour to gray, and snapping a/b to (0, 0)
@@ -1646,19 +1657,17 @@ class ColorUpdatesMixin:
             if source not in ("sliders_oklab_L", "sliders_oklab_b"):
                 self.slider_widgets["b_oklab"][0].setValue(round(b_ok * 100))
         
-        # OKLCh Values (absolute chroma; the Color already carries the
-        # gamut-mapped chroma and the remembered hue, so no re-derivation)
-        _is_sv_proj = bool(getattr(self, "_sv_lock_projection", False))
-        sv_lock_oklch_h = source == "sliders_oklch_h" and _is_sv_proj
-        sv_lock_oklch_C = source == "sliders_oklch_C" and _is_sv_proj
-        if source not in ("sliders_oklch_L", "sliders_oklch_C", "sliders_oklch_h") or sv_lock_oklch_h or sv_lock_oklch_C:
-            L_okc, C_okc, h_okc = oklch if oklch is not None else rgb_to_oklch(rf, gf, bf)
-            self.slider_widgets["L_oklch"][0].setValue(round(L_okc * 100))
-            if not sv_lock_oklch_h:
-                self.slider_widgets["h_oklch"][0].setValue(round(h_okc))
-            if not sv_lock_oklch_C:
-                self.slider_widgets["C_oklch"][0].setValue(round(C_okc * _C_SCALE))
-        
+        # Keep unrounded coordinates for both track projection and the readout.
+        coords = oklch if oklch is not None else rgb_to_oklch(rf, gf, bf)
+        editing_lc = source in ("sliders_oklch_L", "sliders_oklch_C")
+        locked_c = source == "sliders_oklch_C" and getattr(self, "_sv_lock_projection", False)
+        if not editing_lc or locked_c:
+            self.slider_widgets["L_oklch"][0].setValue(round(coords[0] * 100))
+            if source != "sliders_oklch_h":
+                self.slider_widgets["h_oklch"][0].setValue(round(coords[2]))
+        if not editing_lc or not self.sv_lock.enabled:
+            self._project_chroma_slider(coords)
+
         for chan in all_chans:
             if chan in self.slider_widgets:
                 self.slider_widgets[chan][0].blockSignals(False)
@@ -1669,7 +1678,7 @@ class ColorUpdatesMixin:
             if chan in self.slider_widgets:
                 slider, label = self.slider_widgets[chan]
                 formatter = slider_value_formatter(chan, readout_style)
-                label.setText(formatter(slider.value()))
+                label.setText(formatter(slider_readout_value(chan, slider)))
             
         # ── Gamut-range chromaticity snapshots ─────
         # Direct high-precision floats: inside gamut, coordinates are constant (zero jitter).
