@@ -1,3 +1,26 @@
+## v1.9.6
+
+新增首次启动新手引导与基于原生驻留助手的「随绘画软件启动」模式，重构 OKLCh 色轮与太阳锁体验并新增滑块压感笔直拖支持，同时为工作区编辑器带来按软件独立的草稿与预设切换条。
+
+### 新增
+
+- **首次启动新手引导（`core/onboarding.py`、`ui/onboarding.py`、`ui/onboarding_hotkeys.py`、`ui/onboarding_preview.py`）**：
+  - 首次手动打开软件时提供「使用习惯 / 常用快捷键 / 认识工作区」三页交互式引导，悬停条目即可在右侧实时演示区域灰度、弹出、避让等效果，并支持就地录制与冲突检测，未保存可随时放弃；老用户可从 **设置 → 系统 → 关于与更新 → 重新打开新手引导** 随时唤起。
+- **随绘画软件启动与原生驻留助手 `ColorinkWatcher.exe`（`native_watcher/`、`core/drawing_startup.py`、`core/drawing_targets.py`、`core/watcher_handoff.py`、`ui/settings/drawing_picker.py`、`core/config.py` `schemaVersion=10`）**：
+  - 新增静态编译零外部依赖的 Rust 原生助手 `ColorinkWatcher.exe`，支持在 **设置 → 系统** 选择 SAI2 等绘画软件后仅由助手驻留后台，待目标软件启动时自动拉起 Colorink 并实现窗口无焦点、托盘「退出 / 暂停联动」、安装包升级卸载与目录版在线更新的安全交接和哈希校验。
+- **工作区按软件独立编辑草稿与预设切换条（`ui/workspace_switcher.py`、`ui/workspace_drafts.py`、`ui/workspace_editor.py`）**：
+  - 工作区编辑器底部集成常驻的软件切换条与紧凑预设画廊，可直接在 PS / CSP / SAI 2 / 优动漫 PAINT / PhotoCraft 之间切换独立草稿会话。
+- **滑块压感笔原生 `tabletEvent` 拖动支持（`ui/widgets/gradient_slider.py`、`ui/settings/settings_helpers.py`、`ui/lab_visualizer.py`）**：
+  - 为渐变色条、设置滑块与 LAB 亮度条新增原生 `QTabletEvent` 按压、拖动与松手处理，即使驱动或无焦点窗口下未合成兼容鼠标事件也能顺滑调色。
+
+### 变更与修复
+
+- **OKLCh 色轮渲染/交互重构与太阳锁升级（`ui/color_conversions.py`、`ui/sv_lock.py`、`ui/color_wheel_rendering.py`、`ui/color_wheel_interaction.py`、`ui/window/color_updates.py`）**：
+  - 太阳锁精简为 `OKLCh / CIELAB` 两种感知空间；关闭太阳锁拖动色相时，色度滑条改用当前明度下的可用比例轨道（读数仍显示真实 C 值），保持 L/C 指针稳定不跳动并消除中性灰旋转色相漂移。
+  - 优化 OKLCh 色环贴合与预热渲染性能，同步完善中英文用户指南与 README 说明。
+- **联合显隐、Photoshop 扩展状态与打包校验强化（`ui/window/popup_mixin.py`、`core/photoshop_color_sync.py`、`core/updater.py`、`installer/Colorink.iss`、`tools/release/verify_bundle.py`）**：
+  - 优化 Photoshop 同步桥等待扩展响应时的状态提示并保留诊断信息；完善打包与发布校验对助手校验和及安装/卸载停机流程的检查。
+
 ## v1.9.5
 
 全面加固无焦点浮层与数位板焦点归还逻辑，防止浮窗、吸管遮罩与控件误抢焦点导致优动漫（UDM）/ CSP / Photoshop 触发失焦并影响联动同步与 Wintab 压感，同时修复 Windows 11 下设置页数字输入框裁剪与工作区滑块高度不足的问题。
