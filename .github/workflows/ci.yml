@@ -36,6 +36,10 @@ jobs:
       - name: Lint (ruff)
         run: ruff check core ui main.py build_pyqt.py
 
+      - name: Build grayscale helper for packaging tests
+        shell: cmd
+        run: call mag_overlay\build.bat
+
       - name: Run pytest
         run: python -m pytest -q
 
