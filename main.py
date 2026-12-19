@@ -42,8 +42,10 @@ def _install_faulthandler_log():
     """
     try:
         from core import config as _config
-        path = os.path.join(_config.get_user_data_dir(), "faulthandler.log")
-        fh = open(path, "a", encoding="utf-8", errors="replace")
+        from core.logging_utils import FAULTHANDLER_LOG_NAME, rotate_if_oversized
+        path = os.path.join(_config.get_user_data_dir(), FAULTHANDLER_LOG_NAME)
+        rotate_if_oversized(path)
+        fh = open(path, "a", encoding="utf-8", errors="replace")  # noqa: SIM115
     except Exception:
         return
     try:
@@ -123,19 +125,21 @@ def _log_exception(exc_type, exc_value, exc_tb):
     and drop a crash marker for the next-launch prompt."""
     import traceback
     text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb)) + "\n"
-    # onefile 打包后 __file__/cwd 指向 _MEIxxxx 临时解包目录，进程退出即被
-    # 删除——崩溃日志必须写到用户数据目录，否则"打开日志文件"永远找不到。
-    if getattr(sys, "frozen", False):
-        from core import config as _config
-        log_dir = _config.get_user_data_dir()
-    else:
-        log_dir = "."
-    log_path = os.path.abspath(os.path.join(log_dir, "stderr.log"))
+    # Always write crashes to the user data dir so diagnostics and "打开日志文件"
+    # find the exact same stderr.log in both frozen and source runs.
     try:
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(text)
+        from core import config as _config
+        from core.logging_utils import STDERR_LOG_NAME, append_rotating_log
+        log_dir = _config.get_user_data_dir()
+        log_path = os.path.abspath(os.path.join(log_dir, STDERR_LOG_NAME))
+        append_rotating_log(log_path, text)
     except Exception:
-        traceback.print_exc()
+        log_path = os.path.abspath("stderr.log")
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(text)
+        except Exception:
+            traceback.print_exc()
     # Best-effort marker for the next-launch "上次运行发生异常" prompt.
     # Never let marker-writing itself raise out of the exception hook.
     try:

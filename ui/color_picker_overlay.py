@@ -18,6 +18,9 @@ from PyQt6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from core.foreground import focus_guard
+from core.logging_utils import get_logger
+
+_logger = get_logger("picker_overlay")
 
 _ZOOM=6; _RADIUS=7; _PREVIEW=32; _PAD=6; _BR=8
 _SAMPLE_SIZES = (1, 3, 5)
@@ -600,7 +603,7 @@ class ColorPickerOverlay(QWidget):
 
     def _watchdog_stop(self):
         if self._active:
-            print("[Picker] Watchdog timeout (30s) — force-stopping picker")
+            _logger.warning("Watchdog timeout (30s) — force-stopping picker")
             self.stop()
 
     # Hook teardown ---------------------------------------------------------
@@ -628,7 +631,7 @@ class ColorPickerOverlay(QWidget):
         if not owed:
             return
         if os.environ.get("COLORINK_DEBUG_PEN"):
-            print(f"[picker] hook kept installed: still owes {owed} button-up(s)", flush=True)
+            _logger.debug("hook kept installed: still owes %s button-up(s)", owed)
         self._drain_deadline = time.monotonic() + 0.3
         if not self._drain_timer.isActive():
             self._drain_timer.start()
@@ -653,8 +656,7 @@ class ColorPickerOverlay(QWidget):
             # The paired UP never arrived (dropped/never delivered).  Give up
             # on it so the hook can never linger and eat a later click.
             if os.environ.get("COLORINK_DEBUG_PEN"):
-                print("[picker] hook drain deadline hit — owed button-up never arrived, "
-                      "force-unhooking", flush=True)
+                _logger.debug("hook drain deadline hit — owed button-up never arrived, force-unhooking")
             try:
                 _hook_dll.uninstall_force()
             except Exception:

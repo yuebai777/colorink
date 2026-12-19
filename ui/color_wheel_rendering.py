@@ -24,7 +24,6 @@ from ui.color_conversions import (
     find_max_lab_c,
     find_max_oklch_c,
     oklch_ring_hsv_hue,
-    oklch_ring_stops,
     rgb_to_lab,
     rgb_to_oklch,
 )
@@ -89,16 +88,15 @@ class ColorWheelRenderingMixin:
                 ring_outline_color.name(QColor.NameFormat.HexArgb),
             )
 
-            # Shared spectrum, with smoothed spacing between OKLCh anchors.
+            # All modes use the same HSV positions, including yellow at 12 o'clock.
             dpr = max(1.0, float(self.devicePixelRatioF()))
             ring_width = outer_radius - inner_radius
             # SAI leaves a narrow panel-coloured gap inside both outlines.
             if wheel_style == "sai":
                 ring_width -= min(3.0, ring_width * 0.2)
             r_mid = (outer_radius + inner_radius) / 2.0
-            oklch = self.wheel_mode == "oklch-slice"
             flip_h = self.cfg.get("flipColorWheelHorizontally", False)
-            ring_key = (cx, cy, outer_radius, inner_radius, flip_h, dpr, ring_outline_key, oklch)
+            ring_key = (cx, cy, outer_radius, inner_radius, flip_h, dpr, ring_outline_key)
             if getattr(self, "_cached_ring_key", None) != ring_key:
                 self._cached_ring_img = QImage(
                     max(1, round(self.width() * dpr)),
@@ -110,13 +108,8 @@ class ColorWheelRenderingMixin:
                 p = QPainter(self._cached_ring_img)
                 p.setRenderHint(QPainter.RenderHint.Antialiasing)
                 gradient = QConicalGradient(QPointF(cx, cy), 150.0 if flip_h else 30.0)
-                if oklch:
-                    seam = oklch_ring_hsv_hue(0)
-                    stops = ((0, seam), *oklch_ring_stops(), (360, seam))
-                else:
-                    stops = ((h, h) for h in range(361))
-                for angle, hue in stops:
-                    pos = (360 - angle if flip_h else angle) / 360.0
+                for hue in range(361):
+                    pos = (360 - hue if flip_h else hue) / 360.0
                     gradient.setColorAt(pos, QColor.fromHsvF(hue / 360.0, 1.0, 1.0))
 
                 pen = QPen(QBrush(gradient), ring_width)
@@ -334,15 +327,12 @@ class ColorWheelRenderingMixin:
         return hue
 
     def draw_hue_indicator(self, painter, cx, cy, inner_r, outer_r):
-        # In OKLCh mode the ring gradient is built from OKLCh hue angles, not
-        # HSV ones, so the marker must use the OKLCh hue too. Falling back to
-        # self.h (the HSV hue) left the dot several degrees off the ring it is
-        # drawn on until the first drag or colour change.
-        # Across lock spaces the actual hue can differ from the pointer.
-        # Pin only the ring marker until release, never the colour itself.
+        # Drag coordinates are already on the shared ring. Convert native
+        # OKLCh hue back to that ring when projecting a settled selection.
         hue = self._drag_ring_hue
         if hue is None:
-            hue = self._oklch_hue_for_ring() if self.wheel_mode == "oklch-slice" else self.h
+            hue = (oklch_ring_hsv_hue(self._oklch_hue_for_ring())
+                   if self.wheel_mode == "oklch-slice" else self.h)
         if self.cfg.get("flipColorWheelHorizontally", False):
             angle_deg = (150.0 - hue) % 360.0
         else:
@@ -476,44 +466,38 @@ class ColorWheelRenderingMixin:
         pos = QPointF(pos_x, pos_y)
         self.draw_indicator_ring(painter, pos)
 
+    def _draw_clipped_slice(self, painter, path, entry, fallback_alpha=80):
+        # One geometric edge controls both coverage and stroke. Scaling a
+        # transparent bitmap here would bleed or cut holes along the edge.
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
+        rect = QRectF(entry["min_x"], entry["min_y"], entry["width"], entry["height"])
+        # Fractional DPI can put the texture's rectangle through an edge
+        # pixel. Cover the whole pixel so only the path sets its opacity.
+        ratio = painter.device().devicePixelRatioF()
+        if not ratio.is_integer():
+            rect.setCoords(math.floor(rect.left() * ratio) / ratio,
+                           math.floor(rect.top() * ratio) / ratio,
+                           math.ceil(rect.right() * ratio) / ratio,
+                           math.ceil(rect.bottom() * ratio) / ratio)
+        painter.drawImage(rect, entry["image"])
+        painter.restore()
+        painter.setPen(self._slice_outline_pen(fallback_alpha))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.restore()
+
     def draw_hls_triangle(self, painter, cx, cy, r):
         v0, v1, v2 = self.get_triangle_vertices(cx, cy, r)
-        cache_key = (self.h, r, round(cx, 3), round(cy, 3), "hls")
-        prewarmed = self._prewarmed_slices.get("hls-triangle")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            painter.drawImage(int(prewarmed["min_x"]), int(prewarmed["min_y"]), prewarmed["image"])
-            self._draw_hls_triangle_outline(painter, v0, v1, v2, 1)
-            return
-        if hasattr(self, "_cached_hls_key") and self._cached_hls_key == cache_key and hasattr(self, "_cached_hls_img"):
-            painter.drawImage(int(self._cached_hls_minx), int(self._cached_hls_miny), self._cached_hls_img)
-            is_active = self.is_active_interaction()
-            ss = 3 if (is_active and self.dragging != "hls-triangle") else 1
-            self._draw_hls_triangle_outline(painter, v0, v1, v2, ss)
-            return
-
-        # Keep every active drag responsive; end_drag() invalidates the cache
-        # so the next paint restores the full-quality image.
-        subsample = self._slice_subsample()
-        result, img = self._render_slice_timed(
-            "hls-triangle", self.h, cx, cy, r, subsample=subsample)
-
-        self._cached_hls_key = cache_key
-        self._cached_hls_img = img
-        self._cached_hls_minx = result.min_x
-        self._cached_hls_miny = result.min_y
-
-        painter.drawImage(result.min_x, result.min_y, img)
-        self._draw_hls_triangle_outline(painter, v0, v1, v2, subsample)
-
-    def _draw_hls_triangle_outline(self, painter, v0, v1, v2, subsample=1):
-        path = QPainterPath()
-        path.moveTo(v0)
+        path = QPainterPath(v0)
         path.lineTo(v1)
         path.lineTo(v2)
         path.closeSubpath()
-        painter.setPen(self._slice_outline_pen())
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
+        entry = self._irregular_slice("hls-triangle", cx, cy, r)
+        self._draw_clipped_slice(painter, path, entry)
 
     def draw_hls_indicator(self, painter, cx, cy, r):
         hy = r * 0.866
@@ -531,57 +515,21 @@ class ColorWheelRenderingMixin:
         self.draw_indicator_ring(painter, pos)
 
     def draw_rgb_slice(self, painter, cx, cy, r):
-        hue = self._slice_hue("rgb-slice")
-        cache_key = (hue, r, round(cx, 3), round(cy, 3), "rgb")
-        prewarmed = self._prewarmed_slices.get("rgb-slice")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            edge_x = prewarmed.get("edge_x")
-            if edge_x is not None:
-                self._cached_rgb_edge = (edge_x, prewarmed["min_x"], prewarmed["min_y"], prewarmed["min_y"] + prewarmed["height"], prewarmed["height"])
-            painter.drawImage(int(prewarmed["min_x"]), int(prewarmed["min_y"]), prewarmed["image"])
-            self._draw_slice_outline(painter, "rgb")
-            return
-        if hasattr(self, "_cached_rgb_key") and self._cached_rgb_key == cache_key and hasattr(self, "_cached_rgb_img"):
-            painter.drawImage(int(self._cached_rgb_minx), int(self._cached_rgb_miny), self._cached_rgb_img)
-            self._draw_slice_outline(painter, "rgb")
-            return
-
-        # RGB→Lab conversion is the most expensive slice renderer, so use a
-        # slightly coarser active preview to keep the indicator under one frame.
-        subsample = self._slice_subsample(coarse=5)
-        result, img = self._render_slice_timed(
-            "rgb-slice", hue, cx, cy, r, subsample=subsample)
-
-        self._cached_rgb_key = cache_key
-        self._cached_rgb_img = img
-        self._cached_rgb_minx = result.min_x
-        self._cached_rgb_miny = result.min_y
-
-        painter.drawImage(result.min_x, result.min_y, img)
-
-        # Save edge data and draw outline
-        if result.edge_x is not None:
-            self._cached_rgb_edge = (
-                result.edge_x, result.min_x, result.min_y,
-                result.min_y + result.height, result.height,
-            )
-        self._draw_slice_outline(painter, "rgb")
-
-    def _draw_slice_outline(self, painter, tag):
-        """Draw gamut boundary outline from cached edge data."""
-        attr_key = f"_cached_{tag}_edge"
-        if not hasattr(self, attr_key):
-            return
-        edge_x, min_x, min_y, max_y, height = getattr(self, attr_key)
-        path = QPainterPath()
-        path.moveTo(min_x, min_y)
-        for y in range(height):
-            path.lineTo(edge_x[y], y + min_y)
-        path.lineTo(min_x, max_y)
-        path.closeSubpath()
-        painter.setPen(self._slice_outline_pen())
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
+        entry = self._irregular_slice("rgb-slice", cx, cy, r)
+        if getattr(self, "_rgb_path_key", None) != entry["key"]:
+            edge = entry["edge_x"]
+            assert edge is not None
+            left = entry["min_x"]
+            hy = r * 0.866
+            path = QPainterPath(QPointF(left, cy - hy))
+            step = 2 * hy / (len(edge) + 1)
+            for i, x in enumerate(edge, 1):
+                path.lineTo(x, cy - hy + i * step)
+            path.lineTo(left, cy + hy)
+            path.closeSubpath()
+            self._rgb_path = path
+            self._rgb_path_key = entry["key"]
+        self._draw_clipped_slice(painter, self._rgb_path, entry)
 
     def draw_rgb_indicator(self, painter, cx, cy, r):
         hy = r * 0.866
@@ -617,39 +565,14 @@ class ColorWheelRenderingMixin:
         hue = self._oklch_hue_for_ring()
         width = self._oklch_slice_box_width(r)
         shape = oklch_slice(cx, r, hue, width)
-        key = self._slice_cache_key("oklch-slice", cx, cy, r, width, hue)
-        warmed = self._prewarmed_slices.get("oklch-slice")
-        if warmed is not None and warmed["key"] == key:
-            x, y, img = warmed["min_x"], warmed["min_y"], warmed["image"]
-        else:
-            if getattr(self, "_cached_oklch_key", None) != key:
-                result, img = self._render_slice_timed(
-                    "oklch-slice", hue, cx, cy, r, width=width,
-                    scale=shape.scale, subsample=self._slice_subsample())
-                self._cached_oklch_key = key
-                self._cached_oklch_img = img
-                self._cached_oklch_minx = result.min_x
-                self._cached_oklch_miny = result.min_y
-            x, y = self._cached_oklch_minx, self._cached_oklch_miny
-            img = self._cached_oklch_img
-
+        entry = self._irregular_slice("oklch-slice", cx, cy, r, width)
         path = QPainterPath()
         path.moveTo(*shape.point(cy, *shape.boundary[0]))
         for point in shape.boundary[1:]:
             path.lineTo(*shape.point(cy, *point))
         path.closeSubpath()
 
-        # Keep even a coarse drag preview inside the same crisp outline.
-        painter.save()
-        painter.setClipPath(path, Qt.ClipOperation.IntersectClip)
-        painter.drawImage(int(x), int(y), img)
-        painter.restore()
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(self._slice_outline_pen(fallback_alpha=100))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(path)
-        painter.restore()
+        self._draw_clipped_slice(painter, path, entry, fallback_alpha=100)
 
     def draw_oklch_indicator(self, painter, cx, cy, r):
         oklch_h = self._oklch_hue_for_ring()

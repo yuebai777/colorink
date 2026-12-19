@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python tests & lint
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt ruff
+
+      - name: Lint (ruff)
+        run: ruff check core ui main.py build_pyqt.py
+
+      - name: Run pytest
+        run: python -m pytest -q
+
+  rust:
+    name: Rust native tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native_dcomp -> target
+            native_watcher -> target
+
+      - name: Test native_dcomp
+        run: cargo test --locked --manifest-path native_dcomp/Cargo.toml
+
+      - name: Test native_watcher
+        run: cargo test --locked --manifest-path native_watcher/Cargo.toml
+
+  worker-and-docs:
+    name: Worker JS & Docs check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Syntax check feedback worker
+        run: node --check tools/feedback-worker/worker.js
+
+      - name: Verify VitePress build
+        run: |
+          npm ci
+          npm run docs:build

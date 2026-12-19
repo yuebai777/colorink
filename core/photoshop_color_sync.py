@@ -43,12 +43,15 @@ PROCESS_NAME = "Photoshop.exe"
 # spans 1.5 s; keep the pre-write physical echo guard slightly wider so a stale
 # state_<pid>.txt read-back can never be misread as an external X-swap.
 ASYNC_ECHO_WINDOW_S = 1.8
+from core.logging_utils import get_logger
+
+_logger = get_logger("photoshop")
 DEBUG = False
 
 
 def log(msg: str) -> None:
     if DEBUG:
-        print(f"[PhotoshopSync] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[PhotoshopSync] %s", msg)
 
 
 def clamp8(v: int) -> int:

@@ -21,7 +21,10 @@ from core.history_commit import (
     probe_win32_capture_stroke,
 )
 from ui.window.lab_pages import standalone_lab_pages
+from core.logging_utils import get_logger
 from ui.window.picker_elements import docked_wheels
+
+_logger = get_logger("color_slots")
 
 
 class ColorSlotsMixin:
@@ -257,7 +260,7 @@ class ColorSlotsMixin:
                     box.set_transparent(slot, transparent)
                 except RuntimeError:
                     continue
-        print(f"[Transparent] {slot} transparent={transparent}")
+        _logger.debug("[Transparent] %s transparent=%s", slot, transparent)
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
             color_index = 0 if slot == "fg" else 1
             self.sync_thread.write_color(

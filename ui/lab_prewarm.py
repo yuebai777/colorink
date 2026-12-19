@@ -10,6 +10,7 @@ from ui.color_conversions import (
     find_max_lab_c,
     find_max_oklch_c,
     lab_to_linear_array,
+    max_chroma_array,
     oklab_to_linear_array,
     srgb_encode_u8,
 )
@@ -72,44 +73,14 @@ class LabPrewarmTask(QRunnable):
             self.signals.failed.emit((self.request, repr(exc)))
 
 
-def _rgba_bytes(red: np.ndarray, green: np.ndarray, blue: np.ndarray, mask: np.ndarray) -> bytes:
+def _rgba_bytes(red: np.ndarray, green: np.ndarray, blue: np.ndarray, alpha: np.ndarray) -> bytes:
     """Pack LINEAR-light channels (0..1) + coverage into RGBA8888."""
     rgba = np.empty((*red.shape, 4), dtype=np.uint8)
     rgba[..., 0] = srgb_encode_u8(red)
     rgba[..., 1] = srgb_encode_u8(green)
     rgba[..., 2] = srgb_encode_u8(blue)
-    rgba[..., 3] = np.where(mask, 255, 0).astype(np.uint8)
+    rgba[..., 3] = alpha
     return rgba.tobytes()
-
-
-def _max_chroma_array(
-    lightness: float,
-    a_dir: np.ndarray,
-    b_dir: np.ndarray,
-    mode: str,
-) -> np.ndarray:
-    """Vectorized binary search for max in-gamut chroma along (a_dir, b_dir).
-
-    Mirrors ``ui.color_conversions.find_max_lab_c`` / ``find_max_oklch_c``
-    for a whole polar grid at once.  Used only by the circulant LAB disc
-    renderer; the square plane keeps its rectangular dynamic-range lookup.
-    """
-    lo = np.zeros_like(a_dir)
-    hi = np.full_like(a_dir, 150.0 if mode == "lab" else 0.6)
-    for _ in range(16):
-        mid = (lo + hi) * 0.5
-        if mode == "lab":
-            red, green, blue = lab_to_linear_array(
-                np.full_like(a_dir, lightness), mid * a_dir, mid * b_dir)
-        else:
-            red, green, blue = oklab_to_linear_array(
-                np.full_like(a_dir, lightness), mid * a_dir, mid * b_dir)
-        ok = ((red >= 0.0) & (red <= 1.0)
-              & (green >= 0.0) & (green <= 1.0)
-              & (blue >= 0.0) & (blue <= 1.0))
-        lo = np.where(ok, mid, lo)
-        hi = np.where(ok, hi, mid)
-    return lo
 
 
 def _raw_boundary_chroma(mode: str, lightness: float, hue_deg: float) -> float:
@@ -179,7 +150,7 @@ def _disc_chroma_profile(lightness: float, mode: str) -> tuple[np.ndarray, np.nd
     """
     n = _DISC_DIRECTION_BINS
     theta = (np.arange(n, dtype=np.float32) + 0.5) * (2.0 * np.pi / n)
-    raw = _max_chroma_array(np.full(n, lightness), np.cos(theta), np.sin(theta), mode)
+    raw = max_chroma_array(np.full(n, lightness), np.cos(theta), np.sin(theta), mode)
     w = max(1, int(round(DISC_BOUNDARY_SMOOTH_DEG / 360.0 * n)))
     ext = np.concatenate([raw[-w:], raw, raw[:w]])
     window = np.lib.stride_tricks.sliding_window_view(ext, 2 * w + 1)
@@ -255,20 +226,47 @@ def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
     else:
         red, green, blue = lab_to_linear_array(light, a, b)
 
-    # The disc's alpha edge is exclusively the geometric circle.  ``max_c``
-    # comes from 2048 bin-centre directions, so at sharp gamut corners a
-    # pixel's exact direction can be a hair more restrictive than its bin —
-    # a few rim pixels would be out of gamut.  Instead of punching tiny
-    # transparent notches into the circle (_rgba_bytes already clamps the
-    # out-of-gamut channels to 0..1), the mask stays a perfect circle and no
-    # visible "bite" appears at the edge.
-    mask = rr <= 1.0
+    # Signed distance from the circular rim in device pixels. Gamut
+    # rounding must never punch transparent holes inside this circle.
+    alpha = np.clip((1.0 - rr) * (image_size * 0.5) + 0.5, 0.0, 1.0) * 255.0
     return LabPrewarmResult(
         request=request,
         image_width=image_size,
         image_height=image_size,
-        image_bytes=_rgba_bytes(red, green, blue, mask),
+        image_bytes=_rgba_bytes(red, green, blue, alpha),
     )
+
+
+def _gamut_alpha(red, green, blue):
+    """Estimate pixel coverage only along the irregular sRGB boundary."""
+    inside = ((red >= 0) & (red <= 1) & (green >= 0) & (green <= 1)
+              & (blue >= 0) & (blue <= 1))
+    alpha = inside.astype(np.uint8) * 255
+    # Mark both sides of each transition, without wrapping the image edges.
+    across = inside[:, 1:] != inside[:, :-1]
+    down = inside[1:] != inside[:-1]
+    edge = np.zeros_like(inside)
+    edge[:, 1:] = across
+    edge[:, :-1] |= across
+    edge[1:] |= down
+    edge[:-1] |= down
+    y, x = np.nonzero(edge)
+    if not x.size:
+        return alpha
+
+    # Linearise each channel around the pixel centre. The nearest of the
+    # six RGB limits determines coverage across a one-pixel-wide ramp.
+    x0, x1 = np.maximum(0, x - 1), np.minimum(inside.shape[1] - 1, x + 1)
+    y0, y1 = np.maximum(0, y - 1), np.minimum(inside.shape[0] - 1, y + 1)
+    coverage = np.ones(x.shape, dtype=np.float32)
+    for channel in (red, green, blue):
+        dx = (channel[y, x1] - channel[y, x0]) / (x1 - x0)
+        dy = (channel[y1, x] - channel[y0, x]) / (y1 - y0)
+        value = channel[y, x]
+        distance = np.minimum(value, 1.0 - value) / np.maximum(np.hypot(dx, dy), 1e-10)
+        coverage = np.minimum(coverage, distance + 0.5)
+    alpha[y, x] = np.rint(np.maximum(coverage, 0) * 255)
+    return alpha
 
 
 def render_lab_plane(request: LabPrewarmRequest) -> LabPrewarmResult:
@@ -283,11 +281,10 @@ def render_lab_plane(request: LabPrewarmRequest) -> LabPrewarmResult:
         red, green, blue = oklab_to_linear_array(np.float32(request.lightness / 100.0), aa, bb)
     else:
         red, green, blue = lab_to_linear_array(np.float32(request.lightness), aa, bb)
-    mask = ((red >= 0.0) & (red <= 1.0) & (green >= 0.0) & (green <= 1.0)
-            & (blue >= 0.0) & (blue <= 1.0))
+    alpha = _gamut_alpha(red, green, blue)
     return LabPrewarmResult(
         request=request,
         image_width=image_size,
         image_height=image_size,
-        image_bytes=_rgba_bytes(red, green, blue, mask),
+        image_bytes=_rgba_bytes(red, green, blue, alpha),
     )

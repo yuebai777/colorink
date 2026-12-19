@@ -18,7 +18,7 @@ Switch modules from the top **PickerTabBar** via click, drag-to-reorder, or scro
 | **RGB** | Red · Green · Blue Slice | Orthogonal RGB cube cross-section for direct channel control. |
 | **LCH (OKLCh)** | Perceptual Lightness · Chroma · Hue | Modern perceptually uniform space — ideal for disciplined concept-art palettes. |
 
-All five wheels use the same colors on the outer ring. OKLCh keeps red, yellow, green, cyan, blue and magenta at their native angles and spaces the colors between them more evenly for smoother transitions near blue and green. Use the ring to choose a hue and the preview swatch to check the selected color.
+All five wheels place the same colors at the same positions on the ring, with bright yellow at the top. The OKLCh wheel converts the ring position to its own hue angle. Check the preview swatch for the selected color at the current lightness and chroma.
 
 > [!TIP] Customize tabs and create a floating picker
 > In the main window, open **Edit workspace → Modules** and click the adjustment icon at the bottom right of a wheel card. Choose **Global options → Modules shown as tabs**. Drag tabs to reorder them or scroll to switch tabs.

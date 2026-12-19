@@ -49,6 +49,22 @@ def _slider_value_at(slider: QSlider, pos: QPoint, hr: QRect | None = None) -> i
     )
 
 
+def step_slider(slider: QSlider, steps: int) -> None:
+    """Run a wheel/readout edit through the same single commit as a drag."""
+    target = max(slider.minimum(), min(slider.maximum(),
+                                       slider.value() + steps * slider.singleStep()))
+    if target == slider.value():
+        return
+    if slider.isSliderDown():
+        slider.setValue(target)
+        return
+    slider.setSliderDown(True)
+    try:
+        slider.setValue(target)
+    finally:
+        slider.setSliderDown(False)
+
+
 def handle_slider_tablet_event(
     slider: QSlider, event: QTabletEvent, *, hide_cursor: bool = False,
 ) -> bool:
@@ -189,18 +205,7 @@ class GradientSlider(QSlider):
         if delta == 0:
             return
 
-        steps_to_move = step
-        if delta < 0:
-            steps_to_move = -step
-
-        old_val = self.value()
-        new_val = old_val + steps_to_move * self.singleStep()
-        new_val = max(self.minimum(), min(self.maximum(), new_val))
-        if new_val != old_val:
-            self.setValue(new_val)
-            # 滚轮路径没有鼠标释放事件：手动补发 sliderReleased，让
-            # 提交动作（记录历史 + 同步画图软件）与拖动/键盘路径一致。
-            self.sliderReleased.emit()
+        step_slider(self, step if delta > 0 else -step)
         event.accept()
 
     def mousePressEvent(self, event):

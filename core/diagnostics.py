@@ -263,12 +263,13 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
 
     # ── 最近日志 ─────────────────────────────────────────────────────────
     if include_log:
-        log_path = None
+        data_dir = None
         try:
             from core import config as _config
-            log_path = os.path.join(_config.get_user_data_dir(), STDERR_LOG_NAME)
+            data_dir = _config.get_user_data_dir()
         except Exception:
             pass
+        log_path = os.path.join(data_dir, STDERR_LOG_NAME) if data_dir else None
         tail = _tail(log_path) if log_path else None
         if tail:
             add("")
@@ -279,6 +280,20 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         else:
             add("")
             add("[最近日志] （无 stderr.log 或不可读）")
+
+        if data_dir:
+            for extra_name, label in (
+                ("faulthandler.log", "原生崩溃栈 faulthandler.log tail"),
+                ("app.log", "运行日志 app.log tail"),
+            ):
+                extra_path = os.path.join(data_dir, extra_name)
+                extra_tail = _tail(extra_path)
+                if extra_tail:
+                    add("")
+                    add(f"[{label}]")
+                    add(f"日志路径: {extra_path}")
+                    add("")
+                    add("\n".join(extra_tail))
 
     return "\n".join(lines)
 

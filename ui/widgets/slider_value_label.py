@@ -6,6 +6,8 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
+from ui.widgets.gradient_slider import step_slider
+
 
 class SliderValueLabel(QLabel):
     """Keep the row fixed while the hovered readout grows past the panel edge."""
@@ -64,10 +66,7 @@ class SliderValueLabel(QLabel):
         event.accept()
 
     def _step(self, upper):
-        value = self.slider.value()
-        self.slider.setValue(value + (1 if upper else -1) * self.slider.singleStep())
-        if self.slider.value() != value:
-            self.slider.sliderReleased.emit()
+        step_slider(self.slider, 1 if upper else -1)
 
 
 class _ValueStepper(QWidget):

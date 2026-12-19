@@ -589,6 +589,22 @@ def oklab_to_linear_array(L, a, b):
     )
 
 
+def max_chroma_array(lightness, a_dir, b_dir, mode: str) -> np.ndarray:
+    """Search the sRGB limit for each Lab slice row or disc direction."""
+    convert = lab_to_linear_array if mode == "lab" else oklab_to_linear_array
+    lo = np.zeros_like(lightness)
+    hi = np.full_like(lightness, 150.0 if mode == "lab" else 0.6)
+    for _ in range(16):
+        mid = (lo + hi) * 0.5
+        red, green, blue = convert(lightness, mid * a_dir, mid * b_dir)
+        ok = ((red >= 0.0) & (red <= 1.0)
+              & (green >= 0.0) & (green <= 1.0)
+              & (blue >= 0.0) & (blue <= 1.0))
+        lo = np.where(ok, mid, lo)
+        hi = np.where(ok, hi, mid)
+    return lo
+
+
 def lab_to_rgb_array(l, a, b):
     """Vectorized lab_to_rgb over broadcastable ndarray inputs (0-255)."""
     r, g, bl = lab_to_linear_array(l, a, b)
@@ -638,7 +654,7 @@ def hsv_to_rgb(h: float, s: float, v: float) -> tuple[float, float, float]:
 
 @lru_cache(maxsize=1)
 def _oklch_ring_angles() -> tuple[float, ...]:
-    """Continuous display angles for HSV 0..360, unwrapped from red."""
+    """Continuous OKLCh hues for shared ring positions 0..360, unwrapped from red."""
     native = [rgb_to_oklch(*hsv_to_rgb(h, 100, 100))[2] for h in range(360)]
     # Full-S/V colours bunch up near green and even reverse near blue.
     # Fit a periodic monotone cubic through the six RGB/CMY anchors. The
@@ -660,21 +676,15 @@ def _oklch_ring_angles() -> tuple[float, ...]:
 
 
 def hsv_ring_oklch_hue(hue: float) -> float:
-    """Map hue-only edits to the same angles used by the OKLCh ring."""
+    """Convert a shared HSV ring position to the native OKLCh hue."""
     angles = _oklch_ring_angles()
     hue %= 360.0
     i = int(hue)
     return (angles[i] + (hue - i) * (angles[i + 1] - angles[i])) % 360.0
 
 
-@lru_cache(maxsize=1)
-def oklch_ring_stops() -> tuple[tuple[float, float], ...]:
-    """Pairs of OKLCh display angle and HSV hue for the full-S/V spectrum."""
-    return tuple(sorted((a % 360.0, h) for h, a in enumerate(_oklch_ring_angles()[:-1])))
-
-
 def oklch_ring_hsv_hue(angle: float) -> float:
-    """Read the HSV hue at a point on the OKLCh ring, including the seam."""
+    """Locate an OKLCh hue on the shared HSV ring, including the seam."""
     angles = _oklch_ring_angles()
     angle = (angle - angles[0]) % 360.0 + angles[0]
     i = min(359, bisect_right(angles, angle) - 1)

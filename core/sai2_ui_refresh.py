@@ -86,12 +86,15 @@ _MODE_ALIASES = {
     "none": MODE_OFF,
 }
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("sai2_ui_refresh")
 DEBUG = False
 
 
 def _log(msg: str) -> None:
     if DEBUG:
-        print(f"[SAI2UiRefresh] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[SAI2UiRefresh] %s", msg)
 
 
 def normalize_mode(value: object) -> str:

@@ -48,9 +48,14 @@ import atexit
 import ctypes
 from ctypes import POINTER, Structure, c_int, c_long, c_ssize_t, c_uint, c_uint32, c_uint64, c_void_p
 from ctypes import wintypes
+import logging
 import sys
 import threading
 import time
+
+from core.logging_utils import get_logger, log_throttled
+
+_logger = get_logger("win_hooks")
 
 # Custom thread message asking a live hook thread to atomically unhook and
 # reinstall its WH_KEYBOARD_LL / WH_MOUSE_LL handle in place.
@@ -252,7 +257,7 @@ class _ManagedWinHook:
             hhook = _user32.SetWindowsHookExW(self.hook_id, proc_ptr, None, 0)
         if not hhook:
             err = ctypes.get_last_error()
-            print(f"[Hotkeys] SetWindowsHookExW({self.name}) failed: winerr={err}")
+            _logger.warning("SetWindowsHookExW(%s) failed: winerr=%s", self.name, err)
             self._hhook = 0
             return 0
         self._hhook = int(hhook)
@@ -581,7 +586,8 @@ def _make_keyboard_hook_handler(callback):
                 if not should_continue:
                     return 1
         except Exception as exc:
-            print(f"[Hotkeys] Error in keyboard hook: {exc}")
+            log_throttled(_logger, "kb_hook_err", "Error in keyboard hook: %s", exc,
+                          interval=30.0, level=logging.WARNING)
 
         return _user32.CallNextHookEx(None, nCode, wParam, lParam)
 
@@ -656,7 +662,8 @@ def _make_mouse_hook_handler(queue):
             _previous_mouse_button_mono = mono_now
             queue.put(event)
         except Exception as exc:
-            print(f"[Hotkeys] Error in mouse hook: {exc}")
+            log_throttled(_logger, "ms_hook_err", "Error in mouse hook: %s", exc,
+                          interval=30.0, level=logging.WARNING)
 
         return _user32.CallNextHookEx(None, nCode, wParam, lParam)
 
@@ -691,7 +698,7 @@ def install_resilient_win_hooks() -> bool:
         atexit.register(shutdown_hooks)
         return True
     except Exception as exc:
-        print(f"[Hotkeys] Failed to install resilient Win32 hook transport: {exc}")
+        _logger.warning("Failed to install resilient Win32 hook transport: %s", exc)
         return False
 
 
@@ -747,7 +754,7 @@ def ensure_hooks_alive(*, check_keyboard: bool = True, check_mouse: bool = True,
                     wait=wait,
                 ) and ok
         except Exception as exc:
-            print(f"[Hotkeys] Failed to revive keyboard hook: {exc}")
+            _logger.warning("Failed to revive keyboard hook: %s", exc)
             ok = False
 
     if check_mouse:
@@ -767,7 +774,7 @@ def ensure_hooks_alive(*, check_keyboard: bool = True, check_mouse: bool = True,
                     wait=wait,
                 ) and ok
         except Exception as exc:
-            print(f"[Hotkeys] Failed to revive mouse hook: {exc}")
+            _logger.warning("Failed to revive mouse hook: %s", exc)
             ok = False
 
     return ok
@@ -800,7 +807,7 @@ def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
             ok = ok and res
             recovered_any = True
     except Exception as exc:
-        print(f"[Hotkeys] Failed to recover keyboard hook ({reason}): {exc}")
+        _logger.warning("Failed to recover keyboard hook (%s): %s", reason, exc)
         ok = False
 
     try:
@@ -816,12 +823,12 @@ def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
             ok = ok and res
             recovered_any = True
     except Exception as exc:
-        print(f"[Hotkeys] Failed to recover mouse hook ({reason}): {exc}")
+        _logger.warning("Failed to recover mouse hook (%s): %s", reason, exc)
         ok = False
 
     if recovered_any:
         tag = f" ({reason})" if reason else ""
-        print(f"[Hotkeys] Recovered OS input hooks{tag}")
+        _logger.info("Recovered OS input hooks%s", tag)
     return ok
 
 

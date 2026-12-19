@@ -283,9 +283,9 @@ class FloatingHandoffMixin:
                     transitions.spawn_dock_ghost(snapshot, dest, no_focus=no_focus)
             if point is not None and host is not None:
                 host.trigger_landing_animation(source_pids[-1])
-            elif over_picker and getattr(self, "stack", None) is not None:
+            elif over_picker and (stack := getattr(self, "stack", None)) is not None:
                 QTimer.singleShot(
-                    0, lambda s=getattr(self, "stack", None): transitions.animate_panel_landing(s)
+                    0, lambda s=stack: transitions.animate_panel_landing(s)
                 )
             return
 

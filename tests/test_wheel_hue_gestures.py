@@ -3,6 +3,7 @@
 # ruff: noqa: F811  -- parameters request shared pytest fixtures by name.
 
 import math
+from unittest.mock import Mock
 
 import pytest
 from PyQt6.QtCore import QPoint, QPointF, Qt
@@ -13,6 +14,7 @@ from ui.color_conversions import (
     OklchPosition,
     find_max_oklch_c,
     is_in_gamut,
+    oklch_ring_hsv_hue,
     oklch_to_rgb,
 )
 from ui.color_wheel import ColorWheel
@@ -25,6 +27,8 @@ from .test_picker_decoupling import _FakeSyncThread, _scaled_hsv
 
 def _ring_point(wheel, hue):
     cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+    if wheel.wheel_mode == 'oklch-slice':
+        hue = oklch_ring_hsv_hue(hue)
     angle = math.radians(150 - hue if wheel.cfg.get('flipColorWheelHorizontally') else hue + 30)
     radius = (outer + inner) / 2
     return QPoint(round(cx + radius * math.cos(angle)), round(cy - radius * math.sin(angle)))
@@ -49,29 +53,47 @@ def _green(w):
 
 
 @pytest.mark.parametrize('flip', [False, True])
-def test_oklch_ring_uses_the_same_spectrum_at_smoothed_hue_angles(app, flip):
+def test_five_wheels_share_identical_ring_pixels_with_yellow_at_top(app, flip):
+    rings = []
+    for mode in ("hsv-square", "vhsv-square", "hls-triangle", "rgb-slice", "oklch-slice"):
+        wheel = ColorWheel()
+        wheel.resize(480, 480)
+        wheel.cfg["flipColorWheelHorizontally"] = flip
+        wheel.set_wheel_mode(mode)
+        wheel.set_oklch(0.7, 0.1, 80)
+        wheel.grab()
+        ring = wheel._cached_ring_img
+        cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+        top = QPoint(round(cx), round(cy - (outer + inner) / 2))
+        pixel = ring.pixelColor(top * ring.devicePixelRatio())
+        assert pixel.getRgb()[:3] == pytest.approx((255, 255, 0), abs=3), mode
+        rings.append(ring)
+    assert all(ring == rings[0] for ring in rings[1:])
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_oklch_ring_pick_and_marker_agree_before_and_after_release(app, flip):
     wheel = ColorWheel()
     wheel.resize(480, 480)
-    wheel.cfg['flipColorWheelHorizontally'] = flip
+    wheel.cfg["flipColorWheelHorizontally"] = flip
+    wheel.set_wheel_mode("oklch-slice")
     wheel.set_oklch(0.7, 0.1, 80)
-    wheel.set_hsv(80, 60, 90)
-    samples = []
-    for mode in ('hsv-square', 'oklch-slice'):
-        wheel.set_wheel_mode(mode)
-        img = wheel.grab().toImage()
-        colors = []
-        # Primary and secondary angles stay fixed. The six intermediate
-        # samples follow the smoothed display spacing on the OKLCh ring.
-        for hue, angle in [(0, 29.23), (30, 62.56), (60, 109.77), (90, 131.43),
-                           (120, 142.50), (150, 158.66), (180, 194.77), (210, 242.37),
-                           (240, 264.05), (270, 295.25), (300, 328.36), (330, 0.29)]:
-            pos = _ring_point(wheel, angle if mode == 'oklch-slice' else hue)
-            pos = pos * img.devicePixelRatio()
-            colors.append([img.pixelColor(pos + QPoint(x, y)).getRgb()[:3]
-                           for x in (-1, 0, 1) for y in (-1, 0, 1)])
-        samples.append(colors)
-    for hsv, oklch in zip(*samples):
-        assert any(pixel == pytest.approx(hsv[4], abs=7) for pixel in oklch)
+    cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+    radius = (outer + inner) / 2
+    for ring_h, native_h in [(60, 109.77), (0, 29.23), (120, 142.50), (180, 194.77),
+                             (240, 264.05), (300, 328.36), (330, 0.29)]:
+        angle = math.radians(150 - ring_h if flip else ring_h + 30)
+        x, y = cx + radius * math.cos(angle), cy - radius * math.sin(angle)
+        wheel.dragging = "hue"
+        wheel.handle_hue_drag(x, y, cx, cy)
+        assert wheel.native_color_values()[1][2] == pytest.approx(native_h, abs=0.02)
+        for released in (False, True):
+            if released:
+                wheel.end_drag()
+            painter = Mock()
+            wheel.draw_hue_indicator(painter, cx, cy, inner, outer)
+            pos = painter.drawEllipse.call_args.args[0]
+            assert (pos.x(), pos.y()) == pytest.approx((x, y), abs=1e-6)
 
 
 @pytest.mark.parametrize('host', ['primary', 'docked', 'floating'])

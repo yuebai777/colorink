@@ -12,6 +12,7 @@ from ui.color_conversions import (
     OklchPosition,
     find_max_lab_c,
     find_max_oklch_c,
+    hsv_ring_oklch_hue,
     hsv_to_hsl,
     hsv_to_vhsv,
     lab_to_rgb,
@@ -326,6 +327,8 @@ class ColorWheelInteractionMixin:
         flip = self.cfg.get("flipColorWheelHorizontally", False)
         hue = (150.0 - deg if flip else deg - 30.0) % 360.0
         self._drag_ring_hue = hue
+        if self.wheel_mode == "oklch-slice":
+            hue = hsv_ring_oklch_hue(hue)
         self._rgb_slice_hue = None
         self._drag_oklch_h = None
         color = self.resolve_hue_color(hue)

@@ -1,0 +1,15 @@
+# Locked runtime dependencies for reproducible Windows release builds.
+# Direct requirements remain declared in requirements.txt.
+# Regenerate on the release build environment after upgrading dependencies.
+
+keyboard==0.13.5
+mouse==0.7.1
+mss==10.2.0
+numpy==2.5.0
+pillow==12.2.0
+psutil==7.2.2
+PyQt6==6.7.1
+PyQt6-Qt6==6.7.3
+PyQt6_sip==13.11.1
+pywin32==311
+pyzbar==0.1.9

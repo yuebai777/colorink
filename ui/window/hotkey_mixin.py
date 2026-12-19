@@ -13,7 +13,10 @@ from core import config, global_hotkeys, win_hotkey_hooks
 from ui.hotkey_button import capture_active, is_mouse_hotkey
 from ui.panels import flip
 from ui.window.lab_pages import offers_picker_tabs
+from core.logging_utils import get_logger
 from ui.window.popup_mixin import MAIN_POPUP_TARGET
+
+_logger = get_logger("hotkeys_ui")
 
 # Zone gate for pickKey: the picker hook DLL really swallows clicks, so
 # arming it over shell UI must be blocked even for keyboard-bound hotkeys.
@@ -266,7 +269,7 @@ class HotkeyMixin:
                 self.follow_mouse_active = True
                 self.cfg["followMouseEnabled"] = True
                 config.save_hotkey_config(self.cfg)
-                print("[Hotkeys] Follow Mouse enabled")
+                _logger.debug("Follow Mouse enabled")
 
                 sidebar = getattr(self, "settings_sidebar", None)
                 if sidebar is not None and hasattr(sidebar, "cb_follow_mouse"):
@@ -297,28 +300,28 @@ class HotkeyMixin:
                 return  # handled by the Qt key path
             if hotkey_type == "toggleLabKey":
                 if self._is_tab_shortcut_zone():
-                    print("[Hotkeys] Tab switch shortcut (no-focus)")
+                    _logger.debug("Tab switch shortcut (no-focus)")
                     self._run_tab_shortcut()
             elif self._is_lab_view_shortcut_zone():
-                print("[Hotkeys] Local LAB toggle shortcut (no-focus)")
+                _logger.debug("Local LAB toggle shortcut (no-focus)")
                 self._run_lab_view_shortcut()
         elif hotkey_type == "toggleLabGlobalKey":
             # Only the main picker handles this key. Floating groups have their own slots.
             if capture_active():
                 return
-            print("[Hotkeys] Toggle main picker (global)")
+            _logger.debug("Toggle main picker (global)")
             toggle = getattr(self, "toggle_lab_global", None)
             if callable(toggle):
                 toggle()
             else:
                 self.toggle_picker_mode()
         elif hotkey_type == "toggleWheelTabGlobalKey":
-            print("[Hotkeys] Wheel tab switch (global)")
+            _logger.debug("Wheel tab switch (global)")
             toggle = getattr(self, "toggle_wheel_tab_global", None)
             if callable(toggle):
                 toggle()
         elif hotkey_type == "toggleSliderTabGlobalKey":
-            print("[Hotkeys] Slider tab switch (global)")
+            _logger.debug("Slider tab switch (global)")
             toggle = getattr(self, "toggle_slider_tab_global", None)
             if callable(toggle):
                 toggle()
@@ -347,25 +350,25 @@ class HotkeyMixin:
                         and input_zones is not None
                         and input_zones.is_available()
                         and input_zones.ignore_at_cursor()):
-                    print("[Hotkeys] pickKey ignored: cursor over taskbar/tray/shell UI")
+                    _logger.debug("pickKey ignored: cursor over taskbar/tray/shell UI")
                     return
                 # Even minimum-alpha input surfaces can tint the picker snapshot.
                 active = getattr(self, "_active_popup", None)
                 if active is not None and active.shield is not None:
                     active.shield.hide()
                 self.picker_overlay.start()
-                print("[Hotkeys] Global Color Picker activated")
+                _logger.debug("Global Color Picker activated")
         elif hotkey_type == "grayscaleFilterKey":
             if getattr(self, "_theme_pick_hiding", False):
                 return
-            print("[Hotkeys] Grayscale Filter toggled")
+            _logger.debug("Grayscale Filter toggled")
             toggle_fs = getattr(self, "toggle_fullscreen_grayscale", None)
             if callable(toggle_fs):
                 toggle_fs()
         elif hotkey_type == "regionGrayscaleKey":
             if getattr(self, "_theme_pick_hiding", False):
                 return
-            print("[Hotkeys] Region Grayscale Filter toggled")
+            _logger.debug("Region Grayscale Filter toggled")
             toggle_fn = getattr(self, "toggle_region_grayscale", None)
             if callable(toggle_fn):
                 toggle_fn()
@@ -419,7 +422,7 @@ class HotkeyMixin:
                 self.sync_thread.request_paused_write_flush()
             else:
                 self.sync_thread.flush_pending_writes()
-                print(f"[Picker] Picked color RGB({r}, {g}, {b}) and flushed to sync")
+                _logger.debug("[Picker] Picked color RGB(%s, %s, %s) and flushed to sync", r, g, b)
 
     def _schedule_picker_cfg_save(self):
         """Debounce disk writes for live picker adjustments."""

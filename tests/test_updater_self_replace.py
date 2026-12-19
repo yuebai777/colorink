@@ -31,13 +31,28 @@ def test_can_self_replace_no_exe(tmp_path):
 def test_build_self_replace_script_absolutizes_and_quotes(tmp_path):
     new = str(tmp_path / "updates" / "Colorink.exe")
     cur = str(tmp_path / "Colorink.exe")
-    script = updater.build_self_replace_script(new, cur)
+    script = updater.build_self_replace_script(new, cur, current_pid=4321)
 
+    assert "OLD_PID=4321" in script
+    assert "tasklist /FI" in script
     assert "move /Y" in script
     assert '"' + os.path.abspath(new) + '"' in script
     assert '"' + os.path.abspath(cur) + '"' in script
     assert 'start ""' in script
     assert 'del "%~f0"' in script
+
+
+def test_build_onedir_update_script_backs_up_and_rolls_back(tmp_path):
+    zip_path = str(tmp_path / "Colorink-Onedir.zip")
+    current_exe = str(tmp_path / "Colorink" / "Colorink.exe")
+    script = updater.build_onedir_update_script(zip_path, current_exe, current_pid=1234)
+
+    assert "$backupRoot =" in script
+    assert "$backedUpItems" in script
+    assert "$committed = $true" in script
+    assert "catch {" in script
+    assert "Move-Item -LiteralPath $bakPath" in script
+    assert "Remove-WithRetry" not in script
 
 
 def test_build_self_replace_script_falls_back_to_new_when_move_fails(tmp_path):

@@ -482,7 +482,6 @@ _EN: dict[str, str] = {
     "重启 Photoshop": "Restart Photoshop",
     "未设定": "Not set",
     "设定": "Set",
-    "同步": "Sync",
     "未绑定": "Unbound",
     # ── CSP version options ──
     "auto（自动检测）": "auto (detect)",
@@ -667,7 +666,6 @@ _EN: dict[str, str] = {
     "类 CSP": "CSP-like",
     "类 SAI": "SAI-like",
     "类 PS": "PS-like",
-    "未绑定": "Unbound",
     "请按键，左键取消": "Press a key, left click cancels",
     "请按键盘...": "Press a key...",
     "复制 RGB": "Copy RGB",
@@ -1142,6 +1140,41 @@ _EN: dict[str, str] = {
     "复位到编辑前": "Reset to before edit",
     "恢复到进入编辑工作区之前的布局与设置（保留编辑模式，可撤销）": (
         "Restore the layout and settings from before entering edit mode (stays in edit mode, undoable)"
+    ),
+    # ── Backup restore & sync compatibility ──
+    "升级前配置备份": "Pre-upgrade settings backup",
+    "检测到升级新版工作区前的自动备份，可一键回退": (
+        "An automatic backup taken before the workspace upgrade is available"
+    ),
+    "恢复工作区备份": "Restore workspace backup",
+    "将配置恢复到升级新版工作区前的自动备份（恢复前会保留当前配置到 before-restore 目录）": (
+        "Restore settings from the automatic pre-workspace backup (current settings are copied to before-restore)"
+    ),
+    "确定要将配置恢复到升级新版工作区前的备份吗？当前配置会另存到 before-restore 目录，重启 Colorink 后生效。": (
+        "Restore settings from the backup created before upgrading to the new workspace? "
+        "Your current settings will be saved to before-restore, and changes take effect after restart."
+    ),
+    "已恢复升级前配置备份，请重启 Colorink 使更改生效。": (
+        "Pre-upgrade backup restored. Restart Colorink for the changes to take effect."
+    ),
+    "恢复备份失败：{detail}": "Failed to restore backup: {detail}",
+    "已验证：CSP v1.x – v5.x（手机 Companion 协议，推荐）": (
+        "Verified: CSP v1.x – v5.x (Companion phone protocol, recommended)"
+    ),
+    "已验证：CSP 4.x / 5.0（内存同步；5.1+ 建议切换手机模式）": (
+        "Verified: CSP 4.x / 5.0 (memory sync; Companion mode recommended for 5.1+)"
+    ),
+    "已验证：Photoshop CC / 2020 – 2026（用户级 CEP 桥 + ActionManager）": (
+        "Verified: Photoshop CC / 2020 – 2026 (user-level CEP bridge + ActionManager)"
+    ),
+    "已验证：PhotoCraft（photocraft-control-v1 本机回环协议）": (
+        "Verified: PhotoCraft (photocraft-control-v1 local loopback protocol)"
+    ),
+    "已验证：PaintTool SAI 2（32/64 位，含 2026.09.21 构建）": (
+        "Verified: PaintTool SAI 2 (32/64-bit, including 2026.09.21 build)"
+    ),
+    "已验证：优动漫 PAINT 2.x – 4.x Pro / EX（动态解析）": (
+        "Verified: UDM Paint 2.x – 4.x Pro / EX (dynamic resolution)"
     ),
 }
 

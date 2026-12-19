@@ -1,0 +1,32 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = [
+    "build",
+    "dist",
+    "node_modules",
+    "scratch",
+    "test-reports",
+    "docs/.vitepress/cache",
+    "docs/.vitepress/dist",
+    "tools/qa",
+    "NVIDIA Corporation",
+]
+
+[tool.ruff.lint]
+# Focus CI linting on real bugs and regressions rather than broad style churn.
+select = ["E9", "F", "B006", "B008", "B023", "W605"]
+ignore = [
+    "F401", # Some modules intentionally re-export symbols for backward compatibility.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["F841", "B008", "B023"]
+"tools/**" = ["F841"]

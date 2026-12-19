@@ -94,9 +94,14 @@ _DEBUG = os.environ.get("COLORINK_CSP_DEBUG", "").strip().lower() not in (
 )
 
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("csp")
+
+
 def _log(message: str) -> None:
     if _DEBUG:
-        print(f"[CSPSync] {message}", file=sys.stderr, flush=True)
+        _logger.info("[CSPSync] %s", message)
 
 
 def _parse_int(text: str) -> int:

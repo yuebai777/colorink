@@ -9,18 +9,23 @@ switches page, the picker pane flips wheel ⇄ LAB).
 import math
 import os
 import time
+import weakref
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
-from PyQt6.QtGui import QCursor
+from PyQt6.QtGui import QCursor, QInputDevice
 from PyQt6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QTextEdit, QWidget
 
 from core import config
 from core.foreground import focus_guard
+from core.logging_utils import get_logger
+
+_logger = get_logger("layout")
 from ui import preview_clearance, window_layout
 from ui.hotkey_button import MOUSE_BUTTON_NAME_BY_QT, capture_active, parse_key_event
+from ui.lab_visualizer import LabSlider
 from ui.picker_panes import visible_picker_chrome_height
 from ui.ringless_mode import RinglessConfig, RinglessLayout, resolve_ringless_layout
-from ui.widgets import _title_bar_content_offset, _visible_title_bar_height
+from ui.widgets import GradientSlider, _title_bar_content_offset, _visible_title_bar_height
 from ui.window.lab_pages import standalone_lab_drags
 from ui.window.picker_elements import (
     docked_wheels,
@@ -1406,7 +1411,6 @@ class LayoutMixin:
         extra_top = pdrop.extra_top_height() if pdrop is not None else 0
         extra_side = pdrop.extra_side_width() if pdrop is not None else 0
         picker_tab_h = visible_picker_chrome_height(self) + extra_top
-        title_h = _visible_title_bar_height(self.title_bar) + picker_tab_h
         title_offset = _title_bar_content_offset(self.title_bar, self.main_layout) + picker_tab_h
         sliders_h = self.sliders_container.sizeHint().height()
         margins = self.main_layout.contentsMargins()
@@ -1785,7 +1789,7 @@ class LayoutMixin:
         moved = tabs.advance_tab() if host is self else host.advance_tab(tabs)
         if not moved:
             return False
-        print(f"[Hotkeys] Local tab shortcut: tab {tabs.currentIndex() + 1}/{tabs.count()}")
+        _logger.debug("Local tab shortcut: tab %d/%d", tabs.currentIndex() + 1, tabs.count())
         return True
 
     def _run_lab_view_shortcut(self, global_pos: QPoint | None = None) -> bool:
@@ -1796,7 +1800,7 @@ class LayoutMixin:
             return True
         if self._is_lab_toggle_zone(global_pos):
             self.toggle_picker_mode()
-            print("[Hotkeys] Local LAB shortcut: picker wheel/LAB")
+            _logger.debug("Local LAB shortcut: picker wheel/LAB")
             return True
         return False
 
@@ -1867,20 +1871,80 @@ class LayoutMixin:
         """Handle a pen (tablet) press for local tab-switch or LAB-toggle shortcuts."""
         return self._dispatch_local_pointer_shortcut(event)
 
+    def _slider_pen_release(self, slider, event):
+        """Finish this drag before handing input back, in the same event."""
+        if isinstance(slider, GradientSlider) and slider.isSliderDown():
+            finished = slider.sliderReleased
+        elif isinstance(slider, LabSlider) and slider.dragging:
+            finished = slider.interactionFinished
+        else:
+            return False
+        if slider.signalsBlocked():
+            return False
+        target = weakref.ref(slider)
+        device = event.pointingDevice()
+        pos = event.globalPosition().toPoint()
+
+        def after_commit():
+            self._slider_pen_up = (target, device, pos, time.monotonic())
+            _pen_debug("slider committed, checking drawing app focus")
+            focus_guard.restore()
+
+        finished.connect(after_commit, Qt.ConnectionType.SingleShotConnection)
+        return True
+
+    def _is_slider_pen_mouse_echo(self, slider, event):
+        # A live pen drag owns this slider even if its compatibility mouse
+        # click reports the primary mouse device. Never end it on mouse-up.
+        active = getattr(self, "_slider_pen_down", None)
+        if active is not None and active() is slider:
+            return slider.isSliderDown() if isinstance(slider, GradientSlider) else slider.dragging
+        # After pen-up, only reject an identifiable stylus click at the same
+        # spot. An unmarked event may be a genuine mouse click or fallback.
+        last = getattr(self, "_slider_pen_up", None)
+        if last is None or event.type() not in (QEvent.Type.MouseButtonPress,
+                                                QEvent.Type.MouseButtonDblClick):
+            return False
+        # Only the next press can be the twin. A distinct drag must receive
+        # its release even if it ends exactly where the pen lifted.
+        self._slider_pen_up = None
+        target, device, pos, ended = last
+        return (target() is slider and time.monotonic() - ended <= 0.06
+                and event.pointingDevice() is device
+                and device.type() == QInputDevice.DeviceType.Stylus
+                and (event.globalPosition().toPoint() - pos).manhattanLength() <= 3)
+
     def eventFilter(self, watched, event):
         try:
-            # 笔尖焦点交还（WinTab 首笔压感）。笔尖按下之前记住当时的前台窗口，
-            # 抬起时把激活 + 键盘焦点还回去：WinTab 的压感包只送给"拥有激活/
-            # 键盘焦点"的那个窗口，PS 一旦被摘掉就会挂起上下文，落笔时才重新
-            # 握手 —— 第一包（带压力的那包）就没了。在笔往画布移动的过程中就
-            # 还回去，落笔时上下文已经是活的。只挂在笔事件上，鼠标不碰。
-            if event.type() == QEvent.Type.TabletPress:
+            # Qt routes a tablet packet through QWindow before QWidget. Only
+            # the widget knows whether its slider still has a commit pending.
+            kind = event.type()
+            if kind == QEvent.Type.TabletPress and isinstance(watched, QWidget):
+                self._slider_pen_up = None
+                self._slider_pen_down = None
+                if (isinstance(watched, (GradientSlider, LabSlider))
+                        and event.button() == Qt.MouseButton.LeftButton):
+                    self._slider_pen_down = weakref.ref(watched)
+                    _pen_debug("slider pen down", type(watched).__name__)
                 if not focus_guard.capture():
                     fallback = getattr(focus_guard, "capture_drawing_app_fallback", None)
                     if callable(fallback):
                         fallback()
-            elif event.type() == QEvent.Type.TabletRelease:
-                focus_guard.restore()
+            elif kind == QEvent.Type.TabletRelease and isinstance(watched, QWidget):
+                self._slider_pen_down = None
+                if not self._slider_pen_release(watched, event):
+                    focus_guard.restore()
+            elif kind == QEvent.Type.TabletLeaveProximity:
+                self._slider_pen_down = None
+            elif (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
+                           QEvent.Type.MouseButtonRelease, QEvent.Type.MouseMove)
+                  and isinstance(watched, (GradientSlider, LabSlider))
+                  and (event.button() == Qt.MouseButton.LeftButton
+                       or event.buttons() & Qt.MouseButton.LeftButton)
+                  and self._is_slider_pen_mouse_echo(watched, event)):
+                _pen_debug("slider ignored pen mouse echo", kind.name)
+                event.accept()
+                return True
             # The swatch cluster is fitted while sliders_container may still
             # have zero real geometry (a grip-toggle rebuild happens in the
             # middle of the pass) and before the window has grown to the new

@@ -10,6 +10,15 @@ from pathlib import Path
 WATCHER_EXE = Path("native_watcher/target/release/ColorinkWatcher.exe")
 
 
+def _build_native_dlls():
+    """Optionally rebuild native_dcomp and picker_hook from source before packaging."""
+    script = Path(__file__).resolve().parent / "tools" / "release" / "build_native.py"
+    try:
+        subprocess.run([sys.executable, str(script), "--dcomp", "--picker"], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"Cannot rebuild native DLLs: {exc}") from exc
+
+
 def _build_watcher():
     try:
         # The watcher survives a onefile exit. Loading VCRUNTIME140.dll from
@@ -300,5 +309,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Skip compiling the Inno Setup installer (Colorink-Setup.exe)",
     )
+    parser.add_argument(
+        "--build-native",
+        action="store_true",
+        help="Rebuild dcomp_filter.dll and picker_hook.dll from source before packaging",
+    )
     args = parser.parse_args()
+    if args.build_native:
+        _build_native_dlls()
     build(skip_installer=args.skip_installer)

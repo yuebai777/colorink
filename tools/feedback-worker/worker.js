@@ -4,20 +4,17 @@
  * 作用：接收文档站用户的免登录反馈表单，代理调用 GitHub REST API 创建 Issue。
  * 优势：
  *   1. 保护 GitHub Token：Token 仅存留在 Worker 环境变量中，前端绝不泄露。
- *   2. 防刷机制：基于客户端 IP 进行基础频控（1 分钟最多提交 1 次）。
- *   3. 零维护成本：部署在免费版 Cloudflare Workers，全球高速访问。
+ *   2. 防刷机制：基于 Origin 校验、可选蜜罐/Turnstile 校验与 IP 频控（1 分钟最多 1 次）。
+ *   3. 安全渲染：对标题和附加元数据做控制字符与 Markdown 反引号转义，避免格式破坏或伪造段落。
  *
  * 环境变量配置（在 Cloudflare Worker 的 Settings -> Variables 中配置）：
  *   - GITHUB_TOKEN: 带有 Issues: Write 权限的 GitHub Personal Access Token (PAT)
  *   - GITHUB_REPO: 目标仓库，例如 "yuebai777/colorink"
+ *   - ALLOWED_ORIGINS: （可选）逗号分隔的允许 Origin 列表，默认 "https://yuebai777.github.io"
+ *   - TURNSTILE_SECRET: （可选）配置后自动启用 Cloudflare Turnstile 人机校验
  */
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*', // 生产环境也可锁定为 'https://yuebai777.github.io'
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Content-Type': 'application/json; charset=utf-8'
-}
+const DEFAULT_ALLOWED_ORIGINS = ['https://yuebai777.github.io']
 
 const TYPE_MAP = {
   bug: { label: '🐛 遇到问题 / 崩溃', tag: 'bug' },
@@ -26,80 +23,172 @@ const TYPE_MAP = {
   other: { label: '💬 用户留言', tag: 'feedback' }
 }
 
+function parseAllowedOrigins(env) {
+  const raw = (env && env.ALLOWED_ORIGINS) || ''
+  const list = raw
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
+  return list.length > 0 ? list : DEFAULT_ALLOWED_ORIGINS
+}
+
+function buildCorsHeaders(request, env) {
+  const allowed = parseAllowedOrigins(env)
+  const origin = request.headers.get('Origin') || ''
+  const allowOrigin = allowed.includes(origin) ? origin : allowed[0]
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+    Vary: 'Origin',
+    'Content-Type': 'application/json; charset=utf-8'
+  }
+}
+
+function sanitizeInline(value, maxLen, fallback) {
+  const text = String(value ?? '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/`/g, "'")
+    .trim()
+  if (!text) return fallback
+  return text.length > maxLen ? text.slice(0, maxLen) : text
+}
+
+function jsonResponse(payload, status, headers) {
+  return new Response(JSON.stringify(payload), { status, headers })
+}
+
+async function verifyTurnstile(token, secret, remoteIp) {
+  const form = new FormData()
+  form.append('secret', secret)
+  form.append('response', String(token || ''))
+  if (remoteIp && remoteIp !== 'unknown') {
+    form.append('remoteip', remoteIp)
+  }
+  const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+    method: 'POST',
+    body: form
+  })
+  if (!resp.ok) return false
+  const data = await resp.json().catch(() => ({}))
+  return Boolean(data.success)
+}
+
 export default {
   async fetch(request, env, ctx) {
+    const corsHeaders = buildCorsHeaders(request, env)
+    const allowedOrigins = parseAllowedOrigins(env)
+    const origin = request.headers.get('Origin')
+
     // 1. 处理 OPTIONS 跨域预检请求
     if (request.method === 'OPTIONS') {
-      return new Response(null, {
-        status: 204,
-        headers: CORS_HEADERS
-      })
+      return new Response(null, { status: 204, headers: corsHeaders })
     }
 
     // 2. 仅允许 POST 请求
     if (request.method !== 'POST') {
-      return new Response(
-        JSON.stringify({ success: false, message: 'Only POST method is allowed' }),
-        { status: 405, headers: CORS_HEADERS }
+      return jsonResponse(
+        { success: false, message: 'Only POST method is allowed' },
+        405,
+        corsHeaders
+      )
+    }
+
+    // 3. 拦截未授权的浏览器 Origin
+    if (origin && !allowedOrigins.includes(origin)) {
+      return jsonResponse(
+        { success: false, message: '不允许的来源域名' },
+        403,
+        corsHeaders
       )
     }
 
     try {
-      // 3. 校验环境变量
+      // 4. 校验环境变量
       const githubToken = env.GITHUB_TOKEN
       const githubRepo = env.GITHUB_REPO || 'yuebai777/colorink'
 
       if (!githubToken) {
-        return new Response(
-          JSON.stringify({
+        return jsonResponse(
+          {
             success: false,
             message: 'Worker 未配置 GITHUB_TOKEN，请维护者在 Cloudflare 后台设置环境变量。'
-          }),
-          { status: 500, headers: CORS_HEADERS }
+          },
+          500,
+          corsHeaders
         )
       }
 
-      // 4. IP 简易限流（利用 Cache API，1 分钟内同一 IP 仅能提交一次）
+      // 5. IP 简易限流（利用 Cache API，1 分钟内同一 IP 在当前边缘节点仅能提交一次）
       const clientIp = request.headers.get('cf-connecting-ip') || 'unknown'
       const cache = caches.default
-      const cacheKey = new Request(`https://rate-limit.local/${clientIp}`)
+      const cacheKey = new Request(`https://rate-limit.local/${encodeURIComponent(clientIp)}`)
       const cached = await cache.match(cacheKey)
 
       if (cached) {
-        return new Response(
-          JSON.stringify({
-            success: false,
-            message: '提交过于频繁，请稍候 1 分钟后再试。'
-          }),
-          { status: 429, headers: CORS_HEADERS }
+        return jsonResponse(
+          { success: false, message: '提交过于频繁，请稍候 1 分钟后再试。' },
+          429,
+          corsHeaders
         )
       }
 
-      // 5. 解析并校验请求内容
-      const body = await request.json().catch(() => ({}))
-      const type = body.type || 'other'
-      const content = (body.content || '').trim()
-      const contact = (body.contact || '').trim() || '未提供'
-      const pageUrl = body.url || '未获取'
-      const userAgent = body.ua || request.headers.get('user-agent') || '未知客户端'
+      // 6. 解析并校验请求内容
+      const body = await request.json().catch(() => null)
+      if (!body || typeof body !== 'object') {
+        return jsonResponse(
+          { success: false, message: '请求体必须是有效的 JSON 对象' },
+          400,
+          corsHeaders
+        )
+      }
+
+      // 蜜罐字段：正常前端不会填写；命中时静默丢弃避免暴露检测逻辑
+      if (typeof body.website === 'string' && body.website.trim().length > 0) {
+        return jsonResponse({ success: true, issue_url: null, issue_number: null }, 200, corsHeaders)
+      }
+
+      // 可选 Turnstile 人机校验（仅在 Worker 配置了 TURNSTILE_SECRET 时启用）
+      if (env.TURNSTILE_SECRET) {
+        const ok = await verifyTurnstile(body.turnstileToken, env.TURNSTILE_SECRET, clientIp)
+        if (!ok) {
+          return jsonResponse(
+            { success: false, message: '人机校验未通过，请重试。' },
+            403,
+            corsHeaders
+          )
+        }
+      }
+
+      const type = Object.prototype.hasOwnProperty.call(TYPE_MAP, body.type) ? body.type : 'other'
+      const content = String(body.content ?? '').replace(/\r\n?/g, '\n').trim()
+      const contact = sanitizeInline(body.contact, 120, '未提供')
+      const pageUrl = sanitizeInline(body.url, 300, '未获取')
+      const userAgent = sanitizeInline(
+        body.ua || request.headers.get('user-agent'),
+        240,
+        '未知客户端'
+      )
 
       if (!content || content.length < 5) {
-        return new Response(
-          JSON.stringify({ success: false, message: '反馈内容太短（至少 5 个字）' }),
-          { status: 400, headers: CORS_HEADERS }
+        return jsonResponse(
+          { success: false, message: '反馈内容太短（至少 5 个字）' },
+          400,
+          corsHeaders
         )
       }
 
       if (content.length > 3000) {
-        return new Response(
-          JSON.stringify({ success: false, message: '反馈内容过长（最多 3000 字）' }),
-          { status: 400, headers: CORS_HEADERS }
+        return jsonResponse(
+          { success: false, message: '反馈内容过长（最多 3000 字）' },
+          400,
+          corsHeaders
         )
       }
 
-      // 6. 构造 Issue 标题与 Markdown 正文
+      // 7. 构造 Issue 标题与 Markdown 正文
       const typeMeta = TYPE_MAP[type] || TYPE_MAP.other
-      const titleSummary = content.split('\n')[0].substring(0, 32).trim()
+      const titleSummary = sanitizeInline(content.split('\n')[0], 32, '用户反馈')
       const issueTitle = `[画师网页反馈] ${typeMeta.label.split(' ')[1] || '意见'}: ${titleSummary}`
 
       const issueBody = `
@@ -125,7 +214,7 @@ ${content}
         labels.push(typeMeta.tag)
       }
 
-      // 7. 调用 GitHub REST API 创建 Issue
+      // 8. 调用 GitHub REST API 创建 Issue
       const ghRes = await fetch(`https://api.github.com/repos/${githubRepo}/issues`, {
         method: 'POST',
         headers: {
@@ -141,38 +230,38 @@ ${content}
         })
       })
 
-      const ghData = await ghRes.json()
+      const ghData = await ghRes.json().catch(() => ({}))
 
       if (!ghRes.ok) {
         console.error('GitHub API Error:', ghData)
-        return new Response(
-          JSON.stringify({
-            success: false,
-            message: ghData.message || 'GitHub API 响应异常'
-          }),
-          { status: ghRes.status, headers: CORS_HEADERS }
+        return jsonResponse(
+          { success: false, message: ghData.message || 'GitHub API 响应异常' },
+          ghRes.status,
+          corsHeaders
         )
       }
 
-      // 8. 记录限流缓存（缓存 60 秒）
+      // 9. 记录限流缓存（缓存 60 秒）
       const rateLimitResponse = new Response('ok', {
         headers: { 'Cache-Control': 'max-age=60' }
       })
       ctx.waitUntil(cache.put(cacheKey, rateLimitResponse))
 
-      // 9. 成功返回
-      return new Response(
-        JSON.stringify({
+      // 10. 成功返回
+      return jsonResponse(
+        {
           success: true,
           issue_url: ghData.html_url,
           issue_number: ghData.number
-        }),
-        { status: 200, headers: CORS_HEADERS }
+        },
+        200,
+        corsHeaders
       )
     } catch (err) {
-      return new Response(
-        JSON.stringify({ success: false, message: err.message || '内部处理错误' }),
-        { status: 500, headers: CORS_HEADERS }
+      return jsonResponse(
+        { success: false, message: (err && err.message) || '内部处理错误' },
+        500,
+        corsHeaders
       )
     }
   }

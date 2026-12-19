@@ -5,6 +5,9 @@ from __future__ import annotations
 from PyQt6.QtCore import QTimer
 
 from core import config
+from core.logging_utils import get_logger
+
+_logger = get_logger("grayscale")
 
 
 class GrayscaleMixin:
@@ -108,7 +111,7 @@ class GrayscaleMixin:
                 if not isinstance(fs_ctrl, MagFilterController):
                     backend_name = type(fs_ctrl).__name__
                     err = getattr(fs_ctrl, "last_error", "")
-                    print(f"[Grayscale] Backend {backend_name} failed ({err}), falling back to Mag backend...")
+                    _logger.warning("Grayscale backend %s failed (%s), falling back to Mag backend", backend_name, err)
                     mag_ctrl = MagFilterController(mode="luma")
                     if mag_ctrl.is_available:
                         try:
@@ -123,7 +126,7 @@ class GrayscaleMixin:
                         config.save_hotkey_config(self.cfg)
                         result = self.grayscale_overlay.toggle()
                         if result:
-                            print("[Grayscale] Successfully fell back to Mag filter backend")
+                            _logger.info("Successfully fell back to Mag filter backend")
                             self._sync_sidebar_grayscale_ui()
                             return True
                 err = getattr(self.grayscale_overlay, "last_error", "")
@@ -133,7 +136,7 @@ class GrayscaleMixin:
             self._sync_sidebar_grayscale_ui()
             return bool(result)
         except Exception as exc:
-            print(f"[Grayscale] Fullscreen toggle error: {exc}")
+            _logger.warning("Fullscreen grayscale toggle error: %s", exc)
             from core.mag_grayscale import MagFilterController
             if not isinstance(getattr(self, "grayscale_overlay", None), MagFilterController):
                 try:

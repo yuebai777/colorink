@@ -609,18 +609,22 @@ def launch_installer_update(
         return None
 
 
-def build_self_replace_script(new_exe: str, current_exe: str) -> str:
+def build_self_replace_script(
+    new_exe: str,
+    current_exe: str,
+    current_pid: int | None = None,
+) -> str:
     """Return the text of a Windows batch helper that replaces *current_exe*
     with *new_exe* and relaunches once the calling process has exited.
 
-    The helper waits briefly for the running exe's file lock to be released,
-    moves the new file over the old one, then starts the (now updated) app
-    and deletes itself. If the move fails (e.g. the lock is still held), it
-    falls back to launching the new file directly so the user still gets the
-    update even if the old file stays put.
+    The helper waits for *current_pid* to exit (with a bounded timeout) and
+    retries ``move /Y`` while antivirus scanners or the kernel finish closing
+    the old image handle. If the move still fails, it falls back to launching
+    the new file directly so the user still gets the update.
     """
     new_exe = os.path.abspath(new_exe).replace("%", "%%")
     current_exe = os.path.abspath(current_exe).replace("%", "%%")
+    pid = int(os.getpid() if current_pid is None else current_pid)
     return "\r\n".join([
         "@echo off",
         "rem Colorink self-update helper (auto-generated).",
@@ -628,8 +632,19 @@ def build_self_replace_script(new_exe: str, current_exe: str) -> str:
         # UTF-8 写入，非 ASCII（中文用户名/安装路径）会被解析成乱码导致
         # move/start 失败。chcp 65001 后后续行按 UTF-8 解码。
         "chcp 65001 >nul",
-        "ping 127.0.0.1 -n 3 >nul",
-        f"move /Y \"{new_exe}\" \"{current_exe}\" >nul 2>&1",
+        f"set \"OLD_PID={pid}\"",
+        "for /L %%i in (1,1,15) do (",
+        "    tasklist /FI \"PID eq %OLD_PID%\" /NH 2>nul | findstr /R \"\\<%OLD_PID%\\>\" >nul",
+        "    if errorlevel 1 goto :do_move",
+        "    ping 127.0.0.1 -n 2 >nul",
+        ")",
+        ":do_move",
+        "for /L %%i in (1,1,10) do (",
+        f"    move /Y \"{new_exe}\" \"{current_exe}\" >nul 2>&1",
+        f"    if not exist \"{new_exe}\" goto :launch",
+        "    ping 127.0.0.1 -n 2 >nul",
+        ")",
+        ":launch",
         f"if exist \"{new_exe}\" (",
         f"    start \"\" \"{new_exe}\"",
         ") else (",
@@ -639,7 +654,11 @@ def build_self_replace_script(new_exe: str, current_exe: str) -> str:
     ]) + "\r\n"
 
 
-def launch_self_replace(new_exe: str, current_exe: str) -> str | None:
+def launch_self_replace(
+    new_exe: str,
+    current_exe: str,
+    current_pid: int | None = None,
+) -> str | None:
     """Write the self-replace helper next to *current_exe* and spawn it
     detached. Returns the batch path on success, ``None`` on failure. The
     caller is responsible for exiting the current process afterwards."""
@@ -648,7 +667,7 @@ def launch_self_replace(new_exe: str, current_exe: str) -> str | None:
         os.makedirs(bat_dir, exist_ok=True)
         bat_path = os.path.join(bat_dir, "colorink-update.bat")
         with open(bat_path, "w", encoding="utf-8") as f:
-            f.write(build_self_replace_script(new_exe, current_exe))
+            f.write(build_self_replace_script(new_exe, current_exe, current_pid=current_pid))
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
         subprocess.Popen(
             ["cmd", "/c", bat_path],
@@ -683,24 +702,16 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         f"$zip = {_ps_quote(zip_path)}",
         f"$appDir = {_ps_quote(app_dir)}",
         f"$currentPid = {pid}",
-        "function Remove-WithRetry($path) {",
-        "    for ($i = 0; $i -lt 10; $i++) {",
-        "        if (-not (Test-Path -LiteralPath $path)) { return }",
-        "        try {",
-        "            Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop",
-        "            return",
-        "        } catch {",
-        "            Start-Sleep -Milliseconds 500",
-        "        }",
-        "    }",
-        "    throw \"Failed to remove old file: $path\"",
-        "}",
         "# Wait for the old process to release its file locks.",
         "Wait-Process -Id $currentPid -ErrorAction SilentlyContinue",
         "Start-Sleep -Milliseconds 800",
         "# Extract into a unique temp dir on the same volume as the app first,",
         "# so a bad/corrupt zip cannot destroy the running installation.",
         "$tempRoot = Join-Path $appDir ('.colorink-update-' + [guid]::NewGuid().ToString('N'))",
+        "$backupRoot = Join-Path $appDir ('.colorink-backup-' + [guid]::NewGuid().ToString('N'))",
+        "$movedItems = @()",
+        "$backedUpItems = @()",
+        "$committed = $false",
         "try {",
         "    New-Item -ItemType Directory -Path $tempRoot | Out-Null",
         "    Expand-Archive -LiteralPath $zip -DestinationPath $tempRoot -Force",
@@ -720,26 +731,56 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         "        throw 'ColorinkWatcher checksum mismatch; update aborted'",
         "    }",
         "    # The app normally stops its watcher on startup. If still locked,",
-        "    # fail before deleting the old app. Legacy installs have no helper.",
+        "    # fail before modifying the old app. Legacy installs have no helper.",
         "    $oldHelper = Join-Path $appDir $helper",
         "    if (Test-Path -LiteralPath $oldHelper) {",
         "        [IO.File]::Open($oldHelper, 'Open', 'ReadWrite', 'None').Dispose()",
         "    }",
-        "    # Only now remove the old onedir payload, keeping unrelated user files.",
-        "    $oldExe = Join-Path $appDir 'Colorink.exe'",
-        "    Remove-WithRetry $oldExe",
-        "    $oldInternal = Join-Path $appDir '_internal'",
-        "    Remove-WithRetry $oldInternal",
+        "    # Move old payload aside into a same-volume backup dir so a failed",
+        "    # move of the new payload can roll back cleanly without data loss.",
+        "    New-Item -ItemType Directory -Path $backupRoot | Out-Null",
+        "    foreach ($name in @('Colorink.exe', '_internal')) {",
+        "        $oldPath = Join-Path $appDir $name",
+        "        if (Test-Path -LiteralPath $oldPath) {",
+        "            Move-Item -LiteralPath $oldPath -Destination (Join-Path $backupRoot $name) -Force",
+        "            $backedUpItems += $name",
+        "        }",
+        "    }",
         "    # Move the freshly extracted payload into place (same volume).",
-        "    Get-ChildItem -LiteralPath $extracted -Force | Move-Item -Destination $appDir -Force",
+        "    foreach ($item in (Get-ChildItem -LiteralPath $extracted -Force)) {",
+        "        $dest = Join-Path $appDir $item.Name",
+        "        Move-Item -LiteralPath $item.FullName -Destination $dest -Force",
+        "        $movedItems += $item.Name",
+        "    }",
+        "    $committed = $true",
+        "    # Remove backup now that the new payload is completely in place.",
+        "    Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue",
         "    # Launch the updated app.",
         "    Start-Process -FilePath (Join-Path $appDir 'Colorink.exe')",
+        "}",
+        "catch {",
+        "    if (-not $committed -and $backedUpItems.Count -gt 0) {",
+        "        foreach ($name in $movedItems) {",
+        "            $badPath = Join-Path $appDir $name",
+        "            Remove-Item -LiteralPath $badPath -Recurse -Force -ErrorAction SilentlyContinue",
+        "        }",
+        "        foreach ($name in $backedUpItems) {",
+        "            $bakPath = Join-Path $backupRoot $name",
+        "            if (Test-Path -LiteralPath $bakPath) {",
+        "                Move-Item -LiteralPath $bakPath -Destination (Join-Path $appDir $name) -Force -ErrorAction SilentlyContinue",
+        "            }",
+        "        }",
+        "    }",
+        "    throw",
         "}",
         "finally {",
         "    # Cleanup the private zip copy, temp extraction and this helper even",
         "    # when the update is aborted (missing exe / locked old files).",
         "    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue",
         "    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue",
+        "    if ($committed -or (Test-Path -LiteralPath $backupRoot) -and -not (Get-ChildItem -LiteralPath $backupRoot -Force -ErrorAction SilentlyContinue)) {",
+        "        Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue",
+        "    }",
         "    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
         "}",
     ]) + "\r\n"

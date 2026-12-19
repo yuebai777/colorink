@@ -16,6 +16,9 @@ from PyQt6.QtWidgets import (
 
 from core import config
 from core.history_commit import HistoryCommitController
+from core.logging_utils import get_logger
+
+_logger = get_logger("main_window")
 # Re-exported for backwards compatibility (main.py / tests import these from
 # ui.main_window even though the implementations now live in mixin modules).
 from core.foreground import (
@@ -258,7 +261,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
             from core.dcomp_grayscale import DCompGrayscaleController
             self.grayscale_overlay = DCompGrayscaleController(mode=mode)
             if not self.grayscale_overlay.is_available or not self.grayscale_overlay.is_healthy:
-                print("[Grayscale] DComp backend unavailable — falling back to Mag (Luma)")
+                _logger.warning("DComp backend unavailable — falling back to Mag (Luma)")
                 from core.mag_grayscale import MagFilterController as _Mag
                 mag_fb = _Mag(mode="luma")
                 if mag_fb.is_available:
@@ -337,7 +340,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if callable(prepare):
             prepare()
         if not getattr(self.grayscale_overlay, "is_healthy", True):
-            print("[Grayscale] Backend failed health check after prepare — falling back to Mag")
+            _logger.warning("Grayscale backend failed health check after prepare — falling back to Mag")
             from core.mag_grayscale import MagFilterController
             mag_ctrl = MagFilterController(mode="luma")
             if mag_ctrl.is_available:

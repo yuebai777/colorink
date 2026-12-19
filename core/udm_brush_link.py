@@ -181,9 +181,14 @@ _DEBUG = os.environ.get("COLORINK_UDM_DEBUG", "").strip().lower() not in (
 )
 
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("udm")
+
+
 def _log(message: str) -> None:
     if _DEBUG:
-        print(f"[UDMSync] {message}", file=sys.stderr, flush=True)
+        _logger.info("[UDMSync] %s", message)
 
 
 def _parse_int(text: str) -> int:

@@ -4,6 +4,9 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from core import win_hotkey_hooks as _win_hooks
 from core.config import normalize_hotkey
+from core.logging_utils import get_logger
+
+_logger = get_logger("hotkeys")
 
 # Replace keyboard/mouse's broken Win32 listen() loops (NULL LPMSG() + inverted
 # GetMessage + leaked HHOOK) before any listener thread starts.
@@ -119,11 +122,11 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
     for other_type, other_key in _bound_hotkeys.items():
         if other_type != hotkey_type and other_key == normalized:
             if not force:
-                print(f"[Hotkeys] Refusing duplicate hotkey: {hotkey_type} -> {normalized} "
-                      f"(already bound to {other_type})")
+                _logger.warning("Refusing duplicate hotkey: %s -> %s (already bound to %s)",
+                                hotkey_type, normalized, other_type)
                 return
-            print(f"[Hotkeys] Warning: forced hotkey {hotkey_type} -> {normalized} "
-                  f"collides with {other_type}; both callbacks may fire")
+            _logger.warning("Forced hotkey %s -> %s collides with %s; both callbacks may fire",
+                            hotkey_type, normalized, other_type)
 
     old_key = _bound_hotkeys.get(hotkey_type)
 
@@ -137,15 +140,15 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
     except ValueError as e:
         kb_key = _to_keyboard_hotkey(normalized)
         if kb_key == normalized:
-            print(f"[Hotkeys] Failed to bind global hotkey {hotkey_type} ({hotkey_str}): {e}")
+            _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e)
             return
         try:
             keyboard.add_hotkey(kb_key, callback, suppress=False)
         except Exception as e2:
-            print(f"[Hotkeys] Failed to bind global hotkey {hotkey_type} ({hotkey_str}): {e2}")
+            _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e2)
             return
     except Exception as e:
-        print(f"[Hotkeys] Failed to bind global hotkey {hotkey_type} ({hotkey_str}): {e}")
+        _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e)
         return
     if old_key and old_key != normalized:
         try:
@@ -157,7 +160,7 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
                 pass
     _bound_hotkeys[hotkey_type] = normalized
     _win_hooks.ensure_hooks_alive(check_keyboard=True, check_mouse=False)
-    print(f"[Hotkeys] Bound global hotkey: {hotkey_type} -> {normalized}")
+    _logger.debug("Bound global hotkey: %s -> %s", hotkey_type, normalized)
 
 def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
     """Register a system-wide mouse-button hotkey (e.g. "X1", "MiddleButton").
@@ -172,8 +175,8 @@ def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
 
     for other_type, other_str in _bound_mouse_names.items():
         if other_type != hotkey_type and other_str == hotkey_str:
-            print(f"[Hotkeys] Refusing duplicate mouse hotkey: {hotkey_type} -> {hotkey_str} "
-                  f"(already bound to {other_type})")
+            _logger.warning("Refusing duplicate mouse hotkey: %s -> %s (already bound to %s)",
+                            hotkey_type, hotkey_str, other_type)
             return
 
     old_handler = _bound_mouse_hotkeys.get(hotkey_type)
@@ -199,7 +202,7 @@ def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
             callback, buttons=(button,), types=(_mouse.DOWN, _mouse.DOUBLE)
         )
     except Exception as e:
-        print(f"[Hotkeys] Failed to bind mouse hotkey {hotkey_type} ({hotkey_str}): {e}")
+        _logger.warning("Failed to bind mouse hotkey %s (%s): %s", hotkey_type, hotkey_str, e)
         return
     if old_handler is not None:
         try:
@@ -209,7 +212,7 @@ def bind_mouse_hotkey(hotkey_type: str, hotkey_str: str):
     _bound_mouse_hotkeys[hotkey_type] = handler
     _bound_mouse_names[hotkey_type] = hotkey_str
     _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
-    print(f"[Hotkeys] Bound global mouse hotkey: {hotkey_type} -> {hotkey_str}")
+    _logger.debug("Bound global mouse hotkey: %s -> %s", hotkey_type, hotkey_str)
 
 
 def is_outside_click_button(name: str | None) -> bool:
@@ -237,7 +240,7 @@ def set_outside_click_watch_enabled(enabled: bool) -> None:
             _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
         except Exception as e:
             _outside_click_handler = None
-            print(f"[Hotkeys] Failed to install outside-click watcher: {e}")
+            _logger.warning("Failed to install outside-click watcher: %s", e)
     else:
         handler = _outside_click_handler
         _outside_click_handler = None
@@ -286,7 +289,7 @@ def set_stroke_watch_enabled(enabled: bool) -> None:
             _win_hooks.ensure_hooks_alive(check_keyboard=False, check_mouse=True)
         except Exception as e:
             _stroke_watch_handler = None
-            print(f"[Hotkeys] Failed to install stroke history watcher: {e}")
+            _logger.warning("Failed to install stroke history watcher: %s", e)
     else:
         handler = _stroke_watch_handler
         _stroke_watch_handler = None
@@ -337,4 +340,4 @@ def unbind_all():
     _bound_mouse_names.clear()
     _bound_hotkeys.clear()
     _win_hooks.reset_input_state()
-    print("[Hotkeys] Unbound all global hotkeys")
+    _logger.debug("Unbound all global hotkeys")

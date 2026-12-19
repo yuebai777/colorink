@@ -50,6 +50,10 @@ from core.swap_slot_coordinator import (
 
 import psutil
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("photocraft")
+
 try:
     import tomllib  # Python 3.11+
 except ImportError:  # pragma: no cover - Python 3.10 fallback
@@ -86,7 +90,7 @@ DEBUG = False
 
 def log(msg: str) -> None:
     if DEBUG:
-        print(f"[PhotoCraftSync] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[PhotoCraftSync] %s", msg)
 
 
 def clamp8(v: int | float) -> int:

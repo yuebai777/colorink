@@ -612,7 +612,6 @@ class ThemeMixin:
             slider_font = '"Arial", ' + slider_font
         # On boxless rows align the text with the colour band above the pointer.
         label_bottom = round(cast(int, slider_theme["label_bottom_padding"]) * scale)
-        title_font_size = int(8 * font_factor)
         
         # Calculate scaled font sizes using device pixel ratio
         fs_settings = max(6, int(14 * font_factor / ratio))

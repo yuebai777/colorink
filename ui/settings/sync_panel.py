@@ -24,6 +24,16 @@ from ui.settings.settings_helpers import (
 )
 
 
+_SYNC_VERIFIED_VERSIONS = {
+    "companion": "已验证：CSP v1.x – v5.x（手机 Companion 协议，推荐）",
+    "csp": "已验证：CSP 4.x / 5.0（内存同步；5.1+ 建议切换手机模式）",
+    "ps": "已验证：Photoshop CC / 2020 – 2026（用户级 CEP 桥 + ActionManager）",
+    "photocraft": "已验证：PhotoCraft（photocraft-control-v1 本机回环协议）",
+    "sai": "已验证：PaintTool SAI 2（32/64 位，含 2026.09.21 构建）",
+    "udm": "已验证：优动漫 PAINT 2.x – 4.x Pro / EX（动态解析）",
+}
+
+
 class SyncPanelMixin:
 
     def _on_csp_version_changed(self, _text: str) -> None:
@@ -160,10 +170,11 @@ class SyncPanelMixin:
                     err = sync_err[1]
                     if err:
                         text += f" — {err}"
-                        if len(text) > 90:
-                            text = text[:90] + "…"
+                full_text = text
+                if len(text) > 90:
+                    text = text[:90] + "…"
                 self.lbl_sync_status.setText(text)
-                self.lbl_sync_status.setToolTip(text)
+                self.lbl_sync_status.setToolTip(full_text)
                 self._set_label_state(self.lbl_sync_status, "danger")
             else:
                 self.lbl_sync_status.setText(prefix + i18n.tr("等待绘画软件前台（当前通道：{name}）", name=name))
@@ -179,10 +190,11 @@ class SyncPanelMixin:
                     err = sync_err[1]
                     if err:
                         text += f" — {err}"
-                        if len(text) > 90:
-                            text = text[:90] + "…"
+                full_text = text
+                if len(text) > 90:
+                    text = text[:90] + "…"
                 self.lbl_sync_status.setText(text)
-                self.lbl_sync_status.setToolTip(text)
+                self.lbl_sync_status.setToolTip(full_text)
                 self._set_label_state(self.lbl_sync_status, "danger")
             else:
                 mode = self.cfg.get("syncSoftware", "csp")
@@ -196,6 +208,12 @@ class SyncPanelMixin:
                 }.get(mode, "")
                 self.lbl_sync_status.setText(i18n.tr("当前同步：{name} {version}", name=name, version=version).strip())
                 self._set_label_state(self.lbl_sync_status, "muted")
+        compat_lbl = getattr(self, "lbl_sync_compat", None)
+        if compat_lbl is not None:
+            compat_key = active_mode if active_mode in _SYNC_VERIFIED_VERSIONS else selected
+            compat_text = _SYNC_VERIFIED_VERSIONS.get(compat_key, "")
+            compat_lbl.setText(i18n.tr(compat_text) if compat_text else "")
+            compat_lbl.setVisible(bool(compat_text))
         self._refresh_ps_bridge_status(ps_status)
         self._refresh_photocraft_bridge_status()
 
@@ -674,6 +692,13 @@ class SyncPanelMixin:
         self.btn_copy_diagnostics.clicked.connect(self._on_copy_diagnostics)
         row_sync_status.addWidget(self.btn_copy_diagnostics, 0)
         cl_sync.addLayout(row_sync_status)
+
+        self.lbl_sync_compat = QLabel("")
+        self.lbl_sync_compat.setWordWrap(True)
+        self.lbl_sync_compat.setObjectName("StatusHint")
+        self._set_label_state(self.lbl_sync_compat, "muted")
+        self.lbl_sync_compat.setVisible(False)
+        cl_sync.addWidget(self.lbl_sync_compat)
 
         grid_sync = QGridLayout()
         grid_sync.setSpacing(8)

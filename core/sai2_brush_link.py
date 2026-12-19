@@ -68,12 +68,15 @@ KNOWN_OFFSETS: dict[str, int] = {
     "after-2026-sai2": 0x4786D0,  # 2026.09.21 build
 }
 
+from core.logging_utils import get_logger, log_throttled
+
+_logger = get_logger("sai2")
 DEBUG = False
 
 
 def _log(msg: str) -> None:
     if DEBUG:
-        print(f"[SAI2Sync] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[SAI2Sync] %s", msg)
 
 
 def _normalize_version(version: str | None) -> str:
@@ -1136,22 +1139,22 @@ class SAI2Sync:
         if layout.main_picker_alpha_addr is not None and picker is not None:
             try:
                 picker.write_picker_alpha(self, plan.main_transparent)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "sai2_picker_alpha", "write_picker_alpha failed: %s", exc)
 
         if (plan.swap_picker and wrote_sub and old_main_picker_16b is not None
                 and layout.sub_picker_addr is not None and picker is not None):
             try:
                 picker.write_sub_picker_raw(self, old_main_picker_16b)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "sai2_sub_raw", "write_sub_picker_raw failed: %s", exc)
         elif (plan.write_sub and not plan.swap_picker and wrote_sub
               and plan.sub_rgb is not None and layout.sub_picker_addr is not None
               and picker is not None):
             try:
                 picker.sync_sub_picker(self, plan.sub_rgb)
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "sai2_sub_sync", "sync_sub_picker failed: %s", exc)
 
         # UI refresh is best effort: the colour itself is already committed.
         try:
@@ -1162,8 +1165,8 @@ class SAI2Sync:
                     picker.sync(self, plan.main_rgb)
             elif plan.refresh_scope == "swatch_only" and self._pid:
                 self.ui_refresher.refresh_swatch_only(self._pid)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_throttled(_logger, "sai2_ui_refresh", "ui_refresher failed: %s", exc)
         return ok
 
     def poll_slots(self) -> SwapPollResult | None:

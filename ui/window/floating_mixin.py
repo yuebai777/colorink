@@ -825,9 +825,9 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                     snapshot, dest,
                     no_focus=bool(getattr(self, "cfg", {}).get("noFocusMode", True)),
                 )
-        if refresh and getattr(self, "stack", None) is not None:
+        if refresh and (stack := getattr(self, "stack", None)) is not None:
             QTimer.singleShot(
-                0, lambda s=getattr(self, "stack", None): animate_panel_landing(s)
+                0, lambda s=stack: animate_panel_landing(s)
             )
         self._refresh_floating_hotkeys_state()
         return True

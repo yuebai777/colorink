@@ -18,6 +18,9 @@ from core import (
     sai2_brush_link,
     udm_brush_link,
 )
+from core.logging_utils import get_logger, log_throttled
+
+_logger = get_logger("memory_sync")
 
 
 def _rgb_close(a: tuple | None, b: tuple | None, tolerance: int = 2) -> bool:
@@ -128,14 +131,14 @@ class MemorySyncThread(QThread):
             try:
                 if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                     self.ps_sync.cleanup_runtime_flags()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "ps_cleanup_mode", "ps cleanup_runtime_flags failed: %s", exc)
         if self.software_mode == 'photocraft' and mode != 'photocraft':
             try:
                 if hasattr(self.photocraft_sync, "disconnect"):
                     self.photocraft_sync.disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "pc_disc_mode", "photocraft disconnect failed: %s", exc)
         self.software_mode = mode
         self._last_synced_color = {}
         self._last_write_ts = {}
@@ -269,13 +272,13 @@ class MemorySyncThread(QThread):
             try:
                 if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                     self.ps_sync.cleanup_runtime_flags()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "ps_cleanup_reset", "ps cleanup_runtime_flags failed: %s", exc)
             try:
                 if hasattr(self.photocraft_sync, "disconnect"):
                     self.photocraft_sync.disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_throttled(_logger, "pc_disc_reset", "photocraft disconnect failed: %s", exc)
 
     def write_color(self, r, g, b, hsv_u32=None, source_space=None, source_values=None,
                     transparent=False, color_index=0, slot_change: bool = False):
@@ -397,18 +400,18 @@ class MemorySyncThread(QThread):
                 self.companion_sync.abort()
             elif hasattr(self.companion_sync, "_disconnect"):
                 self.companion_sync._disconnect()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_throttled(_logger, "companion_stop", "companion abort/disconnect failed: %s", exc)
         try:
             if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                 self.ps_sync.cleanup_runtime_flags()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_throttled(_logger, "ps_cleanup_stop", "ps cleanup_runtime_flags failed: %s", exc)
         try:
             if hasattr(self.photocraft_sync, "abort"):
                 self.photocraft_sync.abort()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_throttled(_logger, "pc_abort_stop", "photocraft abort failed: %s", exc)
         if self.isRunning() and not self.wait(timeout_ms):
             # Detach from parent QObject so Qt never destroys a still-running
             # QThread if a third-party COM call is hung.
@@ -580,7 +583,7 @@ class MemorySyncThread(QThread):
                             old_color = self._last_write_old_color.get(
                                 color_index, self._last_synced_color.get(color_index))
                         if transparent and self.software_mode not in ("companion", "udm", "sai"):
-                            print(f"[Sync] transparent write unsupported in mode '{self.software_mode}' — skipped")
+                            _logger.warning("transparent write unsupported in mode '%s' — skipped", self.software_mode)
                             continue
                         self._last_write_old_color[color_index] = old_color
                         self._last_synced_color[color_index] = (r, g, b)
@@ -1157,7 +1160,7 @@ class MemorySyncThread(QThread):
                 now = time.time()
                 if now - getattr(self, "_last_loop_error_ts", 0.0) > 5.0:
                     self._last_loop_error_ts = now
-                    print(f"[Sync] poll loop error: {e!r}")
+                    _logger.warning("poll loop error: %r", e)
         try:
             if hasattr(self.ps_sync, "cleanup_runtime_flags"):
                 self.ps_sync.cleanup_runtime_flags()

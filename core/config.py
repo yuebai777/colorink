@@ -20,6 +20,9 @@ from core.color_modules import (
     normalize_sv_lock_space,
 )
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("config")
 CFG_NAME = "window-config.json"
 HOTKEY_CFG_NAME = "hotkey-config.json"
 
@@ -112,8 +115,8 @@ def load_window_config():
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 return loaded
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _logger.warning("Failed to load %s (%s); falling back to empty dict", CFG_NAME, exc)
     return {}
 
 def save_window_config(cfg):
@@ -854,6 +857,57 @@ def _backup_before_workspace(backup: Path, raw: bytes) -> None:
         pending.rename(backup)
 
 
+def get_before_workspace_backup_dir() -> Path:
+    """Return the path to the automatic pre-workspace backup directory."""
+    return Path(get_user_data_dir()) / "before-workspace"
+
+
+def has_before_workspace_backup() -> bool:
+    """Return True when a readable pre-workspace hotkey backup exists."""
+    return (get_before_workspace_backup_dir() / HOTKEY_CFG_NAME).is_file()
+
+
+def restore_before_workspace_backup() -> tuple[bool, str]:
+    """Validate and atomically restore ``before-workspace`` settings files.
+
+    Saves a ``before-restore`` copy of the current live settings first so the
+    operation itself is reversible. Returns ``(ok, detail)``.
+    """
+    backup = get_before_workspace_backup_dir()
+    src_hk = backup / HOTKEY_CFG_NAME
+    if not src_hk.is_file():
+        return False, "backup_missing"
+    try:
+        raw_hk = src_hk.read_bytes()
+        parsed_hk = json.loads(raw_hk.decode("utf-8-sig"))
+        if not isinstance(parsed_hk, dict):
+            return False, "backup_invalid"
+        raw_win = _read_if_present(backup / CFG_NAME)
+        if raw_win is not None:
+            parsed_win = json.loads(raw_win.decode("utf-8-sig"))
+            if not isinstance(parsed_win, dict):
+                return False, "backup_invalid"
+    except (OSError, ValueError, TypeError) as exc:
+        _logger.warning("Pre-workspace backup validation failed: %s", exc)
+        return False, "backup_invalid"
+
+    data_dir = Path(get_user_data_dir())
+    try:
+        safety_dir = data_dir / "before-restore"
+        safety_dir.mkdir(parents=True, exist_ok=True)
+        for name in (HOTKEY_CFG_NAME, CFG_NAME):
+            cur = _read_if_present(data_dir / name)
+            if cur is not None:
+                _atomic_write_bytes(safety_dir / name, cur)
+        _atomic_write_bytes(data_dir / HOTKEY_CFG_NAME, raw_hk)
+        if raw_win is not None:
+            _atomic_write_bytes(data_dir / CFG_NAME, raw_win)
+    except OSError as exc:
+        _logger.warning("Failed to restore pre-workspace backup: %s", exc)
+        return False, str(exc)
+    return True, str(backup)
+
+
 def _checked_settings() -> tuple[Path, bytes | None, dict]:
     """Read the original bytes and validated object together for atomic rollback."""
     path = None
@@ -918,8 +972,8 @@ def load_hotkey_config():
                 if not isinstance(loaded, dict):
                     return dict(default_hotkey_config())
                 return merge_imported_config(loaded)
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            _logger.warning("Failed to load %s (%s); falling back to defaults", HOTKEY_CFG_NAME, exc)
     return normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
 
 
@@ -933,8 +987,8 @@ def save_hotkey_config_checked(cfg: dict) -> None:
 def save_hotkey_config(cfg):
     try:
         save_hotkey_config_checked(cfg)
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.warning("Failed to save %s: %s", HOTKEY_CFG_NAME, exc)
 
 
 # ── Settings export / import (backup & restore) ────────────────────────────

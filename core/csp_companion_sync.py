@@ -33,6 +33,10 @@ import sys
 import time
 from typing import TYPE_CHECKING, Callable, TypedDict
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("csp_companion")
+
 if TYPE_CHECKING:
     from PyQt6.QtWidgets import QDialog, QWidget
 
@@ -193,7 +197,7 @@ class _SessionData(TypedDict, total=False):
 
 def _log(msg: str) -> None:
     if _DEBUG:
-        print(f"[CSPCompanion] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[CSPCompanion] %s", msg)
 
 
 # ---------------------------------------------------------------------------

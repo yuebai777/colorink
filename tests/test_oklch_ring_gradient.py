@@ -9,6 +9,7 @@ from PyQt6.QtGui import QImage
 from ui import color_conversions as cc
 from ui.color_model import Color
 from ui.sv_lock import convert_hue
+
 from .test_ringless_support import make_wheel, qapp  # noqa: F401
 
 
@@ -41,7 +42,7 @@ def test_ring_spacing_is_smooth_including_blue_green_and_seam():
     assert sum(steps) == pytest.approx(360)
     assert 0 < min(steps) <= max(steps) < 0.33
     assert max(abs(b - a) for a, b in zip(steps, steps[1:] + steps[:1])) < 0.04
-    stops = {h: a for a, h in cc.oklch_ring_stops()}
+    stops = [cc.hsv_ring_oklch_hue(h) for h in range(360)]
     assert stops[240] - stops[220] > 12
     for h in range(0, 360, 60):
         assert stops[h] == pytest.approx(cc.rgb_to_oklch(*cc.hsv_to_rgb(h, 100, 100))[2])

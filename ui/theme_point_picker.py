@@ -347,7 +347,6 @@ class _ScreenPickerCanvas(QWidget):
         gpos = self._to_global(ev.position().toPoint())
         self._session._on_cursor_moved(gpos, active_canvas=self)
         # Show pointing hand over the cancel button so its affordance is clear
-        local_pt = ev.position().toPoint()
         if not self._cancel_rect.isEmpty() and self._cancel_rect.contains(ev.position()):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:

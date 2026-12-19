@@ -7,7 +7,18 @@
 
 #![allow(non_snake_case)]
 
+mod geometry;
+mod shader;
+
+use geometry::{
+    append_unique_rect, changed_gray_band, compute_screen_target_rects, intersect_rect,
+    OutputTransform, PendingDirty, Vertex, MAX_DIRTY_RECTS, MAX_REGIONS,
+};
+pub use geometry::RegionRect;
+use shader::{compile_shader, SHADER_SRC};
+
 use std::ffi::c_void;
+
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,7 +28,6 @@ use windows::core::{s, Interface};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Direct3D::Fxc::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -41,147 +51,6 @@ extern "system" {
     fn timeEndPeriod(uperiod: u32) -> u32;
 }
 
-const SHADER_SRC: &str = r#"
-struct VS_IN {
-    float2 pos : POSITION;
-    float2 uv  : TEXCOORD0;
-};
-struct VS_OUT {
-    float4 pos : SV_POSITION;
-    float2 uv  : TEXCOORD0;
-};
-
-Texture2D screenTex : register(t0);
-
-VS_OUT VS(VS_IN v) {
-    VS_OUT o;
-    o.pos = float4(v.pos, 0.0, 1.0);
-    o.uv = v.uv;
-    return o;
-}
-
-float3 srgb_to_linear(float3 c) {
-    float3 lo = c / 12.92;
-    float3 hi = pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4));
-    return lerp(lo, hi, step(0.04045, c));
-}
-
-float linear_to_srgb(float c) {
-    if (c <= 0.0031308) return 12.92 * c;
-    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-
-float4 PS_OKLCh(VS_OUT input) : SV_TARGET {
-    float3 col = screenTex.Load(int3(int2(input.uv), 0)).rgb;
-    float3 lin = srgb_to_linear(col);
-    float3 lms = float3(
-        dot(lin, float3(0.4122214708, 0.5363325363, 0.0514459929)),
-        dot(lin, float3(0.2119034982, 0.6806995451, 0.1073969566)),
-        dot(lin, float3(0.0883024619, 0.2817188376, 0.6299787005))
-    );
-    lms = sign(lms) * pow(abs(lms), 1.0 / 3.0);
-    float L = dot(lms, float3(0.2104542553, 0.7936177850, -0.0040720468));
-    float lin_gray = clamp(L * L * L, 0.0, 1.0);
-    float gray = linear_to_srgb(lin_gray);
-    return float4(gray, gray, gray, 1.0);
-}
-
-float4 PS_Luma(VS_OUT input) : SV_TARGET {
-    float3 col = screenTex.Load(int3(int2(input.uv), 0)).rgb;
-    float gray = dot(col, float3(0.2126, 0.7152, 0.0722));
-    return float4(gray, gray, gray, 1.0);
-}
-"#;
-
-#[repr(C)]
-struct Vertex {
-    x: f32,
-    y: f32,
-    u: f32,
-    v: f32,
-}
-
-// Desktop Duplication returns an unrotated surface, even when DesktopCoordinates
-// and ModeDesc describe a portrait desktop. Keep all clipping in desktop pixels.
-#[derive(Clone, Copy)]
-struct OutputTransform {
-    width: i32,
-    height: i32,
-    rotation: DXGI_MODE_ROTATION,
-}
-
-impl OutputTransform {
-    fn new(desc: &DXGI_OUTPUT_DESC) -> Self {
-        let r = desc.DesktopCoordinates;
-        Self {
-            width: r.right - r.left,
-            height: r.bottom - r.top,
-            rotation: desc.Rotation,
-        }
-    }
-
-    fn surface_size(self) -> (u32, u32) {
-        match self.rotation {
-            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270 =>
-                (self.height as u32, self.width as u32),
-            _ => (self.width as u32, self.height as u32),
-        }
-    }
-
-    // Transform pixel edges (exclusive right/bottom), not integer pixel indices.
-    // Interpolation at the pixel center then gives the correct texel for Load.
-    fn surface_edge(self, x: i32, y: i32) -> (i32, i32) {
-        match self.rotation {
-            DXGI_MODE_ROTATION_ROTATE90 => (y, self.width - x),
-            DXGI_MODE_ROTATION_ROTATE180 => (self.width - x, self.height - y),
-            DXGI_MODE_ROTATION_ROTATE270 => (self.height - y, x),
-            _ => (x, y),
-        }
-    }
-
-    fn surface_rect(self, r: RECT) -> RECT {
-        let (x1, y1) = self.surface_edge(r.left, r.top);
-        let (x2, y2) = self.surface_edge(r.right, r.bottom);
-        RECT { left: x1.min(x2), top: y1.min(y2), right: x1.max(x2), bottom: y1.max(y2) }
-    }
-
-    fn desktop_rect(self, r: RECT) -> RECT {
-        let (w, h) = self.surface_size();
-        let inverse = match self.rotation {
-            DXGI_MODE_ROTATION_ROTATE90 => DXGI_MODE_ROTATION_ROTATE270,
-            DXGI_MODE_ROTATION_ROTATE270 => DXGI_MODE_ROTATION_ROTATE90,
-            other => other,
-        };
-        Self { width: w as i32, height: h as i32, rotation: inverse }.surface_rect(r)
-    }
-
-    fn create_quad(self, device: &ID3D11Device) -> windows::core::Result<ID3D11Buffer> {
-        let vertex = |x, y, px, py| {
-            let (u, v) = self.surface_edge(px, py);
-            Vertex { x, y, u: u as f32, v: v as f32 }
-        };
-        let vertices = [
-            vertex(-1.0,  1.0, 0, 0),
-            vertex( 1.0,  1.0, self.width, 0),
-            vertex(-1.0, -1.0, 0, self.height),
-            vertex( 1.0, -1.0, self.width, self.height),
-        ];
-        let desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of_val(&vertices) as u32,
-            Usage: D3D11_USAGE_IMMUTABLE,
-            BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
-            ..Default::default()
-        };
-        let init_data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: vertices.as_ptr().cast(),
-            ..Default::default()
-        };
-        let mut vbo = None;
-        unsafe { device.CreateBuffer(&desc, Some(&init_data), Some(&mut vbo))?; }
-        vbo.ok_or_else(|| windows::Win32::Foundation::E_FAIL.into())
-    }
-}
-
 pub struct ContextWrapper(ID3D11DeviceContext);
 unsafe impl Send for ContextWrapper {}
 unsafe impl Sync for ContextWrapper {}
@@ -200,53 +69,6 @@ struct D3DResources {
 
 unsafe impl Send for D3DResources {}
 unsafe impl Sync for D3DResources {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RegionRect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-const MAX_REGIONS: usize = 64;
-const MAX_DIRTY_RECTS: usize = 16;
-
-#[derive(Clone, Debug, Default)]
-struct PendingDirty {
-    region_gen: u64,
-    full_dirty: bool,
-    rects: Vec<RECT>,
-}
-
-impl PendingDirty {
-    fn begin_capture(&mut self, region_gen: u64) {
-        if self.region_gen != region_gen {
-            self.full_dirty = false;
-            self.rects.clear();
-            self.region_gen = region_gen;
-        }
-    }
-
-    fn push_full(&mut self) {
-        self.full_dirty = true;
-        self.rects.clear();
-    }
-
-    fn push_rect(&mut self, r: RECT) {
-        if !self.full_dirty {
-            append_unique_rect(&mut self.rects, r);
-        }
-    }
-
-    fn take(&mut self) -> (bool, Vec<RECT>) {
-        let full = self.full_dirty;
-        self.full_dirty = false;
-        let rects = std::mem::take(&mut self.rects);
-        (full, rects)
-    }
-}
 
 struct ScreenChannels {
     output_idx: usize,
@@ -521,32 +343,6 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
     }
 }
 
-fn compile_shader(src: &str, entry: &str, target: &str) -> windows::core::Result<ID3DBlob> {
-    unsafe {
-        let mut blob = None;
-        let mut error = None;
-        let entry_c = std::ffi::CString::new(entry).unwrap();
-        let target_c = std::ffi::CString::new(target).unwrap();
-        let hr = D3DCompile(
-            src.as_ptr() as *const c_void,
-            src.len(),
-            None,
-            None,
-            None,
-            windows::core::PCSTR(entry_c.as_ptr() as *const u8),
-            windows::core::PCSTR(target_c.as_ptr() as *const u8),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut blob,
-            Some(&mut error),
-        );
-        if let Err(e) = hr {
-            return Err(e);
-        }
-        Ok(blob.unwrap())
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
     if active {
@@ -640,67 +436,6 @@ fn attach_input_desktop() {
             let _ = SetThreadDesktop(hdesk);
         }
     }
-}
-
-fn intersect_rect(a: &RECT, b: &RECT) -> Option<RECT> {
-    let left = a.left.max(b.left);
-    let top = a.top.max(b.top);
-    let right = a.right.min(b.right);
-    let bottom = a.bottom.min(b.bottom);
-    if right > left && bottom > top {
-        Some(RECT { left, top, right, bottom })
-    } else {
-        None
-    }
-}
-
-fn append_unique_rect(dst: &mut Vec<RECT>, candidate: RECT) {
-    if candidate.right <= candidate.left || candidate.bottom <= candidate.top {
-        return;
-    }
-    // Several captured frames can be pending before one draw. In particular,
-    // avoid shading and reading back the same full 4K surface multiple times.
-    if dst.iter().any(|r| intersect_rect(r, &candidate) == Some(candidate)) {
-        return;
-    }
-    dst.retain(|r| intersect_rect(r, &candidate) != Some(*r));
-    if dst.len() < MAX_DIRTY_RECTS {
-        dst.push(candidate);
-    } else {
-        let last = dst.last_mut().unwrap();
-        last.left = last.left.min(candidate.left);
-        last.top = last.top.min(candidate.top);
-        last.right = last.right.max(candidate.right);
-        last.bottom = last.bottom.max(candidate.bottom);
-    }
-}
-
-// A layered-window blit can itself mark the entire overlay dirty in DXGI,
-// even with the window excluded from capture. Break that feedback loop by
-// updating only the band of rows whose output pixels actually changed.
-// Both shaders produce opaque gray BGRA, so one byte per pixel is exact.
-fn changed_gray_band<'a>(
-    last_gray: &mut [u8],
-    width: usize,
-    area: RECT,
-    mut read_row: impl FnMut(usize) -> &'a [u8],
-) -> Option<RECT> {
-    let mut top = area.bottom;
-    let mut bottom = area.top;
-    for y in area.top..area.bottom {
-        let offset = y as usize * width;
-        let old = &mut last_gray[offset + area.left as usize..offset + area.right as usize];
-        let mut changed = 0u8;
-        for (gray, pixel) in old.iter_mut().zip(read_row(y as usize).chunks_exact(4)) {
-            changed |= *gray ^ pixel[0];
-            *gray = pixel[0];
-        }
-        if changed != 0 {
-            top = top.min(y);
-            bottom = y + 1;
-        }
-    }
-    (bottom > top).then_some(RECT { top, bottom, ..area })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1054,47 +789,6 @@ fn capture_worker_thread(
         }
     }
     println!("[Capture {}] Exiting cleanly.", output_idx);
-}
-
-fn compute_screen_target_rects(
-    screen_rect: &RECT,
-    output_idx: usize,
-    req_target: i32,
-    reg_en: bool,
-    regions: &[RegionRect],
-    out: &mut Vec<(i32, i32, i32, i32, i32, i32)>,
-) {
-    out.clear();
-    if reg_en {
-        for r in regions {
-            if r.w <= 0 || r.h <= 0 {
-                continue;
-            }
-            let ix1 = r.x.max(screen_rect.left);
-            let iy1 = r.y.max(screen_rect.top);
-            let ix2 = (r.x + r.w).min(screen_rect.right);
-            let iy2 = (r.y + r.h).min(screen_rect.bottom);
-            if ix2 > ix1 && iy2 > iy1 {
-                let win_w = ix2 - ix1;
-                let win_h = iy2 - iy1;
-                let local_left = ix1 - screen_rect.left;
-                let local_top = iy1 - screen_rect.top;
-                out.push((ix1, iy1, win_w, win_h, local_left, local_top));
-            }
-        }
-    } else {
-        if req_target >= 0 && req_target as usize != output_idx {
-            return;
-        }
-        let x = screen_rect.left;
-        let y = screen_rect.top;
-        let win_w = (screen_rect.right - screen_rect.left).max(1);
-        let raw_h = (screen_rect.bottom - screen_rect.top).max(1);
-        // 伪全屏：每个显示器底部保留 2~4 物理像素不覆盖滤镜，避免触发 Windows DWM 全屏独占/DirectFlip 引起的卡顿
-        let margin_h = if raw_h > 8 { (raw_h / 500).clamp(2, 4) } else { 0 };
-        let win_h = raw_h - margin_h;
-        out.push((x, y, win_w, win_h, 0, 0));
-    }
 }
 
 struct TopologyState {

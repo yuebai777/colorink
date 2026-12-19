@@ -95,12 +95,15 @@ MODE_TOL_LEVELS = 2.5      # memory signal (slot + picker fields)
 LABEL_TOL_LEVELS = 5.0     # SAI's numeric read-outs are integers: coarser
 LABEL_MARGIN_LEVELS = 3.0  # ...so only trust them when the runner-up is far off
 
+from core.logging_utils import get_logger
+
+_logger = get_logger("sai2_ui_sync")
 DEBUG = False
 
 
 def _log(msg: str) -> None:
     if DEBUG:
-        print(f"[SAI2UiSync] {msg}", file=sys.stderr, flush=True)
+        _logger.info("[SAI2UiSync] %s", msg)
 
 
 # ── pure helpers (unit-tested without SAI) ────────────────────────────────
