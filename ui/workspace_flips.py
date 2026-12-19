@@ -329,7 +329,8 @@ class _Board(QWidget):
         self.empty = QLabel()
         self.empty.setWordWrap(True)
         box = QVBoxLayout(self)
-        box.setContentsMargins(0, _GROUP_GAP, 0, _GROUP_GAP)
+        # Leave room for a two-line hint above three groups in the compact editor.
+        box.setContentsMargins(0, _GAP, 0, _GAP)
         box.setSpacing(_GROUP_GAP)
         box.addWidget(self.empty)
         box.addStretch()

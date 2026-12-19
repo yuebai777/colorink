@@ -51,15 +51,17 @@ def test_live_appearance_wins_over_global_config():
     assert changed['bar_text'] != t['bar_text']
 
 
-def test_open_workspace_repaints_without_layout_edits(tmp_path):
+@pytest.mark.parametrize('language', ['zh', 'en'])
+def test_open_workspace_repaints_without_layout_edits(tmp_path, language):
     result = subprocess.run(
-        [sys.executable, '-X', 'faulthandler', '-u', '-c', _SCENARIO], cwd=Path(__file__).resolve().parents[1],
+        [sys.executable, '-X', 'faulthandler', '-u', '-c', _SCENARIO, language], cwd=Path(__file__).resolve().parents[1],
         env=dict(os.environ, QT_QPA_PLATFORM='offscreen', APPDATA=str(tmp_path), PYTHONIOENCODING='utf-8'),
         capture_output=True, check=False, text=True, encoding='utf-8', errors='replace', timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr[-2500:]
 
 
 _SCENARIO = r'''
+import sys
 from unittest.mock import patch
 from PyQt6.QtCore import QEvent, QPointF, QTimer
 from PyQt6.QtGui import QEnterEvent
@@ -72,7 +74,7 @@ from ui.workspace_theme import workspace_theme
 
 app = QApplication([])
 cfg = config.default_hotkey_config()
-cfg.update({'ui-theme': 'black', 'onlyShowInCsp': False, 'hideOnPopupMenu': False,
+cfg.update({'language': sys.argv[1], 'ui-theme': 'black', 'onlyShowInCsp': False, 'hideOnPopupMenu': False,
             'showColorWheel': True, 'showSlidersMixer': False})
 config.save_hotkey_config(cfg)
 
@@ -114,7 +116,9 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
         assert pixel(e.library, tab.x() + tab.width() // 2, bottom) == theme['accent']
         assert pixel(e.library, tab.x() + 3, bottom) == theme['bg']
         tools = e.library._filters['tools']
-        assert pixel(e.library, tools.x() + 3, tools.y() + 3) == theme['bg']
+        # The English caption can fill the tab. Sample the unselected
+        # underline strip, below the glyphs, where the background must show.
+        assert pixel(e.library, tools.x() + tools.width() // 2, tools.geometry().bottom()) == theme['bg']
         added = e.library._cards['wheel.hsv']
         idle = e.library._cards[registry.MIXER]
         assert added.isChecked() and not idle.isChecked()

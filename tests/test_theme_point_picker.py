@@ -362,7 +362,11 @@ def appearance_env(qapp, monkeypatch):
     main_win.deleteLater()
 
 
-def test_eyedropper_row_shows_swatch_and_disables_sync_until_set(appearance_env, qapp):
+@pytest.mark.parametrize(("language", "unset"), [("zh", "未设定"), ("en", "Not set")])
+def test_eyedropper_row_shows_swatch_and_disables_sync_until_set(appearance_env, qapp, monkeypatch, language, unset):
+    from core import i18n
+
+    monkeypatch.setattr(i18n, "_current_language", language)
     main_win, sidebar, _ = appearance_env
     sidebar.combo_theme.setCurrentIndex(sidebar.combo_theme.findData("eyedropper"))
     sidebar.save_settings()
@@ -371,7 +375,7 @@ def test_eyedropper_row_shows_swatch_and_disables_sync_until_set(appearance_env,
     assert not sidebar._eye_row_bar.isHidden()
     assert not sidebar._eye_hint_lbl.isHidden()
     assert not sidebar._eye_btn_sync_bar.isEnabled()
-    assert sidebar._eye_lbl_bar.text() == "未设定"
+    assert sidebar._eye_lbl_bar.text() == unset
 
     sidebar._eye_target = "bar"
     sidebar._on_eyedropper_point_picked(146, 408, hex_color="#2a2d34")

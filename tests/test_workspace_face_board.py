@@ -119,7 +119,11 @@ def drag(page, source, pos, *, result=MOVE, hover=None):
         assert state() == before
 
 
-def test_compact_controls_and_themed_grip(page):
+@pytest.mark.parametrize('language', ['zh', 'en'])
+def test_compact_controls_and_themed_grip(page, app, monkeypatch, language):
+    monkeypatch.setattr(i18n, '_current_language', language)
+    page.refresh()
+    app.processEvents()
     assert page.scroll.verticalScrollBar().maximum() == 0
     for button in page.findChildren(QPushButton):
         assert 18 <= button.height() <= 22
