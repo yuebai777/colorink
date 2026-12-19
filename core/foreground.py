@@ -1154,26 +1154,38 @@ class StylusFocusGuard:
         if not self.enabled():
             return False
         try:
+            import win32con
             import win32gui
             import win32process
         except ImportError:
             return False
-        found = {"hwnd": 0, "tid": 0, "pid": 0}
+        found = None
 
         def _cb(hwnd, _extra):
-            if found["hwnd"]:
-                return False
+            nonlocal found
+            # pywin32 can raise on an early FALSE if a prior API left a
+            # nonzero last-error. Finish the walk without any more queries.
+            if found is not None:
+                return True
             try:
                 if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
                     return True
                 tid, pid = win32process.GetWindowThreadProcessId(hwnd)
                 if not pid or pid == os.getpid():
                     return True
-                if self._is_drawing_app(pid):
-                    found["hwnd"] = int(hwnd)
-                    found["tid"] = int(tid or 0)
-                    found["pid"] = int(pid or 0)
-                    return False
+                if not self._is_drawing_app(pid):
+                    return True
+                # CSP 5.2 puts multiple visible 1x1 windows and floating
+                # palettes above its canvas. Follow the full owner chain.
+                root = win32gui.GetAncestor(hwnd, win32con.GA_ROOTOWNER)
+                if not root or not win32gui.IsWindowEnabled(root):
+                    return True
+                if root != hwnd:
+                    tid, root_pid = win32process.GetWindowThreadProcessId(root)
+                    if (root_pid != pid or not win32gui.IsWindowVisible(root)
+                            or win32gui.IsIconic(root)):
+                        return True
+                found = int(root), int(tid or 0), int(pid)
             except Exception:
                 pass
             return True
@@ -1182,10 +1194,10 @@ class StylusFocusGuard:
             win32gui.EnumWindows(_cb, None)
         except Exception:
             return False
-        if not found["hwnd"]:
+        if found is None:
             _focus_debug("fallback capture: no drawing app window found")
             return False
-        self._hwnd, self._tid, self._pid = found["hwnd"], found["tid"], found["pid"]
+        self._hwnd, self._tid, self._pid = found
         _focus_debug("fallback capture ok: hwnd", self._hwnd, "pid", self._pid)
         return True
 
@@ -1246,14 +1258,7 @@ class StylusFocusGuard:
     # -- 交还 -----------------------------------------------------------
     @staticmethod
     def _is_drawing_app(pid: int) -> bool:
-        """capture 到的那个窗口是不是受支持的画图软件（PS / SAI / CSP / UDM）。
-
-        对画图软件**不做**"我们是否确实拿到了前台/焦点"的检查：WinTab 的上下文
-        焦点可能在驱动层就被换走了（我们自己的窗口没有激活、`GetFocus()` 也是 0，
-        看起来什么都没丢），但 PS 那边已经把上下文挂起了。重申一次激活 + 焦点是
-        **幂等**的 —— 本来就是我们的前台/焦点时这两个调用什么也不会发生 ——
-        却能保证笔回到画布之前上下文已经恢复。
-        """
+        """识别受支持的绘画进程。交还策略由 restore 按软件和当前前台决定。"""
         if not pid:
             return False
         try:
@@ -1347,6 +1352,22 @@ class StylusFocusGuard:
                 # 拿走）不会命中这个分支，仍走完整交还。
                 _focus_debug("restore skip: target already holds foreground+focus", hwnd)
                 return True
+            if (not self.forced() and target_is_drawing_app
+                    and identify_drawing_app(exe_name=_resolve_process_exe(pid)) == "csp"):
+                # A different CSP HWND can already own the canvas or a dialog.
+                # Never join its input queue on pen-up: a busy UI thread would
+                # then stall our own input. Only return foreground we took.
+                fg = win32gui.GetForegroundWindow()
+                if not fg:
+                    return False
+                _, fg_pid = win32process.GetWindowThreadProcessId(fg)
+                if fg_pid != os.getpid():
+                    return fg_pid == pid
+                if (not win32gui.IsWindowEnabled(hwnd)
+                        or win32process.GetWindowThreadProcessId(hwnd)[1] != pid):
+                    return False
+                win32gui.SetForegroundWindow(hwnd)
+                return win32gui.GetForegroundWindow() == hwnd
             if (not self.forced() and not target_is_drawing_app
                     and not self.we_hold_input()):
                 _focus_debug("restore skip: we hold neither foreground nor focus")

@@ -9,6 +9,7 @@ import ctypes
 import os
 import sys
 import time
+import weakref
 from typing import Any, cast
 
 import win32api
@@ -19,6 +20,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 from core.foreground import focus_guard
 from core.logging_utils import get_logger
+from ui.chrome_opacity import CHROME_ALPHA_FLOOR
 
 _logger = get_logger("picker_overlay")
 
@@ -107,6 +109,33 @@ def _handle_win_mouseactivate(eventType, message) -> tuple[bool, int]:
         except Exception:
             pass
     return False, 0
+
+
+class _PickerSurface(QWidget):
+    """A hit target for the blank cursor, scoped to one screen during a pick."""
+
+    def __init__(self, picker):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Alpha zero lets hit testing fall through to the canvas. Sample the
+        # actual colors from the snapshots taken before these windows show.
+        self.setWindowOpacity(CHROME_ALPHA_FLOOR)
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self._picker = weakref.proxy(picker)
+
+    def nativeEvent(self, eventType, message):
+        return _handle_win_mouseactivate(eventType, message)
+
+    # Fallback for drivers that deliver Qt events without a low-level click.
+    def mousePressEvent(self, event):
+        if self._picker.is_active:
+            self._picker.mousePressEvent(event)
+
+    def wheelEvent(self, event):
+        if self._picker.is_active:
+            self._picker.wheelEvent(event)
 
 
 class CursorDot(QWidget):
@@ -311,7 +340,7 @@ class ColorPickerOverlay(QWidget):
         self._sample_size = 1
         self._cap_size = 2 * _RADIUS + 1
         self._radius = _RADIUS
-        self._cursor_hidden = False  # SetSystemCursor replaced OCR_NORMAL/OCR_CROSS with a blank cursor
+        self._cursor_surfaces: list[_PickerSurface] = []
         self._shots = []  # list of (QScreen, QImage, QRect geometry, float dpr) snapshots captured at start()
         self._frozen = False
         self._freeze_pos = None
@@ -335,8 +364,6 @@ class ColorPickerOverlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        # Qt's own cursor is made transparent here — see _hide_cursor() for the
-        # system-wide replacement that hides the cursor on the rest of desktop too
         self.setCursor(Qt.CursorShape.BlankCursor)
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -392,51 +419,28 @@ class ColorPickerOverlay(QWidget):
         self._shots=shots
 
     def _hide_cursor(self):
-        """Hide the system cursor globally for the duration of the pick.
-
-        ShowCursor(False) alone is unreliable in a Qt app: it is thread-local
-        refcounted, and Qt's own hover/cursor-switch logic routinely balances
-        it back to visible, so the cursor reappears as soon as the mouse moves
-        over our widget.  Screen-capture tools (Snipaste, QQ Screenshot, …)
-        use a different approach: build a 1×1 fully-transparent cursor and
-        substitute it into the system cursor table via SetSystemCursor.
-
-        We replace OCR_NORMAL (32512, the default arrow — used whenever the
-        mouse is outside our window) and OCR_CROSS (32515, the cross — what Qt
-        was previously showing on our widget) so the cursor is invisible
-        everywhere on the desktop while picking.  _show_cursor() restores the
-        defaults via SystemParametersInfo(SPI_SETCURSORS), the canonical way to
-        reset the whole system cursor table.
-        """
-        if self._cursor_hidden:
-            return
-        # 1×1 transparent cursor: AND mask all 0xFF (transparent), XOR mask all 0.
-        # 1-bpp masks are padded to a 4-byte row boundary → 4 bytes per plane.
-        andmask = (ctypes.c_ubyte * 4)(0xFF, 0xFF, 0xFF, 0xFF)
-        xormask = (ctypes.c_ubyte * 4)(0x00, 0x00, 0x00, 0x00)
-        blank = ctypes.windll.user32.CreateCursor(None, 0, 0, 1, 1, andmask, xormask)
-        if not blank:
-            return
-        # OCR_NORMAL=32512, OCR_CROSS=32515 — both covered for in-window & out-window cases
-        try:
-            ctypes.windll.user32.SetSystemCursor(blank, 32512)
-            ctypes.windll.user32.SetSystemCursor(blank, 32515)
-            self._cursor_hidden = True
-        except Exception:
-            pass
+        # Never change Windows' shared cursor table, even on abnormal exit.
+        # Reuse the backing windows and refresh geometry for mixed-DPI setups.
+        screens = QApplication.screens()
+        while len(self._cursor_surfaces) > len(screens):
+            surface = self._cursor_surfaces.pop()
+            surface.hide()
+            surface.deleteLater()
+        for i, screen in enumerate(screens):
+            if i == len(self._cursor_surfaces):
+                self._cursor_surfaces.append(_PickerSurface(self))
+            surface = self._cursor_surfaces[i]
+            surface.setScreen(screen)
+            surface.setGeometry(screen.geometry())
+            _apply_win_noactivate(surface)
+            surface.show()
+            _apply_win_noactivate(surface)
 
     def _show_cursor(self):
-        if not self._cursor_hidden:
+        if not any(surface.isVisible() for surface in self._cursor_surfaces):
             return
-        self._cursor_hidden = False
-        # SPI_SETCURSORS (0x0057) tells user32 to reset EVERY system cursor
-        # (arrow, I-beam, cross, hand, …) back to its registry default.  This is
-        # the safest restore path — it does not depend on us remembering what
-        # was there before we overwrote it.
-        try:
-            ctypes.windll.user32.SystemParametersInfoW(0x0057, 0, None, 0)
-        except Exception:
-            pass
+        for surface in self._cursor_surfaces:
+            surface.hide()
         # NOTE: 这里以前会再调 SetCursorPos(pos+1) / SetCursorPos(pos) 去"催"
         # 前台画图软件重画笔刷光标。那两次调用是**注入合成鼠标移动**，而且正好
         # 发生在"取色确认、笔尖开始往画布移动"的同一瞬间 —— WinTab 应用
@@ -573,12 +577,28 @@ class ColorPickerOverlay(QWidget):
         # so neither appears in the captured pixels.  _tick() will sample from
         # these still images instead of the live desktop.
         self._capture_all_screens()
+        try:
+            self._show_picker_windows()
+        except Exception:
+            # An unplugged display can invalidate geometry/handles between
+            # capture and show. Never leave a hook or hit surface behind.
+            self.stop()
+            _logger.exception("Could not show picker windows")
+            return
+        self._timer.start()
+        self._watchdog.start()
+        self.activated.emit()
+        # A click can already be waiting after show(). The first tick may
+        # stop the picker, so it must be able to undo activation completely.
+        self._tick()
+
+    def _show_picker_windows(self):
         if _hook_dll:
             _hook_dll.install()
         # Re-arming the hook makes a previous drain moot (install() reuses the
         # live hook and keeps any owed UP counted).
         self._drain_timer.stop()
-        self._hide_cursor()          # hide the system cursor — leave only the custom cross-hair dot
+        self._hide_cursor()
         # Apply no-activate before show() so the native windows are created
         # with WS_EX_NOACTIVATE and Qt cannot activate them while showing;
         # re-apply after show() in case show recreated the native handle.
@@ -596,10 +616,6 @@ class ColorPickerOverlay(QWidget):
         self.show()
         self.raise_()
         self._apply_noactivate()
-        self._timer.start()
-        self._tick()
-        self._watchdog.start()
-        self.activated.emit()
 
     def _watchdog_stop(self):
         if self._active:
@@ -724,13 +740,11 @@ class ColorPickerOverlay(QWidget):
         self._timer.stop()
         self._watchdog.stop()
         self._release_hook()
-        self._show_cursor()          # restore the system cursor we hid in start()
+        self._show_cursor()
         self._dot.hide()
         self._hint_hud.hide()
         self.hide()
-        # 交还激活/焦点：颜色已经交给同步线程，用户在往画布移动的路上就把
-        # PS 的 WinTab 上下文恢复掉，别等落笔那一刻才握手。但要等确认取色
-        # 的那下鼠标键真正抬起再还（见 _schedule_focus_restore）。
+        # 在笔回到画布前交还焦点。确认键仍按下时，等它松开再还。
         self._schedule_focus_restore()
         self._shots = []  # free the snapshots
         self._frozen = False
@@ -756,7 +770,9 @@ class ColorPickerOverlay(QWidget):
         self._focus_restore_deadline = 0.0
         self._dot.close()
         self._hint_hud.close()
-        self._show_cursor()          # ensure the cursor never gets stuck hidden if the widget is closed mid-pick
+        self._show_cursor()
+        for surface in self._cursor_surfaces:
+            surface.close()
         if _hook_dll:
             # Force-free: the widget is going away, so the drain timer can no
             # longer run to completion.  Close/shutdown is not the moment the
@@ -898,6 +914,10 @@ class ColorPickerOverlay(QWidget):
         """
         exact = self._sample_pos(sample_pos)
         r, g, b = exact if exact is not None else self._center_color
+        if not ctrl_down:
+            # Qt delivers colorPicked synchronously. Remove the input surfaces
+            # and reticle before rebuilding gradients or dispatching the write.
+            self.stop()
         self.colorPicked.emit(r, g, b)
         if ctrl_down:
             self._continuous_active = True
@@ -906,8 +926,18 @@ class ColorPickerOverlay(QWidget):
             self._watchdog.start()  # extend timeout across multi-pick sessions
             self.update()
             return False
-        self.stop()
         return True
+
+    def _sampling_point(self, pos: QPoint) -> QPoint:
+        if self._frozen and self._freeze_pos is not None:
+            return self._freeze_pos
+        if self._shift_origin is not None:
+            if self._shift_axis == 'X':
+                return QPoint(pos.x(), self._shift_origin.y())
+            if self._shift_axis == 'Y':
+                return QPoint(self._shift_origin.x(), pos.y())
+            return self._shift_origin
+        return pos
 
     def _tick(self):
         if not self._active:
@@ -987,18 +1017,7 @@ class ColorPickerOverlay(QWidget):
             return
 
         # 5. Resolve sampling position
-        if self._frozen and self._freeze_pos is not None:
-            sample_pos = self._freeze_pos
-        elif shift_down and self._shift_origin is not None:
-            if self._shift_axis == 'X':
-                sample_pos = QPoint(raw_cursor.x(), self._shift_origin.y())
-            elif self._shift_axis == 'Y':
-                sample_pos = QPoint(self._shift_origin.x(), raw_cursor.y())
-            else:
-                sample_pos = self._shift_origin
-        else:
-            sample_pos = raw_cursor
-
+        sample_pos = self._sampling_point(raw_cursor)
         self._active_sample_pos = sample_pos
         self._cursor_pos = raw_cursor
 
@@ -1199,7 +1218,7 @@ class ColorPickerOverlay(QWidget):
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton:
-            pos = getattr(self, "_active_sample_pos", None) or QCursor.pos()
+            pos = self._sampling_point(ev.globalPosition().toPoint())
             ctrl_down = bool(ev.modifiers() & Qt.KeyboardModifier.ControlModifier) or self._ctrl_down
             self._handle_left_pick(pos, ctrl_down)
         elif ev.button() == Qt.MouseButton.RightButton:

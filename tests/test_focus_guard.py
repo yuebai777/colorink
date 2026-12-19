@@ -47,6 +47,8 @@ class _FakeUser32:
         self.exists = True
         self.after_foreground = None  # SetForegroundWindow 之后的"新前台"
         self.top_windows = []         # EnumWindows 按 Z 序返回的顶层窗口
+        self.root_owners = {}
+        self.disabled = set()
         self.visible_map = {}         # hwnd -> bool（缺省回落到 self.visible）
         self.iconic_map = {}          # hwnd -> bool（缺省回落到 self.iconic）
         self.gui_info = _FakeGuiThreadInfo()  # 前台线程的焦点窗口（0=无）
@@ -69,6 +71,12 @@ class _FakeUser32:
 
     def IsIconic(self, hwnd):
         return self.iconic_map.get(hwnd, self.iconic)
+
+    def GetAncestor(self, hwnd, flag):
+        return self.root_owners.get(hwnd, hwnd)
+
+    def IsWindowEnabled(self, hwnd):
+        return hwnd not in self.disabled
 
     def EnumWindows(self, callback, extra):
         for hwnd in self.top_windows:
@@ -207,6 +215,59 @@ def test_fallback_returns_false_without_drawing_app(monkeypatch):
 
     assert g.capture_drawing_app_fallback() is False
     assert g._hwnd == 0                    # 找不到就维持原样，绝不抢非画图软件
+
+
+def test_csp_fallback_targets_canvas_owner_even_when_enum_stop_raises(monkeypatch):
+    # CSP 5.2.1 has several 1x1 owned windows ahead of the actual frame.
+    env = _Win32Env(monkeypatch, pids={101: _OTHER_PID, 100: _OTHER_PID})
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "clipstudiopaint.exe")
+    env.user32.root_owners[101] = 100
+
+    def enum_windows(callback, extra):
+        for hwnd in (101, 100):
+            if not callback(hwnd, extra):
+                raise OSError(2, "EnumWindows")  # pywin32 can report stale last-error on early stop
+
+    env.user32.EnumWindows = enum_windows
+    guard = StylusFocusGuard()
+    assert guard.capture_drawing_app_fallback()
+    assert guard._hwnd == 100
+
+
+def test_fallback_does_not_activate_csp_helpers_while_main_is_disabled(monkeypatch):
+    env = _Win32Env(monkeypatch, pids={101: _OTHER_PID, 100: _OTHER_PID})
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "clipstudiopaint.exe")
+    env.user32.top_windows = [101, 100]
+    env.user32.root_owners[101] = 100
+    env.user32.disabled.add(100)
+    assert not StylusFocusGuard().capture_drawing_app_fallback()
+
+
+@pytest.mark.parametrize("foreground, restored", [(101, True), (300, False)])
+def test_csp_pen_release_leaves_other_foreground_windows_alone(monkeypatch, foreground, restored):
+    env = _Win32Env(monkeypatch, pids={100: _OTHER_PID, 101: _OTHER_PID, 300: _OTHER_PID + 1})
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "clipstudiopaint.exe")
+    guard = StylusFocusGuard()
+    env.user32.foreground = 100
+    assert guard.capture()
+    env.user32.foreground = foreground
+    env.user32.gui_info.hwndFocus = foreground
+    assert guard.restore() is restored
+    assert env.proc.calls == []  # never couple the UI thread to a busy CSP input queue
+    assert env.user32.calls == []
+
+
+def test_csp_return_from_palette_avoids_synchronous_cross_thread_focus(monkeypatch):
+    env = _Win32Env(monkeypatch, pids={100: _OTHER_PID, 200: _MY_PID})
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "clipstudiopaint.exe")
+    guard = StylusFocusGuard()
+    env.user32.foreground = 100
+    assert guard.capture()
+    env.user32.foreground = 200
+    env.user32.after_foreground = 100
+    assert guard.restore()
+    assert env.user32.calls == [("SetForegroundWindow", 100)]
+    assert env.proc.calls == []
 
 
 def test_capture_disabled_by_env(monkeypatch):
@@ -567,6 +628,22 @@ def test_mouse_press_does_not_touch_the_guard(qapp, monkeypatch):
         host.close()
 
     assert (rec.captured, rec.restored) == (0, 0)
+
+
+def test_active_picker_owns_pen_focus_until_click_drains(qapp, monkeypatch):
+    from types import SimpleNamespace
+    import ui.window.layout as layout
+
+    rec = _RecordingGuard()
+    monkeypatch.setattr(layout, "focus_guard", rec)
+    host = _layout_host()
+    host.picker_overlay = SimpleNamespace(is_active=True)
+    try:
+        host.eventFilter(host, _FakeEvent(QEvent.Type.TabletPress))
+        host.eventFilter(host, _FakeEvent(QEvent.Type.TabletRelease))
+        assert (rec.captured, rec.restored) == (0, 0)
+    finally:
+        host.close()
 
 
 def test_resolve_thread_focus_uses_ctypes_when_win32gui_lacks_api(monkeypatch):

@@ -196,6 +196,89 @@ def test_start_resets_a_pending_focus_restore(qapp, monkeypatch):
         overlay._focus_restore_timer.stop()
 
 
+def test_first_tick_pick_does_not_leave_sync_paused(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from ui.window.hotkey_mixin import HotkeyMixin
+
+    overlay = _make_overlay(monkeypatch, _RecGuard(), _FakeWin32Api())
+    host = SimpleNamespace(sync_thread=SimpleNamespace(paused=False))
+    overlay.activated.connect(lambda: HotkeyMixin._on_picker_activated(host))
+    overlay.deactivated.connect(lambda: HotkeyMixin._on_picker_deactivated(host))
+    monkeypatch.setattr(overlay, "_capture_all_screens", lambda: None)
+    monkeypatch.setattr(overlay, "_hide_cursor", lambda: None)
+    monkeypatch.setattr(cpo._hook_dll, "left_clicked", lambda: 1)
+    try:
+        overlay.start()
+        assert not overlay.is_active
+        assert not host.sync_thread.paused
+        assert not overlay._watchdog.isActive()
+    finally:
+        overlay.close()
+
+
+def test_single_pick_removes_cursor_and_input_surfaces_before_color_handlers(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint
+
+    overlay = _make_overlay(monkeypatch, _RecGuard(), _FakeWin32Api())
+    monkeypatch.setattr(overlay, "_capture_all_screens", lambda: None)
+    observed = []
+    overlay.colorPicked.connect(lambda *rgb: observed.append((
+        rgb, overlay.is_active, overlay._dot.isVisible(),
+        any(surface.isVisible() for surface in overlay._cursor_surfaces),
+    )))
+    try:
+        overlay.start()
+        overlay._center_color = (45, 67, 89)
+        overlay._handle_left_pick(QPoint(10, 10), False)
+        assert observed == [((45, 67, 89), False, False, False)]
+    finally:
+        overlay.close()
+
+
+def test_picker_startup_failure_releases_input_surfaces_and_hook(qapp, monkeypatch):
+    overlay = _make_overlay(monkeypatch, _RecGuard(), _FakeWin32Api())
+    monkeypatch.setattr(overlay, "_capture_all_screens", lambda: None)
+    released = []
+    monkeypatch.setattr(cpo._hook_dll, "uninstall", lambda: released.append(True))
+
+    def fail():
+        raise RuntimeError("monitor removed during picker startup")
+
+    monkeypatch.setattr(overlay._dot, "_apply_noactivate", fail)
+    try:
+        overlay.start()
+        assert not overlay.is_active
+        assert not any(surface.isVisible() for surface in overlay._cursor_surfaces)
+        assert not overlay._hint_hud.isVisible()
+        assert released == [True]
+    finally:
+        overlay.close()
+
+
+def test_surface_click_samples_at_pen_even_before_next_tick(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtTest import QTest
+
+    overlay = _make_overlay(monkeypatch, _RecGuard(), _FakeWin32Api())
+    monkeypatch.setattr(overlay, "_capture_all_screens", lambda: None)
+    picked = []
+    overlay.colorPicked.connect(lambda *rgb: picked.append(rgb))
+    try:
+        overlay.start()
+        surface = overlay._cursor_surfaces[0]
+        shot = QImage(32, 32, QImage.Format.Format_RGB32)
+        shot.fill(0xff000000)
+        shot.setPixel(20, 21, 0xffabcdef)
+        overlay._shots = [(None, shot, surface.geometry(), 1.0)]
+        overlay._active_sample_pos = surface.mapToGlobal(QPoint(2, 2))
+        QTest.mouseClick(surface, Qt.MouseButton.LeftButton, pos=QPoint(20, 21))
+        assert picked == [(171, 205, 239)]
+        assert not overlay.is_active
+    finally:
+        overlay.close()
+
+
 def test_start_falls_back_when_capture_finds_our_own_foreground(qapp, monkeypatch):
     """capture 放弃（前台是我们自己）时，start() 走画图软件兜底采集。"""
     guard = _RecGuard(capture_result=False)

@@ -421,8 +421,10 @@ class HotkeyMixin:
                 # stalling the 60 fps tick for 200 ms.
                 self.sync_thread.request_paused_write_flush()
             else:
-                self.sync_thread.flush_pending_writes()
-                _logger.debug("[Picker] Picked color RGB(%s, %s, %s) and flushed to sync", r, g, b)
+                # The picker has already resumed the writer. Wake it without
+                # waiting on the UI thread for e.g. a Companion response.
+                self.sync_thread.flush_pending_writes(timeout=0)
+                _logger.debug("[Picker] Queued color RGB(%s, %s, %s) for sync", r, g, b)
 
     def _schedule_picker_cfg_save(self):
         """Debounce disk writes for live picker adjustments."""

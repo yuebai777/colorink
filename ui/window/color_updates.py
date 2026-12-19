@@ -515,7 +515,7 @@ class ColorUpdatesMixin:
                 and wheel.native_color_values() != ("oklch", color.oklch)):
             wheel.set_oklch(*color.oklch)
 
-    def _sync_other_wheels(self, source=None) -> None:
+    def _sync_other_wheels(self, source=None, *, visible_only=False) -> None:
         """Keep the other visible wheel pages / floating wheels in sync."""
         panels = getattr(self, "wheel_panels", None)
         if not panels:
@@ -529,9 +529,20 @@ class ColorUpdatesMixin:
             wheel = getattr(panel, "wheel", None)
             if wheel is None or wheel is source:
                 continue
-            if not wheel.isVisible() and not self._wheel_is_floating(key):
+            if not wheel.isVisible() and (visible_only or not self._wheel_is_floating(key)):
                 continue
             self._sync_wheel_page(wheel, color)
+
+    def _restore_picker_colors(self) -> None:
+        """Catch up only views skipped while hidden, without replaying an edit."""
+        self._sync_other_wheels(visible_only=True)
+        if (self.lab_square.isVisible() and not self.lab_square.dragging
+                and not self.lab_slider.dragging):
+            sync_lab_color(self)
+        # The deferred gradient pass may already have run while hidden.
+        self._update_oklab_slider_gradients()
+        if self.slider_containers["OKLCh"].isVisible():
+            self._update_oklch_slider_gradients()
 
     def on_lab_square_color_changed(self, r, g, b):
         self.lab_slider.set_lightness(self.lab_square.L)
@@ -1479,6 +1490,8 @@ class ColorUpdatesMixin:
         return Color.from_rgb(*fallback_rgb)
 
     def update_ui_colors(self, r, g, b, source="", hsv=None, oklch=None, oklab=None, rgb_float=None, lab=None, vhsv=None):
+        if isinstance(self, QWidget) and not self.isVisible():
+            self._picker_refresh_pending = True
         self._last_update_source = source
         r_i, g_i, b_i = int(round(r)), int(round(g)), int(round(b))
         self.current_rgb = (r_i, g_i, b_i)

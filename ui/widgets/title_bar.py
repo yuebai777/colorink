@@ -282,6 +282,7 @@ class TitleBar(QWidget):
         config.save_hotkey_config(p.cfg)
         p.update_window_flags()
         p.update_no_focus_policies()
+        p.refresh_foreground_tracker()
         sidebar = getattr(p, "settings_sidebar", None)
         if sidebar is not None and sidebar.isVisible():
             sidebar.cfg["noFocusMode"] = checked

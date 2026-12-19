@@ -43,6 +43,27 @@ def _win32_modules():
     return win32gui, win32process
 
 
+def _restore_palette_topmost(window, win32gui):
+    """Repair a lost native topmost bit without raising an already pinned palette."""
+    import pywintypes
+    import win32con
+    try:
+        if not window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint:
+            return
+        hwnd = int(window.effectiveWinId() or 0)
+        if not hwnd or not win32gui.IsWindowVisible(hwnd):
+            return
+        if win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST:
+            return
+        win32gui.SetWindowPos(
+            hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
+            win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE,
+        )
+    except (AttributeError, RuntimeError, pywintypes.error):
+        # A native handle may disappear during a window flag change.
+        return
+
+
 class ForegroundMixin:
 
     def _needs_foreground_tracker(self) -> bool:
@@ -52,6 +73,7 @@ class ForegroundMixin:
         return bool(
             self.cfg.get("onlyShowInCsp", False)
             or self.cfg.get("hideOnPopupMenu", False)
+            or self.cfg.get("noFocusMode", False)
             or sync_software in ("auto", "companion", "csp")
             or active_mode == "companion"
             or bool(self.cfg.get("workspaceByApp"))
@@ -69,11 +91,16 @@ class ForegroundMixin:
         self.foreground_timer = QTimer(self)
         self.foreground_timer.setInterval(100)
         self.foreground_timer.timeout.connect(self.check_foreground_window)
-        # Poll while onlyShowInCsp, hideOnPopupMenu, auto sync, CSP companion
-        # watch, or active per-app appearance overrides are in play.
+        self.refresh_foreground_tracker()
+
+    def refresh_foreground_tracker(self):
+        """Apply the same polling rules at startup and after settings or title-bar changes."""
         if self._needs_foreground_tracker():
-            self.foreground_timer.start()
+            if not self.foreground_timer.isActive():
+                self.foreground_timer.start()
             self.check_foreground_window()
+        else:
+            self.foreground_timer.stop()
 
     def _schedule_theme_app_switch(self, detected_app: str | None) -> None:
         """Debounce app-driven theme changes (180 ms), keeping the last app.
@@ -115,6 +142,7 @@ class ForegroundMixin:
 
         only_show_in_csp = bool(self.cfg.get("onlyShowInCsp", False))
         hide_on_popup_menu = bool(self.cfg.get("hideOnPopupMenu", False))
+        no_focus = bool(self.cfg.get("noFocusMode", False))
         sync_software = self.cfg.get("syncSoftware", "auto")
         is_auto_sync = bool(sync_software == "auto")
         sync_thread = getattr(self, "sync_thread", None)
@@ -127,7 +155,7 @@ class ForegroundMixin:
             or getattr(self, "_qr_hidden_settings", False)
         )
         is_per_app_theme = config.has_active_app_appearance_overrides(self.cfg)
-        if (not only_show_in_csp and not hide_on_popup_menu
+        if (not only_show_in_csp and not hide_on_popup_menu and not no_focus
                 and not is_auto_sync and not is_companion_watch
                 and not is_per_app_theme and not self.cfg.get("workspaceByApp")):
             return
@@ -364,3 +392,14 @@ class ForegroundMixin:
             sync_floating = getattr(self, "set_floating_foreground_visible", None)
             if callable(sync_floating):
                 sync_floating(palette_visible)
+
+        if (no_focus and is_drawing_active and not is_our_focused
+                and not menu_open and not getattr(self, "_user_hidden", False)
+                and not getattr(self, "_qr_obscuring_hidden", False)
+                and not getattr(getattr(self, "picker_overlay", None), "is_active", False)
+                and self.isVisible()):
+            _restore_palette_topmost(self, win32gui)
+            floating = getattr(self, "floating_windows", None)
+            if callable(floating):
+                for window in set(floating().values()):
+                    _restore_palette_topmost(window, win32gui)

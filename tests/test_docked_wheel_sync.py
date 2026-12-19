@@ -13,6 +13,7 @@ from ui.main_window import MainWindow
 from ui.panels import rearrange, tree
 from ui.widgets.color_value_readout import ColorValueReadout
 from ui.widgets.picker_icon_button import PickerIconButton
+from ui.window.popup_mixin import MAIN_POPUP_TARGET
 
 
 @pytest.fixture(scope='module')
@@ -40,6 +41,73 @@ def w(app, tmp_path, monkeypatch):
             timer.stop()
         window.deleteLater()
         app.processEvents()
+
+
+@pytest.mark.parametrize('restore', ['popup', 'toggle', 'show'])
+def test_hidden_external_picks_reach_wheel_before_first_paint(w, restore, monkeypatch):
+    monkeypatch.setattr('core.global_hotkeys.set_outside_click_watch_enabled', lambda _: None)
+    wheel = w.color_wheel
+    w.on_external_color_changed(255, 0, 0, 0)
+    if restore == 'show':
+        w.hide()
+    else:
+        w.toggle_visibility()
+    w.on_external_color_changed(0, 0, 255, 0)
+    w.on_external_color_changed(0, 255, 0, 0)
+    assert w.preview_box.fg_color.name() == '#00ff00'
+    assert wheel.h == 0  # The hidden wheel skipped both samples.
+    changes = QSignalSpy(wheel.colorChanged)
+    with patch.object(w, '_push_color_to_sync') as push, \
+         patch.object(w, '_on_color_settled_for_history') as record:
+        if restore == 'popup':
+            assert w.toggle_popup_target(MAIN_POPUP_TARGET, QPoint(400, 300))
+        elif restore == 'toggle':
+            w.toggle_visibility()
+        else:
+            w.show()
+        assert wheel.isVisible()
+        assert (wheel.h, wheel.s, wheel.v) == (120, 100, 100)
+        assert not changes
+        push.assert_not_called()
+        record.assert_not_called()
+    if restore == 'popup':
+        w.dismiss_active_popup()
+        assert w.isHidden() and w._user_hidden
+
+
+def test_hidden_pick_restores_visible_slider_gradients(w):
+    channels = ['L_oklab', 'L_oklch']
+    assert all(w.slider_widgets[key][0].isVisible() for key in channels)
+    def gradients():
+        return [w.slider_widgets[key][0].gradient_colors for key in channels]
+
+    w.on_external_color_changed(33, 176, 91, 0)
+    w._apply_deferred_color_updates()
+    expected = gradients()
+    w.on_external_color_changed(200, 45, 60, 0)
+    w._apply_deferred_color_updates()
+    assert gradients() != expected
+    w.hide()
+    w.on_external_color_changed(33, 176, 91, 0)
+    w._apply_deferred_color_updates()
+    w.show()
+    assert gradients() == expected
+
+
+def test_show_restores_native_wheel_coordinates_and_companion_hint(w):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch', 'wheel.vhsv'), rearrange.BOTTOM)
+    w.hide()
+    colour = w.color_state.set_from('oklch', (0.62, 0.11, 138.75))
+    w._project_color(colour, source='picker')
+    w.show()
+    assert w.wheel_panels['lch'].wheel.native_color_values() == ('oklch', colour.oklch)
+    assert w.wheel_panels['vhsv'].wheel.native_color_values() == ('vhsv', colour.vhsv)
+    w.hide()
+    hint = (194.5, 81.25, 0.0)
+    w._project_color(w.color_state.set_from('rgb', (0, 0, 0)), source='sync', hsv=hint)
+    w.show()
+    wheel = w.color_wheel
+    assert (wheel.h, wheel.s, wheel.v) == hint
 
 
 def test_side_wheels_match_the_main_ring_through_resize(w, app):

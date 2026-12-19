@@ -13,9 +13,9 @@ pressure loss)" —— 这条测试这次补回来，别再丢。
 """
 
 import os
-import sys
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 import ui.color_picker_overlay as cpo
@@ -56,6 +56,14 @@ def recorder(monkeypatch):
 class _FakeUser32:
     def __init__(self):
         self.spi = []
+        self.replaced = []
+
+    def CreateCursor(self, *args):
+        return 42
+
+    def SetSystemCursor(self, handle, cursor_id):
+        self.replaced.append(cursor_id)
+        return 1
 
     def SystemParametersInfoW(self, action, param, pv, winini):
         self.spi.append((action, param, pv, winini))
@@ -63,10 +71,10 @@ class _FakeUser32:
 
 
 def test_show_cursor_never_injects_mouse_movement(qapp, recorder):
-    """取色收尾必须只还原光标表，绝不注入合成鼠标移动。"""
+    """取色收尾绝不注入合成鼠标移动。"""
     overlay = ColorPickerOverlay(None)
     try:
-        overlay._cursor_hidden = True
+        overlay._hide_cursor()
         overlay._show_cursor()
     finally:
         overlay.close()
@@ -78,13 +86,25 @@ def test_show_cursor_never_injects_mouse_movement(qapp, recorder):
     assert recorder.get_calls == 0
 
 
-def test_show_cursor_restores_the_system_cursor_table(qapp, recorder):
+def test_repeated_picks_hide_cursor_locally_without_resetting_windows(qapp, recorder):
     overlay = ColorPickerOverlay(None)
+    user32 = cpo.ctypes.windll.user32
     try:
-        overlay._cursor_hidden = True
-        overlay._show_cursor()
-        assert overlay._cursor_hidden is False
-        assert cpo.ctypes.windll.user32.spi == [(0x0057, 0, None, 0)]
+        for _ in range(8):
+            overlay._hide_cursor()
+            assert not user32.replaced
+            surfaces = overlay._cursor_surfaces
+            assert len(surfaces) == len(qapp.screens())
+            for surface in surfaces:
+                assert surface.isVisible()
+                assert surface.cursor().shape() == Qt.CursorShape.BlankCursor
+                assert surface.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+            overlay._show_cursor()
+            assert not any(surface.isVisible() for surface in surfaces)
+        assert not user32.spi
+        overlay._hide_cursor()
+        overlay.close()
+        assert not any(surface.isVisible() for surface in surfaces)
     finally:
         overlay.close()
 
@@ -92,7 +112,6 @@ def test_show_cursor_restores_the_system_cursor_table(qapp, recorder):
 def test_show_cursor_is_a_noop_when_nothing_was_hidden(qapp, recorder):
     overlay = ColorPickerOverlay(None)
     try:
-        overlay._cursor_hidden = False
         overlay._show_cursor()
         assert cpo.ctypes.windll.user32.spi == []
         assert recorder.set_calls == []
@@ -105,7 +124,7 @@ def test_cursor_nudge_requires_the_opt_in_flag(qapp, recorder, monkeypatch):
     monkeypatch.setenv("COLORINK_PICKER_CURSOR_NUDGE", "1")
     overlay = ColorPickerOverlay(None)
     try:
-        overlay._cursor_hidden = True
+        overlay._hide_cursor()
         overlay._show_cursor()
     finally:
         overlay.close()

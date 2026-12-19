@@ -9,6 +9,8 @@ import os
 import sys
 from typing import cast
 
+import pytest
+
 from ui.main_window import _exe_matches_drawing_app, _title_matches_drawing_app
 
 
@@ -196,6 +198,91 @@ class TestCheckForegroundWindow:
         mw.MainWindow.check_foreground_window(cast(mw.MainWindow, fs))
         assert fs.visible is False, "user-hidden window must stay hidden"
         assert fs.auto_hidden is False
+
+    @pytest.mark.parametrize("exe,mode", [
+        ("CLIPStudioPaint.exe", "companion"),
+        ("CLIPStudioPaint.exe", "csp"),
+        ("Photoshop.exe", "ps"),
+        ("PhotoCraft.exe", "photocraft"),
+        ("sai.exe", "sai"),
+        ("sai2.exe", "sai"),
+        ("UDMPaintEX.exe", "udm"),
+        ("Photoshop.exe", "auto"),
+    ])
+    def test_recovers_demoted_palette_once_without_taking_focus(self, monkeypatch, exe, mode):
+        import win32con
+        from PyQt6.QtCore import Qt
+        from ui.window.foreground_mixin import ForegroundMixin
+
+        self._stub_win32(monkeypatch, "Canvas", 424242)
+        gui = sys.modules["win32gui"]
+        palette = self._make_self()
+        palette.cfg = {"noFocusMode": True, "syncSoftware": mode}
+        palette._fg_exe_cache_pid = 424242
+        palette._fg_exe_cache = exe
+        assert ForegroundMixin._needs_foreground_tracker(palette)
+        palette.visible = True
+        palette.effectiveWinId = lambda: 123
+        palette.windowFlags = lambda: Qt.WindowType.WindowStaysOnTopHint
+        changes = []
+        gui.IsWindowVisible = lambda hwnd: True
+        gui.GetWindowLong = lambda hwnd, index: win32con.WS_EX_TOPMOST if changes else 0
+        gui.SetWindowPos = lambda *args: changes.append(args)
+        ForegroundMixin.check_foreground_window(palette)
+        ForegroundMixin.check_foreground_window(palette)
+        assert len(changes) == 1
+        assert changes[0][:2] == (123, win32con.HWND_TOPMOST)
+        assert changes[0][-1] == (
+            win32con.SWP_NOACTIVATE | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+        )
+
+    @pytest.mark.parametrize("case", ["browser", "disabled", "hidden", "picking", "menu", "own"])
+    def test_does_not_force_palette_above_other_windows(self, monkeypatch, case):
+        from types import SimpleNamespace
+        from ui.window import foreground_mixin, picker_actions
+
+        pid = os.getpid() if case == "own" else 424242
+        self._stub_win32(monkeypatch, "Adobe Photoshop", pid)
+        palette = self._make_self()
+        palette.cfg = {"noFocusMode": case != "disabled", "syncSoftware": "auto",
+                       "hideOnPopupMenu": case == "menu"}
+        palette._fg_exe_cache_pid = pid
+        palette._fg_exe_cache = "chrome.exe" if case == "browser" else "python.exe"
+        palette.visible = True
+        palette._user_hidden = case == "hidden"
+        palette.picker_overlay = SimpleNamespace(is_active=case == "picking")
+        monkeypatch.setattr(picker_actions, "is_drawing_app_menu_open", lambda *a, **kw: True)
+        monkeypatch.setattr(foreground_mixin, "_restore_palette_topmost",
+                            lambda *args: pytest.fail("unexpected topmost repair"))
+        foreground_mixin.ForegroundMixin.check_foreground_window(palette)
+        if case == "menu":
+            assert not palette.visible
+
+    def test_recovers_only_pinned_visible_floating_panels(self, monkeypatch):
+        import win32con
+        from PyQt6.QtCore import Qt
+        from ui.window.foreground_mixin import ForegroundMixin
+
+        self._stub_win32(monkeypatch, "Adobe Photoshop", 424242)
+        gui = sys.modules["win32gui"]
+        palette = self._make_self()
+        palette.cfg = {"noFocusMode": True, "syncSoftware": "ps"}
+        palette.visible = True
+        palette.effectiveWinId = lambda: 123
+        palette.windowFlags = lambda: Qt.WindowType.WindowStaysOnTopHint
+        pinned, unpinned, hidden = (self._make_self() for _ in range(3))
+        pinned.windowFlags = hidden.windowFlags = palette.windowFlags
+        unpinned.windowFlags = lambda: Qt.WindowType.Tool
+        pinned.effectiveWinId = lambda: 124
+        unpinned.effectiveWinId = lambda: 125
+        hidden.effectiveWinId = lambda: 126
+        palette.floating_windows = lambda: {"wheel": pinned, "lab": unpinned, "ref": hidden}
+        gui.IsWindowVisible = lambda hwnd: hwnd != 126
+        gui.GetWindowLong = lambda hwnd, index: win32con.WS_EX_TOPMOST if hwnd == 123 else 0
+        changes = []
+        gui.SetWindowPos = lambda *args: changes.append(args[0])
+        ForegroundMixin.check_foreground_window(palette)
+        assert changes == [124]
 
     def test_own_process_foreground_only_counts_for_our_pid(self, monkeypatch):
         """A drawing-app foreground keeps the window visible regardless."""

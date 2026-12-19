@@ -1465,25 +1465,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self.update_window_flags()
         self.update_no_focus_policies()
 
-        # Keep the foreground tracker running while onlyShowInCsp, hideOnPopupMenu,
-        # auto sync, or CSP companion watch is on
-        fg_timer = getattr(self, "foreground_timer", None)
-        needs_fn = getattr(self, "_needs_foreground_tracker", None)
-        need_tracker = needs_fn() if callable(needs_fn) else bool(
-            self.cfg.get("onlyShowInCsp", False)
-            or self.cfg.get("hideOnPopupMenu", False)
-            or (self.cfg.get("syncSoftware", "auto") in ("auto", "companion", "csp"))
-            or config.has_active_app_appearance_overrides(self.cfg)
-        )
-        if need_tracker:
-            if fg_timer is not None and not fg_timer.isActive():
-                fg_timer.start()
-            check_fg = getattr(self, "check_foreground_window", None)
-            if callable(check_fg):
-                check_fg()
-        else:
-            if fg_timer is not None:
-                fg_timer.stop()
+        if getattr(self, "foreground_timer", None) is not None:
+            self.refresh_foreground_tracker()
 
         # Restore visibility if onlyShowInCsp and hideOnPopupMenu are turned off while auto_hidden
         if not self.cfg.get("onlyShowInCsp", False) and not self.cfg.get("hideOnPopupMenu", False):

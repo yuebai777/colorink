@@ -66,3 +66,16 @@ def test_no_focus_flags_cleared_when_mode_disabled(win):
     assert not (win.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
     assert not win.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert win.focusPolicy() == Qt.FocusPolicy.StrongFocus
+
+
+def test_title_bar_toggle_updates_tracker_in_manual_mode(win, monkeypatch):
+    from core import config
+
+    monkeypatch.setattr(config, "save_hotkey_config", lambda cfg: None)
+    monkeypatch.setattr(win, "cfg", {"syncSoftware": "ps", "noFocusMode": False})
+    monkeypatch.setattr(win.sync_thread, "software_mode", "ps")
+    win.foreground_timer.stop()
+    win.title_bar._toggle_no_focus(True)
+    assert win.foreground_timer.isActive()
+    win.title_bar._toggle_no_focus(False)
+    assert not win.foreground_timer.isActive()

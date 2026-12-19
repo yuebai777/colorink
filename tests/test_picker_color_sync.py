@@ -126,7 +126,7 @@ def test_picker_color_picked_flow_preserves_hsv_and_flushes(shared_win, monkeypa
 
     flushed = []
     def mock_flush(timeout=0.2):
-        flushed.append(True)
+        flushed.append(timeout)
 
     monkeypatch.setattr(win.sync_thread, "write_color", mock_write)
     monkeypatch.setattr(win.sync_thread, "flush_pending_writes", mock_flush)
@@ -140,8 +140,8 @@ def test_picker_color_picked_flow_preserves_hsv_and_flushes(shared_win, monkeypa
     assert kwargs.get("hsv_u32") is not None
     assert kwargs.get("color_index") == 0
 
-    # Verify flush was called
-    assert len(flushed) == 1
+    # Wake the writer without waiting for a Companion acknowledgement on the UI thread.
+    assert flushed == [0]
 
 
 def test_l_gamut_range_continuity_oklab_and_oklch(shared_win):

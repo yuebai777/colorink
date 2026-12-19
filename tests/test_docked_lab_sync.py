@@ -66,6 +66,21 @@ def assert_color(page, color):
     assert page.lab_slider.L == pytest.approx(page.lab_square.L)
 
 
+@pytest.mark.parametrize('mode', ['lab', 'oklab'])
+def test_primary_plane_catches_up_on_show_without_replaying_a_pick(w, mode):
+    if w.stack.currentIndex() != 1:
+        w.toggle_picker_mode()
+    w.cfg['labVisualizerTabs'] = ['lab', 'oklab']
+    w.set_lab_visualizer_mode(mode)
+    assert w.lab_square.render_mode == mode
+    assert w.lab_square.isVisible()
+    w.on_external_color_changed(200, 45, 60, 0)
+    w.hide()
+    w.on_external_color_changed(33, 176, 91, 0)
+    w.show()
+    assert_color(w, w.color_state.current)
+
+
 def test_cache_does_not_claim_floats_or_resurrect_deleted_widgets(w, app):
     floating = w._new_floating_lab_page(LAB)
     w._project_color(w.color_state.set_from('rgb', (190, 43, 86)), source='picker')

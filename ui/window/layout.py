@@ -1330,8 +1330,11 @@ class LayoutMixin:
         return super().event(event)
 
     def showEvent(self, event):
-        """On show, run any content-height adjustment deferred while hidden."""
+        """Catch up hidden edits before painting and schedule deferred layout."""
         super().showEvent(event)
+        if getattr(self, "_picker_refresh_pending", False):
+            self._picker_refresh_pending = False
+            self._restore_picker_colors()
         # Re-apply WS_EX_NOACTIVATE / WS_EX_APPWINDOW now that the native
         # window exists. This covers startup/hotkey-show paths where
         # update_window_flags() ran before winId()/show() created the handle.
@@ -1919,6 +1922,11 @@ class LayoutMixin:
             # Qt routes a tablet packet through QWindow before QWidget. Only
             # the widget knows whether its slider still has a commit pending.
             kind = event.type()
+            if (kind in (QEvent.Type.TabletPress, QEvent.Type.TabletRelease, QEvent.Type.TabletMove)
+                    and getattr(getattr(self, "picker_overlay", None), "is_active", False)):
+                # The picker owns the blank cursor and the delayed hand-back.
+                # Do not overwrite its captured window or restore on pen-up.
+                return super().eventFilter(watched, event)
             if kind == QEvent.Type.TabletPress and isinstance(watched, QWidget):
                 self._slider_pen_up = None
                 self._slider_pen_down = None
