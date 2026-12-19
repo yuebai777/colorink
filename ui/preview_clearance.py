@@ -251,7 +251,8 @@ def place_sv_lock_beside_preview(
         return
     tile = preview._trans_tile.geometry()
     p_scale = max(0.35, (preview.width() / 60.0) if preview.width() > 0 else float(scale))
-    btn_size = max(18, min(int(round(26 * scale)), max(18, int(round(tile.height() * 1.45)))))
+    # Scale the 24px sun with the preview, independently of capsule thickness.
+    btn_size = max(18, min(round(26 * scale), round(24 * p_scale)))
     btn_size += btn_size % 2
     gap = max(4, int(round(5 * p_scale)))
     if tile.isValid() and not tile.isEmpty():

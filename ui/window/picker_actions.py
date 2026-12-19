@@ -49,7 +49,7 @@ from ui.window.picker_elements import (
     compare_in_use, decorated_wheels, docked_planes, lab_config, offers_lab_switch,
     primary_config, primary_elements,
 )
-from ui.window.placements import docked_width, workspace_layout
+from ui.window.placements import configure_tab_drops, docked_width, workspace_layout
 
 # Kept as module-level names so tests can monkeypatch either these or the
 # sys.modules entries. foreground_mixin reads them through this module first.
@@ -1293,7 +1293,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             # Grips first: switching drag mode re-mounts, so doing it after
             # set_tree would throw the fresh arrangement away and rebuild it.
             host.set_drag_enabled(bool(self.cfg.get("panelDrag", False)))
-            host.set_allow_tab_drops(bool(self.cfg.get("slidersTabs", False)))
+            configure_tab_drops(self, host)
             existing_saved, mounted = column_plan(self, groups, desired_visibility)
             host.set_hidden_panels(self._disabled_slider_panel_ids(desired_visibility), remount=False)
             faces = flip.groups(self.cfg)

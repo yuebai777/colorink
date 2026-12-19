@@ -20,8 +20,7 @@ Supports both colour slots independently:
   ``tools.setColors`` command (zero Undo history entries, works even when no
   document is open).
 
-Like Photoshop, PhotoCraft has no transparent colour slot, so transparent
-writes are skipped by ``MemorySyncThread``.
+The transparent swatch controls the desktop brush's Clear mode.
 """
 
 from __future__ import annotations
@@ -759,6 +758,8 @@ class PhotoCraftSync:
         # shuffling Colorink's own two swatches.
         self.coordinator = SwapSlotCoordinator()
         self._cached_slot_units: dict[int, list[float]] = {}
+        self._brush_clear = False
+        self._restore_behind = False
         self._popup_menu_open: bool = False
         self._theme_dark: bool | None = None
         self._theme_id: str = ""
@@ -1074,6 +1075,7 @@ class PhotoCraftSync:
                 self._cached_slot_units = {}
                 self._cached_raw_fg = None
                 self._cached_raw_bg = None
+                self._brush_clear = self._restore_behind = False
             self._pid = int(target_pid)
             self._port = port
             self._token = token
@@ -1106,6 +1108,53 @@ class PhotoCraftSync:
             )
 
     # -- colour readers -----------------------------------------------------
+
+    def _observe_brush(self, state: dict) -> bool:
+        options = state.get("toolOptions")
+        available = (
+            state.get("tool") == "Brush" and state.get("document") is not None
+            and isinstance(options, dict) and isinstance(options.get("brush_clear"), bool)
+        )
+        self._brush_clear = available and options["brush_clear"]
+        if available and not self._brush_clear:
+            self._restore_behind = False
+        return available
+
+    def _set_brush_clear(self, enabled: bool) -> bool:
+        if not enabled and not self._brush_clear:
+            return True
+        # Desktop strokes use toolOptions.brush_clear, not BrushSettings.erase.
+        # Route the shortcut only to this instance and only with Brush active.
+        ok, state = self._rpc("ui.inspect", {})
+        if not ok or not isinstance(state, dict):
+            return False
+        if not self._observe_brush(state):
+            return not enabled
+        if self._brush_clear == enabled:
+            return True
+        ok, brush = self._rpc("engine.execute", {"command": "brush.get", "params": {}})
+        if not ok or not isinstance(brush, dict) or not brush.get("mode"):
+            return False
+        # Clear retains the blend mode but drops Behind. Normal exits Clear
+        # and resets the blend mode, so put the retained mode back afterwards.
+        if enabled:
+            self._restore_behind = bool(brush.get("behind"))
+        key = "R" if enabled else ("Q" if self._restore_behind else "N")
+        ok, _ = self._rpc("ui.key", {"key": key, "shift": True, "alt": True})
+        if not ok:
+            return False
+        self._last_poll_ts = 0.0
+        self.note_color_applied()
+        ok, state = self._rpc("ui.inspect", {})
+        if not ok or not isinstance(state, dict) or not self._observe_brush(state):
+            return False
+        if self._brush_clear != enabled:
+            return False
+        if key == "N" and brush["mode"] != "Normal":
+            ok, _ = self._rpc("engine.execute", {
+                "command": "tools.setBrush", "params": {"mode": brush["mode"]},
+            })
+        return ok
 
     def poll_colors(
         self,
@@ -1142,6 +1191,7 @@ class PhotoCraftSync:
             return None
 
         self._last_inspect_rtt = elapsed
+        self._observe_brush(res)
 
         # Update cached UI hints (zero extra RPCs!)
         self._popup_menu_open = bool(
@@ -1192,6 +1242,8 @@ class PhotoCraftSync:
             }
             self._cached_fg = by_idx.get(0)
             self._cached_bg = by_idx.get(1)
+            if "toolOptions" in res:
+                by_idx[active]["transparent"] = self._brush_clear
             if raw_fg_unit is not None:
                 self._cached_slot_units[active] = raw_fg_unit
             if raw_bg_unit is not None:
@@ -1344,11 +1396,24 @@ class PhotoCraftSync:
         source_values: dict[str, Any] | None = None,
         *,
         force_slot_sync: bool = False,
+        transparent: bool = False,
     ) -> bool:
         """Write Colorink slot 0 (fg) or 1 (bg) and make it PhotoCraft's active
         painting ``foreground`` (parking the other slot in ``background``)."""
         r8, g8, b8 = clamp8(r), clamp8(g), clamp8(b)
         idx = 0 if int(color_index) == 0 else 1
+        if transparent:
+            if idx != self.active_slot and not self.set_active_slot(idx):
+                return False
+            return self._set_brush_clear(True)
+        restore_only = (
+            self._brush_clear and idx == self.active_slot and source_space is None
+            and self.coordinator._raw_main == (r8, g8, b8)
+        )
+        if not self._set_brush_clear(False):
+            return False
+        if restore_only:
+            return True  # retain the original floating-point colour
         unit = rgb_to_unit_list(r, g, b, source_space, source_values)
         plan = self.coordinator.plan_write(
             idx, (r8, g8, b8), transparent=False, slot_change=bool(force_slot_sync),
@@ -1426,10 +1491,13 @@ class PhotoCraftSync:
         bg_source: tuple[str | None, dict[str, Any] | None] | None = None,
         *,
         active_slot: int | None = None,
+        transparent: bool = False,
     ) -> bool:
         """Atomically write both Colorink slots in one RPC, placing whichever
         slot is active into PhotoCraft's ``foreground`` (active brush colour)."""
         fg_sp, fg_vals = fg_source if fg_source else (None, None)
+        if not transparent and not self._set_brush_clear(False):
+            return False
         bg_sp, bg_vals = bg_source if bg_source else (None, None)
         slot0_unit = rgb_to_unit_list(fg_r, fg_g, fg_b, fg_sp, fg_vals)
         slot1_unit = rgb_to_unit_list(bg_r, bg_g, bg_b, bg_sp, bg_vals)
@@ -1464,6 +1532,8 @@ class PhotoCraftSync:
             self.note_color_applied()
             if active_slot is not None:
                 self._ensure_color_panel_foreground(force=False)
+            if transparent:
+                return self._set_brush_clear(True)
         return ok
 
     def swap_slots(self) -> bool:

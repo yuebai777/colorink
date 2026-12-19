@@ -345,8 +345,8 @@ class FloatingPanelWindow(PanelHolder, QWidget):
     def set_tree(self, node: Node) -> None:
         self._updating_visibility = True
         try:
-            from ui.panels.rearrange import normalize_tabs_in_split
-            node = normalize_tabs_in_split(node)
+            # A tab group can share the window with independent rows.
+            # Folding them into the active page would hide them on tab changes.
             self._tree = node
             pids = node.panels()
             if pids:
@@ -549,10 +549,10 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self.title_bar.set_edit_controls(self._drag_enabled_pref and count == 1)
         self.panel_host.set_drag_enabled(self._drag_enabled_pref and count > 1)
 
-    def set_allow_tab_drops(self, enabled: bool) -> None:
-        self._allow_tab_drops = bool(enabled)
+    def set_allow_tab_drops(self, enabled: bool, *, editing: bool = False) -> None:
+        self._allow_tab_drops = editing or bool(enabled)
         if self.panel_host is not None:
-            self.panel_host.set_allow_tab_drops(enabled)
+            self.panel_host.set_allow_tab_drops(enabled, editing=editing)
 
     # ── drop hints and drag delegation ───────────────────────────────────
 

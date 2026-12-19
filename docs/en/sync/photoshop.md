@@ -8,6 +8,10 @@ Colorink ships a **privilege-free unified user-directory CEP bridge** for Adobe 
 
 ## 1. Key Capabilities
 
+**Erase with the current brush.** After updating the CEP bridge, restart Photoshop. Select the Brush tool on a layer that allows transparency. Click Colorink's checkerboard to set the brush mode to **Clear**. Click it again, select either swatch, or pick a color to restore the previous mode, such as Multiply. The mode commands were verified in Photoshop CC 2019 and 2020.
+
+Colorink upgrades older installed sync extensions at startup. If Photoshop has already loaded the old extension, the first click on the checkerboard prompts you to restart Photoshop. You can keep picking colors until you're ready to save your work, quit Photoshop, and reopen it. Closing a document alone won't reload the extension. You can also check the extension status under **Settings → Sync**.
+
 - **WinTab Pressure-Safe ActionManager Path**: Writes colors through Photoshop's native `setd` (`FrgC` / `BckC`, source `photoshopPicker`) and `Exch` events rather than disruptive ExtendScript property assignments — eliminating first-stroke pressure loss and brush-dynamics glitches on Wacom, Huion, and XP-Pen tablets.
 - **No Admin Privileges Needed**: Automatically installs into `%APPDATA%\Adobe\CEP\extensions` and configures `PlayerDebugMode=1` across CSXS.9–CSXS.16 with zero manual registry edits.
 - **All Editions + Multi-Instance PID Routing**: Works across Creative Cloud, portable, and stripped builds; automatically follows the active foreground Photoshop window or lets you target a specific PID.

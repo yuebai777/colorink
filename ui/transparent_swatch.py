@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import QWidget
 
 # Legacy circles layout: the widget box is 60px at wheel_scale=1.0.
 # The tile is a horizontal capsule; only its HEIGHT scales with the box.
-_LEGACY_TILE_FACTOR = 16.0
+_LEGACY_TILE_FACTOR = 18.0
 _TILE_GAP = 2  # px between the fg/bg swatches and the capsule (both modes)
 
 # Highlight color when the active slot is transparent (user-specified blue).

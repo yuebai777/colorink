@@ -28,7 +28,7 @@ def test_closing_float_during_face_drag_releases_the_gesture(tmp_path):
 
 def test_picker_options_follow_docking_without_changing_module_membership(tmp_path):
     _run(tmp_path, r'''
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     editor.customize('wheel.rgb')
     settle()
     assert not editor._elements._spots['showLabToggleButton'].isVisible() and not editor._elements._spots['showModuleSwitchButton'].isVisible()

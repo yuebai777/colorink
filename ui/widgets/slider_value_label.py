@@ -3,7 +3,7 @@
 import sys
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
+from PyQt6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF, QRegion
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from ui.widgets.gradient_slider import step_slider
@@ -60,7 +60,7 @@ class SliderValueLabel(QLabel):
             return
         if self._stepper is not None and self._stepper.isVisible():
             y = self._stepper.mapFromGlobal(event.globalPosition()).y()
-            self._step(y < self._stepper.height() / 2)
+            self._step(self._stepper.is_upper(y))
         else:
             self._step(event.position().y() < self.height() / 2)
         event.accept()
@@ -82,6 +82,7 @@ class _ValueStepper(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._arrow_width = 14
+        self._box = QRect()
         self._left = False
         self._upper = False
         # Some platforms skip Leave when crossing back to the owner window.
@@ -120,12 +121,21 @@ class _ValueStepper(QWidget):
         width_factor = 1.0 if label._stepper_style == "csp" else .8
         self._arrow_width = max(14, round(bounds.height() * width_factor))
         self._left = bounds.right() + self._arrow_width > available.right()
-        if self._left:
-            bounds.adjust(-self._arrow_width, 0, 0, 0)
-        else:
-            bounds.adjust(0, 0, self._arrow_width, 0)
-        self._upper = origin.y() + y - bounds.y() < bounds.height() / 2
-        self.setGeometry(bounds)
+        x = bounds.left() - self._arrow_width if self._left else bounds.right() + 1
+        arrows = QRect(x, bounds.top(), self._arrow_width, bounds.height())
+        bounds = bounds.united(arrows)
+
+        # Grow only the arrow column's hit area, leaving neighbouring rows free.
+        # Round the quarter-height padding to 4 px so the artwork stays on
+        # whole device pixels at 125%, 150% and 175% display scaling.
+        pad = max(4, 4 * round(bounds.height() / 16))
+        hit = arrows.adjusted(-pad if self._left else 0, -pad, 0 if self._left else pad, pad)
+        hit = hit.intersected(available)
+        window = bounds.united(hit)
+        self._box = bounds.translated(-window.topLeft())
+        self.setGeometry(window)
+        self.setMask(QRegion(self._box) | QRegion(hit.translated(-window.topLeft())))
+        self._upper = self.is_upper(origin.y() + y - window.y())
         label.window().installEventFilter(self)
         self.show()
         apply_no_activate(self, True)
@@ -144,15 +154,18 @@ class _ValueStepper(QWidget):
 
     def _hide_if_outside(self):
         pos = QCursor.pos()
-        if not self.geometry().contains(pos) and not self._over_label(pos):
+        if not self.mask().contains(self.mapFromGlobal(pos)) and not self._over_label(pos):
             self.hide()
 
     def _over_label(self, pos):
         label = self.parentWidget()
         return label.rect().contains(label.mapFromGlobal(pos))
 
+    def is_upper(self, y):
+        return y < self._box.y() + self._box.height() / 2
+
     def enterEvent(self, event):
-        self._upper = event.position().y() < self.height() / 2
+        self._upper = self.is_upper(event.position().y())
         self.update()
 
     def leaveEvent(self, event):
@@ -161,14 +174,14 @@ class _ValueStepper(QWidget):
             self.hide()
 
     def mouseMoveEvent(self, event):
-        upper = event.position().y() < self.height() / 2
+        upper = self.is_upper(event.position().y())
         if upper != self._upper:
             self._upper = upper
             self.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.parentWidget()._step(event.position().y() < self.height() / 2)
+            self.parentWidget()._step(self.is_upper(event.position().y()))
             event.accept()
         else:
             super().mousePressEvent(event)
@@ -176,17 +189,20 @@ class _ValueStepper(QWidget):
     def paintEvent(self, event):
         label = self.parentWidget()
         p = QPainter(self)
+        # Windows passes clicks through fully transparent layered-window pixels.
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        p.translate(self._box.topLeft())
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         style = label._stepper_style
-        w, h = self._arrow_width, self.height()
-        x = 0 if self._left else self.width() - w
+        w, h = self._arrow_width, self._box.height()
+        x = 0 if self._left else self._box.width() - w
         dx = w if self._left else 0
         themed = style in ("csp", "sai")
         stroke = 1 / self.devicePixelRatioF() if themed else 1
         radius = 0 if style == "csp" else label._radius
         box = QPainterPath()
         inset = stroke / 2
-        box.addRoundedRect(QRectF(self.rect()).adjusted(inset, inset, -inset, -inset),
+        box.addRoundedRect(QRectF(0, 0, self._box.width(), h).adjusted(inset, inset, -inset, -inset),
                            radius, radius)
         p.fillPath(box, label._fill)
         p.setPen(QPen(label._border, stroke))
@@ -201,7 +217,8 @@ class _ValueStepper(QWidget):
         unit = getattr(label, "unit_label", None)
         if unit is not None and unit.isVisible() and unit.text():
             p.setFont(unit.font())
-            p.drawText(QRect(self.mapFromGlobal(unit.mapToGlobal(QPoint())), unit.size()),
+            unit_pos = self.mapFromGlobal(unit.mapToGlobal(QPoint())) - self._box.topLeft()
+            p.drawText(QRect(unit_pos, unit.size()),
                        Qt.AlignmentFlag.AlignCenter, unit.text())
 
         p.setClipPath(box)

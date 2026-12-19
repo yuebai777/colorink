@@ -16,6 +16,45 @@ def _run(tmp_path, scenario):
     assert result.returncode == 0, result.stdout + result.stderr[-3000:]
 
 
+def test_center_stacks_wheel_in_picker(tmp_path):
+    _run(tmp_path, r'''
+    bar = w.picker_tab_bar
+    editor.library._cards['wheel.rgb'].click()
+    settle()
+    assert 'rgb' not in bar.tab_keys()
+    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    assert bar.current_key() == 'rgb' and 'hsv' in bar.tab_keys()
+    assert not w.picker_drop.owns_panel('wheel.rgb')
+    editor.undo.click()
+    settle()
+    assert 'rgb' not in bar.tab_keys()
+''')
+
+
+def test_center_stacks_only_target_slider_in_tiled_workspace(tmp_path):
+    _run(tmp_path, r'''
+    from ui.panels import rearrange
+    frame = host.frame_for(hsv)
+    point = frame.mapTo(host, frame.rect().center())
+    assert host.show_drop_hint(point) == (hsv, rearrange.CENTER)
+    drag(rgb, host, point)
+    assert host.widget_for(history).isVisible()
+    assert host.widget_for(rgb).isVisible()
+    assert not host.widget_for(hsv).isVisible()
+    assert host._tabs[0][1].pages == ((hsv,), (rgb,))
+    assert not w.cfg['slidersTabs']
+    editor.undo.click()
+    settle()
+    assert not host._tabs and host.widget_for(hsv).isVisible()
+    # A grip from the main column uses the same panel-sized target.
+    frame = host.frame_for(hsv)
+    assert host.apply_drop(history, frame.mapTo(host, frame.rect().center()))
+    settle()
+    assert host._tabs[0][1].pages == ((hsv,), (history,))
+    assert host.widget_for(history).isVisible()
+''')
+
+
 def test_library_drop(tmp_path):
     _run(tmp_path, _MODULES)
 
@@ -99,6 +138,10 @@ def drag(pid, widget=None, point=None, *, hover=None, cancel=False, outside=None
         if key := menu.visibility_key(pid):
             assert config.load_hotkey_config()[key]
 
+def tile_wheel(pid, *, left=False):
+    x = 1 if left else w.stack.width() - 2
+    drag(pid, w.stack, QPoint(x, w.stack.height() // 2))
+
 def above(host, pid):
     frame = host.frame_for(pid)
     return frame.mapTo(host, QPoint(frame.width() // 2, 1))
@@ -140,8 +183,8 @@ _WHEELS = r'''
     assert w.workspace_visible('wheel.rgb')
     assert 'rgb' in w.picker_tab_bar.tab_keys()
 
-    # A real drag to the picker body must create a sibling, not select a tab.
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    # Opposite edges create two independent siblings.
+    tile_wheel('wheel.rgb')
     drag('wheel.hls', w.stack, QPoint(1, w.stack.height() // 2))
     def check_tiled():
         tiles = [w.panel_widget('wheel.' + key) for key in ('hsv', 'hls', 'rgb')]
@@ -163,8 +206,8 @@ _WHEELS = r'''
     # Cancel restores the default tabs; dragging tiles all five side-by-side.
     for pid in registry.WHEEL_PANELS:
         assert w.workspace_visible(pid), pid
-    for pid in ('wheel.rgb', 'wheel.lch', 'wheel.hls', 'wheel.vhsv'):
-        drag(pid, w.stack, w.stack.rect().center())
+    for i, pid in enumerate(('wheel.rgb', 'wheel.lch', 'wheel.hls', 'wheel.vhsv')):
+        tile_wheel(pid, left=i % 2 == 1)
     for pid in registry.WHEEL_PANELS:
         panel = w.panel_widget(pid)
         assert panel.isVisible() and min(panel.width(), panel.height()) >= 100, (pid, panel.size())
@@ -327,7 +370,7 @@ _CLEANUP = r'''
 '''
 
 
-def test_wheel_card_drop_tiles_but_grip_can_still_stack():
+def test_wheel_card_and_grip_share_center_and_edge_targets():
     from PyQt6.QtWidgets import QApplication, QWidget
 
     from ui.panels import rearrange, tree
@@ -346,8 +389,9 @@ def test_wheel_card_drop_tiles_but_grip_can_still_stack():
         center = host.rect().center()
         assert host.drop_target_at(center) == ('wheel.rgb', rearrange.CENTER)
         with library_drag('wheel.hls', (host,)):
-            assert host.show_drop_hint(center) == ('wheel.rgb', rearrange.RIGHT)
-            assert host.drop_target_at(center) == ('wheel.rgb', rearrange.RIGHT)
+            assert host.show_drop_hint(center) == ('wheel.rgb', rearrange.CENTER)
+            assert host.drop_target_at(center) == ('wheel.rgb', rearrange.CENTER)
+            assert host.drop_target_at(host.rect().topLeft()) == ('wheel.rgb', rearrange.LEFT)
         with library_drag('history', (host,)):
             assert host.drop_target_at(center) == ('wheel.rgb', rearrange.CENTER)
     finally:

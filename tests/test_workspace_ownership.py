@@ -178,7 +178,7 @@ def test_removing_a_float_member_parks_it_until_undo_or_done(tmp_path):
 
 def test_docked_wheels_share_the_main_face_shortcut(tmp_path):
     _run(tmp_path, r'''
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     editor.select(3)
     editor.flips.put(0, 'front', 'sliders.hsv')
     editor.done.click()
@@ -199,7 +199,7 @@ def test_docked_wheels_share_the_main_face_shortcut(tmp_path):
 def test_group_move_validates_the_entire_drag_before_detaching_any_member(tmp_path):
     _run(tmp_path, r'''
     from ui.panels import rearrange
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     settle()
     win = w.create_floating_workspace()
     local = w.editor_for(win)

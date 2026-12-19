@@ -123,7 +123,7 @@ def test_remove_middle_uses_neighbour_then_last_tab_can_hide_picker(tmp_path):
     cards['wheel.vhsv'].click()
     settle()
     assert bar.tab_keys() == ['hsv', 'rgb'] and bar.current_key() == 'rgb', bar.tab_keys()
-    drag('wheel.hsv', w.stack, w.stack.rect().center())  # An inactive tab can still be tiled by drag.
+    tile_wheel('wheel.hsv')  # An inactive tab can still be tiled by drag.
     settle()
     assert w.picker_drop.host_owning('wheel.hsv') is not None
     assert bar.tab_keys() == ['rgb'] and w.wheel_panels['hsv'].isVisible()

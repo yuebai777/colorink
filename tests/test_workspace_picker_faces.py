@@ -2,12 +2,58 @@
 from tests.test_workspace_drop import _run
 
 
+def test_face_preview_returns_to_the_selected_wheel_after_oklab(tmp_path):
+    _run(tmp_path, r'''
+    bar = w.picker_tab_bar
+    w.workspace_set_option('wheelModuleTabs', ['hsv', 'rgb'])
+    w.workspace_set_faces([dict(name='Picker', front=['wheel.hsv', 'wheel.rgb'],
+                                back=['oklab.visualizer'], flipped=False)])
+    editor.select(3)
+    settle()
+    bar.setCurrentIndex(bar.tab_keys().index('rgb'))
+    settle()
+    assert bar.current_key() == 'rgb'
+    editor.flips.activate(0, 'back')
+    settle()
+    assert bar.current_key() == 'oklab' and w.pane_lab.isVisible()
+    editor.flips.activate(0, 'front')
+    settle()
+    assert bar.current_key() == w._current_module == 'rgb'
+    assert w.wheel_panels['rgb'].isVisible()
+    bar.setCurrentIndex(bar.tab_keys().index('hsv'))
+    w.toggle_picker_mode()
+    w.toggle_picker_mode()
+    settle()
+    assert bar.current_key() == 'hsv' and w.wheel_panels['hsv'].isVisible()
+''')
+
+
+def test_two_wheel_stacks_remember_independent_selections(tmp_path):
+    _run(tmp_path, r'''
+    bar = w.picker_tab_bar
+    w.workspace_set_option('wheelModuleTabs', ['hsv', 'rgb', 'hls', 'vhsv'])
+    w.workspace_set_faces([dict(name='Wheels', front=['wheel.hsv', 'wheel.rgb'],
+                                back=['wheel.hls', 'wheel.vhsv'], flipped=False)])
+    settle()
+    for key in ('rgb', 'vhsv'):
+        bar.setCurrentIndex(bar.tab_keys().index(key))
+        settle()
+        assert bar.current_key() == key
+        w.workspace_flip(0)
+        settle()
+    assert bar.current_key() == 'rgb'
+    w.workspace_flip(0)
+    settle()
+    assert bar.current_key() == 'vhsv'
+''')
+
+
 def test_legacy_board_expands_only_owned_pickers_without_mutating_layout(tmp_path):
     _run(tmp_path, r'''
     from copy import deepcopy
     from ui.panels import flip
     from ui.window.placements import workspace_layout
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     w.set_lab_visualizer_mode('oklab')
     w.workspace_set_faces([dict(name='Colors', front=['picker'], back=['lab.visualizer'],
                                 flipped=False, hotkey='F4')])

@@ -2,18 +2,16 @@
 
 import os
 import time
+from pathlib import Path
 
 import pytest
 
 from core.photoshop_script_bridge import (
     CMD_FILENAME,
-    HEARTBEAT_FILENAME,
     INDEX_FILENAME,
     MANIFEST_FILENAME,
     PANEL_VERSION,
-    PANEL_VERSION_FILENAME,
     PhotoshopScriptBridge,
-    STATE_FILENAME,
     ensure_cep_debug_mode,
 )
 
@@ -34,6 +32,63 @@ def _bridge_dir(bridge) -> str:
 # ── Deployment ───────────────────────────────────────────────────────────
 
 class TestDeploy:
+    def test_startup_upgrade_only_updates_existing_older_panel(self, bridge, monkeypatch):
+        calls = []
+        monkeypatch.setattr("core.photoshop_script_bridge.ensure_cep_debug_mode",
+                            lambda: calls.append(True))
+        root = Path(bridge.dir)
+        bridge.upgrade_if_installed()
+        assert not root.exists()
+        assert bridge.deploy()
+        index = root / INDEX_FILENAME
+        current = index.read_bytes()
+        # The running version can lag the on-disk version until PS restarts.
+        (root / "panel_version.txt").write_text("18")
+        (root / "cmd.txt").write_text("pending")
+        index.write_text("pv.write('18');pv.close();")
+        bridge.upgrade_if_installed()
+        assert index.read_bytes() == current
+        assert (root / "panel_version.txt").read_text() == "18"
+        assert (root / "cmd.txt").read_text() == "pending"
+        stamp = index.stat().st_mtime_ns
+        bridge.upgrade_if_installed()
+        assert index.stat().st_mtime_ns == stamp
+        assert calls == [True]  # only the explicit deploy touches Adobe settings
+
+    @pytest.mark.parametrize("version", [PANEL_VERSION, PANEL_VERSION + 1, None])
+    def test_startup_preserves_current_newer_or_unrecognized_panels(self, bridge, version):
+        assert bridge.deploy()
+        index = Path(bridge.dir) / INDEX_FILENAME
+        original = f"pv.write('{version}');pv.close();"
+        index.write_text(original)
+        bridge.upgrade_if_installed()
+        assert index.read_text() == original
+        if version == PANEL_VERSION + 1:
+            assert bridge.deploy()
+            assert index.read_text() == original
+
+    def test_startup_skips_foreign_manifest(self, bridge):
+        assert bridge.deploy()
+        root = Path(bridge.dir)
+        (root / "CSXS" / MANIFEST_FILENAME).write_text('<ExtensionManifest ExtensionBundleId="other"/>')
+        index = root / INDEX_FILENAME
+        index.write_text("pv.write('18');")
+        bridge.upgrade_if_installed()
+        assert index.read_text() == "pv.write('18');"
+
+    def test_interrupted_upgrade_preserves_working_panel(self, bridge, monkeypatch):
+        assert bridge.deploy()
+        index = Path(bridge.dir) / INDEX_FILENAME
+        index.write_text("pv.write('18');")
+
+        def denied(*args):
+            raise PermissionError("locked")
+
+        monkeypatch.setattr(os, "replace", denied)
+        bridge.upgrade_if_installed()
+        assert index.read_text() == "pv.write('18');"
+        assert not list(index.parent.glob("*.tmp"))
+
     def test_deploy_creates_user_level_cep_extension(self, bridge):
         assert bridge.deploy() is True
         d = _bridge_dir(bridge)
@@ -188,6 +243,21 @@ class TestSendColor:
 # ── Panel version (restart-Photoshop hint) ───────────────────────────────
 
 class TestPanelVersion:
+    def test_clear_uses_latest_shared_panel_even_with_cached_status(self, bridge):
+        assert bridge.deploy()
+        version = Path(bridge.dir) / "panel_version.txt"
+        cmd = Path(bridge.dir) / CMD_FILENAME
+        version.write_text("18")
+        assert bridge.panel_version(1234) == 18
+        assert not bridge.send_brush_mode("old", 1234, True)
+        assert not cmd.exists()
+        version.write_text(str(PANEL_VERSION))
+        assert bridge.send_brush_mode("new", 1234, True)
+        assert cmd.read_text() == "new|1234|clear"
+        version.write_text("18")
+        assert not bridge.send_brush_mode("old-again", 1234, False)
+        assert cmd.read_text() == "new|1234|clear"
+
     def test_missing_panel_version_means_stale(self, bridge):
         bridge.deploy()
         assert bridge.panel_version(1234) is None
@@ -195,7 +265,7 @@ class TestPanelVersion:
     def test_panel_version_reads_per_pid_file(self, bridge):
         bridge.deploy()
         path = os.path.join(_bridge_dir(bridge),
-                            f"{PANEL_VERSION_FILENAME}_1234.txt")
+                            "panel_version_1234.txt")
         with open(path, "w", encoding="ascii") as f:
             f.write(str(PANEL_VERSION))
         assert bridge.panel_version(1234) == PANEL_VERSION
@@ -205,7 +275,7 @@ class TestPanelVersion:
     def test_panel_version_garbage_is_stale(self, bridge):
         bridge.deploy()
         with open(os.path.join(_bridge_dir(bridge),
-                               f"{PANEL_VERSION_FILENAME}_1.txt"),
+                               "panel_version_1.txt"),
                   "w", encoding="ascii") as f:
             f.write("oops")
         assert bridge.panel_version(1) is None
@@ -231,7 +301,7 @@ class TestReadState:
     def test_state_parses_fg_and_bg(self, bridge):
         bridge.deploy()
         with open(os.path.join(_bridge_dir(bridge),
-                               f"{STATE_FILENAME}_1234.txt"),
+                               "state_1234.txt"),
                   "w", encoding="ascii") as f:
             f.write("255|0|0|0|128|255")
         state = bridge.read_state(1234)
@@ -244,7 +314,7 @@ class TestReadState:
     def test_state_tolerates_solidcolor_float_noise(self, bridge):
         bridge.deploy()
         with open(os.path.join(_bridge_dir(bridge),
-                               f"{STATE_FILENAME}_1.txt"),
+                               "state_1.txt"),
                   "w", encoding="ascii") as f:
             f.write("192.000003755093|48.0000009387732|56.000000461936|255|255|255")
         state = bridge.read_state(1)
@@ -253,7 +323,7 @@ class TestReadState:
     def test_state_ignores_garbage(self, bridge):
         bridge.deploy()
         with open(os.path.join(_bridge_dir(bridge),
-                               f"{STATE_FILENAME}_1.txt"),
+                               "state_1.txt"),
                   "w", encoding="ascii") as f:
             f.write("not|a|valid|state")
         assert bridge.read_state(1) is None
@@ -270,7 +340,7 @@ class TestHeartbeat:
     def test_fresh_heartbeat_is_alive(self, bridge):
         bridge.deploy()
         path = os.path.join(_bridge_dir(bridge),
-                            f"{HEARTBEAT_FILENAME}_1234.txt")
+                            "heartbeat_1234.txt")
         with open(path, "w", encoding="ascii") as f:
             f.write(str(int(time.time() * 1000)))
         assert bridge.is_alive(1234) is True
@@ -279,7 +349,7 @@ class TestHeartbeat:
     def test_stale_heartbeat_is_dead(self, bridge):
         bridge.deploy()
         path = os.path.join(_bridge_dir(bridge),
-                            f"{HEARTBEAT_FILENAME}_1.txt")
+                            "heartbeat_1.txt")
         with open(path, "w", encoding="ascii") as f:
             f.write("0")
         old = time.time() - 60

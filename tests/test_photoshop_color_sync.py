@@ -207,6 +207,58 @@ def _wired_ps(fg=(220, 40, 40), bg=(30, 100, 230)):
     return ps, bridge
 
 
+def test_clear_brush_mailbox_and_late_readback(tmp_path):
+    from core.photoshop_script_bridge import PANEL_VERSION, PhotoshopScriptBridge
+    from core.memory_sync import MemorySyncThread
+
+    ps, _ = _wired_ps()
+    bridge = ps._bridge = PhotoshopScriptBridge()
+    bridge.dir = str(tmp_path)
+    (tmp_path / "panel_version_4242.txt").write_text(str(PANEL_VERSION))
+    state = tmp_path / "state_4242.txt"
+    state.write_text("10|20|30|40|50|60|0")
+    ps.poll_slots()
+    thread = MemorySyncThread()
+    thread.ps_sync = ps
+    thread.set_software_mode("ps")
+    thread.write_color(10, 20, 30, transparent=True)
+    thread.start()
+    try:
+        thread.flush_pending_writes(timeout=1)
+        cmd = tmp_path / "cmd.txt"
+        assert cmd.exists()
+        assert cmd.read_text().endswith("|4242|clear")
+        assert ps.poll_slots() is None  # same RGB, but CEP has not applied Clear
+        state.write_text("10|20|30|40|50|60|1")
+        assert ps.poll_slots().colors[0]["transparent"]
+        thread.write_color(10, 20, 30)
+        thread.flush_pending_writes(timeout=1)
+        assert cmd.read_text().endswith("|4242|paint")
+        assert ps.poll_slots() is None
+        state.write_text("10|20|30|40|50|60|0")
+        assert not ps.poll_slots().colors[0]["transparent"]
+        thread.write_color(20, 40, 60)
+        thread.flush_pending_writes(timeout=1)
+        thread.write_color(20, 40, 60, transparent=True)
+        thread.flush_pending_writes(timeout=1)
+        assert cmd.read_text().endswith("|4242|0|20|40|60|clear")
+    finally:
+        thread.stop()
+
+
+def test_clear_brush_dual_seed_and_old_panel(tmp_path):
+    from core.photoshop_script_bridge import PANEL_VERSION, PhotoshopScriptBridge
+
+    ps, _ = _wired_ps()
+    bridge = ps._bridge = PhotoshopScriptBridge()
+    bridge.dir = str(tmp_path)
+    assert not ps.set_slot_color(1, 2, 3, transparent=True)
+    assert not (tmp_path / "cmd.txt").exists()
+    (tmp_path / "panel_version_4242.txt").write_text(str(PANEL_VERSION))
+    assert ps.set_both_colors(1, 2, 3, 4, 5, 6, active_slot=1, transparent=True)
+    assert (tmp_path / "cmd.txt").read_text().endswith("|both|4|5|6|1|2|3|clear")
+
+
 def test_connection_tracks_heartbeat_without_redeploying_or_losing_target(tmp_path):
     import os
     import time

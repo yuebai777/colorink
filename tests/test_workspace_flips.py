@@ -89,6 +89,31 @@ def test_first_check_creates_suggested_pair_without_switching_views(tmp_path):
 ''')
 
 
+def test_flip_restores_each_slider_stack(tmp_path):
+    from tests.test_workspace_drop import _run
+
+    _run(tmp_path, r'''
+    w.workspace_set_option('slidersTabs', True)
+    w.workspace_set_option('showSlidersRGB', True)
+    w.workspace_set_option('showSlidersMixer', True)
+    w.save_panel_layout(tree.Tabs((hsv, history, rgb, 'mixer')))
+    w.refresh_slider_visibility_and_order()
+    settle()
+    w.workspace_set_faces([dict(name='Tools', front=[hsv, history], back=[rgb, 'mixer'], flipped=False)])
+    settle()
+    for pid in (history, 'mixer'):
+        host.select_drop_page(pid)
+        settle()
+        assert host.current_panel_id() == pid, host.tree()
+        w.workspace_flip(0)
+        settle()
+    assert host.current_panel_id() == history, host.tree()
+    w.workspace_flip(0)
+    settle()
+    assert host.current_panel_id() == 'mixer', host.tree()
+''')
+
+
 def test_faces_in_real_window(tmp_path):
     result = subprocess.run([sys.executable, '-c', _SCENARIO], capture_output=True, check=False,
                             text=True, encoding='utf-8', errors='replace', timeout=90,

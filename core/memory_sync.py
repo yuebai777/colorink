@@ -339,6 +339,15 @@ class MemorySyncThread(QThread):
         self._allow_paused_write = True
         self._wake_event.set()
 
+    def _record_brush_clear(self, index: int, enabled: bool, ok: bool) -> None:
+        """The tile is optimistic. Undo a rejected request and track external changes."""
+        if enabled and not ok:
+            self.signals.transparent_changed.emit(index, False)
+        self._last_read_transparent[index] = bool(enabled and ok)
+        if self._last_read_transparent.get(1 - index):
+            self._last_read_transparent[1 - index] = False
+            self.signals.transparent_changed.emit(1 - index, False)
+
     def _note_ps_write(self) -> None:
         """Open the post-write "assumed drawing" window on the PS bridge.
 
@@ -488,17 +497,20 @@ class MemorySyncThread(QThread):
                                 self._desired_active_slot = desired_slot
                                 self._last_active_slot = desired_slot
                                 self._pending_active_slot = None
+                                clear = (p0, p1)[desired_slot]["transparent"]
+                                ok = False
                                 if hasattr(self.ps_sync, "set_both_colors"):
                                     try:
-                                        self.ps_sync.set_both_colors(
+                                        ok = self.ps_sync.set_both_colors(
                                             r0, g0, b0, r1, g1, b1,
-                                            active_slot=desired_slot,
+                                            active_slot=desired_slot, transparent=clear,
                                         )
                                     except TypeError:
                                         self.ps_sync.set_both_colors(r0, g0, b0, r1, g1, b1)
                                 else:
                                     self.ps_sync.set_color(r1, g1, b1, color_index=1)
                                     self.ps_sync.set_color(r0, g0, b0, color_index=0)
+                                self._record_brush_clear(desired_slot, clear, ok)
                                 self._note_ps_write()
                             elif self.software_mode == 'sai':
                                 desired_slot = self._desired_active_slot
@@ -541,13 +553,17 @@ class MemorySyncThread(QThread):
                                 if desired_slot in (0, 1):
                                     self._last_active_slot = desired_slot
                                 self._pending_active_slot = None
+                                active = desired_slot if desired_slot in (0, 1) else 0
+                                clear = (p0, p1)[active]["transparent"]
+                                ok = False
                                 if hasattr(self.photocraft_sync, "set_both_colors"):
                                     try:
-                                        self.photocraft_sync.set_both_colors(
+                                        ok = self.photocraft_sync.set_both_colors(
                                             r0, g0, b0, r1, g1, b1,
                                             fg_source=(p0.get("source_space"), p0.get("source_values")),
                                             bg_source=(p1.get("source_space"), p1.get("source_values")),
                                             active_slot=desired_slot,
+                                            transparent=clear,
                                         )
                                     except TypeError:
                                         self.photocraft_sync.set_both_colors(
@@ -558,6 +574,7 @@ class MemorySyncThread(QThread):
                                 else:
                                     self.photocraft_sync.set_color(r1, g1, b1, color_index=1)
                                     self.photocraft_sync.set_color(r0, g0, b0, color_index=0)
+                                self._record_brush_clear(active, clear, ok)
                             continue
 
                         # GUI 线程可能同时整体替换 _pending_writes（
@@ -582,14 +599,15 @@ class MemorySyncThread(QThread):
                         if old_color is None:
                             old_color = self._last_write_old_color.get(
                                 color_index, self._last_synced_color.get(color_index))
-                        if transparent and self.software_mode not in ("companion", "udm", "sai"):
+                        brush_mode = self.software_mode in ("ps", "photocraft")
+                        if transparent and not brush_mode and self.software_mode not in ("companion", "udm", "sai"):
                             _logger.warning("transparent write unsupported in mode '%s' — skipped", self.software_mode)
                             continue
                         self._last_write_old_color[color_index] = old_color
                         self._last_synced_color[color_index] = (r, g, b)
                         self._last_write_ts[color_index] = time.time()
 
-                        if transparent:
+                        if transparent and not brush_mode:
                             # Transparent is a flag on the ACTIVE slot
                             # (companion: IsColorTransparent; UDM memory:
                             # +0x08 = 0xFFFFFFFF). Both main and sub slots
@@ -672,13 +690,15 @@ class MemorySyncThread(QThread):
                         elif self.software_mode == 'ps':
                             setter = getattr(self.ps_sync, "set_slot_color", None)
                             if callable(setter):
-                                setter(
+                                ok = setter(
                                     r, g, b,
                                     color_index=color_index,
+                                    transparent=transparent,
                                     slot_change=bool(pending.get("slot_change", False)),
                                 )
                             else:
-                                self.ps_sync.set_color(r, g, b, color_index=color_index)
+                                ok = self.ps_sync.set_color(r, g, b, color_index=color_index)
+                            self._record_brush_clear(color_index, transparent, ok)
                             self._last_active_slot = color_index
                             if not getattr(self.ps_sync, "last_write_was_noop", False):
                                 self._note_ps_write()
@@ -688,16 +708,18 @@ class MemorySyncThread(QThread):
                                 self._pending_active_slot = None
                             self._last_active_slot = color_index
                             try:
-                                self.photocraft_sync.set_color(
+                                ok = self.photocraft_sync.set_color(
                                     r, g, b, color_index=color_index,
                                     source_space=src_space, source_values=src_vals,
                                     force_slot_sync=force_slot,
+                                    transparent=transparent,
                                 )
                             except TypeError:
-                                self.photocraft_sync.set_color(
+                                ok = self.photocraft_sync.set_color(
                                     r, g, b, color_index=color_index,
                                     source_space=src_space, source_values=src_vals,
                                 )
+                            self._record_brush_clear(color_index, transparent, ok)
                         elif self.software_mode == 'companion':
                             self.companion_sync.set_color(
                                 r, g, b, hsv_u32=hsv_override, color_index=color_index,
@@ -1109,6 +1131,10 @@ class MemorySyncThread(QThread):
                     color_index = int(color.get("index", 0))
                     if "transparent" in color:
                         is_transparent = bool(color["transparent"])
+                        if (self.software_mode in ("ps", "photocraft")
+                                and self._last_read_transparent.get(1 - color_index)):
+                            self._last_read_transparent[1 - color_index] = False
+                            self.signals.transparent_changed.emit(1 - color_index, False)
                         if is_transparent != self._last_read_transparent.get(color_index, False):
                             self._last_read_transparent[color_index] = is_transparent
                             self.signals.transparent_changed.emit(color_index, is_transparent)

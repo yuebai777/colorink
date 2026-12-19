@@ -102,8 +102,8 @@ def test_live_slider_style_changes_refresh_units_without_changing_values(qapp):
         qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
         stepper = label._stepper
         assert stepper.isVisible() and stepper.isWindow()
-        assert stepper.width() > label.width()
-        assert stepper.height() == label.height()
+        assert stepper._box.width() > label.width()
+        assert stepper._box.height() == label.height()
         assert stepper.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
         assert stepper.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         assert label.grab().toImage() == idle
@@ -135,13 +135,14 @@ def test_expanded_readout_centres_digits_above_the_slider_pointer(qapp, style):
     assert popup.isVisible()
     assert label._stepper_style == style
     centre = label.mapToGlobal(label.contentsRect().toRectF().center())
-    assert popup.y() + popup.height() / 2 == pytest.approx(centre.y(), abs=1)
+    box = popup._box
+    assert popup.y() + box.y() + box.height() / 2 == pytest.approx(centre.y(), abs=1)
     dx = popup._arrow_width if popup._left else 0
-    assert popup.x() + dx + label.width() / 2 == pytest.approx(centre.x(), abs=1)
+    assert popup.x() + box.x() + dx + label.width() / 2 == pytest.approx(centre.x(), abs=1)
     assert label.alignment() & Qt.AlignmentFlag.AlignHCenter
 
     # Check the actual digit ink, outside the arrow column and the frame.
-    image = popup.grab().toImage()
+    image = popup.grab(box).toImage()
     ratio = image.devicePixelRatio()
     pixels = [
         (x, y)
@@ -159,7 +160,7 @@ def test_expanded_readout_centres_digits_above_the_slider_pointer(qapp, style):
     host.close()
 
 
-@pytest.mark.parametrize("style", ["default", "csp", "sai"])
+@pytest.mark.parametrize("style", ["default", "ps", "csp", "sai"])
 @pytest.mark.parametrize("right_edge", [False, True])
 def test_expanded_stepper_reaches_outside_panel_and_tracks_clicks(qapp, right_edge, style, monkeypatch):
     panel = QWidget()
@@ -168,7 +169,7 @@ def test_expanded_stepper_reaches_outside_panel_and_tracks_clicks(qapp, right_ed
     slider.setValue(163)
     label = SliderValueLabel(slider, panel)
     label.set_stepper_style("#222222", "#eeeeee", "#999999", 3, style)
-    if style != "default":
+    if style in ("csp", "sai"):
         label.setContentsMargins(1, 0, 1, 6)
     label.setGeometry(60, 0, 40, 24)
     label.setText("0.163")
@@ -189,16 +190,33 @@ def test_expanded_stepper_reaches_outside_panel_and_tracks_clicks(qapp, right_ed
         assert stepper.x() < label.mapToGlobal(QPoint()).x()
     else:
         assert stepper.geometry().right() > panel.geometry().right()
-    x = 6 if right_edge else stepper.width() - 6
-    target = QPointF(x, 5)
+    # A near miss above, below, or beyond the arrows should still step.
+    # Leave the same space above and below the digits free for other rows.
+    box = stepper._box
+    outer = box.left() if right_edge else box.right()
+    x = outer + (-3 if right_edge else 3)
+    above, below = box.top() - 3, box.bottom() + 3
+    digits = stepper.mapFromGlobal(label.mapToGlobal(label.rect().center())).x()
+    image = stepper.grab().toImage()
+    for y in (above, below):
+        assert not stepper.mask().contains(QPoint(digits, y))
+        # Zero alpha would let Windows pass the click to the app underneath.
+        assert image.pixelColor(QPoint(x, y) * image.devicePixelRatio()).alpha() == 1
+    target = QPointF(x, above)
     cursor = stepper.mapToGlobal(target.toPoint())
     monkeypatch.setattr(QCursor, "pos", lambda: cursor)
     qapp.sendEvent(label, QEvent(QEvent.Type.Leave))
     qapp.sendEvent(stepper, QEnterEvent(target, target, stepper.mapToGlobal(target)))
     QTest.qWait(80)
     assert stepper.isVisible()
-    for y, value in [(5, 164), (5, 165), (18, 164)]:
-        QTest.mouseClick(stepper, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+    arrow_x = outer + (6 if right_edge else -6)
+    mid = box.top() + box.height() // 2
+    for px, y, value in [
+        (x, above, 164), (x, mid - 1, 165), (x, mid, 164), (x, below, 163),
+        (arrow_x, mid - 6, 164), (arrow_x, mid - 6, 165), (arrow_x, mid + 6, 164),
+    ]:
+        assert stepper.mask().contains(QPoint(px, y))
+        QTest.mouseClick(stepper, Qt.MouseButton.LeftButton, pos=QPoint(px, y))
         assert slider.value() == value
         assert label.geometry() == before
         assert stepper.isVisible()
@@ -209,6 +227,30 @@ def test_expanded_stepper_reaches_outside_panel_and_tracks_clicks(qapp, right_ed
     assert stepper.isVisible()
     panel.hide()
     assert not stepper.isVisible()
+
+
+@pytest.mark.parametrize("edge", ["top", "bottom"])
+def test_clipped_arrow_padding_keeps_the_visible_midpoint(qapp, edge):
+    slider = QSlider()
+    slider.setValue(50)
+    label = SliderValueLabel(slider)
+    label.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+    screen = label.screen().availableGeometry()
+    y = screen.top() if edge == "top" else screen.bottom() - 19
+    label.setGeometry(screen.center().x(), y, 28, 20)
+    label.show()
+    qapp.processEvents()
+    pos = QPointF(label.rect().center())
+    qapp.sendEvent(label, QEnterEvent(pos, pos, label.mapToGlobal(pos)))
+    popup = label._stepper
+    assert screen.contains(popup.geometry())
+    assert popup.height() > label.height()
+    assert popup.y() + popup._box.top() == y
+    for dy, expected in [(9, 51), (10, 50)]:
+        pt = popup.mapFromGlobal(label.mapToGlobal(QPoint(label.width() + 6, dy)))
+        QTest.mouseClick(popup, Qt.MouseButton.LeftButton, pos=pt)
+        assert slider.value() == expected
+    label.close()
 
 
 def test_readout_steps_over_digits_without_reflow(qapp):

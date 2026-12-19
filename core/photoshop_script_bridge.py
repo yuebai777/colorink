@@ -24,8 +24,10 @@ extension folder:
 
 - ``cmd.txt``               ``<token>|<pid>|<index>|<r>|<g>|<b>``  — write
                             target for the Photoshop with that pid
-                            (``<token>|<pid>|swap`` = exchange fg/bg)
-- ``state_<pid>.txt``       ``<fg_r>|<fg_g>|<fg_b>|<bg_r>|<bg_g>|<bg_b>``
+                            (``swap`` exchanges fg/bg, ``paint`` restores the brush,
+                            ``clear`` selects brush Clear,
+                            optionally appended to an RGB write)
+- ``state_<pid>.txt``       ``<fg_r>|<fg_g>|<fg_b>|<bg_r>|<bg_g>|<bg_b>|<clear>``
 - ``heartbeat_<pid>.txt``   millisecond epoch, refreshed every 4 s
 - ``panel_version_<pid>.txt`` panel protocol version, refreshed every 4 s
 - ``applied_<pid>.txt``     last-applied token (fallback-path dedup)
@@ -38,9 +40,13 @@ reports whether the panel loaded in that Photoshop is polling.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import tempfile
 import time
+from pathlib import Path
 from typing import Final
+from xml.etree import ElementTree
 
 INDEX_FILENAME: Final = "index.html"
 MANIFEST_FILENAME: Final = "manifest.xml"
@@ -57,7 +63,7 @@ DRAWING_FILENAME: Final = "drawing.txt"
 # new" — only the latter clears the "restart Photoshop" hint.
 # NOTE: keep the two hardcoded '…' literals inside _INDEX_TEMPLATE in sync
 # (the Node-fs panel_version write and the fallback pv.write(...)).
-PANEL_VERSION: Final = 18
+PANEL_VERSION: Final = 19
 
 # Focus-restore trigger file (<base>_<pid>.txt). Colorink drops it next to
 # cmd.txt when it wants Photoshop to pull input focus back itself via the
@@ -82,7 +88,7 @@ def user_cep_dir() -> str:
 
 
 def _pid_filename(base: str, pid: int) -> str:
-    return f"{base}_{int(pid)}.txt"
+    return f"{base.removesuffix('.txt')}_{int(pid)}.txt"
 
 
 def ensure_cep_debug_mode(min_version: int = 6, max_version: int = 20) -> bool:
@@ -350,6 +356,36 @@ var cmdMtime = 0;
 var lastToken = "";
 var lastStateStr = "";
 
+// Shared ExtendScript for both CEP paths. No argument means read only.
+// The saved blend mode belongs to this Photoshop session, not a colour slot.
+function brushClear(want) {
+    try {
+        if (!app.documents.length) return 0;
+        var s = stringIDToTypeID, c = charIDToTypeID;
+        var brush = s("paintbrushTool"), mode = s("mode"), clear = s("clearEnum");
+        function current() {
+            var r = new ActionReference();
+            r.putProperty(c("Prpr"), s("tool"));
+            r.putEnumerated(c("capp"), c("Ordn"), c("Trgt"));
+            var d = executeActionGet(r);
+            if (d.getEnumerationType(s("tool")) !== brush) return null;
+            return d.getObjectValue(s("currentToolOptions")).getEnumerationValue(mode);
+        }
+        var before = current();
+        if (before === null) return 0;
+        if (before !== clear) $.global.colorinkBrushMode = before;
+        if (want === undefined || want === (before === clear)) return before === clear ? 1 : 0;
+        var ref = new ActionReference(), cmd = new ActionDescriptor(), opts = new ActionDescriptor();
+        ref.putClass(brush);
+        cmd.putReference(c("null"), ref);
+        opts.putEnumerated(mode, s("blendMode"), want ? clear : ($.global.colorinkBrushMode || s("normal")));
+        cmd.putObject(c("T   "), c("null"), opts);
+        executeAction(c("setd"), cmd, DialogModes.NO);
+        return current() === clear ? 1 : 0;
+    } catch (err) { return 0; }
+}
+var brushExpr = "(" + brushClear.toString() + ")";
+
 function applyScript(d, parts) {
     // parts: <token>|<pid>|<index>|<r>|<g>|<b>  or  <token>|<pid>|swap  or  <token>|<pid>|both|<fg_r>|<fg_g>|<fg_b>|<bg_r>|<bg_g>|<bg_b>
     // Safe in-process write path: Prefer ActionManager setd with Srce="photoshopPicker".
@@ -373,7 +409,9 @@ function applyScript(d, parts) {
         "var c=isBg?app.backgroundColor:app.foregroundColor;" +
         "c.rgb.red=r;c.rgb.green=g;c.rgb.blue=b;}};" +
         "/* both fg.rgb.red= bg.rgb.red= */";
-    if (parts[2] === 'swap') {
+    if (parts[2] === 'clear' || parts[2] === 'paint') {
+        // Mode only. Preserve both physical RGB values.
+    } else if (parts[2] === 'swap') {
         s += "try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
             "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
             "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
@@ -392,6 +430,7 @@ function applyScript(d, parts) {
     // the pre-write color would match the stale lastStateStr and be dropped).
     s += "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
         "var out=Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue);" +
+        "out+='|'+ " + brushExpr + "(" + (parts[parts.length-1] === 'clear') + ");" +
         "var st=new File(d+'/state" + suff + ".txt');st.open('w');" +
         "st.write(out);" +
         "st.close();return out;}catch(e){return '';}})()";
@@ -410,7 +449,7 @@ function poll() {
         if (useNodeFs) {
             if (doBeat) {
                 try {
-                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '18');
+                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '19');
                     fs.writeFileSync(d + '/heartbeat' + suff + '.txt', String(Date.now()));
                 } catch (eBeat) {}
             }
@@ -500,7 +539,7 @@ function poll() {
                 } catch (eDr) {}
 
                 if (isClientAlive && !isDrawing) {
-                    evalScript("(function(){try{var fg=app.foregroundColor.rgb,bg=app.backgroundColor.rgb;return Math.round(fg.red)+'|'+Math.round(fg.green)+'|'+Math.round(fg.blue)+'|'+Math.round(bg.red)+'|'+Math.round(bg.green)+'|'+Math.round(bg.blue);}catch(e){return '';}})()", function (result) {
+                    evalScript("(function(){try{var fg=app.foregroundColor.rgb,bg=app.backgroundColor.rgb;return Math.round(fg.red)+'|'+Math.round(fg.green)+'|'+Math.round(fg.blue)+'|'+Math.round(bg.red)+'|'+Math.round(bg.green)+'|'+Math.round(bg.blue)+'|'+ " + brushExpr + "();}catch(e){return '';}})()", function (result) {
                         if (result && typeof result === 'string' && result.indexOf('|') !== -1) {
                             if (result !== lastStateStr) {
                                 lastStateStr = result;
@@ -537,7 +576,7 @@ function poll() {
                 "var parts=String(line).split('|');" +
                 "var applied=false;" +
                 "if(parts.length>=3&&(my==''||parts[1]==my)&&parts[0]!=last){" +
-                "if(parts[2]=='swap'){" +
+                "if(parts[2]=='clear'||parts[2]=='paint'){applied=true;}else if(parts[2]=='swap'){" +
                 "try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
                 "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
                 "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
@@ -582,12 +621,13 @@ function poll() {
                 (doState ? "if(applied||true){" : "if(applied){") +
                 "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
                 "var s=new File(d+'/state" + suff + ".txt');s.open('w');" +
-                "s.write(Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue));" +
+                "var clearState=" + brushExpr + "(applied ? parts[parts.length-1]=='clear' : undefined);" +
+                "s.write(Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue)+'|'+clearState);" +
                 "s.close();" +
                 "}" +
                 (doBeat ?
                 "var pv=new File(d+'/panel_version" + suff + ".txt');pv.open('w');" +
-                "pv.write('18');pv.close();" +
+                "pv.write('19');pv.close();" +
                 "var h=new File(d+'/heartbeat" + suff + ".txt');h.open('w');" +
                 "h.write(String(new Date().getTime()));h.close();" : "") +
                 "}catch(e){}return __ckDidFocus?'FOCUS':'';})()";
@@ -634,13 +674,52 @@ class PhotoshopScriptBridge:
         # extension root.
         return os.path.join(self.dir, "CSXS", MANIFEST_FILENAME)
 
-    def deploy(self) -> bool:
-        """Write the hidden CEP extension (manifest + panel).
+    def _installed_panel_version(self) -> int | None:
+        """Read the bundled version even when no Photoshop process is running."""
+        try:
+            manifest = ElementTree.parse(self._manifest_path()).getroot()
+            if manifest.get("ExtensionBundleId") != EXTENSION_ID:
+                return None
+            html = Path(self.dir, INDEX_FILENAME).read_text(encoding="utf-8")
+        except (OSError, ValueError, LookupError, ElementTree.ParseError):
+            return None
+        # Older releases only record their protocol in the heartbeat writer.
+        match = re.search(r"""pv\.write\(['"]([0-9]{1,6})['"]\)""", html)
+        return int(match[1]) if match else None
 
-        The manifest and panel HTML are always rewritten so updates
-        propagate to already-deployed installs. Takes effect on the next
-        Photoshop restart.
-        """
+    def upgrade_if_installed(self) -> None:
+        """Best-effort preflight. Never opt a new user into Photoshop sync."""
+        version = self._installed_panel_version()
+        if version is not None and version < PANEL_VERSION:
+            try:
+                self._write_panel_files()
+            except OSError:
+                pass  # The normal connection path retries and reports failures.
+
+    @staticmethod
+    def _replace_if_changed(path: Path, text: str) -> None:
+        """Photoshop may be starting concurrently. Never expose a partial panel."""
+        data = text.encode("utf-8")
+        if path.is_file() and path.read_bytes() == data:
+            return
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+        try:
+            with tmp:
+                tmp.write(data)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    def _write_panel_files(self) -> None:
+        self._replace_if_changed(Path(self.dir, INDEX_FILENAME), _INDEX_TEMPLATE)
+        self._replace_if_changed(Path(self._manifest_path()),
+                                 _MANIFEST_TEMPLATE.format(ext_id=EXTENSION_ID))
+
+    def deploy(self) -> bool:
+        """Install or refresh the shared extension without downgrading it."""
+        installed = self._installed_panel_version()
+        if installed is not None and installed > PANEL_VERSION:
+            return True
         try:
             try:
                 ensure_cep_debug_mode()
@@ -648,12 +727,7 @@ class PhotoshopScriptBridge:
                 pass
             os.makedirs(self.dir, exist_ok=True)
             os.makedirs(os.path.join(self.dir, "CSXS"), exist_ok=True)
-            with open(self._manifest_path(), "w",
-                      encoding="utf-8", newline="\n") as f:
-                f.write(_MANIFEST_TEMPLATE.format(ext_id=EXTENSION_ID))
-            with open(os.path.join(self.dir, INDEX_FILENAME), "w",
-                      encoding="utf-8", newline="\n") as f:
-                f.write(_INDEX_TEMPLATE)
+            self._write_panel_files()
             return True
         except OSError:
             return False
@@ -726,6 +800,22 @@ class PhotoshopScriptBridge:
         """Swap that Photoshop's foreground/background (like pressing X)."""
         return self._write_cmd(f"{token}|{int(pid)}|swap")
 
+    def send_brush_mode(
+        self, token: str, pid: int, clear: bool,
+        main: tuple[int, int, int] | None = None,
+        sub: tuple[int, int, int] | None = None,
+    ) -> bool:
+        """Keep a queued palette and Clear in the same single-command mailbox."""
+        # A panel may have restarted since the last cached status poll.
+        if self.panel_version(pid, max_age=0) != PANEL_VERSION:
+            return False  # older panels would interpret 'clear' as malformed RGB
+        fields = [token, str(int(pid))]
+        if main is not None:
+            fields.append("both" if sub is not None else "0")
+            fields.extend(str(int(v)) for v in (*main, *(sub or ())))
+        fields.append("clear" if clear else "paint")
+        return self._write_cmd("|".join(fields))
+
     def send_both_colors(self, token: str, pid: int,
                          fg_r: int, fg_g: int, fg_b: int,
                          bg_r: int, bg_g: int, bg_b: int) -> bool:
@@ -750,6 +840,7 @@ class PhotoshopScriptBridge:
                     parts = f.read().split("|")
                 if len(parts) >= 6:
                     return {
+                        **({"clear": parts[6].strip() == "1"} if len(parts) >= 7 else {}),
                         "fg": {"r": int(float(parts[0])), "g": int(float(parts[1])),
                                "b": int(float(parts[2]))},
                         "bg": {"r": int(float(parts[3])), "g": int(float(parts[4])),

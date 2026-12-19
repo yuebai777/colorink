@@ -218,21 +218,21 @@ def insert_panel(node, panel_id: str, target: str, zone: str):
     return move_panel(node, panel_id, target, zone)
 
 
-def _insert(node, panel_id: str, target: str, zone: str):
+def _insert(node, panel_id: str, target: str, zone: str, *, stack_column: bool):
     if isinstance(node, Leaf):
         return _wrap(node, panel_id, zone) if node.panel == target else node
     if isinstance(node, Tabs):
         return _insert_into_tabs(node, panel_id, target, zone)
     if not isinstance(node, Split):
         return node
-    if (zone == CENTER and not node.resizable and node.orientation == VERTICAL
+    if (stack_column and zone == CENTER and not node.resizable and node.orientation == VERTICAL
             and all(isinstance(child, Leaf) for child in node.children)):
         return Tabs((), 1, (node.panels(), (panel_id,)))
     if _ORIENTATION_OF.get(zone) == node.orientation:
         for index, child in enumerate(node.children):
             if isinstance(child, Leaf) and child.panel == target:
                 return _insert_sibling(node, index, panel_id, zone)
-    children = tuple(_insert(child, panel_id, target, zone)
+    children = tuple(_insert(child, panel_id, target, zone, stack_column=stack_column)
                      if target in child.panels() else child
                      for child in node.children)
     return Split(node.orientation, children, node.sizes, node.resizable,
@@ -396,7 +396,7 @@ def normalize_tabs_in_split(node: Node) -> Node:
 
 # ── the whole move ───────────────────────────────────────────────────────
 
-def move_panel(node, source: str, target: str, zone: str):
+def move_panel(node, source: str, target: str, zone: str, *, stack_column: bool = True):
     """*node* with *source* moved next to *target*, or *node* unchanged.
 
     The source may be external. A self drop, unknown zone or missing target
@@ -404,16 +404,17 @@ def move_panel(node, source: str, target: str, zone: str):
     """
     if node is None or source == target or zone not in ZONES or target not in node.panels():
         return node
-    return _insert(remove_panel(node, source), source, target, zone)
+    return _insert(remove_panel(node, source), source, target, zone, stack_column=stack_column)
 
 
 def drop_panels(existing: Node | None, panel_ids: Iterable[str],
                 target: str | None = None, zone: str | None = None, *,
-                prepend: bool = True, as_tabs: bool = False) -> Node | None:
+                prepend: bool = True, as_tabs: bool = False, stack_column: bool = True) -> Node | None:
     """Apply a drag payload without consulting any host or ownership state.
 
-    Single panels land next to the hit. Page headers accept whole groups in
-    order, even from outside the tree. Other group drops use the picker rule:
+    Set stack_column=False for a panel-sized preview so its neighbours stay visible.
+    Page headers accept whole groups in order, even from outside the tree.
+    Other group drops use the picker rule:
     above/before or below/after the old layout, or appended as new tabs.
     """
     ids = tuple(dict.fromkeys(panel_ids))
@@ -428,7 +429,7 @@ def drop_panels(existing: Node | None, panel_ids: Iterable[str],
     if zone not in ZONES:
         return existing
     if len(ids) == 1:
-        return move_panel(existing, ids[0], target, zone)
+        return move_panel(existing, ids[0], target, zone, stack_column=stack_column)
     return insert_subtree(remove_panels(existing, ids), node_for_panels(ids),
                           prepend=zone in _BEFORE, as_tabs=as_tabs or zone == CENTER)
 

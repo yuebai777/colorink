@@ -146,6 +146,59 @@ class _Harness:
 def harness(qapp):
     h = _Harness(); h._bind(); return h
 
+
+def test_ps_clear_warns_once_per_old_session_and_allows_updated_panel(harness, tmp_path):
+    from PyQt6.QtWidgets import QMessageBox
+    from core.photoshop_color_sync import PhotoshopSync, SCRIPT_BRIDGE_KIND
+    from core.photoshop_script_bridge import PhotoshopScriptBridge, PANEL_VERSION
+
+    ps = PhotoshopSync()
+    ps._pid = 4242
+    ps.backend = SCRIPT_BRIDGE_KIND
+    ps._is_process_alive = lambda: True
+    bridge = ps._bridge = PhotoshopScriptBridge()
+    bridge.dir = str(tmp_path)
+    (tmp_path / "CSXS").mkdir()
+    (tmp_path / "CSXS" / "manifest.xml").touch()
+    version = tmp_path / "panel_version.txt"
+    version.write_text("18")
+    (tmp_path / "heartbeat.txt").touch()
+    h = QWidget()
+    h._ps_restart_notified = set()
+    h.active_slot = "fg"
+    h._fg_transparent = False
+    h.preview_box = harness.preview_box
+    h._set_slot_transparent = types.MethodType(MainWindow._set_slot_transparent, h)
+    h.sync_thread = MagicMock(software_mode="ps", ps_sync=ps, sync_enabled=True)
+    MainWindow.set_active_transparent(h)
+    notice, = h.findChildren(QMessageBox)
+    assert notice.isVisible() and not notice.isModal()
+    assert "Photoshop" in notice.text()
+    notice.accept()
+    MainWindow.set_active_transparent(h)
+    assert not h._fg_transparent and not h.preview_box.fg_transparent
+    h.sync_thread.write_color.assert_not_called()
+    assert not any(box.isVisible() for box in h.findChildren(QMessageBox))
+    ps._pid = 4343
+    MainWindow.set_active_transparent(h)
+    second, = [box for box in h.findChildren(QMessageBox) if box.isVisible()]
+    second.accept()
+    version.write_text(str(PANEL_VERSION))
+    MainWindow.set_active_transparent(h)
+    assert h._fg_transparent
+    h.sync_thread.write_color.assert_called_once_with(255, 0, 0, transparent=True, color_index=0)
+    assert not any(box.isVisible() for box in h.findChildren(QMessageBox))
+
+
+@pytest.mark.parametrize("mode,enabled", [("photocraft", True), ("sai", True), ("ps", False)])
+def test_ps_clear_warning_ignores_other_targets_and_disabled_sync(harness, monkeypatch, mode, enabled):
+    message = MagicMock()
+    monkeypatch.setattr("ui.window.color_slots_mixin.QMessageBox", message)
+    harness.sync_thread = MagicMock(software_mode=mode, sync_enabled=enabled)
+    MainWindow.set_active_transparent(harness)
+    message.assert_not_called()
+    assert harness._fg_transparent
+
 # ── Full lifecycle: toggle_picker_mode through actual MainWindow methods ──
 
 class TestTogglePickerLifecycle:
@@ -329,6 +382,15 @@ class TestTransparentSlotClickRestoresHighlight:
         h.select_fg_slot()
         assert h._fg_transparent is False
         h._project_color.assert_not_called()
+
+    @pytest.mark.parametrize("mode", ["ps", "photocraft"])
+    def test_clear_brush_badge_exits_when_switching_slots(self, h, mode):
+        h.sync_thread = MagicMock(software_mode=mode)
+        h._fg_transparent = True
+        h.preview_box.set_transparent("fg", True)
+        h.select_bg_slot()
+        assert not h.preview_box.fg_transparent
+        assert not h._fg_transparent
 
     def test_click_fg_while_bg_active_switches_and_clears(self, h):
         h.active_slot = "bg"

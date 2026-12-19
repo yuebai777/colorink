@@ -63,6 +63,50 @@ def test_duplicate_activates_only_for_manual_start(entry, monkeypatch, automatic
     assert entry.sys.argv == ["Colorink.exe"]
 
 
+@pytest.mark.parametrize("automatic,source_running", [(True, True), (True, False), (False, True)])
+def test_packaged_autostart_leaves_running_source_bridge_alone(
+        entry, monkeypatch, automatic, source_running):
+    entry.sys.frozen = True
+    if not automatic:
+        entry.sys.argv.pop()
+    source_lock = Mock()
+    source_lock.attach.return_value = source_running
+    shared = Mock(return_value=source_lock)
+    monkeypatch.setattr(entry, "QSharedMemory", shared)
+    monkeypatch.setattr(entry, "_acquire_instance_lock", Mock(return_value=object()))
+
+    with pytest.raises(SystemExit) as stopped:
+        entry.main()
+    assert stopped.value.code == 0
+    if automatic and source_running:
+        shared.assert_called_once_with("ColorinkPaletteLitePyQt_SingleInstance_v1_dev")
+        source_lock.detach.assert_called_once()
+        config.load_startup_config.assert_not_called()
+        entry.MainWindow.assert_not_called()
+        entry.bring_process_to_foreground.assert_not_called()
+    else:
+        entry.MainWindow.assert_called_once()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_upgrade_existing_ps_panel_before_window_without_photoshop(entry, monkeypatch, automatic):
+    from core.photoshop_script_bridge import PhotoshopScriptBridge
+
+    if not automatic:
+        entry.sys.argv.pop()
+    monkeypatch.setattr(entry, "_acquire_instance_lock", Mock(return_value=object()))
+    upgrade = Mock()
+    monkeypatch.setattr(PhotoshopScriptBridge, "upgrade_if_installed", upgrade)
+    def construct():
+        upgrade.assert_called_once()
+        return Mock()
+    entry.MainWindow.side_effect = construct
+    with pytest.raises(SystemExit) as stopped:
+        entry.main()
+    assert stopped.value.code == 0
+    entry.MainWindow.assert_called_once()
+
+
 @pytest.mark.parametrize("automatic,hidden", [(True, False), (False, False), (True, True)])
 def test_restored_windows_and_main_show_without_activation_only_on_auto_start(
         entry, monkeypatch, automatic, hidden):

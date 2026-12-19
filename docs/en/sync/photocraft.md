@@ -8,6 +8,8 @@ For the native Rust open-source image editor **PhotoCraft** (ArtCraft suite), Co
 
 ## 1. Key Capabilities
 
+**Erase with the current brush.** Select the Brush tool on a layer that allows transparency and click Colorink's checkerboard to enter **Clear** mode. Click it again, select either swatch, or pick a color to resume painting. Colorink sends PhotoCraft's default brush shortcuts (including `Alt+Shift+R` for Clear) through the local bridge and checks the resulting tool state. Verified in 0.24.6. Older versions or customized shortcuts may affect switching.
+
 - **Official Local Protocol, No Admin Required**: Connects exclusively over `127.0.0.1` loopback using `HMAC-SHA256` challenge-response authentication (tokens are never sent in plaintext).
 - **Active FG / BG Slot Mapping (Paint with Whichever Swatch You Click)**:
   - Pushes float-precision RGB updates via `tools.setColors` (atomic dual-slot sync when switching apps);

@@ -18,7 +18,7 @@ PAIR = ('hls', 'vhsv')
 TRIO = (*PAIR, 'rgb')
 
 
-@pytest.mark.parametrize('scenario', ['two_wheels', 'center_drop', 'tabs_from_one', 'tabs_from_two'])
+@pytest.mark.parametrize('scenario', ['two_wheels', 'center_drop', 'edge_drop', 'tabs_from_one', 'tabs_from_two'])
 def test_multi_wheel_float(tmp_path, scenario):
     root = Path(__file__).resolve().parents[1]
     result = subprocess.run(
@@ -73,7 +73,7 @@ def _check_tiles(main, win, spaces, rgb):
     for a, b in combinations(boxes.values(), 2):
         assert not a.intersects(b), boxes
     if 'rgb' in boxes:
-        # A center drop should place RGB beside HLS, not append it below VHSV.
+        # A right-edge drop should place RGB beside HLS, not append it below VHSV.
         target, peer = boxes['hls'], boxes['rgb']
         assert max(target.top(), peer.top()) <= min(target.bottom(), peer.bottom()), boxes
     return wheels
@@ -86,14 +86,16 @@ def _pick(wheel):
     return wheel.get_color()
 
 
-def _drop_rgb(editor, win, target):
+def _drop_rgb(editor, win, target, *, edge=False):
     card = _card(editor, 'rgb')
     assert card.isVisible() and card.isEnabled()
     point = target.mapTo(win, target.rect().center())
+    if edge:
+        point.setX(target.mapTo(win, target.rect().topRight()).x() - 1)
     accepted = []
 
     # Only replace the platform drag loop. The card starts the drag and the
-    # window receives its real payload at the center of the wheel, not its frame.
+    # window receives its real payload at the chosen wheel position.
     def execute(drag, action):
         args = action, drag.mimeData(), LEFT, Qt.KeyboardModifier.NoModifier
         for event in (QDragEnterEvent(point, *args), QDragMoveEvent(point, *args),
@@ -160,6 +162,27 @@ def _scenario(main, original, scenario):
     spaces = PAIR
     if scenario == 'center_drop':
         _drop_rgb(editor, win, wheels['hls'])
+        assert set(_visible(win)) == {'rgb', 'vhsv'}
+        assert win.panel_host._tabs[0][1].pages == (('wheel.hls',), ('wheel.rgb',)), win.tree()
+        _click(editor.undo)
+        _check_tiles(main, win, PAIR, rgb)
+        _click(editor.redo)
+        assert set(_visible(win)) == {'rgb', 'vhsv'}
+        _click(editor.done)
+        saved = capture(config.load_hotkey_config())
+        _click(primary.done)
+        main.workspace_apply(capture(original))
+        _settle()
+        main.workspace_apply(saved)
+        _settle()
+        win = main.floating_windows()['wheel.hls']
+        bar, = (b for b in win.findChildren(QTabBar) if b.isVisible())
+        for index, space in enumerate(('hls', 'rgb')):
+            _click(bar, bar.tabRect(index).center())
+            assert set(_visible(win)) == {space, 'vhsv'}
+        return
+    if scenario == 'edge_drop':
+        _drop_rgb(editor, win, wheels['hls'], edge=True)
         spaces = TRIO
         wheels = _check_tiles(main, win, spaces, rgb)
         rgb = _pick(wheels['rgb'])
@@ -167,7 +190,7 @@ def _scenario(main, original, scenario):
 
         _click(editor.undo)
         wheels = _check_tiles(main, win, PAIR, rgb)
-        _drop_rgb(editor, win, wheels['hls'])
+        _drop_rgb(editor, win, wheels['hls'], edge=True)
         _check_tiles(main, win, TRIO, rgb)
 
     _click(editor.done)

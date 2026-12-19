@@ -43,6 +43,7 @@ from ui.panels.transitions import (
 from ui.picker_panes import visible_picker_chrome_height
 from ui.window.placements import (
     can_accept_grip,
+    configure_tab_drops,
     off_main_panels,
     undocked_width,
     workspace_layout,
@@ -278,12 +279,6 @@ class PickerDropController(QObject):
 
     def has_any_docks(self) -> bool:
         return any(bool(h.visible_panels()) for h in self._hosts.values())
-
-    def next_wheel_side(self) -> str:
-        """Balance automatic placements. Explicit edge drops always win."""
-        left = len(self.left_host.visible_panels())
-        right = len(self.right_host.visible_panels())
-        return rearrange.RIGHT if right <= left else rearrange.LEFT
 
     def _band_spacing(self) -> int:
         if hasattr(self.owner, "_band_spacing"):
@@ -550,12 +545,8 @@ class PickerDropController(QObject):
             pid = panel_ids[0]
             key = registry.wheel_panel_key(pid)
             visible_wheels = list(owner._wheel_visible_keys()) if hasattr(owner, "_wheel_visible_keys") else []
-            # A library wheel dropped on the canvas should sit alongside it;
-            # the actual tab strip remains an explicit stacking destination.
             pending = active_library_drag()
             library_wheel = pending is not None and pending.panel_id == pid
-            if library_wheel and not over_tab and zone == rearrange.CENTER:
-                zone = self.next_wheel_side()
             if key in visible_wheels and not self.owns_panel(pid) and pid not in owner.panel_host.tree().panels():
                 if len(visible_wheels) <= 1:
                     return None
@@ -779,7 +770,7 @@ class PickerDropController(QObject):
             existing = host.tree()
             if target not in existing.panels() or target == pid:
                 return False
-            moved = rearrange.drop_panels(existing, (pid,), target, zone)
+            moved = rearrange.drop_panels(existing, (pid,), target, zone, stack_column=False)
         elif pending.picker_zone not in rearrange.ZONES:
             return False
 
@@ -1086,7 +1077,6 @@ class PickerDropController(QObject):
         centre_width = undocked_width(owner, owner.width())
         cfg = getattr(owner, "cfg", {}) or {}
         drag_enabled = bool(cfg.get("panelDrag", False))
-        allow_tabs = bool(cfg.get("slidersTabs", False))
         floating = off_main_panels(owner, owner.floating_windows()) if hasattr(owner, "floating_windows") else set()
         chrome = getattr(owner, "_floating_chrome", None)
         hidden_fn = getattr(owner, "_disabled_slider_panel_ids", None)
@@ -1106,7 +1096,7 @@ class PickerDropController(QObject):
             )
             host.set_floating_panels(floating, remount=False)
             host.set_drag_enabled(drag_enabled)
-            host.set_allow_tab_drops(True if slot == SLOT_CENTER else allow_tabs)
+            configure_tab_drops(owner, host, always=slot == SLOT_CENTER)
             if (remount or hidden_changed) and host.tree().panels():
                 host.set_tree(host.tree())
             if chrome is not None:
@@ -1179,6 +1169,24 @@ class PickerDropController(QObject):
     def side_tab_hosts(self) -> tuple[PanelHost, ...]:
         """The center is navigated via its outer strip, never its mirrored tabs."""
         return tuple(h for h in self.edge_hosts() if h is not self.center_host and h.isVisible())
+
+    def selected_center_panels(self, picker):
+        if self.center_shows_picker():
+            return {picker}
+        # A single panel still has an outer tab next to the picker even
+        # though the host omits its own strip.
+        return self.center_host.selected_tab_panels() or set(self.center_host.mounted_panels())
+
+    def restore_center_tab(self, restore, picker):
+        if not restore or not self.center_tab_bar.count():
+            return
+        if picker in restore and self._center_has_picker_tab:
+            self.center_tab_bar.setCurrentIndex(0)
+        else:
+            for pid in self.center_host.mounted_panels():
+                if pid in restore:
+                    self._sync_center_tabs(select_panel=pid)
+                    break
 
     def center_tab_at(self, global_pos: QPoint) -> QTabBar | None:
         bar = self.center_tab_bar

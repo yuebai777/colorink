@@ -30,6 +30,13 @@ def docked_width(owner, centre_width: int) -> int:
     return docks.window_width_for_centre(centre_width) if docks is not None else centre_width
 
 
+def configure_tab_drops(owner, target, *, always=False):
+    """Main workspace grips cover the column, edge docks and ordinary floats."""
+    cfg = getattr(owner, 'cfg', None) or {}
+    editing = bool(cfg.get('panelDrag') and getattr(owner, '_main_workspace_open', False))
+    target.set_allow_tab_drops(always or cfg.get('slidersTabs', False), editing=editing)
+
+
 def can_accept_grip(owner, pid, *, from_column=False):
     """Check the source of a main-host drop, never a floating return."""
     layout = workspace_layout(owner)

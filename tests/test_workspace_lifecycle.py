@@ -10,7 +10,7 @@ _MAIN_WHEELS = r'''
 
     def place_column_and_side():
         drag('wheel.rgb', host, above(host, hsv))
-        drag('wheel.hls', w.stack, w.stack.rect().center())
+        tile_wheel('wheel.hls')
         settle()
         side = docks.host_owning('wheel.hls')
         assert side in (docks.left_host, docks.right_host)
@@ -43,7 +43,7 @@ _MAIN_WHEELS = r'''
 
 def test_three_wheels_keep_their_slots_and_width_across_picker_flip(tmp_path):
     _run(tmp_path, _MAIN_WHEELS + r'''
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     drag('wheel.hls', w.stack, QPoint(1, w.stack.height() // 2))
     settle()
     sides = {key: docks.host_owning('wheel.' + key) for key in ('rgb', 'hls')}
@@ -118,7 +118,7 @@ def test_float_wheel_reservation_survives_interleaved_undo_and_cancel(tmp_path):
             assert pid not in w.floating_windows() and not page.isVisible()
 
     check_reserved(True)
-    drag('wheel.lch', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.lch')
     local.library._cards[pid].click()
     check_reserved(False)
     assert not editor.library._cards[pid].isEnabled()
@@ -191,8 +191,8 @@ def test_five_wheels_keep_their_width_on_restart(tmp_path, manual):
     _run(tmp_path, f'    manual = {manual}\n' + r'''
     from PyQt6.QtCore import QEvent
     from PyQt6.QtGui import QMouseEvent
-    for key in ('rgb', 'lch', 'hls', 'vhsv'):
-        drag('wheel.' + key, w.stack, w.stack.rect().center())
+    for i, key in enumerate(('rgb', 'lch', 'hls', 'vhsv')):
+        tile_wheel('wheel.' + key, left=i % 2 == 1)
     editor.done.click()
     settle()
     if manual:
@@ -233,7 +233,7 @@ def test_five_wheels_keep_their_width_on_restart(tmp_path, manual):
 def test_ui_scale_resizes_the_centre_without_subtracting_the_sides_twice(tmp_path):
     _run(tmp_path, r'''
     from PyQt6.QtGui import QWheelEvent
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     drag('wheel.hls', w.stack, QPoint(1, w.stack.height() // 2))
     editor.done.click()
     settle()

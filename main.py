@@ -19,12 +19,13 @@ if core_dir not in sys.path:
 from ui.main_window import MainWindow, bring_process_to_foreground
 
 SINGLE_INSTANCE_KEY = "ColorinkPaletteLitePyQt_SingleInstance_v1"
+SOURCE_INSTANCE_KEY = SINGLE_INSTANCE_KEY + "_dev"
 #: A packaged build may be auto-started at login (or left open from a test)
 #: and hold the single-instance lock; a source run must not then silently
 #: exit — that is how "用源码启动打不开" happens. Keep source launches on
 #: their own lock so they can run side by side with a packaged instance.
 if not getattr(sys, "frozen", False):
-    SINGLE_INSTANCE_KEY += "_dev"
+    SINGLE_INSTANCE_KEY = SOURCE_INSTANCE_KEY
 
 #: Keep the faulthandler file objects alive for the whole process.
 _FAULTHANDLER_FILES = []
@@ -259,6 +260,14 @@ def main():
     if lock is None:
         sys.exit(0)
 
+    # Manual side-by-side runs are intentional. A watcher launch must not
+    # overwrite a running source build's shared Photoshop extension.
+    if automatic and getattr(sys, "frozen", False):
+        source_lock = QSharedMemory(SOURCE_INSTANCE_KEY)
+        if source_lock.attach(QSharedMemory.AccessMode.ReadOnly):
+            source_lock.detach()
+            sys.exit(0)
+
     from core import config as _config
     try:
         startup_cfg = _config.load_startup_config()
@@ -281,6 +290,11 @@ def main():
     # Hard crashes (native access violation, Qt teardown) bypass the
     # excepthook: also enable faulthandler so they leave a thread-stack log.
     _install_faulthandler_log()
+
+    # PS loads CEP once at startup. Upgrade existing installations before
+    # the first sync connection, even if Photoshop is currently closed.
+    from core.photoshop_script_bridge import PhotoshopScriptBridge
+    PhotoshopScriptBridge().upgrade_if_installed()
 
     # Grips are transient editor chrome now, not a persistent preference.
     # Recover from a legacy always-on switch or an interrupted edit session.

@@ -509,7 +509,7 @@ class FloatingHandoffMixin:
             self._release_floating_drop(panel_id, drop)
             return
 
-        moved = rearrange.drop_panels(drop.tree, (panel_id,), *drop.target)
+        moved = rearrange.drop_panels(drop.tree, (panel_id,), *drop.target, stack_column=drop.main_edit is None)
         if moved is None or panel_id not in moved.panels():
             self._release_floating_drop(panel_id, drop)
             return

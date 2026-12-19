@@ -61,7 +61,7 @@ class TestTransparentTileGeometry:
         size_small, gap_small = TransparentTile.metrics(scale=0.5)
         size_big, gap_big = TransparentTile.metrics(scale=1.0)
         assert size_small < size_big
-        assert size_big == 16
+        assert size_big == 18
         # Gap between swatches and capsule is a fixed 2 px per spec.
         assert gap_small == 2
         assert gap_big == 2
@@ -112,7 +112,7 @@ class TestTransparentTileGeometry:
         box.resize_and_position(304, 30, 400, 100, "fg")  # default top-left
         tile = _tile(box)
         assert not tile.isHidden()
-        assert tile.width() > 0
+        assert (tile.width(), tile.height()) == (48, 18)
         assert tile.y() == 0  # capsule hugs the widget top
         assert tile.y() + tile.height() <= 60  # above the circle box
         fg_cx, fg_cy, fg_r, bg_cx, bg_cy, bg_r = box.legacy_circle_geometry()
@@ -148,7 +148,7 @@ class TestTransparentTileGeometry:
         # Circle radii and x positions unchanged; only the y block flips.
         assert top[2] == bottom[2] and top[5] == bottom[5]
         assert top[0] == bottom[0] and top[3] == bottom[3]
-        # Vertical mirror about the widget height (78 at 100% scale); the
+        # Vertical mirror about the widget height. The
         # 2px slack of the border-stroke compensation may shift the mirror.
         h = box.height()
         assert top[1] == pytest.approx(h - bottom[1], abs=2)  # fg cy

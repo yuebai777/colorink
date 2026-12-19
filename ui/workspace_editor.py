@@ -412,10 +412,7 @@ class WorkspaceEditor(QWidget):
         drag.setHotSpot(QPoint(round(image.deviceIndependentSize().width() / 2), 10))
         self.session._workspace_dragging = True
         try:
-            # A one-panel window can already be set to stack, before any
-            # tab bar exists. Use the same preference as a card click.
-            options = getattr(window, '_workspace_options', None) or {}
-            with library_drag(pid, (window.panel_host,), prefer_tabs=options.get('tabs', False)):
+            with library_drag(pid, (window.panel_host,)):
                 action = drag.exec(Qt.DropAction.MoveAction)
         finally:
             self.session._workspace_dragging = False
@@ -550,10 +547,10 @@ class WorkspaceEditor(QWidget):
         index = self.tabs.checkedId()
         hint = ''
         if index == 0:
-            hint = (_tr('拖入当前浮窗放置，带锁的模块正由其他窗口使用。',
-                        'Drop here to place. Locked modules are in use elsewhere.') if local else
-                    _tr('点击添加或移除，拖到边缘并排，拖到标签栏合并。',
-                        'Click to add or remove. Drag to an edge to tile or to the tab bar to group.'))
+            hint = (_tr('拖到模块中央堆叠，边缘平铺。带锁的模块已被其他窗口占用。',
+                        'Drop in the center to stack or at an edge to tile. Locked modules are in use elsewhere.') if local else
+                    _tr('点击添加或移除。拖到模块中央堆叠，边缘平铺。',
+                        'Click to add or remove. Drop in the center to stack or at an edge to tile.'))
         elif index == 3:
             hint = _tr('点模块换面，拖动换组。点 × 移出组，保留模块。',
                        'Click to swap sides, drag between groups, × to ungroup.')

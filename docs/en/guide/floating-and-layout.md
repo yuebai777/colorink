@@ -39,8 +39,8 @@ New installations start with **OKLab view** enabled. In **Edit workspace → Mod
 
 To compare three wheels, start with HSV in the main window. Under **Modules → Pickers**, drag RGB to the right edge of the picker and HLS to the left. You can drag checked cards directly. Picking a color on any wheel updates the others and the sliders.
 
-- **Tile wheels for comparison**: Drag a wheel card from the library to an edge of the picker and release when the preview shows the desired position. Dropping the card on the center of the main wheel also places the two wheels side by side.
-- **Switch between tabs**: Drag a wheel onto the tab strip at the top of the main window. The wheels share one space, so you see one at a time. In a floating window, choose **Tile** or **Stack in tabs** under **Layout**.
+- **Tile wheels for comparison**: Drag a wheel card from the library to an edge of the picker and release when the preview shows the desired position.
+- **Switch between tabs**: In the main window or a floating window, drag a card to the center of a module and release when you see **Stack**. The two modules share that space. Other modules stay in place. To add a wheel to the main picker, drop it on the wheel or its tab strip.
 - **Hide and restore tabs**: Click **−** on the current wheel in the main window or click its checked card again to hide that tab. If you assigned that specific wheel to a face, this also removes it from the group. Drag its card back onto the main tab strip to restore the tab. If the main wheel area is closed, click **＋** on a wheel card to reopen it.
 - **Added**: All wheel tabs and separately docked wheels in the main window are checked. Click **＋** to add a tab. Clicking a checked card removes the wheel. Drag the card to place it alongside another wheel.
 - **Global options**: A separately docked wheel or one borrowed by a floating window is unavailable in the main picker’s tab settings. Drag a docked wheel back onto the tab strip to restore it. A borrowed wheel keeps its original tab position. Remove it in the floating editor and click **Done** to release it.
@@ -53,7 +53,7 @@ To compare three wheels, start with HSV in the main window. Under **Modules → 
 ### Create and edit a floating window
 
 1. **Create the window first.** In the main window, choose **Edit workspace → Modules → ＋ New floating window**. An empty floating window opens with its own editor.
-2. **Add modules.** In the new editor’s **Modules** tab, click a module or drag it into the empty window. Release when the preview shows the right position. Add more modules to build a tool palette. **Dropping a module outside the window cancels the drag. It doesn’t create another window.**
+2. **Add modules.** In the new editor’s **Modules** tab, click a module or drag it into the empty window. Release when the preview shows the right position. In a tiled window, clicking a card adds a row at the bottom. In a tabbed window, it adds a page after the current tab. To choose which modules to stack, drag the card to the center of the target module. **Dropping a module outside the window cancels the drag. It doesn’t create another window.**
 3. **Arrange this window.** Use **Faces** to choose which modules switch together. In **Layout**, choose **Tile** or **Stack in tabs**, set panel spacing (0–30 px), and toggle **Always on top**. Click **Done** to keep the changes.
 4. **Reopen the editor.** Click the **overlapping windows icon** in the upper-left corner of the floating window to return to its **Modules**, **Faces**, **Layout**, and **Presets** tabs. Use the group buttons next to the icon to flip groups without opening the editor.
 
@@ -75,6 +75,8 @@ In **Faces**, choose a group or click **+ New group**. Click **+ Add module** on
 
 - **Change the layout in the main window on the left.** Drag a panel by its grip to dock it elsewhere. It stays on the same face of the same group. For example, docking OKLab below History doesn’t put it in History’s group.
 - **Change group membership in the Faces panel on the right.** Drag a module to reorder it on its face, move it to the opposite face, or drop it on either face of another group. Dragging between groups **moves the module rather than copying it**. Row numbers show the order on each face, not where modules dock in the main window.
+
+**Each face remembers its selected tab.** This works in the main window and in independent floating windows. For example, if you stack HSV and RGB on the front, select RGB, then flip to OKLab on the back, flipping back brings you straight to RGB.
 
 **Three wheels ⇄ three sets of sliders, one button.** Add the HSV, RGB, and VHSV wheels to the front of one group. Add the HSV, RGB, and VHSV sliders to the back. Click the group button once to replace all three wheels with sliders. Click again to bring the wheels back. To switch History and Mixer independently, put them in a second group. Each button flips just its own group. Ungrouped modules stay in place.
 

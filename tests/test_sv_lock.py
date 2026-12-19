@@ -219,6 +219,7 @@ def test_place_sv_lock_beside_preview_follows_transparent_tile(qapp, mode):
         btn, box, scale=1.0, bounds=(0, 30, 320, 420), circles=[circle]
     )
     tile = box._trans_tile.geometry()
+    assert btn.width() == btn.height() == 24  # independent of capsule thickness
     tile_right = box.x() + tile.x() + tile.width()
     assert btn.x() > tile_right
     dist = math.hypot((btn.x() + btn.width() / 2.0) - circle[0],

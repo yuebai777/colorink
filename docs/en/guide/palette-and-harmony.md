@@ -95,4 +95,4 @@ In **Edit workspace → Modules**, click the adjustment icon on a wheel card. Us
 
 - **ColorValueReadout**: Embedded directly beneath the wheel, LAB view, and floating panes — **left-click** to cycle `RGB / HSV / HLS / LAB / OKLab / OKLCh / HEX`, **right-click** to select a format or **copy without stealing focus**;
 - **Foreground / Background Dual Slots**: Click to select the active slot; right-click for multi-format copy;
-- **Transparent Capsule (Checkerboard)**: One-click toggle for Transparent Eraser mode in CSP and UDM PAINT.
+- Click the **checkerboard** to erase with your current brush. Photoshop and PhotoCraft use the brush's **Clear** mode. CSP, SAI2, and UDM PAINT use native transparency. Click again or pick a color to resume painting.

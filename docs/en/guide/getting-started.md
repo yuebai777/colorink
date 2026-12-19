@@ -65,7 +65,7 @@ Keep the filename `Colorink.exe`. The single-file edition creates a `Colorink.wa
 3. **Dual Swatches, Color Compare & Transparent Capsule**:
    - Click to select Foreground / Background target; right-click to copy `HEX / RGB / HSL / OKLCh / LAB`.
    - Adjusting a color smoothly slides out a **30% seamless crescent compare swatch** (or an angled split in Ringless mode); hover and click to revert to the exact prior anchor color.
-   - Click the checkerboard capsule to toggle **Transparent Eraser** (native sync with CSP / UDM PAINT).
+   - Click the checkerboard to erase with the current brush. CSP, SAI2, and UDM PAINT use native transparency. Photoshop and PhotoCraft use the brush's **Clear** mode.
    - Click the sun on the wheel to turn on **Sun lock** and keep brightness and vividness steady as you change hue.
 4. **Inline Color Readout**: Displayed right inside the wheel and floating panes — left-click to cycle formats, right-click to copy without stealing focus.
 5. **Modular Sliders, History & SAI Color Mixer**: Reorder panels, stack them in tabs, or use them in a floating window. Enable **Record on Stroke** so History only logs colors you paint with.

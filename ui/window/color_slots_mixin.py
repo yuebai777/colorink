@@ -10,11 +10,11 @@ import os
 import sys
 import time
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
-from core import config, global_hotkeys
+from core import config, global_hotkeys, i18n
 from core.history_commit import (
     CommitDecision,
     HistoryCommitController,
@@ -71,9 +71,7 @@ class ColorSlotsMixin:
         # state so its highlight returns immediately.
         self._set_slot_transparent("fg", False)
         if self.active_slot != "fg":
-            # SAI2 restores both slots to opaque when its active slot changes;
-            # clear the previous (bg) highlight without an extra write.
-            ColorSlotsMixin._clear_previous_slot_transparent_for_sai(self, "bg")
+            ColorSlotsMixin._clear_previous_slot_transparent(self, "bg")
             # Save current source to bg slot
             self._bg_source_space = self._source_space
             self._bg_source_values = self._source_values
@@ -112,8 +110,7 @@ class ColorSlotsMixin:
         # Clicking the bg swatch restores an opaque bg (see select_fg_slot).
         self._set_slot_transparent("bg", False)
         if self.active_slot != "bg":
-            # See select_fg_slot: SAI2's switch clears the old fg highlight.
-            ColorSlotsMixin._clear_previous_slot_transparent_for_sai(self, "fg")
+            ColorSlotsMixin._clear_previous_slot_transparent(self, "fg")
             # Save current source to fg slot
             self._fg_source_space = self._source_space
             self._fg_source_values = self._source_values
@@ -193,18 +190,34 @@ class ColorSlotsMixin:
         """
         slot = self.active_slot
         is_transparent = self._fg_transparent if slot == "fg" else self._bg_transparent
+        sync = getattr(self, "sync_thread", None)
+        if (not is_transparent and getattr(sync, "software_mode", None) == "ps"
+                and sync.sync_enabled and sync.isRunning()):
+            pid = sync.ps_sync.outdated_panel_pid()
+            if pid is not None:
+                if pid not in self._ps_restart_notified:
+                    self._ps_restart_notified.add(pid)
+                    notice = QMessageBox(
+                        QMessageBox.Icon.Information, "Colorink",
+                        i18n.tr("Photoshop 仍在使用旧版同步扩展，暂时无法切换到「清除」。请先保存作品，再完全退出并重新打开 Photoshop。"),
+                        QMessageBox.StandardButton.Ok, self,
+                    )
+                    notice.setModal(False)
+                    notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                    notice.show()
+                return
         self._set_slot_transparent(slot, not is_transparent)
 
-    def _clear_previous_slot_transparent_for_sai(self, slot):
-        """Clear a slot's local transparent UI after a SAI2 slot switch.
+    def _clear_previous_slot_transparent(self, slot):
+        """Clear the old highlight when a slot switch exits transparency.
 
-        SAI2 physically restores both slots to opaque whenever it swaps
-        main/sub, so the old slot's highlight must go away.  This is a local
+        SAI2 restores both slots to opaque. PS and PhotoCraft leave Clear
+        when choosing a swatch, regardless of the active slot. This is a local
         UI update only: the pending ``slot_change`` write already carries the
         correct opaque state, and a second ``write_color`` would race it.
         """
         sync_thread = getattr(self, "sync_thread", None)
-        if getattr(sync_thread, "software_mode", None) != "sai":
+        if getattr(sync_thread, "software_mode", None) not in ("sai", "ps", "photocraft"):
             return
         if slot == "fg":
             was_transparent = bool(getattr(self, "_fg_transparent", False))

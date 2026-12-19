@@ -175,7 +175,28 @@ def expand_picker(source, wheels, plane, *, docked_planes=(), lab_tabs=None):
     return result
 
 
-def picker_target(previous, source, candidates, current, preferred=None):
+def switch_tabs(previous, source, selected, saved):
+    """Keep only hidden selections, keyed by face members within one window.
+
+    A face can span several independent tab strips. Capture their actual pages
+    before masking them, including the first preview of an implicit group.
+    """
+    old = {face_identity(g): g['flipped'] for g in previous}
+    hidden_tabs = {}
+    restore = set()
+    for group in source:
+        identity = face_identity(group)
+        shown, masked = identity[::-1] if group['flipped'] else identity
+        if old.get(identity) == group['flipped']:
+            hidden_tabs[masked] = saved.get(masked, frozenset())
+        else:
+            hidden_tabs[masked] = masked.intersection(selected)
+            if identity in old:
+                restore.update(saved.get(shown, ()))
+    return hidden_tabs, restore
+
+
+def picker_target(previous, source, candidates, current, preferred=None, *, restore=()):
     """Choose only a page of the affected face, never an arbitrary tab.
 
     Docks are independently masked; only main-stack candidates compete here.
@@ -192,7 +213,7 @@ def picker_target(previous, source, candidates, current, preferred=None):
         pages = [p for p in group[active] if p in candidates]
         revealed = [p for p in pages if p in was_hidden]
         if revealed:
-            return revealed[0]
+            return next((p for p in revealed if p in restore), revealed[0])
         if current not in was_hidden and current in group[inactive] and pages:
             return pages[0]
     return None

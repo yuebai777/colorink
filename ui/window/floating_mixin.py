@@ -30,7 +30,7 @@ from ui.panels.transitions import (
 from ui.window.float_workspace import _keep_members, local_options, sync_face_buttons
 from ui.window.floating_handoff import FloatingHandoffMixin, _FloatingDrop  # noqa: F401
 from ui.window.floating_menus import FloatingMenusMixin
-from ui.window.placements import off_main_panels
+from ui.window.placements import configure_tab_drops, off_main_panels
 
 __all__ = ["FloatingPanelsMixin", "MIN_FLOATING_SIZE"]
 
@@ -438,7 +438,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         window.options_requested.connect(
             lambda pos, w=window: self._show_floating_options(w, pos))
         cfg = getattr(self, "cfg", {}) or {}
-        window.set_allow_tab_drops(bool(cfg.get("slidersTabs", False)))
+        configure_tab_drops(self, window)
         window.set_drag_enabled(bool(cfg.get("panelDrag", False)))
         chrome = getattr(self, "_floating_chrome", None)
         if chrome is not None:
@@ -1098,7 +1098,6 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         """Sync drag_enabled, allow_tab_drops, and theme chrome across all floating windows."""
         cfg = getattr(self, "cfg", {}) or {}
         drag_enabled = bool(cfg.get("panelDrag", False))
-        allow_tab_drops = bool(cfg.get("slidersTabs", False))
         chrome = getattr(self, "_floating_chrome", None)
         for window in set(self.floating_windows().values()):
             try:
@@ -1108,7 +1107,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 if editing or local:
                     self._sync_float_options(window)
                 else:
-                    window.set_allow_tab_drops(allow_tab_drops)
+                    configure_tab_drops(self, window)
                 if chrome is not None:
                     window.apply_chrome(chrome)
                 # Settings can change what is on screen (tabs on/off, grips on/off):

@@ -547,6 +547,10 @@ _EN: dict[str, str] = {
     "当前跟随 {name}（未连接）": "Following {name} (not connected)",
     "等待同步扩展响应": "Waiting for the sync extension",
     "Photoshop 同步扩展已连接。": "Photoshop sync extension connected.",
+    "Photoshop 仍在使用旧版同步扩展，暂时无法切换到「清除」。请先保存作品，再完全退出并重新打开 Photoshop。": (
+        "Photoshop is still using an older sync extension. To enable Clear mode, "
+        "save your work, then quit and reopen Photoshop."
+    ),
     "Photoshop 已连接，但同步扩展版本不一致。请保存文档并重启 Photoshop。": (
         "Photoshop is connected, but the sync extension version differs. Save your work and restart Photoshop."
     ),

@@ -54,6 +54,32 @@ def test_center_strip_keeps_background_pages_after_drop_and_remount(tmp_path):
 ''')
 
 
+def test_flip_restores_outer_center_page_and_inner_wheel(tmp_path):
+    _run(tmp_path, _NAV + r'''
+    for pid in (hsv, rgb, history):
+        stack(pid)
+        choose(0)
+    w.workspace_set_option('wheelModuleTabs', ['hsv', 'rgb'])
+    w.workspace_set_faces([dict(name='Tools', front=['wheel.hsv', 'wheel.rgb'],
+                                back=[hsv, rgb], flipped=False)])
+    settle()
+    picker.setCurrentIndex(picker.tab_keys().index('rgb'))
+    settle()
+    assert w.wheel_panels['rgb'].isVisible()
+    w.workspace_flip(0)
+    settle()
+    choose(1)
+    assert w.panel_widget(hsv).isVisible()
+    # History stays on both faces and would inherit the slider's tab index.
+    w.workspace_flip(0)
+    settle()
+    assert center.currentIndex() == 0 and w.wheel_panels['rgb'].isVisible()
+    w.workspace_flip(0)
+    settle()
+    assert w.panel_widget(hsv).isVisible()
+''')
+
+
 def test_space_cycles_center_header_and_body_without_stealing_picker_shortcuts(tmp_path):
     _run(tmp_path, _NAV + r'''
     stack(hsv)

@@ -78,16 +78,17 @@ def test_library_records_below_history_without_moving_the_page(main, pid):
 
 
 @pytest.mark.parametrize('pid, target', [(LAB, WHEEL), (WHEEL, OKLAB), (OKLAB, LAB)])
-def test_library_canvas_peers_tile_unless_tabs_were_requested(main, pid, target):
+def test_library_canvas_center_stacks_and_edge_tiles(main, pid, target):
     host = main.panel_host
     host.set_tree(tree.Leaf(target))
     host.set_allow_tab_drops(True)
     host.layout().activate()
     page = host.widget_for(target)
     pos = page.mapTo(host, page.rect().center())
-    for tabs, zone in ((False, rearrange.RIGHT), (True, rearrange.CENTER)):
-        with library_drag(pid, (host,), prefer_tabs=tabs) as pending:
-            _drag(host, pid, pos)
+    edge = page.mapTo(host, QPoint(page.width() - 1, page.height() // 2))
+    for point, zone in ((edge, rearrange.RIGHT), (pos, rearrange.CENTER)):
+        with library_drag(pid, (host,)) as pending:
+            _drag(host, pid, point)
             assert pending.host_drop == (host, target, zone)
 
 

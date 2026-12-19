@@ -163,7 +163,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 session = FloatSession(self, window)
                 editor = self._float_editors[window] = WorkspaceEditor(self, session)
                 window.set_drag_enabled(True)
-                window.set_allow_tab_drops(True)
+                window.set_allow_tab_drops(True, editing=True)
                 window.adjust_size_for_content(shrink=True)
             config.save_hotkey_config(self.cfg)
             self.settings_sidebar.notify_module_changed()
@@ -267,7 +267,24 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 groups, disabled=self._main_face_disabled())
         return True
 
-    def _select_face_picker(self, previous, groups, enable, focus):
+    def _current_face_picker(self):
+        if self.stack.currentIndex() == 1:
+            return registry.lab_panel_id(self.cfg.get('visualizerMode'))
+        return registry.wheel_panel_id(self._current_module)
+
+    def _switch_face_tabs(self, previous, groups):
+        docks = self.picker_drop
+        hosts = [h for h in docks.all_docked_hosts() if h is not docks.center_host]
+        hosts.extend(win.panel_host for win in self._unique_floating_windows()
+                     if getattr(win, '_workspace_options', None) is None)
+        selected = docks.selected_center_panels(self._current_face_picker())
+        for host in hosts:
+            selected.update(host.selected_tab_panels())
+        self._face_tabs, restore = flip.switch_tabs(
+            previous, groups, selected, getattr(self, '_face_tabs', {}))
+        return hosts, restore
+
+    def _select_face_picker(self, previous, groups, enable, focus, restore):
         # Several wheels may be docked in parallel. Selecting a face must
         # never move those widgets into the primary slot or steal a float.
         if focus is None and registry.PICKER in flip.members(groups):
@@ -281,7 +298,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             candidates.update(registry.lab_panel_id(m) for m in layout.lab_tabs)
         if focus in layout.docked_planes:
             focus = None
-        target = focus or flip.picker_target(previous, groups, candidates, current, enable)
+        target = focus or flip.picker_target(previous, groups, candidates, current, enable, restore=restore)
         if mode := registry.lab_panel_mode(target):
             if self.cfg.get('visualizerMode', 'lab') != mode:
                 self.set_lab_visualizer_mode(mode)
@@ -314,6 +331,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                     self.cfg['showLabVisualizer'] = True
             elif enable not in workspace_layout(self).docked_planes and (key := _key(enable)):
                 self.cfg[key] = True
+        hosts, restore = self._switch_face_tabs(previous, groups)
         if groups:
             self.cfg[flip.KEY] = flip.normalize(groups)
         else:
@@ -322,10 +340,14 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         # change a module's checkbox or re-register global shortcuts here.
         self._workspace_restoring = True
         try:
-            self._select_face_picker(previous, groups, enable, focus)
+            self._select_face_picker(previous, groups, enable, focus, restore)
             self._sync_picker_view_constraints()
             self.refresh_slider_visibility_and_order()
             self.sync_floating_picker_visibility()
+            self.picker_drop.restore_center_tab(restore, self._current_face_picker())
+            for host in hosts:
+                for pid in restore.intersection(host.mounted_panels()):
+                    host.select_drop_page(pid)
             self.update_mode_buttons_visibility()
             self._sync_ringless_mode()
             self._update_lab_avoid()
@@ -552,7 +574,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             if self._main_edit is not None:
                 self._main_edit.claimed.add(pid)
             # Use the same placement and persistence path as a library drop.
-            # An empty picker gets the first wheel; additional ones are peers.
+            # An empty picker gets the first wheel; further clicks restore tabs.
             if not self.cfg.get('showColorWheel', True):
                 key = registry.wheel_panel_key(pid)
                 # The file format requires a fallback even with the picker off.
@@ -764,6 +786,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             if rebuild:
                 self.picker_drop.begin_workspace_replace()
                 self.panel_host.set_tree(tree.Split(tree.VERTICAL, ()))
+            self._face_tabs = {}
             layout_codec.restore(self.cfg, snapshot)
             # Wheels consult the config file when refreshing their rendering.
             config.save_hotkey_config(self.cfg)

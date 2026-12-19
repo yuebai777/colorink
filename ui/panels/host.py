@@ -127,10 +127,9 @@ class PanelHost(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(0)
         self._root: QWidget | None = None
-        #: When the user asked for tabbed stacking (slidersTabs), the middle
-        #: of a panel is a "stack behind tabs" drop zone. Off by default so a
-        #: plain column never silently swallows a panel into tabs.
+        #: Workspace editing and the tabbed layout both enable center drops.
         self._allow_tab_drops = False
+        self._editing_workspace = False
         #: Allow panels from another host/picker to be inserted here. Only the
         #: main window host enables this; a floating window's inner host must
         #: keep rejecting panels it does not own.
@@ -1124,14 +1123,10 @@ class PanelHost(QWidget):
     def drag_enabled(self) -> bool:
         return self._drag_enabled
 
-    def set_allow_tab_drops(self, enabled: bool) -> None:
-        """Enable/disable the center "stack behind tabs" drop zone.
-
-        Tied to the user's slidersTabs setting: with tabbed stacking on, the
-        middle of a panel means "add a tab", so dragging into the stack works;
-        with it off, the middle is still a normal reorder zone (four sides).
-        """
-        self._allow_tab_drops = bool(enabled)
+    def set_allow_tab_drops(self, enabled: bool, *, editing: bool = False) -> None:
+        """In the workspace, stack only the panel under the pointer."""
+        self._editing_workspace = editing
+        self._allow_tab_drops = editing or bool(enabled)
 
     def set_allow_external_drops(self, enabled: bool) -> None:
         """Let main-window hosts adopt pages from the picker and other docks."""
@@ -1276,13 +1271,7 @@ class PanelHost(QWidget):
         return self._mounted.get(panel_id)
 
     def _panel_lives_in_tabs(self, panel_id: str) -> bool:
-        """True when *panel_id* is inside a Tabs node of the mounted tree.
-
-        The center "stack behind tabs" drop zone is only meaningful when the
-        target is already tabbed (or the user asked for tabs): dropping onto
-        a plain stacked panel should stay "move beside it", not silently
-        swallow it behind a tab.
-        """
+        """Existing tab groups always accept another page in the center."""
 
         def walk(node) -> bool:
             if isinstance(node, Tabs):
@@ -1477,18 +1466,7 @@ class PanelHost(QWidget):
             if found is None or area < found[0]:
                 found = (area, panel_id, zone)
         if found is not None:
-            _, target, zone = found
-            # A picker card adds a peer, rather than hiding the existing canvas.
-            # Resolve this in the hit test so the hint and commit agree;
-            # explicit tab headers and ordinary grip drags are unchanged.
-            pending = active_library_drag()
-            if (zone == rearrange.CENTER and pending and self in pending.hosts
-                    and all(registry.is_wheel_panel(pid)
-                            or (self._allow_external_drops and registry.is_lab_panel(pid))
-                            for pid in (pending.panel_id, target))
-                    and not pending.prefer_tabs and not self._panel_lives_in_tabs(target)):
-                zone = rearrange.RIGHT
-            return (target, zone)
+            return found[1], found[2]
 
         # Check if cursor is in the empty space of an active tab page (e.g. stretch below panels)
         for tabs, node in self._tabs:
@@ -1646,8 +1624,13 @@ class PanelHost(QWidget):
                 return tabs
         return self if self.isVisible() else None
 
+    def selected_tab_panels(self) -> set[str]:
+        """Read the current page of every strip before a face change remounts it."""
+        return {pid for tabs, _ in self._tabs if tabs.currentIndex() >= 0
+                for pid in tabs._panel_pages[tabs.currentIndex()] if pid in self._mounted}
+
     def select_drop_page(self, panel_id: str) -> None:
-        """Select the destination only after committing a drop."""
+        """Select a mounted page by panel id after a drop or a face change."""
         for tabs, _ in self._tabs:
             for index, page in enumerate(tabs._panel_pages):
                 if panel_id in page:
@@ -1704,7 +1687,8 @@ class PanelHost(QWidget):
                             if others:
                                 target_panel = others[-1]
         current = self.tree()
-        moved = rearrange.drop_panels(current, (panel_id,), target_panel, zone)
+        moved = rearrange.drop_panels(current, (panel_id,), target_panel, zone,
+                                      stack_column=not self._editing_workspace)
         if moved == current:
             return False
         if registry.is_lab_panel(panel_id) and not self._owns_panel(panel_id):

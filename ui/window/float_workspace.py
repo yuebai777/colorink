@@ -384,7 +384,7 @@ class FloatWorkspaceMixin:
             lab.set_mode_locked(opts is not None or registry.OKLAB_FLOAT_ID in window._panels)
             window._update_window_title()
         editing = self.editor_for(window) is not None
-        window.set_allow_tab_drops(editing or (opts['tabs'] if opts else bool(self.cfg.get('slidersTabs'))))
+        window.set_allow_tab_drops(opts['tabs'] if opts else bool(self.cfg.get('slidersTabs')), editing=editing)
         if opts:
             window.panel_host.set_stack_spacing(opts['spacing'])
 
@@ -435,15 +435,17 @@ class FloatWorkspaceMixin:
         if node is None or not node.panels():
             node = tree.Leaf(pid)
         elif target:
-            node = rearrange.drop_panels(node, (pid,), *target)
+            node = rearrange.drop_panels(node, (pid,), *target, stack_column=False)
             snap['groups'] = flip.follow_order(snap['groups'], node.panels(), floating=True)
         elif pid not in node.panels():
             if snap['tabs']:
-                node = rearrange.insert_panel(node, pid, node.panels()[-1], rearrange.CENTER)
-            elif isinstance(node, tree.Leaf):
-                node = _tile((*node.panels(), pid), snap['spacing'])
+                anchor = node.pages[node.current][-1] if isinstance(node, tree.Tabs) else node.panels()[-1]
+                node = rearrange.insert_panel(node, pid, anchor, rearrange.CENTER)
+            elif isinstance(node, tree.Split) and node.orientation == tree.VERTICAL and not node.resizable:
+                node = rearrange.append_panel(node, pid)
             else:
-                node = rearrange.insert_panel(node, pid, node.panels()[-1], rearrange.BOTTOM)
+                # A click has no target. Keep the new row outside any nested tabs.
+                node = tree.Split(tree.VERTICAL, (node, tree.Leaf(pid)), (), False, snap['spacing'])
         snap['tree'] = node.to_json()
         if len(node.panels()) > 1:
             snap['tabs'] = isinstance(node, tree.Tabs)
@@ -499,6 +501,9 @@ class FloatWorkspaceMixin:
         if editor:
             editor.session.claim(node.panels())
         members_changed = set(node.panels()) != set(old)
+        window._face_tabs, restore = flip.switch_tabs(
+            self._window_faces(window), opts['groups'], window.panel_host.selected_tab_panels(),
+            getattr(window, '_face_tabs', {}))
         self._float_mutating = True
         try:
             if members_changed:
@@ -519,6 +524,8 @@ class FloatWorkspaceMixin:
                 self.refresh_slider_visibility_and_order()
             self.sync_floating_picker_visibility()
             window.panel_host.set_stack_spacing(opts['spacing'])
+            for pid in restore:
+                window.panel_host.select_drop_page(pid)
             if select is not None:
                 window.panel_host.select_drop_page(select)
             if window.always_on_top() != snapshot['onTop']:

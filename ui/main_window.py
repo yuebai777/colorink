@@ -183,6 +183,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         # (companion mode) / shortcut fallback (memory mode).
         self._fg_transparent = False
         self._bg_transparent = False
+        self._ps_restart_notified: set[int] = set()
 
         # Deferred-render coalescer.
         # update_video_colors() does heavy pure-visual work (18 slider groove

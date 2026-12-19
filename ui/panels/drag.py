@@ -80,7 +80,6 @@ class LibraryDrag:
     hosts: tuple[PanelHost, ...]
     host_drop: tuple[PanelHost, str, str] | None = None
     picker_zone: str | None = None
-    prefer_tabs: bool = False
     member_source: QWidget | None = None  # a local face row, never a floating transfer
 
 
@@ -92,12 +91,12 @@ def active_library_drag() -> LibraryDrag | None:
 
 
 @contextmanager
-def library_drag(panel_id: str, hosts: tuple[PanelHost, ...], *, prefer_tabs: bool = False):
+def library_drag(panel_id: str, hosts: tuple[PanelHost, ...]):
     # Only a local library gesture may introduce an unmounted panel. An
     # ordinary panel MIME payload alone must not bypass host ownership.
     global _library_drag
     previous = _library_drag
-    _library_drag = LibraryDrag(panel_id, hosts, prefer_tabs=prefer_tabs)
+    _library_drag = LibraryDrag(panel_id, hosts)
     _begin_panel_drag()
     try:
         yield _library_drag

@@ -192,7 +192,7 @@ def test_detached_dock_consumes_per_wheel_controls_and_slot_broadcasts(tmp_path)
     _run(tmp_path, r'''
     w.resize(490, w.height())  # Enough bar width to show both lock and values.
     w.workspace_set_option('hideHueRing', True)
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     editor.library._cards['wheel.rgb'].edit.click(); settle()
     rgb, = w._iter_docked_wheel_elements()
     assert editor._elements._pid == 'wheel.rgb'
@@ -235,7 +235,7 @@ def test_main_three_wheels_to_sliders_never_autoselect_an_unassigned_lab(tmp_pat
     _run(tmp_path, r'''
     wheels = ['wheel.hsv', 'wheel.rgb', 'wheel.hls']
     sliders = ['sliders.hsv', 'sliders.rgb', 'sliders.hsl']
-    drag('wheel.rgb', w.stack, w.stack.rect().center())
+    tile_wheel('wheel.rgb')
     drag('wheel.hls', w.stack, QPoint(1, w.stack.height() // 2))
     for pid in sliders[1:]:
         if not w.workspace_visible(pid):

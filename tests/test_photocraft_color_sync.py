@@ -55,6 +55,9 @@ class _MockPhotoCraftServer:
         self.color_panel_bg: bool = False
         self.ui_set_calls: list[dict[str, Any]] = []
         self.brush_picker: Any = None
+        self.tool = None  # older builds omit brush state
+        self.clear = False
+        self.mode = "Multiply"
         self.canvas_menu: Any = None
         self.theme_dark = True
         self.theme = "craft.artcraft"
@@ -148,6 +151,9 @@ class _MockPhotoCraftServer:
                                 "background": list(self.bg),
                             },
                             "brushPicker": self.brush_picker,
+                            **({"document": {"activeLayer": 2}, "tool": self.tool,
+                                "toolOptions": {"brush_clear": self.clear}}
+                               if self.tool is not None else {}),
                             "brushModeMenu": None,
                             "layerMenu": None,
                             "canvasToolMenu": self.canvas_menu,
@@ -155,6 +161,11 @@ class _MockPhotoCraftServer:
                             "theme": self.theme,
                         },
                     })
+                elif method == "ui.key" and params.get("shift") and params.get("alt"):
+                    self.clear = params["key"] == "R"
+                    if params["key"] == "N":
+                        self.mode = "Normal"
+                    self._send(conn, {"id": req_id, "ok": True, "result": None})
                 elif method == "engine.execute":
                     cmd = params.get("command")
                     cparams = params.get("params") or {}
@@ -166,6 +177,11 @@ class _MockPhotoCraftServer:
                             c = cparams["background"]
                             self.bg = [float(c[0]), float(c[1]), float(c[2]), 1.0]
                         self._send(conn, {"id": req_id, "ok": True, "result": None})
+                    elif cmd in ("brush.get", "tools.setBrush"):
+                        self.mode = cparams.get("mode", self.mode)
+                        self._send(conn, {"id": req_id, "ok": True, "result": {
+                            "mode": self.mode, "behind": False,
+                        }})
                     elif cmd == "tools.swapColors":
                         self.fg, self.bg = self.bg, self.fg
                         self._send(conn, {"id": req_id, "ok": True, "result": None})
@@ -211,6 +227,43 @@ def _write_live_connection(tmp_path, port: int, token: str, pid: int | None = No
 
 
 class TestPhotoCraftProtocol:
+    def test_clear_brush_keeps_colors_and_restores_mode(self, tmp_path, monkeypatch, qapp):
+        srv = _MockPhotoCraftServer(secrets.token_hex(32))
+        srv.tool = "Brush"
+        srv.fg[0] = 0.2001
+        thread = MemorySyncThread()
+        pc = thread.photocraft_sync
+        cfg = _write_live_connection(tmp_path, srv.port, srv.token)
+        monkeypatch.setattr(pc, "_detect_instances", lambda: [
+            pcs.PhotoCraftInstance(pid=os.getpid(), exe_path="photocraft.exe", config_dir=cfg)])
+        thread.set_software_mode("photocraft")
+        before = (list(srv.fg), list(srv.bg))
+        try:
+            thread.write_color(51, 102, 153, transparent=True)
+            thread.start()
+            thread.flush_pending_writes(timeout=1)
+            assert srv.clear
+            assert (srv.fg, srv.bg) == before
+            assert pc.poll_colors(force=True)[0]["transparent"]
+            thread.write_color(51, 102, 153)
+            thread.flush_pending_writes(timeout=1)
+            assert not srv.clear
+            assert (srv.fg, srv.bg) == before  # no rounding on an off/on cycle
+            thread.write_color(51, 102, 153, transparent=True)
+            thread.flush_pending_writes(timeout=1)
+            assert srv.clear
+            thread.write_color(10, 20, 30)
+            thread.flush_pending_writes(timeout=1)
+            assert not srv.clear
+            assert srv.mode == "Multiply"
+            assert srv.fg[0] == pytest.approx(10 / 255)
+            srv.tool = "Move"
+            assert not pc.set_color(10, 20, 30, transparent=True)
+            assert not srv.clear
+        finally:
+            thread.stop()
+            srv.close()
+
     def test_challenge_handshake_and_color_roundtrip(self, tmp_path, monkeypatch):
         token = secrets.token_hex(32)
         srv = _MockPhotoCraftServer(token)
@@ -645,6 +698,7 @@ class _FakePhotoCraftSync:
         source_values=None,
         *,
         force_slot_sync: bool = False,
+        transparent: bool = False,
     ):
         self.single_writes.append((r, g, b, color_index))
         self.single_force_syncs.append(bool(force_slot_sync))
@@ -667,6 +721,7 @@ class _FakePhotoCraftSync:
         bg_source=None,
         *,
         active_slot: int | None = None,
+        transparent: bool = False,
     ):
         self.dual_writes.append((fg_r, fg_g, fg_b, bg_r, bg_g, bg_b))
         self.dual_active_slots.append(active_slot)

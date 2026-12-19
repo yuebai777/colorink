@@ -30,6 +30,40 @@ _STACK = r"""
 """
 
 
+def test_float_flip_returns_to_each_faces_selected_tab(tmp_path):
+    _run(tmp_path, r'''
+    win = w.create_floating_workspace()
+    local = w.editor_for(win)
+    ids = ['wheel.hls', 'wheel.rgb', 'wheel.vhsv', 'wheel.lch']
+    for pid in ids:
+        local.library._cards[pid].click()
+        settle()
+    local.session.workspace_float_layout('tabs', True)
+    local.flips.main.workspace_set_faces([dict(name='Wheels', front=ids[:2], back=ids[2:], flipped=False)])
+    settle()
+    for pid in (ids[1], ids[3]):
+        win.panel_host.select_drop_page(pid)
+        settle()
+        assert win.panel_host.current_panel_id() == pid
+        w.workspace_flip_at(win, 0)
+        settle()
+    assert win.panel_host.current_panel_id() == ids[1], win.tree()
+    local.flips.activate(0, 'back')
+    settle()
+    assert win.panel_host.current_panel_id() == ids[3], win.tree()
+''')
+
+
+def test_click_adds_after_current_float_tab(tmp_path):
+    _run(tmp_path, _STACK + r"""
+    select(0)
+    click(local.nav_buttons[0])
+    click(local.library._cards['wheel.rgb'])
+    assert win.tree() == tree.Tabs((pair[0], 'wheel.rgb', pair[1]), 1), win.tree()
+    assert tuple(_visible(win)) == ('rgb',)
+""")
+
+
 def test_float_tab_undo_reaches_the_layout_before_the_switch(tmp_path):
     _run(tmp_path, _STACK + r"""
     local.changed()  # Flush the idle timer before stepping back through both edits.
