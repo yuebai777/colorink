@@ -1,3 +1,23 @@
+## v1.9.8
+
+为 Photoshop 与 PhotoCraft 新增透明色块切换画笔「清除」模式（保留当前笔刷与前/背景色），改进工作区中央拖放堆叠与翻面组标签记忆，并精修滑块数值微调器与透明胶囊/太阳锁布局。
+
+### 新增
+
+- **Photoshop / PhotoCraft 画笔「清除」模式擦除同步（`core/photoshop_color_sync.py`、`core/photoshop_script_bridge.py`、`core/photocraft_color_sync.py`、`core/memory_sync.py`、`ui/window/color_slots_mixin.py`、`main.py`）**：
+  - 点击 Colorink 的透明色块（棋盘格）即可将 Photoshop 或 PhotoCraft 的当前画笔切换至「清除」模式，同时保留笔刷形状与前景、背景色；再次点击棋盘格、色块或选取新颜色即恢复绘画，按 `X` 交换色槽也能保持正确同步。
+  - Colorink 启动时自动静默升级已安装的 Photoshop CEP 扩展（`upgrade_if_installed()`），若当前 Photoshop 会话仍运行旧版扩展则提示保存后重启一次；打包版由驻留助手自动拉起时若检测到源码版正在运行会主动避让，避免覆盖开发中的扩展。
+  - 同步更新中英文同步文档（`overview.md`、`photoshop.md`、`photocraft.md`）与用户指南。
+- **工作区中央拖放堆叠与翻面组标签记忆（`ui/panels/host.py`、`ui/panels/flip.py`、`ui/panels/rearrange.py`、`ui/window/workspace.py`、`ui/window/float_workspace.py`、`ui/window/placements.py`、`ui/window/picker_drop.py`）**：
+  - 在主窗口或独立浮窗编辑工作区时，将模块卡片拖至任意目标模块中央即可显示「堆叠」预览并共用该位置标签页，其余模块保持原位；浮窗点击添加会按当前布局自动平铺新增一行或堆叠新增一页。
+  - 主窗口与独立浮窗的翻面组现会分别记住正反面各自上次选中的标签页，来回翻面不再重置当前视图。
+
+### 修复与优化
+
+- **滑块数值微调器点击蒙版与透明胶囊/太阳锁比例精修（`ui/widgets/slider_value_label.py`、`ui/preview_clearance.py`、`ui/transparent_swatch.py`）**：
+  - 为分层窗口 `_ValueStepper` 使用 `QRegion` 精准蒙版与透明微填充，修复 Windows 点击穿透及区域外误拦截问题。
+  - 微调透明色胶囊默认厚度（`18px` 基准），并使太阳锁按钮尺寸独立跟随预览区域等比缩放。
+
 ## v1.9.7
 
 全面提升软件稳定性、更新容错与可维护性：引入带自动轮转的轻量日志系统并修复模块导入死锁，增强单文件与目录版自动更新的进程等待及失败回滚保护，支持一键恢复工作区编辑前备份，并重构 DComp 原生模块、色轮预热与滑块输入交接逻辑。
