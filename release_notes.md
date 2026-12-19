@@ -1,3 +1,26 @@
+## v1.9.7
+
+全面提升软件稳定性、更新容错与可维护性：引入带自动轮转的轻量日志系统并修复模块导入死锁，增强单文件与目录版自动更新的进程等待及失败回滚保护，支持一键恢复工作区编辑前备份，并重构 DComp 原生模块、色轮预热与滑块输入交接逻辑。
+
+### 新增
+
+- **轻量日志与自动轮转系统（`core/logging_utils.py`、`core/diagnostics.py`、`main.py`）**：
+  - 新增纯标准库实现的 `app.log` / `stderr.log` / `faulthandler.log` 大小轮转（单文件 2 MiB + 1 份备份）与节流日志，并在诊断报告中附加 `app.log` 与 `faulthandler.log` 尾部信息。
+- **工作区编辑前备份恢复（`core/config.py`）**：
+  - 新增 `restore_before_workspace_backup()` 支持校验并原子恢复 `before-workspace` 备份，且在恢复前先保存一份 `before-restore` 可逆副本。
+- **原生构建与持续集成基础设施（`tools/release/build_native.py`、`build_pyqt.py`、`.github/workflows/ci.yml`、`pyproject.toml`、`requirements-lock.txt`）**：
+  - 新增可复现原生 DLL/EXE 编译与校验脚本（`build_pyqt.py --build-native`）、Ruff/Pytest CI 配置与依赖锁文件，并补充 i18n 一致性校验测试。
+
+### 修复与变更
+
+- **修复 `core/logging_utils.py` 模块导入死锁**：
+  - 移除持锁状态下对 `core.config` 的循环导入并改用 `RLock`，确保任何模块先于 `core.config` 导入 `get_logger()` 均不会发生死锁；补充跨进程回归测试。
+- **自动更新等待与原子回滚保护（`core/updater.py`）**：
+  - 单文件便携版更新脚本改为显式等待旧进程 `OLD_PID` 退出后再带重试执行覆盖移动。
+  - 目录便携版更新脚本改为先将旧载荷移至同盘 `.colorink-backup-*` 备份目录，若新载荷移动失败自动完整回滚，避免中途异常破坏现有安装。
+- **滑块输入交接、色轮/切片预热与模块拆分（`ui/widgets/gradient_slider.py`、`ui/window/layout.py`、`ui/color_wheel_prewarm.py`、`ui/color_wheel_rendering.py`、`ui/lab_prewarm.py`、`ui/slice_prewarm.py`、`ui/settings/stylesheet.py`、`native_dcomp/src/`）**：
+  - 统一滑块滚轮与读数微调提交路径（`step_slider`），改进压感笔与鼠标输入交接；优化色轮/切片/LAB 预热及 OKLCh 色环边缘渲染；拆分设置页样式表与 `native_dcomp` 的几何/着色器子模块，并升级反馈 Worker 处理逻辑。
+
 ## v1.9.6
 
 新增首次启动新手引导与基于原生驻留助手的「随绘画软件启动」模式，重构 OKLCh 色轮与太阳锁体验并新增滑块压感笔直拖支持，同时为工作区编辑器带来按软件独立的草稿与预设切换条。

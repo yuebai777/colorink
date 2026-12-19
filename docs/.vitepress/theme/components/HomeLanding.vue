@@ -14,7 +14,7 @@ const isEn = computed(() => props.lang === 'en')
 const copy = computed(() => {
   if (isEn.value) {
     return {
-      versionTag: 'v1.9.6',
+      versionTag: 'v1.9.7',
       versionNote: 'New: Visual Workspace Editor · Multi-Wheel Docking · Flip Groups',
       versionLink: '/en/guide/floating-and-layout',
       heroTitlePrefix: 'The desktop color studio',
@@ -70,7 +70,7 @@ const copy = computed(() => {
     }
   }
   return {
-    versionTag: 'v1.9.6',
+    versionTag: 'v1.9.7',
     versionNote: '新增可视化工作区编辑器 · 多色轮并排 · 翻面组',
     versionLink: '/guide/floating-and-layout',
     heroTitlePrefix: '专为画师打造的',
