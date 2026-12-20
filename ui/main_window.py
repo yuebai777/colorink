@@ -246,6 +246,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._user_logical_width = None
         self._user_manual_height = None
         self._dpi_transition = False
+        self._in_native_move = False
 
         # Fullscreen grayscale:
         # dcomp: DirectComposition 硬件加速 (支持 OKLCh/Luma，延迟 <1ms)
@@ -727,33 +728,27 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
                         # otherwise suspend its WinTab context and lose pressure on the
                         # next stroke.
                         return True, 3
-                elif msg.message == 0x02E4:  # WM_GETDPISCALEDSIZE
-                    class _SIZE(ctypes.Structure):
-                        _fields_ = [("cx", ctypes.c_long), ("cy", ctypes.c_long)]
-
-                    new_dpi = msg.wParam & 0xFFFF
-                    new_dpr = new_dpi / 96.0
-                    intended_w = getattr(self, "_user_logical_width", self.width())
-                    intended_h = (getattr(self, "_user_manual_height", self.height())
-                                  if getattr(self, "_manual_height_override", False)
-                                  else getattr(self, "_last_required_height", self.height()))
-                    p_size = _SIZE.from_address(msg.lParam)
-                    p_size.cx = int(round(intended_w * new_dpr))
-                    p_size.cy = int(round(intended_h * new_dpr))
-                    return True, 1
-                elif msg.message == 0x02E0:  # WM_DPICHANGED
-                    new_dpi = msg.wParam & 0xFFFF
-                    new_dpr = new_dpi / 96.0
+                elif msg.message == 0x0231:  # WM_ENTERSIZEMOVE
+                    self._in_native_move = True
+                elif msg.message == 0x0232:  # WM_EXITSIZEMOVE
+                    self._in_native_move = False
+                    self._schedule_settle()
+                elif msg.message in (0x02E4, 0x02E0):
+                    dpr = (msg.wParam & 0xFFFF) / 96.0
+                    width, height = self._dpi_logical_size()
+                    physical_w = round(width * dpr)
+                    physical_h = round(height * dpr)
+                    if msg.message == 0x02E4:  # WM_GETDPISCALEDSIZE
+                        size = ctypes.wintypes.SIZE.from_address(msg.lParam)
+                        size.cx, size.cy = physical_w, physical_h
+                        return True, 1
+                    # WM_DPICHANGED may leave the logical size unchanged,
+                    # in which case Qt never delivers a resizeEvent.
                     rect = ctypes.wintypes.RECT.from_address(msg.lParam)
-                    intended_w = getattr(self, "_user_logical_width", self.width())
-                    intended_h = (getattr(self, "_user_manual_height", self.height())
-                                  if getattr(self, "_manual_height_override", False)
-                                  else getattr(self, "_last_required_height", self.height()))
-                    target_phys_w = int(round(intended_w * new_dpr))
-                    target_phys_h = int(round(intended_h * new_dpr))
-                    rect.right = rect.left + target_phys_w
-                    rect.bottom = rect.top + target_phys_h
+                    rect.right = rect.left + physical_w
+                    rect.bottom = rect.top + physical_h
                     self._dpi_transition = True
+                    self._schedule_settle()
                     return False, 0
             except Exception:
                 pass

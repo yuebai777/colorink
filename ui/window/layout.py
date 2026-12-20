@@ -637,13 +637,36 @@ class LayoutMixin:
             self._settle_timer = timer
         timer.start(self._SETTLE_DELAY_MS)
 
+    def _dpi_logical_size(self):
+        width = getattr(self, "_user_logical_width", None)
+        height = (getattr(self, "_user_manual_height", None)
+                  if getattr(self, "_manual_height_override", False)
+                  else getattr(self, "_last_required_height", None))
+        return width or self.width(), height or self.height()
+
     def _run_settle(self):
         """Land the deferred work once the frame stops moving."""
+        if getattr(self, "_in_native_move", False):
+            # Windows pumps timers while the pointer rests on a screen
+            # boundary. WM_EXITSIZEMOVE re-arms us.
+            return
         if getattr(self, "resizing", False):
             # Still dragging: snapping the height now would yank the window
             # out from under the cursor. Re-arm and try again.
             self._schedule_settle()
             return
+        if getattr(self, "_dpi_transition", False):
+            # Keep the guard through synchronous resize notifications. Never
+            # retry a correction rejected by window constraints.
+            try:
+                screen = self.screen()
+                self._last_dpr = screen.devicePixelRatio() if screen else 1.0
+                width, height = self._dpi_logical_size()
+                if (self.width(), self.height()) != (width, height):
+                    self.resize(width, height)
+                self.update_geometries()
+            finally:
+                self._dpi_transition = False
         if getattr(self, "_settle_needs_height", False):
             self._settle_needs_height = False
             self._run_deferred_content_height()
@@ -714,6 +737,11 @@ class LayoutMixin:
 
     def _adjust_content_height(self):
         if getattr(self, "_adjusting_content_height", False):
+            return
+        if getattr(self, "_in_native_move", False):
+            # showEvent's queued first measurement can run inside SC_MOVE.
+            # Measure at the final width when WM_EXITSIZEMOVE resumes settle.
+            self._settle_needs_height = True
             return
         if not self.isVisible():
             # 隐藏时只记录 pending，绝不启动 0ms 定时器；showEvent 会补一次。
@@ -1355,42 +1383,23 @@ class LayoutMixin:
         _QTimer.singleShot(0, self._adjust_content_height)
 
     def resizeEvent(self, event):
-        """Handle resize, preserving logical size when moved between monitors.
-
-        In Qt 6, coordinates are in device-independent pixels (DIPs). When a window
-        is moved between screens with different DPI scaling (e.g. 100% vs 150%),
-        WM_DPICHANGED adapts the native rect directly. We ensure any DPI transition
-        suppresses width-driven settle re-adjustments so user sizing is kept.
-        """
-        current_screen = self.screen()
-        if current_screen is not None:
-            current_dpr = current_screen.devicePixelRatio()
-        else:
-            current_dpr = 1.0
-
-        # Detect DPI change (screen switch with different scaling)
-        dpi_changed = (self._last_dpr is not None and 
-                       current_dpr is not None and 
-                       abs(current_dpr - self._last_dpr) > 0.01)
-
-        is_dpi_transition = getattr(self, "_dpi_transition", False) or dpi_changed
-        self._dpi_transition = False
-        self._last_dpr = current_dpr
+        """Never resize the top-level window recursively during a DPI switch."""
+        screen = self.screen()
+        dpr = screen.devicePixelRatio() if screen else 1.0
+        if self._last_dpr is not None and abs(dpr - self._last_dpr) > 0.01:
+            self._dpi_transition = True
+        self._last_dpr = dpr
 
         super().resizeEvent(event)
+        if getattr(self, "_dpi_transition", False) and not getattr(self, "resizing", False):
+            # A transient width would also feed the square picker's minimum
+            # height back into the native move loop through apply_layout.
+            self._schedule_settle()
+            return
+
         self.update_geometries()
-
-        # Invariant protection: If Qt temporarily scales logical width during DPI transition,
-        # restore the exact user logical width immediately.
-        user_w = getattr(self, "_user_logical_width", None)
-        if is_dpi_transition and user_w is not None and self.width() != user_w:
-            self.resize(user_w, self.height())
-
         old = event.oldSize()
-        width_changed = (not is_dpi_transition and
-                         old.isValid() and event.size().width() != old.width())
-        self._schedule_settle(width_changed=width_changed)
-
+        self._schedule_settle(width_changed=old.isValid() and event.size().width() != old.width())
 
     def moveEvent(self, event):
         """Block window movement when lockWindowPosition is enabled."""

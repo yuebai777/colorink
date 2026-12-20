@@ -135,6 +135,46 @@ def test_dpi_change_restores_logical_size_and_suppresses_height_settle(qapp):
     assert host.calls == 0  # 没有触发高度重置
 
 
+def test_cross_screen_resize_burst_waits_for_move_end(qapp):
+    from PyQt6.QtCore import QSize
+    from PyQt6.QtGui import QResizeEvent
+
+    host = _DpiHost()
+    host._user_logical_width = 320
+    host._manual_height_override = True
+    host._user_manual_height = 700
+    host._in_native_move = True
+    # During a move Qt may report the old physical size at the new scale.
+    for dpr, width in [(1.5, 267), (1.25, 384)] * 3:
+        host._mock_dpr = dpr
+        old = host.size()
+        QWidget.resize(host, width, 840)
+        host.resized_to = None
+        host.resizeEvent(QResizeEvent(QSize(width, 840), old))
+        assert host.resized_to is None
+    host._run_settle()
+    assert host.resized_to is None
+    host._in_native_move = False
+    host._run_settle()
+    assert host.resized_to == (320, 700)
+    host.resized_to = None
+    host._run_settle()
+    assert host.resized_to is None
+    assert host.calls == 0
+
+
+def test_startup_height_waits_for_native_move_exit(qapp):
+    host = _DpiHost()
+    host.isVisible = lambda: True
+    host._in_native_move = True
+    host._adjust_content_height()
+    host._run_settle()
+    assert host.calls == 0
+    host._in_native_move = False
+    host._run_settle()
+    assert host.calls == 1
+
+
 def _cleanup_window(w, qapp):
     from core import global_hotkeys
 
@@ -179,6 +219,9 @@ def test_native_event_adapts_dpi_changed_rect(qapp):
         rect = ctypes.wintypes.RECT(100, 100, 100 + 480, 100 + 1050)
         wparam = (120 << 16) | 120  # 120 DPI = 1.25x DPR
         msg = ctypes.wintypes.MSG()
+        msg.message = 0x0231  # WM_ENTERSIZEMOVE
+        w.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        assert w._in_native_move
         msg.message = 0x02E0
         msg.wParam = wparam
         msg.lParam = ctypes.addressof(rect)
@@ -189,6 +232,17 @@ def test_native_event_adapts_dpi_changed_rect(qapp):
         # 物理尺寸应被重写为 320 * 1.25 = 400, 700 * 1.25 = 875
         assert rect.right - rect.left == 400
         assert rect.bottom - rect.top == 875
+        # A matching logical size produces no Qt resize event at all.
+        assert w._settle_timer.isActive()
+        w._settle_timer.stop()
+        w._run_settle()
+        assert w._dpi_transition
+        msg.message = 0x0232  # WM_EXITSIZEMOVE
+        w.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        assert not w._in_native_move
+        assert w._settle_timer.isActive()
+        w._run_settle()
+        assert not w._dpi_transition
     finally:
         _cleanup_window(w, qapp)
 
