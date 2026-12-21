@@ -134,6 +134,8 @@ class HotkeyMixin:
     def _on_resume_settle_timeout(self) -> None:
         reason = getattr(self, "_hotkey_resume_reason", "") or "resume"
         global_hotkeys.recover_hooks(reason=f"{reason}:settled")
+        from ui.picker_renderer import renderer
+        renderer.resume()
 
     def _check_hotkey_health(self) -> None:
         """Detect missed sleep/hibernation gaps or dead hook threads."""

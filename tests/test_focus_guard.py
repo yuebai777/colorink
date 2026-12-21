@@ -460,22 +460,52 @@ def test_restore_noop_shortcut_requires_drawing_app_target(monkeypatch):
     assert env.user32.calls == []
 
 
-def test_restore_requests_photoshop_focus_for_drawing_app(monkeypatch):
-    """交还画图软件时，除 SetForegroundWindow 外还要经 CEP 让 PS 自己收回焦点
-    （前台锁兜底）。非画图软件目标不触发。"""
-    env = _Win32Env(monkeypatch, pids={100: _OTHER_PID, 200: _MY_PID})
+@pytest.mark.parametrize("foreground,focus,after,expected,cep", [
+    (101, 102, None, True, False),  # PS switched between its own top-level windows
+    (300, 300, None, False, False),  # user switched away
+    (200, 200, 100, True, False),   # Win32 succeeded
+    (200, 200, 101, True, False),   # PS activated a different window
+    (200, 200, 200, False, True),   # foreground lock
+    (200, 200, 300, False, False),  # switched away during the call
+    (101, 200, None, False, True),  # PS in front, Colorink still owns keyboard focus
+])
+def test_photoshop_pen_release_uses_only_the_needed_focus_path(
+        monkeypatch, foreground, focus, after, expected, cep):
+    env = _Win32Env(monkeypatch, pids={
+        100: _OTHER_PID, 101: _OTHER_PID, 102: _OTHER_PID, 200: _MY_PID, 300: _OTHER_PID + 1,
+    })
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "photoshop.exe")
+    calls = []
+    monkeypatch.setattr("core.photoshop_script_bridge.request_focus_restore", calls.append)
     env.user32.foreground = 100
     g = StylusFocusGuard()
-    g.capture()
-    env.user32.foreground = 200
-    env.user32.after_foreground = 100
-    monkeypatch.setattr(StylusFocusGuard, "_is_drawing_app",
-                        staticmethod(lambda pid: True))
-    calls = []
-    monkeypatch.setattr(StylusFocusGuard, "_request_photoshop_focus",
-                        staticmethod(lambda pid: calls.append(pid)))
+    assert g.capture()
+    env.user32.foreground = foreground
+    env.user32.gui_info.hwndFocus = focus
+    env.user32.after_foreground = after
 
-    assert g.restore() is True
+    assert g.restore() is expected
+    assert env.proc.calls == []
+    assert env.user32.calls == ([("SetForegroundWindow", 100)] if foreground == 200 else [])
+    assert calls == ([_OTHER_PID] if cep else [])
+
+
+def test_photoshop_foreground_error_still_allows_cep_fallback(monkeypatch):
+    env = _Win32Env(monkeypatch, pids={100: _OTHER_PID, 200: _MY_PID})
+    monkeypatch.setattr("core.foreground._resolve_process_exe", lambda pid: "photoshop.exe")
+    calls = []
+    monkeypatch.setattr("core.photoshop_script_bridge.request_focus_restore", calls.append)
+
+    def denied(hwnd):
+        raise OSError("foreground locked")
+
+    env.user32.foreground = 100
+    guard = StylusFocusGuard()
+    assert guard.capture()
+    env.user32.foreground = 200
+    monkeypatch.setattr(env.user32, "SetForegroundWindow", denied)
+    assert not guard.restore()
+    assert env.proc.calls == []
     assert calls == [_OTHER_PID]
 
 

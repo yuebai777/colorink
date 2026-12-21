@@ -63,7 +63,7 @@ DRAWING_FILENAME: Final = "drawing.txt"
 # new" — only the latter clears the "restart Photoshop" hint.
 # NOTE: keep the two hardcoded '…' literals inside _INDEX_TEMPLATE in sync
 # (the Node-fs panel_version write and the fallback pv.write(...)).
-PANEL_VERSION: Final = 19
+PANEL_VERSION: Final = 20
 
 # Focus-restore trigger file (<base>_<pid>.txt). Colorink drops it next to
 # cmd.txt when it wants Photoshop to pull input focus back itself via the
@@ -207,22 +207,15 @@ _MANIFEST_TEMPLATE: Final = """<?xml version="1.0" encoding="UTF-8" standalone="
 </ExtensionManifest>
 """
 
-# The panel uses a two-path design. All work runs through evalScript into
-# Photoshop's ExtendScript engine, but the command-mailbox *check* prefers
-# Node fs (the manifest enables --enable-nodejs), so the panel does not
-# touch Photoshop's single-threaded script engine just to look for work:
+# Issue #5：色轮首笔失压在 CEP 未运行时也能复现。WinTab 上下文顺序由
+# photoshop_wintab.py 处理；这里减少落笔期间进入 PS 主线程的脚本请求。
+# 只延后重复的状态回读。选色命令要赶在下一笔前生效，焦点请求和心跳也要保留。
 #
-#   * command mailbox checked every 100 ms via Node fs.statSync /
-#     readFileSync (zero ExtendScript traffic while idle); a command
-#     addressed to this instance (PID match) is applied on the next tick
-#     and the state is read back immediately,
-#   * state read-back every 5 ticks (0.5 s),
-#   * heartbeat + panel_version every 40 ticks (4 s) — is_alive() in
-#     Colorink tolerates an 8 s gap, so 4 s is ample,
-#   * fallback: CEP builds without a working Node fs run one lightweight
-#     evalScript per tick that reads cmd.txt only (writes nothing when
-#     idle) instead of the old five-file-write-every-tick script that
-#     starved TourBox / Coolorus.
+# FAST_MS 每 25 ms 检查命令，STATE_EVERY 每 4 轮尝试回读，BEAT_EVERY
+# 每 160 轮更新心跳。不要把每轮检查改成无条件 evalScript：PS 忙时会积压。
+# 无 Node 时优先用 CEP 文件接口检查；fallbackPending 等待回调，超时可重试，
+# fallbackBeatDue 记住等待期间欠下的心跳。改动要同时跑 tests/test_photoshop_script_bridge.py
+# 里的 test_fallback_shields_strokes_without_losing_commands_or_heartbeat。
 _INDEX_TEMPLATE: Final = r"""<!DOCTYPE html>
 <html>
 <head>
@@ -355,6 +348,37 @@ var BEAT_EVERY = 160;  // heartbeat + panel_version every 160 ticks (4 s)
 var cmdMtime = 0;
 var lastToken = "";
 var lastStateStr = "";
+var fallbackDrawing = false;
+var fallbackPending = 0;
+var fallbackBeatDue = false;
+
+// CEP's built-in file API can inspect the mailbox without entering PS even
+// when Node is disabled. Only ExtendScript consumes commands and focus files.
+function fallbackNeedsScript(d, suff, doState) {
+    try {
+        var io = window.cep && window.cep.fs;
+        if (!io || !io.readFile) return !fallbackDrawing || doState;
+        function read(name) {
+            var result = io.readFile(d + "/" + name + ".txt");
+            if (result.err === 3) return null; // CEP ERR_NOT_FOUND
+            if (result.err !== 0) throw new Error("CEP file read failed");
+            return String(result.data);
+        }
+        if (read("focus" + suff) !== null) return true;
+        var parts = (read("cmd") || "").split("|");
+        if (parts.length >= 3 && (!myPid || parts[1] === myPid)
+                && parts[0] !== read("applied" + suff)) return true;
+        if (!doState) return false;
+        if (String(read("drawing")).trim() !== "1") return true;
+        var stamp = Number(io.stat(d + "/drawing.txt").data.mtime);
+        if (stamp < 1e12) stamp *= 1000; // some CEP versions return epoch seconds
+        return !isFinite(stamp) || Date.now() - stamp >= 1500;
+    } catch (e) {
+        // Without either file API the only way to discover a new command
+        // during a stroke is a script probe. Bound its delay to 100 ms.
+        return !fallbackDrawing || doState;
+    }
+}
 
 // Shared ExtendScript for both CEP paths. No argument means read only.
 // The saved blend mode belongs to this Photoshop session, not a colour slot.
@@ -449,7 +473,7 @@ function poll() {
         if (useNodeFs) {
             if (doBeat) {
                 try {
-                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '19');
+                    fs.writeFileSync(d + '/panel_version' + suff + '.txt', '20');
                     fs.writeFileSync(d + '/heartbeat' + suff + '.txt', String(Date.now()));
                 } catch (eBeat) {}
             }
@@ -553,11 +577,11 @@ function poll() {
             }
             return;
         } else {
-            // Fallback: one lightweight script per tick — reads cmd.txt,
-            // applies only when addressed to this instance (or in shared
-            // mode when myPid is empty) and un-applied, writes nothing
-            // while idle. State/heartbeat are throttled.
-            var suff = pidSuffix();
+            // A busy Photoshop can defer callbacks for the duration of a
+            // stroke. Keep one probe outstanding, retrying after a lost callback.
+            fallbackBeatDue = fallbackBeatDue || doBeat;
+            if (fallbackPending && Date.now() - fallbackPending < 4000) return;
+            if (!fallbackBeatDue && !fallbackNeedsScript(d, suff, doState)) return;
             var script =
                 "(function(){var __ckDidFocus=false;try{" +
                 "var d='" + d + "';var my='" + myPid + "';" +
@@ -618,20 +642,31 @@ function poll() {
                 "var a=new File(d+'/applied" + suff + ".txt');a.open('w');" +
                 "a.write(parts[0]);a.close();" +
                 "}" +
-                (doState ? "if(applied||true){" : "if(applied){") +
+                // Check again inside PS for script-only hosts and heartbeat
+                // ticks. A new command still writes its own state immediately.
+                "var drawing=false;try{var dr=new File(d+'/drawing.txt');" +
+                "if(dr.exists && dr.modified && new Date().getTime()-dr.modified.getTime()<1500){" +
+                "dr.open('r');drawing=parseInt(dr.read(),10)==1;dr.close();}}catch(eDr){}" +
+                (doState ? "if(applied||!drawing){" : "if(applied){") +
                 "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
                 "var s=new File(d+'/state" + suff + ".txt');s.open('w');" +
                 "var clearState=" + brushExpr + "(applied ? parts[parts.length-1]=='clear' : undefined);" +
                 "s.write(Math.round(fg.rgb.red)+'|'+Math.round(fg.rgb.green)+'|'+Math.round(fg.rgb.blue)+'|'+Math.round(bg.rgb.red)+'|'+Math.round(bg.rgb.green)+'|'+Math.round(bg.rgb.blue)+'|'+clearState);" +
                 "s.close();" +
                 "}" +
-                (doBeat ?
+                (fallbackBeatDue ?
                 "var pv=new File(d+'/panel_version" + suff + ".txt');pv.open('w');" +
-                "pv.write('19');pv.close();" +
+                "pv.write('20');pv.close();" +
                 "var h=new File(d+'/heartbeat" + suff + ".txt');h.open('w');" +
                 "h.write(String(new Date().getTime()));h.close();" : "") +
-                "}catch(e){}return __ckDidFocus?'FOCUS':'';})()";
+                "}catch(e){}return __ckDidFocus?'FOCUS':(drawing?'DRAWING':'');})()";
+            var sent = Date.now();
+            fallbackPending = sent;
+            fallbackBeatDue = false;
             evalScript(script, function (res) {
+                if (fallbackPending !== sent) return;
+                fallbackPending = 0;
+                fallbackDrawing = res === "DRAWING";
                 if (res === "FOCUS") { loseFocus(); }
             });
             return;
@@ -931,13 +966,10 @@ class PhotoshopScriptBridge:
     def note_color_applied(self, window_ms: int = 1500) -> None:
         """Mark a short "assumed drawing" window after handing PS a colour.
 
-        The CEP panel applies a write with ExtendScript on Photoshop's main
-        thread, and then keeps polling ``state.txt`` with another ExtendScript
-        every ~100 ms.  Those calls block PS's message pump; with Wintab the
-        stylus packet queue stalls while it is blocked, so a stroke that
-        starts right then loses its opening pressure packet — the classic
-        "first stroke has no pressure" bug, which shows up right after a
-        pick because the user draws immediately after confirming a colour.
+        ExtendScript runs on Photoshop's main thread. A periodic colour
+        read-back can compete with input just as the user starts drawing.
+        Issue #5 also reproduced with no active panel, so reducing script
+        traffic alone cannot guarantee first-stroke pressure.
 
         ``memory_sync`` mirrors this flag into ``drawing.txt`` so the panel
         skips its periodic state read for the window.  The *apply* itself is

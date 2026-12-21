@@ -1317,6 +1317,48 @@ class StylusFocusGuard:
         except Exception:
             pass
 
+    def _restore_photoshop(self, hwnd: int, pid: int) -> bool:
+        """Issue #5：只交还被 Colorink 拿走的窗口焦点。
+
+        PS 可能已切到另一文档或调板。强行 AttachThreadInput + SetFocus
+        会扰动它当前的输入，延迟执行的 CEP 请求还可能撞上下一笔。
+        返回 True 仅表示无需再交还窗口焦点。PS 仍在前台时也可能首笔失压，
+        色轮释放时由 photoshop_wintab 单独检查，不能用这个返回值跳过它。
+        """
+        import win32gui
+        import win32process
+
+        if (not win32gui.IsWindowEnabled(hwnd)
+                or win32process.GetWindowThreadProcessId(hwnd)[1] != pid):
+            return False
+        fg = win32gui.GetForegroundWindow()
+        if not fg:
+            return False
+        tid, owner = win32process.GetWindowThreadProcessId(fg)
+        if owner == pid:
+            # A different document window can already be active. Only ask
+            # CEP for keyboard focus if it demonstrably stayed in Colorink.
+            focus = _resolve_thread_focus(tid, win32gui)
+            if not focus or win32process.GetWindowThreadProcessId(focus)[1] != os.getpid():
+                return True
+        elif owner == os.getpid():
+            try:
+                win32gui.SetForegroundWindow(hwnd)
+            except Exception as exc:
+                _focus_debug("PS foreground request failed:", exc)
+            current = win32gui.GetForegroundWindow()
+            if not current:
+                return False
+            _, owner = win32process.GetWindowThreadProcessId(current)
+            if owner != os.getpid():
+                return owner == pid
+        else:
+            return False
+        # 仅在输入仍留在 Colorink 时向 CEP 求助。写入请求后还要等面板消费，
+        # 不能把请求已发出记作交还成功，也不要在交还成功后再发一次。
+        self._request_photoshop_focus(pid)
+        return False
+
     def restore(self) -> bool:
         """把激活 + 键盘焦点交还给 capture() 记下的那个窗口。"""
         if not self.enabled():
@@ -1341,6 +1383,11 @@ class StylusFocusGuard:
                 _focus_debug("restore skip: target minimized", hwnd)
                 return False  # 用户把它最小化了，别自作主张恢复
             target_is_drawing_app = self._is_drawing_app(pid)
+            app = (identify_drawing_app(exe_name=_resolve_process_exe(pid))
+                   if target_is_drawing_app and not self.forced() else None)
+            if app == "ps":
+                # Issue #5：保留 PS 专用分支，避免落入下方通用的线程输入队列操作。
+                return self._restore_photoshop(hwnd, pid)
             if (not self.forced() and target_is_drawing_app
                     and self._target_holds_input(hwnd, pid)):
                 # 目标仍握着前台与键盘焦点 —— 全局热键取色的正常路径。
@@ -1352,8 +1399,7 @@ class StylusFocusGuard:
                 # 拿走）不会命中这个分支，仍走完整交还。
                 _focus_debug("restore skip: target already holds foreground+focus", hwnd)
                 return True
-            if (not self.forced() and target_is_drawing_app
-                    and identify_drawing_app(exe_name=_resolve_process_exe(pid)) == "csp"):
+            if app == "csp":
                 # A different CSP HWND can already own the canvas or a dialog.
                 # Never join its input queue on pen-up: a busy UI thread would
                 # then stall our own input. Only return foreground we took.
@@ -1405,13 +1451,10 @@ class StylusFocusGuard:
                     except Exception:
                         pass
             ok = win32gui.GetForegroundWindow() == hwnd
-            # PS 专属兜底：无论 SetForegroundWindow 是否被前台锁拦下，都经 CEP
-            # 让 PS 自己收回焦点（PhotoshopLoseFocus 不受前台锁限制）。两条路
-            # 互为备份；bridge 未部署/面板过旧时此调用静默为空操作。
-            if target_is_drawing_app:
-                self._request_photoshop_focus(pid)
-                if not ok:
-                    self._request_photocraft_focus(pid)
+            if target_is_drawing_app and not ok:
+                if self.forced():
+                    self._request_photoshop_focus(pid)
+                self._request_photocraft_focus(pid)
             _focus_debug("restore ->", hwnd, "ok" if ok else "foreground-call-refused")
             return ok
         except Exception as exc:

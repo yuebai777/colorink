@@ -1,6 +1,8 @@
 """System-tray, window-visibility and app-lifecycle concerns for MainWindow."""
 
 import os
+import sys
+import time
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon
@@ -18,10 +20,23 @@ def _can_wait_for_drawing_app(cfg):
             and not autostart.is_autostart_blocked_by_windows())
 
 
+def _pen_notice_text(notice):
+    if notice.driver_ink is None:
+        return (
+            i18n.tr("请核对 {product} 的压感设置", product=notice.product),
+            i18n.tr("PS 已配置为 WinTab。未能确认数位板驱动的 Windows Ink 设置，请在驱动中核对。"),
+        )
+    title = i18n.tr("{product} 压感设置可能不匹配", product=notice.product)
+    if notice.ps_ink:
+        return title, i18n.tr("PS 已配置为 Windows Ink，数位板驱动配置中关闭了 Windows Ink。")
+    return title, i18n.tr("PS 已配置为 WinTab，数位板驱动配置中开启了 Windows Ink。")
+
+
 class TrayMixin:
     # Cross-thread result channel for the startup update check: emitted from
     # the worker thread, delivered on the GUI thread (AutoConnection).
     silent_update_result = pyqtSignal(dict)
+    pen_notice_result = pyqtSignal(int, object)
 
     def init_tray(self):
         """Setup system tray icon with context menu for minimized window access."""
@@ -38,10 +53,18 @@ class TrayMixin:
         self.tray_icon.setToolTip("Colorink")
 
         self._pending_tray_action = None
+        self._pen_notice = None
+        self._pen_pid = None
         self._build_tray_menu()
         self.tray_icon.activated.connect(self.on_tray_activated)
         self.tray_icon.messageClicked.connect(self._on_tray_message_clicked)
         self.tray_icon.show()
+        if sys.platform == 'win32':
+            self.pen_notice_result.connect(self._receive_pen_notice, Qt.ConnectionType.QueuedConnection)
+            self._pen_notice_seen = set()
+            self._pen_notice_timer = QTimer(self)
+            self._pen_notice_timer.timeout.connect(self._check_pen_notice)
+            self._pen_notice_timer.start(8000)
 
     def _build_tray_menu(self):
         """(Re)build the tray context menu in the active language.
@@ -101,6 +124,11 @@ class TrayMixin:
         companion_action.triggered.connect(self._on_tray_companion_reconnect)
         tray_menu.addAction(companion_action)
         self.tray_companion_action = companion_action
+
+        self._pen_notice_action = QAction(i18n.tr("Photoshop 压感设置建议…"), tray_menu)
+        self._pen_notice_action.setVisible(bool(getattr(self, '_pen_notice', None)))
+        self._pen_notice_action.triggered.connect(self._show_pen_advice)
+        tray_menu.addAction(self._pen_notice_action)
 
         workspace_action = QAction(i18n.tr("编辑工作区"), self)
         workspace_action.triggered.connect(lambda: self.open_workspace())
@@ -226,6 +254,79 @@ class TrayMixin:
                 self.show()
                 self.raise_()
 
+    def _pen_target(self):
+        thread = getattr(self, 'sync_thread', None)
+        if (getattr(self, '_sync_status', None) == ('ps', True)
+                and getattr(thread, 'software_mode', None) == 'ps'):
+            return getattr(getattr(thread, 'ps_sync', None), 'pid', None)
+        return None
+
+    def _check_pen_notice(self):
+        # Only sample the connected PID here. Never read profiles on the UI
+        # thread, during wheel release, or inside the colour sync worker.
+        pid = self._pen_target()
+        if pid != getattr(self, '_pen_pid', None):
+            self._pen_notice = None
+            self._pen_notice_action.setVisible(False)
+            self._pen_pid = pid
+            self._pen_next_check = 0
+        if not pid or getattr(self, '_pen_busy', False) or time.monotonic() < self._pen_next_check:
+            return
+        import threading
+        from core.photoshop_pen_notice import check_pen_settings
+
+        def run():
+            try:
+                notice = check_pen_settings(pid)
+            except Exception:
+                # Optional diagnostic; driver and process queries may fail.
+                notice = None
+            try:
+                self.pen_notice_result.emit(pid, notice)
+            except RuntimeError:
+                pass  # Window destroyed while the check was running.
+
+        self._pen_busy = True
+        self._pen_next_check = time.monotonic() + 60
+        try:
+            threading.Thread(target=run, name='colorink-pen-settings', daemon=True).start()
+        except RuntimeError:
+            self._pen_busy = False
+
+    def _receive_pen_notice(self, pid, notice):
+        self._pen_busy = False
+        if pid != self._pen_target() or pid != self._pen_pid:
+            return
+        self._pen_notice = notice
+        self._pen_notice_action.setVisible(bool(notice))
+        if (not notice or notice.product in self._pen_notice_seen
+                or getattr(self, '_pending_tray_action', None)
+                or not QSystemTrayIcon.supportsMessages()):
+            return
+        self._pen_notice_seen.add(notice.product)
+        title, summary = _pen_notice_text(notice)
+        self.tray_icon.showMessage(
+            title, summary + " " + i18n.tr("压感正常可忽略。右键 Colorink 托盘图标查看「Photoshop 压感设置建议」。"),
+            QSystemTrayIcon.MessageIcon.Information, 10000,
+        )
+
+    def _show_pen_advice(self):
+        # The dialog is only opened by a deliberate tray-menu click.
+        notice = self._pen_notice
+        if not notice or self._pen_pid != self._pen_target():
+            return
+        title, summary = _pen_notice_text(notice)
+        lines = [summary, i18n.tr("压感正常无需修改。若首笔无压感或无法落笔，请先保存作品，优先检查 PS 专属的驱动设置。")]
+        if notice.ps_ink:
+            lines.append(i18n.tr("在数位板驱动中为 {product} 开启 Windows Ink，再重启 PS 测试。", product=notice.product))
+        else:
+            lines.extend([
+                i18n.tr("保留 WinTab 时，在数位板驱动中为 {product} 关闭 Windows Ink，再重启 PS 测试。", product=notice.product),
+                i18n.tr("若改用 Windows Ink，请在驱动中开启该选项。退出 PS，备份该版本的 PSUserConfig.txt，仅移除 UseSystemStylus 0 这一行，再重启 PS 测试。"),
+            ])
+        lines.append(i18n.tr("Colorink 未修改任何设置。若无改善，请恢复原设置。"))
+        QMessageBox.information(self, title, '\n\n'.join(lines))
+
     def _check_updates_silently(self):
         """Background update check on startup; notify via tray, never a modal."""
         if self._startup_update_checked:
@@ -279,11 +380,11 @@ class TrayMixin:
     def _on_tray_message_clicked(self):
         """Dispatch tray balloon clicks between companion reconnect & update."""
         action = getattr(self, "_pending_tray_action", None)
+        self._pending_tray_action = None
         if action == "companion_reconnect":
-            self._pending_tray_action = None
             self._on_tray_companion_reconnect()
-            return
-        self._open_pending_update()
+        elif action == "update":
+            self._open_pending_update()
 
     def _open_pending_update(self):
         """Handle a tray-message click: reuse the in-app download flow."""

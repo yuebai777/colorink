@@ -1444,6 +1444,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         prev_lab_enabled = PickerActionsMixin._is_lab_enabled(self)
         # Reload configs
         self.cfg = config.load_hotkey_config()
+        from ui.picker_renderer import renderer
+        renderer.configure(self.cfg.get("pickerRenderer", "auto"))
         if hasattr(self, "picker_overlay"):
             self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
             self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))

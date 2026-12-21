@@ -1,6 +1,8 @@
 """Tests for the user-level CEP bridge (single sync path for all PS)."""
 
 import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -32,6 +34,15 @@ def _bridge_dir(bridge) -> str:
 # ── Deployment ───────────────────────────────────────────────────────────
 
 class TestDeploy:
+    def test_startup_replaces_pre_pressure_fix_panel(self, bridge, monkeypatch):
+        monkeypatch.setattr("core.photoshop_script_bridge.ensure_cep_debug_mode", lambda: True)
+        assert bridge.deploy()
+        index = Path(bridge.dir, INDEX_FILENAME)
+        current = index.read_bytes()
+        index.write_text("pv.write('19');pv.close();")
+        bridge.upgrade_if_installed()
+        assert index.read_bytes() == current
+
     def test_startup_upgrade_only_updates_existing_older_panel(self, bridge, monkeypatch):
         calls = []
         monkeypatch.setattr("core.photoshop_script_bridge.ensure_cep_debug_mode",
@@ -466,6 +477,19 @@ class TestRuntimeFlags:
         assert "return out;" in html
         assert "lastStateStr = result;" in html
         assert "parts[2]=='both'&&parts.length>=9" in html
+
+
+@pytest.mark.parametrize("mode", ["cep", "script"])
+def test_fallback_shields_strokes_without_losing_commands_or_heartbeat(mode):
+    """Execute the embedded panel and its generated ExtendScript against fake PS files."""
+    from core.photoshop_script_bridge import _INDEX_TEMPLATE
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is needed to exercise the CEP panel")
+    harness = Path(__file__).with_name("photoshop_panel.cjs")
+    subprocess.run([node, str(harness), mode, str(PANEL_VERSION)],
+                   input=_INDEX_TEMPLATE, text=True, encoding="utf-8", check=True, timeout=10)
 
 
 class TestCepDebugMode:

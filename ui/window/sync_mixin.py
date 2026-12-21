@@ -955,7 +955,7 @@ class SyncMixin:
             elif src == "lab":
                 r, g, b = lab_to_rgb(vals["l"], vals["a"], vals["b"])
             elif src == "oklab":
-                r, g, b = oklab_to_rgb(vals["L"], vals["a"], vals["b"])
+                r, g, b = oklab_to_rgb(vals["L"], vals["a"], vals["b"], snap_gray=False)
             elif src == "oklch":
                 r, g, b = oklch_to_rgb(vals["L"], vals["C"], vals["h"])
             else:
