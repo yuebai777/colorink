@@ -122,13 +122,24 @@ class Color:
         return cls.from_space("rgb", (r, g, b), hue_hsv, hue_oklch)
 
     @classmethod
-    def from_hue_edit(cls, space: str, values, hue: float) -> "Color":
+    def from_hue_edit(cls, space: str, values, hue: float, *, current: Color | None = None) -> "Color":
         """An explicit hue edit also selects a new direction on neutral colors."""
         hue %= 360.0
-        if space == "oklch":
-            return cls.from_space(space, values, cc.oklch_ring_hsv_hue(hue), hue)
-        ok_hue = cc.hsv_ring_oklch_hue(hue)
-        return cls.from_space(space, values, hue, ok_hue)
+        hsv_hue = cc.oklch_ring_hsv_hue(hue) if space == "oklch" else hue
+        ok_hue = hue if space == "oklch" else cc.hsv_ring_oklch_hue(hue)
+        if current is not None and current.has_endpoint_saturation:
+            # RGB and perceptual wheels cannot encode the pending S. Keep
+            # the original controls' coordinates when moving only the ring.
+            return current.with_endpoint_hue(hsv_hue, ok_hue)
+        return cls.from_space(space, values, hsv_hue, ok_hue)
+
+    @property
+    def has_endpoint_saturation(self) -> bool:
+        return self.hls[1] in (0.0, 100.0) and self.hls[2] > 0
+
+    def with_endpoint_hue(self, hsv_hue: float, ok_hue: float) -> Color:
+        values = (hsv_hue, *self.to(self.source_space)[1:])
+        return Color.from_space(self.source_space, values, hsv_hue, ok_hue)
 
     @classmethod
     def from_space(
@@ -157,14 +168,8 @@ class Color:
         #    user edited, not an RGB-derived re-computation.
         if space == "hsv":
             hsv = mapped
-            vhsv = cc.hsv_to_vhsv(*mapped)
-            if vhsv[1] < 0.5:
-                vhsv = (mapped[0], vhsv[1], vhsv[2])
         elif space == "vhsv":
             vhsv = mapped
-            hsv = cc.vhsv_to_hsv(*mapped)
-            if hsv[1] < 0.5:
-                hsv = (mapped[0], hsv[1], hsv[2])
         elif space == "hls":
             hls = mapped
         elif space == "lab":
@@ -174,15 +179,23 @@ class Color:
         elif space == "oklch":
             oklch = mapped
 
-        # 3) Hue memory: when achromatic, inject the remembered hue so the
-        #    colour stays on the hue ray it came from (cross-space grays).
-        if (hsv[1] < 0.5 or vhsv[1] < 0.5) and hue_hsv is not None:
-            hsv = (hue_hsv, hsv[1], hsv[2])
-            vhsv = (hue_hsv, vhsv[1], vhsv[2])
-            hls = (hue_hsv, hls[1], hls[2])
-        # A relative hue sweep can pass through a row with almost no chroma.
-        # Preserve explicit nonzero C so the next gesture can recover its ratio.
-        if oklch[1] < 0.002 and hue_oklch is not None and not (space == "oklch" and oklch[1] > 0):
+        # 3) Saturation in VHSV depends on brightness. Even a pure blue
+        # (0, 0, 1) has S < 0.5%, so a display threshold cannot decide hue.
+        # Lab slices can also supply RGB with matrix noise on the gray axis.
+        native = space in ("hsv", "vhsv", "hls")
+        neutral = (hsv[1] == 0 or hsv[2] == 0) if native else max(rgb_f) - min(rgb_f) <= 255e-6
+        if neutral:
+            h = mapped[0] if native else (hue_hsv or 0.0)
+            # At black RGB has no saturation coordinate. Share the selected
+            # percentage between controls until a real colour defines it.
+            s = 0.0
+            if native and hsv[2] == 0.0:
+                s = mapped[2] if space == "hls" else mapped[1]
+            hsv = (h, s, hsv[2])
+            vhsv = (h, s, vhsv[2])
+            if space != "hls":
+                hls = (h, hls[1], s)
+        if oklch[1] == 0.0 and hue_oklch is not None:
             oklch = (oklch[0], 0.0, hue_oklch)
 
         return cls((r8, g8, b8), rgb_f, hsv, vhsv, hls, lab, oklab, oklch, space, values)
@@ -238,10 +251,7 @@ class ColorState:
         self._hue_oklch = color.oklch[2]
 
     def _remember(self, color: Color) -> None:
-        if color.source_space == "vhsv":
-            if color.vhsv[1] >= 0.5:
-                self._hue_hsv = color.vhsv[0]
-        elif color.hsv[1] >= 0.5 or color.vhsv[1] >= 0.5:
+        if color.source_space in ("hsv", "vhsv", "hls") or color.hsv[1] > 0:
             self._hue_hsv = color.hsv[0]
-        if color.oklch[1] >= 0.002:
+        if color.oklch[1] > 0:
             self._hue_oklch = color.oklch[2]

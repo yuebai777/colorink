@@ -11,7 +11,7 @@ Colorink provides a dedicated in-memory brush-color sync engine and smart UI ref
 - **Direct In-Memory Brush Color Injection**: locks onto the painting app's active brush color data; changes apply instantly with no plugin to install.
 - **SAI2 Two-Way Foreground / Background Slots (2020–2026)**: Colorink's active slot always maps to SAI2's physical main slot, while the other slot parks in sub. Clicking Colorink's Background swatch writes that color to SAI2's main slot immediately (ready to paint with right away); pressing `X` in SAI2 only moves Colorink's active-slot highlight to the other side — it **does not swap the two swatches' colors** — and never writes the swap back to SAI2 as a second swap.
 - **SAI2 Native Transparent Two-Way Sync**: transparent is written into SAI2's color-slot alpha byte (`+0x03`) and picker alpha float (`-0x14`), and read back from the slot alpha byte. Toggle the transparent capsule in Colorink and SAI2 switches to transparent mode; cancelling transparent or swapping slots in SAI2 also clears Colorink's stale transparent highlight instead of leaving a ghost transparent state.
-- **SAI2 Wheel & Slider Gradient Refresh**: writes also update SAI's own color panel state, so SAI's **color wheel (ring and inner square, ring marker, square picker dot) and slider track gradients** follow the color automatically, with a full swatch and brush-preview repaint. No simulated clicks are injected (no wedge-shaped stroke artifacts).
+- **SAI2 Wheel & Slider Gradient Refresh**: writes also update SAI's own color panel state, so SAI's **color wheel (ring and inner square, ring marker, square picker dot) and slider track gradients** follow the color automatically. Colorink also refreshes the swatch and brush preview.
 - **UDM PAINT Full Dual-Slot & Transparent Support**: full two-way real-time sync for the main color slot, sub color slot, active slot, and native transparent swatch.
 - **UDM PAINT Dynamic PE Resolver**: parses the target process's PE code section when connecting to locate the `ColorManager` singleton pointer and color-slot stride — no hard-coded per-patch offsets. Covers 2.x / 3.x / 4.x Pro / EX builds and falls back to the built-in 4.0 Pro / EX static profile only when scanning is unavailable.
 
@@ -49,17 +49,16 @@ When writing a color, Colorink syncs it into SAI's own color panel state. **What
 
 | Option | Behavior |
 | :--- | :--- |
-| **auto (default, recommended)** | Detects which panel mode SAI is using (HSV / VHSV / HSL) from three signals: the slider labels SAI draws (`V` / `L`), inverse-matching each mode against the active color slot, and the numeric readouts on the right. Follows a mode switch within about 2 seconds. |
-| **vhsv / hsv / hsl** | Manual override for edge cases where auto detection cannot decide (for example, SAI's current color sits on a pure grayscale). |
+| **auto (default, recommended)** | Uses SAI's own slider labels, picker position and numeric readouts. Switching wheels in Colorink leaves SAI's mode unchanged. If a color such as gray fits multiple modes, Colorink keeps the last confirmed mode when compatible. |
+| **vhsv / hsv / hsl** | Select the mode used by SAI manually. This is useful if you always use the same mode. |
 
-> [!TIP] Wheel alignment
-> SAI's three panel modes encode channels differently in memory (HSL stores lightness first; HSV / VHSV store value; VHSV saturation uses SAI's own non-linear definition). As long as the selected mode matches SAI's displayed panel, the wheel marker is exact; changes apply immediately without a restart.
+> [!TIP] If the marker stays still on first connection
+> Brush colors still sync while Colorink identifies the mode. If the possible modes place the marker in different positions, Colorink leaves it in place. Pick a midtone with some saturation in SAI. Colorink checks the mode again the next time you send a color.
 
 ### SAI2 Full UI Refresh
 
-Since v1.8.7, Colorink always runs the click-free full refresh path:
-- **Palette swatch repaint**: sends a targeted repaint signal to SAI 2's palette swatches so colors refresh immediately;
-- **Brush preview refresh**: keeps the brush preview strip current during long sessions and rediscovers the target after it changes.
+- **Palette swatches** update immediately through a targeted repaint.
+- **Brush previews** require simulated clicks on the preview strip. Colorink checks the brush settings panel, the strip's position and frame, and the displayed color or stroke. It rechecks the layout before each click cycle. If the preview is hidden or cannot be identified, Colorink skips the click and retries later. Brush color sync continues.
 
 ---
 

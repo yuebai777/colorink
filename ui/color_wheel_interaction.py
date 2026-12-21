@@ -73,7 +73,7 @@ class ColorWheelInteractionMixin:
         _, s_v, v_v = rgb_to_vhsv(r, g, b)
         self._vhsv_s = s_v
         self._vhsv_v = v_v
-        if s > 0.5: self._last_hue = h
+        if s > 0: self._last_hue = h
         else: h = self._last_hue
         self.h = h; self.s = s; self.v = v
         # Slice pixels depend on hue and geometry, not the current S/V point.
@@ -89,8 +89,7 @@ class ColorWheelInteractionMixin:
     def set_hsv(self, h, s, v, update_widget=True):
         old_hue = self.h
         self._clear_drag_anchor()
-        if s > 0.5: self._last_hue = h
-        else: h = self._last_hue
+        self._last_hue = h
         self.h = h; self.s = s; self.v = v
         _, s_v, v_v = hsv_to_vhsv(h, s, v)
         self._vhsv_s = s_v
@@ -103,8 +102,7 @@ class ColorWheelInteractionMixin:
     def set_vhsv(self, h, s, v, update_widget=True):
         old_hue = self.h
         self._clear_drag_anchor()
-        if s > 0.5: self._last_hue = h
-        else: h = self._last_hue
+        self._last_hue = h
         self.h = h
         self._vhsv_s = s
         self._vhsv_v = v
@@ -260,18 +258,19 @@ class ColorWheelInteractionMixin:
     def resolve_hue_color(self, hue: float) -> Color:
         """Resolve the ring edit once, before publishing RGB to any listener."""
         oklch = self.wheel_mode == "oklch-slice"
+        current = getattr(self.color_state, "current", None)
         if self.sv_lock is not None and self.sv_lock.enabled:
-            return self.sv_lock.apply_hue(hue, "oklch" if oklch else "hsv")
+            return self.sv_lock.apply_hue(hue, "oklch" if oklch else "hsv", fallback_color=current)
         if oklch:
             if self._drag_oklch_position is None:
                 values = (self._oklch_L, self._oklch_C, self._oklch_h)
                 if None in values:
                     values = rgb_to_oklch(*self.get_color())
                 self._drag_oklch_position = OklchPosition.from_values(*values)
-            return Color.from_hue_edit("oklch", self._drag_oklch_position.at_hue(hue), hue)
+            return Color.from_hue_edit("oklch", self._drag_oklch_position.at_hue(hue), hue, current=current)
         self.h = hue
         space, values = self.native_color_values()
-        return Color.from_hue_edit(space, values, hue)
+        return Color.from_hue_edit(space, values, hue, current=current)
 
     def handle_hue_drag(self, px, py, cx, cy):
         self._invalidate_slice_caches()

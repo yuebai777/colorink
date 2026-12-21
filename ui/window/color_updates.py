@@ -26,6 +26,7 @@ from ui.color_conversions import (
     oklab_to_rgb,
     oklch_lightness_range,
     oklch_to_rgb,
+    rgb_to_hsl,
     rgb_to_lab,
     rgb_to_oklab,
     rgb_to_oklch,
@@ -41,6 +42,12 @@ from ui.widgets import GradientSlider, SliderValueLabel
 from ui.window.lab_pages import standalone_lab_pages, sync_lab_color
 from ui.window.module_defs import _C_FRACTION_STEPS, _C_SCALE, _C_SLIDER_MAX
 from ui.window.picker_elements import decorated_wheels
+
+_HUE_CHANNELS = {
+    "HSV": ("H_hsv", "S_hsv", "V_hsv"),
+    "VHSV": ("H_vhsv", "S_vhsv", "V_vhsv"),
+    "HSL": ("H_hsl", "L_hsl", "S_hsl"),
+}
 
 
 def apply_slider_bleed(owner, bleed) -> int:
@@ -112,6 +119,14 @@ def slider_readout_value(channel, slider):
     return slider.value()
 
 
+def _set_hue_slider(slider, hue):
+    # Both endpoints represent the same angle. Keep the selected end
+    # when releasing the thumb or projecting the same hue again.
+    value = round(hue)
+    if abs(slider.value() - value) != 360:
+        slider.setValue(value)
+
+
 def display_hsv(owner, color: Color) -> tuple[float, float, float]:
     """Resolve the same HSV for live projections and pages shown later."""
     # A companion hint belongs to one snapshot only. RGB can't recover its
@@ -119,7 +134,7 @@ def display_hsv(owner, color: Color) -> tuple[float, float, float]:
     hint = getattr(owner, "_display_hsv_override", None)
     if hint is not None and hint[0] is color:
         return hint[1]
-    if color.source_space == "rgb" and color.hsv[1] < 0.5:
+    if color.source_space == "rgb" and color.hsv[1] == 0:
         # Slots/history can supply a Color built outside ColorState.
         hue = getattr(getattr(owner, "color_state", None), "_hue_hsv", None)
         if hue is not None:
@@ -165,7 +180,7 @@ class ColorUpdatesMixin:
         hsv_lay = QVBoxLayout(self.slider_containers["HSV"])
         hsv_lay.setContentsMargins(0, 0, 0, 0)
         hsv_lay.setSpacing(same_space_base)
-        self.create_group_sliders("HSV", ["H_hsv", "S_hsv", "V_hsv"], hsv_lay)
+        self.create_group_sliders("HSV", _HUE_CHANNELS["HSV"], hsv_lay)
         self.sliders_layout.addWidget(self.slider_containers["HSV"])
         
         # VHSV
@@ -173,7 +188,7 @@ class ColorUpdatesMixin:
         vhsv_lay = QVBoxLayout(self.slider_containers["VHSV"])
         vhsv_lay.setContentsMargins(0, 0, 0, 0)
         vhsv_lay.setSpacing(same_space_base)
-        self.create_group_sliders("VHSV", ["H_vhsv", "S_vhsv", "V_vhsv"], vhsv_lay)
+        self.create_group_sliders("VHSV", _HUE_CHANNELS["VHSV"], vhsv_lay)
         self.sliders_layout.addWidget(self.slider_containers["VHSV"])
         
         # 3. HSL
@@ -181,7 +196,7 @@ class ColorUpdatesMixin:
         hsl_lay = QVBoxLayout(self.slider_containers["HSL"])
         hsl_lay.setContentsMargins(0, 0, 0, 0)
         hsl_lay.setSpacing(same_space_base)
-        self.create_group_sliders("HSL", ["H_hsl", "L_hsl", "S_hsl"], hsl_lay)
+        self.create_group_sliders("HSL", _HUE_CHANNELS["HSL"], hsl_lay)
         self.sliders_layout.addWidget(self.slider_containers["HSL"])
         
         # 4. LAB
@@ -320,6 +335,9 @@ class ColorUpdatesMixin:
             self.slider_labels[chan] = label
             
             slider = GradientSlider(Qt.Orientation.Horizontal)
+            if group in _HUE_CHANNELS:
+                label.setToolTip(group)
+                slider.setAccessibleName(f"{group} {label_text}")
             if "H" in chan:
                 slider.setRange(0, 360)
             elif chan in ("S_hsv", "V_hsv", "S_vhsv", "V_vhsv", "L_hsl", "S_hsl", "L_lab"):
@@ -436,16 +454,12 @@ class ColorUpdatesMixin:
             return
 
         # Use the unrounded color throughout the gesture.
-        if current is not None:
-            if space == "oklch":
-                position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
-                if self.slider_widgets["h_oklch"][0].isSliderDown():
-                    self._slider_hue_position = position
-                values = position.at_hue(hue)
-            else:
-                coords = display_hsv(self, current) if space == "hsv" else current.to(space)
-                values = (hue, *coords[1:])
-        color = Color.from_hue_edit(space, values, hue)
+        if current is not None and space == "oklch":
+            position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
+            if self.slider_widgets["h_oklch"][0].isSliderDown():
+                self._slider_hue_position = position
+            values = position.at_hue(hue)
+        color = Color.from_hue_edit(space, values, hue, current=current)
         self.color_state.remember_hue_edit(color)
         self._project_color(color, source=source)
 
@@ -496,16 +510,10 @@ class ColorUpdatesMixin:
         if color is None:
             return
         mode = wheel.wheel_mode
-        # The setters reuse the wheel's own last hue for neutrals. A hidden
-        # module may not have seen the last chromatic edit, so seed it from
-        # the shared colour, not the page's initial red or rounded RGB.
         hsv = display_hsv(self, color)
-        values = color.vhsv if mode == "vhsv-square" else hsv
-        if values[1] <= 0.5:
-            wheel._last_hue = hsv[0]
-            values = (hsv[0], values[1], values[2])
         # Setters clear the exact release anchor, even on a no-op refresh.
         if mode == "vhsv-square":
+            values = color.vhsv if color.vhsv[1] else (hsv[0], 0.0, color.vhsv[2])
             if wheel.native_color_values()[1] != values:
                 wheel.set_vhsv(*values)
             return
@@ -615,86 +623,53 @@ class ColorUpdatesMixin:
             self._project_color(color, source="sliders_rgb")
             return
 
-        if group == "HSV":
-            h = self.slider_widgets["H_hsv"][0].value()
-            s = self.slider_widgets["S_hsv"][0].value()
-            v = self.slider_widgets["V_hsv"][0].value()
+        if group in _HUE_CHANNELS:
+            suffix = group.lower()
+            space = "hls" if group == "HSL" else suffix
+            source = f"sliders_{suffix}"
+            channels = _HUE_CHANNELS[group]
+            current = self.color_state.current
+            # Only the edited control is an input. Rounded readouts can
+            # otherwise turn V=0.39% into black, or L=99.8% into white.
+            if current is not None and channel in channels:
+                coords = display_hsv(self, current) if space == "hsv" else current.to(space)
+                values = list(coords)
+                values[channels.index(channel)] = self.slider_widgets[channel][0].value()
+            else:
+                values = [self.slider_widgets[key][0].value() for key in channels]
             if edit_kind == "hue":
-                self._apply_slider_hue("hsv", h, (h, s, v), "sliders_hsv_H")
+                self._apply_slider_hue(space, values[0], values, source + "_H")
                 return
-            if lock_active:
-                if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("hsv", s, "sliders_hsv_S"):
+            if lock_active and edit_kind == "saturation":
+                sat = values[2] if space == "hls" else values[1]
+                if self._apply_sv_lock_slider_saturation(space, sat, source + "_S"):
                     return
-            color = self.color_state.set_from("hsv", (h, s, v))
-            self._project_color(color, source="sliders_hsv")
-            return
-
-        if group == "VHSV":
-            h = self.slider_widgets["H_vhsv"][0].value()
-            s = self.slider_widgets["S_vhsv"][0].value()
-            v = self.slider_widgets["V_vhsv"][0].value()
-            if edit_kind == "hue":
-                self._apply_slider_hue("vhsv", h, (h, s, v), "sliders_vhsv_H")
-                return
-            if lock_active:
-                if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("vhsv", s, "sliders_vhsv_S"):
-                    return
-            color = self.color_state.set_from("vhsv", (h, s, v))
-            self._project_color(color, source="sliders_vhsv")
-            return
-
-        if group == "HSL":
-            h = self.slider_widgets["H_hsl"][0].value()
-            l = self.slider_widgets["L_hsl"][0].value()
-            s = self.slider_widgets["S_hsl"][0].value()
-            if edit_kind == "hue":
-                self._apply_slider_hue("hls", h, (h, l, s), "sliders_hsl_H")
-                return
-            if lock_active:
-                if edit_kind == "saturation" and self._apply_sv_lock_slider_saturation("hls", s, "sliders_hsl_S"):
-                    return
-            color = self.color_state.set_from("hls", (h, l, s))
-            self._project_color(color, source="sliders_hsl")
-            return
-
-        if group == "LAB":
-            l_val = self.slider_widgets["L_lab"][0].value()
-            a_val = self.slider_widgets["a_lab"][0].value()
-            b_val = self.slider_widgets["b_lab"][0].value()
-            if lock_active and edit_kind == "chromaticity":
-                candidate = Color.from_space(
-                    "lab",
-                    (l_val, a_val, b_val),
-                    self.color_state._hue_hsv,
-                    self.color_state._hue_oklch,
-                )
-                src = "sliders_lab_a" if channel == "a_lab" else "sliders_lab_b"
-                if self._apply_sv_lock_chromaticity(candidate, src):
-                    return
-            color = self.color_state.set_from("lab", (l_val, a_val, b_val))
-            source = "sliders_lab_L" if channel == "L_lab" else "sliders_lab"
+            color = self.color_state.set_from(space, values)
             self._project_color(color, source=source)
             return
 
-        if group == "OKLab":
-            l_raw = self.slider_widgets["L_oklab"][0].value()
-            a_raw = self.slider_widgets["a_oklab"][0].value()
-            b_raw = self.slider_widgets["b_oklab"][0].value()
+        if group in ("LAB", "OKLab"):
+            space = group.lower()
+            scale = 100.0 if space == "oklab" else 1.0
+            channels = (f"L_{space}", f"a_{space}", f"b_{space}")
+            current = self.color_state.current
+            if current is not None and channel in channels:
+                # Retain the requested a/b through a lightness sweep even
+                # where gamut mapping temporarily reduces them to zero.
+                coords = current.source_values if current.source_space == space else current.to(space)
+                values = list(coords)
+                values[channels.index(channel)] = self.slider_widgets[channel][0].value() / scale
+            else:
+                values = [self.slider_widgets[key][0].value() / scale for key in channels]
+            source = f"sliders_{space}"
+            if space == "oklab":
+                self._deferred_dynamic_gradients_pending = True
             if lock_active and edit_kind == "chromaticity":
-                candidate = Color.from_space(
-                    "oklab",
-                    (l_raw / 100.0, a_raw / 100.0, b_raw / 100.0),
-                    self.color_state._hue_hsv,
-                    self.color_state._hue_oklch,
-                )
-                src = "sliders_oklab_a" if channel == "a_oklab" else "sliders_oklab_b"
-                if self._apply_sv_lock_chromaticity(candidate, src):
-                    self._deferred_dynamic_gradients_pending = True
+                candidate = self.color_state.preview(space, values)
+                if self._apply_sv_lock_chromaticity(candidate, f"{source}_{channel[0]}"):
                     return
-            color = self.color_state.set_from("oklab", (l_raw / 100.0, a_raw / 100.0, b_raw / 100.0))
-            source = "sliders_oklab_L" if channel == "L_oklab" else "sliders_oklab"
-            self._project_color(color, source=source)
-            self._deferred_dynamic_gradients_pending = True
+            color = self.color_state.set_from(space, values)
+            self._project_color(color, source=source + "_L" if edit_kind == "lightness" else source)
             return
 
         if group == "OKLCh":
@@ -734,13 +709,13 @@ class ColorUpdatesMixin:
         self._on_channel_slider_changed("RGB", self._sender_channel_for(("R", "G", "B")))
 
     def on_hsv_slider_changed(self):
-        self._on_channel_slider_changed("HSV", self._sender_channel_for(("H_hsv", "S_hsv", "V_hsv")))
+        self._on_channel_slider_changed("HSV", self._sender_channel_for(_HUE_CHANNELS["HSV"]))
 
     def on_vhsv_slider_changed(self):
-        self._on_channel_slider_changed("VHSV", self._sender_channel_for(("H_vhsv", "S_vhsv", "V_vhsv")))
+        self._on_channel_slider_changed("VHSV", self._sender_channel_for(_HUE_CHANNELS["VHSV"]))
 
     def on_hsl_slider_changed(self):
-        self._on_channel_slider_changed("HSL", self._sender_channel_for(("H_hsl", "L_hsl", "S_hsl")))
+        self._on_channel_slider_changed("HSL", self._sender_channel_for(_HUE_CHANNELS["HSL"]))
 
     def on_lab_slider_changed(self):
         self._on_channel_slider_changed("LAB", self._sender_channel_for(("L_lab", "a_lab", "b_lab")))
@@ -886,23 +861,28 @@ class ColorUpdatesMixin:
             lightness
         )
 
-    def _settle_hue_slider(self, slider):
-        """After a cross-space lock, release the thumb to the actual hue."""
+    def _settle_color_slider(self, slider):
+        """Reconcile the dragged thumb with the reachable value on release."""
         color = self.color_state.current
         if color is None:
             return
-        for channel in ("H_hsv", "H_vhsv", "H_hsl", "h_oklch"):
+        if slider is self.slider_widgets["C_oklch"][0]:
+            self._refresh_oklch_lock_mode()
+            return
+        hsv = display_hsv(self, color)
+        for channel, value in (
+            ("H_hsv", hsv[0]), ("H_vhsv", color.vhsv[0]), ("H_hsl", hsv[0]),
+            ("h_oklch", color.oklch[2]), ("S_hsv", hsv[1]),
+            ("S_vhsv", color.vhsv[1]), ("S_hsl", color.hls[2]),
+        ):
             control, label = self.slider_widgets[channel]
             if control is not slider:
                 continue
-            if channel == "h_oklch":
-                hue = color.oklch[2]
-            elif channel == "H_vhsv":
-                hue = color.vhsv[0]
-            else:
-                hue = display_hsv(self, color)[0]
             with QSignalBlocker(control):
-                control.setValue(round(hue))
+                if channel.startswith("S_"):
+                    control.setValue(round(value))
+                else:
+                    _set_hue_slider(control, value)
             style = getattr(self, "_slider_readout_style", "default")
             label.setText(slider_value_formatter(channel, style)(control.value()))
             break
@@ -915,7 +895,7 @@ class ColorUpdatesMixin:
             self._sync_wheel_page(sender)
         elif isinstance(sender, GradientSlider):
             self._slider_hue_position = None
-            self._settle_hue_slider(sender)
+            self._settle_color_slider(sender)
         if hasattr(self, "color_compare"):
             self.color_compare.finish_interaction(self.active_slot)
         self.color_wheel.schedule_slice_prewarm(350)
@@ -1062,8 +1042,15 @@ class ColorUpdatesMixin:
         self._update_all_L_gamut_ranges()
 
     def update_slider_gradients(self, r, g, b):
-        h_hsv, s_hsv, v_hsv = rgb_to_hsv(r, g, b)
-        h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        current = getattr(getattr(self, "color_state", None), "current", None)
+        if current is not None and current.rgb_float == (r, g, b):
+            h_hsv, s_hsv, v_hsv = display_hsv(self, current)
+            h_vhsv, s_vhsv, v_vhsv = current.vhsv
+            h_hsl, l_hsl, s_hsl = h_hsv / 360, current.hls[1] / 100, current.hls[2] / 100
+        else:
+            h_hsv, s_hsv, v_hsv = rgb_to_hsv(r, g, b)
+            h_vhsv, s_vhsv, v_vhsv = rgb_to_vhsv(r, g, b)
+            h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
         if "L_lab" in self.slider_widgets and "a_lab" in self.slider_widgets and "b_lab" in self.slider_widgets:
             l_lab = float(self.slider_widgets["L_lab"][0].value())
             a_lab = float(self.slider_widgets["a_lab"][0].value())
@@ -1132,7 +1119,6 @@ class ColorUpdatesMixin:
         if "H_vhsv" in self.slider_widgets:
             self.slider_widgets["H_vhsv"][0].set_gradient(hue_stops)
         if "S_vhsv" in self.slider_widgets or "V_vhsv" in self.slider_widgets:
-            h_vhsv, s_vhsv, v_vhsv = rgb_to_vhsv(r, g, b)
             if "S_vhsv" in self.slider_widgets:
                 rs0, gs0, bs0 = vhsv_to_rgb(h_vhsv, 0.0, v_vhsv)
                 rs1, gs1, bs1 = vhsv_to_rgb(h_vhsv, 100.0, v_vhsv)
@@ -1408,7 +1394,12 @@ class ColorUpdatesMixin:
             _is_sync_echo = (
                 source == "sync"
                 and prev_color is not None
-                and all(abs(a - b) <= 1 for a, b in zip(color.rgb, prev_color.rgb))
+                # A single RGB step can enter or leave the neutral axis.
+                # Reusing a black/white anchor would erase that new tint.
+                and (color.rgb == prev_color.rgb or (
+                    len(set(color.rgb)) > 1 and len(set(prev_color.rgb)) > 1
+                    and all(abs(a - b) <= 1 for a, b in zip(color.rgb, prev_color.rgb))
+                ))
             )
             if not _is_sync_echo:
                 sv_lock.capture(color)
@@ -1427,7 +1418,7 @@ class ColorUpdatesMixin:
                                   oklch=color.oklch, oklab=color.oklab,
                                   rgb_float=color.rgb_float,
                                   lab=color.lab,
-                                  vhsv=color.vhsv)
+                                  vhsv=color.vhsv, hls=color.hls)
         except TypeError:
             self.update_ui_colors(color.r, color.g, color.b, source=source,
                                   hsv=resolved_hsv,
@@ -1454,12 +1445,12 @@ class ColorUpdatesMixin:
         names = getattr(self, "_SOURCE_CHANNELS", {}).get(space)
         if names and values_dict:
             try:
-                return Color.from_space(space, tuple(float(values_dict[ch]) for ch in names))
+                return self.color_state.preview(space, tuple(float(values_dict[ch]) for ch in names))
             except (KeyError, TypeError, ValueError):
                 pass
-        return Color.from_rgb(*fallback_rgb)
+        return self.color_state.preview("rgb", fallback_rgb)
 
-    def update_ui_colors(self, r, g, b, source="", hsv=None, oklch=None, oklab=None, rgb_float=None, lab=None, vhsv=None):
+    def update_ui_colors(self, r, g, b, source="", hsv=None, oklch=None, oklab=None, rgb_float=None, lab=None, vhsv=None, hls=None):
         if isinstance(self, QWidget) and not self.isVisible():
             self._picker_refresh_pending = True
         self._last_update_source = source
@@ -1591,8 +1582,8 @@ class ColorUpdatesMixin:
             if source != "sliders_hsv_S":
                 self.slider_widgets["S_hsv"][0].setValue(round(s_hsv))
             self.slider_widgets["V_hsv"][0].setValue(round(v_hsv))
-            if source != "sliders_hsv_H" and (s_hsv >= 0.5 or hsv is not None):
-                self.slider_widgets["H_hsv"][0].setValue(round(h_hsv))
+            if source != "sliders_hsv_H" and (s_hsv > 0 or hsv is not None):
+                _set_hue_slider(self.slider_widgets["H_hsv"][0], h_hsv)
         
         # VHSV Values
         if source != "sliders_vhsv":
@@ -1602,18 +1593,19 @@ class ColorUpdatesMixin:
             if "V_vhsv" in self.slider_widgets:
                 self.slider_widgets["V_vhsv"][0].setValue(round(v_vhsv))
             if "H_vhsv" in self.slider_widgets:
-                if source != "sliders_vhsv_H" and (s_vhsv >= 0.5 or vhsv is not None):
-                    self.slider_widgets["H_vhsv"][0].setValue(round(h_vhsv))
+                if source != "sliders_vhsv_H" and (s_vhsv > 0 or vhsv is not None):
+                    _set_hue_slider(self.slider_widgets["H_vhsv"][0], h_vhsv)
         
         # HSL Values
         if source != "sliders_hsl":
-            h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(rf / 255.0, gf / 255.0, bf / 255.0)
-            h_deg = hsv[0] if hsv is not None else h_hsl * 360.0
+            h_deg, l_hsl, s_hsl = hls if hls is not None else rgb_to_hsl(rf, gf, bf)
+            if hsv is not None:
+                h_deg = hsv[0]
             if source != "sliders_hsl_H":
-                self.slider_widgets["H_hsl"][0].setValue(round(h_deg))
-            self.slider_widgets["L_hsl"][0].setValue(round(l_hsl * 100.0))
+                _set_hue_slider(self.slider_widgets["H_hsl"][0], h_deg)
+            self.slider_widgets["L_hsl"][0].setValue(round(l_hsl))
             if source != "sliders_hsl_S":
-                self.slider_widgets["S_hsl"][0].setValue(round(s_hsl * 100.0))
+                self.slider_widgets["S_hsl"][0].setValue(round(s_hsl))
         
         # LAB Values
         if source != "sliders_lab":
@@ -1647,7 +1639,7 @@ class ColorUpdatesMixin:
         if not editing_lc or locked_c:
             self.slider_widgets["L_oklch"][0].setValue(round(coords[0] * 100))
             if source != "sliders_oklch_h":
-                self.slider_widgets["h_oklch"][0].setValue(round(coords[2]))
+                _set_hue_slider(self.slider_widgets["h_oklch"][0], coords[2])
         if not editing_lc or not self.sv_lock.enabled:
             self._project_chroma_slider(coords)
 

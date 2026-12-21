@@ -402,6 +402,21 @@ def test_external_pick_replaces_lock_target_but_sync_echo_does_not(w):
     assert w.color_state.current.oklch[:2] == pytest.approx(picked.oklch[:2])
 
 
+@pytest.mark.parametrize('lock', ['oklch', 'lch'])
+@pytest.mark.parametrize('rgb', [(0, 0, 1), (1, 1, 1)])
+def test_one_step_out_of_black_is_a_real_pick_for_lightness_lock(w, lock, rgb):
+    w.on_external_color_changed(0, 0, 0, 0)
+    w.sv_lock.set_space(lock)
+    w.toggle_sv_lock()
+    w.on_external_color_changed(*rgb, 0)
+    picked = w.color_state.current.to('oklch' if lock == 'oklch' else 'lab')
+    w.slider_widgets['S_hsv'][0].setValue(60)
+    adjusted = w.color_state.current.to('oklch' if lock == 'oklch' else 'lab')
+    assert adjusted[0] == pytest.approx(picked[0])
+    if lock == 'lch' and rgb == (0, 0, 1):
+        assert math.atan2(adjusted[2], adjusted[1]) == pytest.approx(math.atan2(picked[2], picked[1]))
+
+
 def test_companion_black_keeps_hue_and_saturation_when_changing_hue(w, monkeypatch):
     assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
     sync = _FakeSyncThread()
@@ -413,6 +428,19 @@ def test_companion_black_keeps_hue_and_saturation_when_changing_hue(w, monkeypat
     w.slider_widgets['H_hsv'][0].setValue(220)
     assert w.color_state.current.hsv == pytest.approx((220, 71.25, 0))
     assert sync.calls[-1]['hsv_u32'] == _scaled_hsv(220, 71.25, 0)
+
+
+def test_companion_black_reaches_vhsv_and_new_pick_replaces_it(w, monkeypatch):
+    w._apply_module('vhsv')
+    sync = _FakeSyncThread()
+    sync.companion_hsv = (120, 71.25, 0)
+    monkeypatch.setattr(w, 'sync_thread', sync, raising=False)
+    w.on_external_color_changed(0, 0, 0, 0)
+    assert w.color_wheel.native_color_values() == ('vhsv', (120, 71.25, 0))
+    sync.companion_hsv = None
+    w.on_external_color_changed(64, 64, 64, 0)
+    assert w.color_wheel.native_color_values()[1] == pytest.approx((120, 0, 25.09804))
+    assert not sync.calls
 
 
 def test_companion_does_not_read_an_unrelated_visible_wheel(w, monkeypatch):
@@ -468,6 +496,74 @@ def test_cross_space_hue_slider_settles_to_actual_angle(w):
     assert slider.value() == 210
     slider.setSliderDown(False)
     assert slider.value() == round(w.color_state.current.hsv[0])
+
+
+@pytest.mark.parametrize('channel', ['H_hsv', 'H_vhsv', 'H_hsl', 'h_oklch'])
+def test_releasing_hue_at_360_keeps_the_selected_end_of_the_track(w, channel):
+    _green(w)
+    slider = w.slider_widgets[channel][0]
+    slider.setSliderDown(True)
+    slider.setValue(360)
+    slider.setSliderDown(False)
+    assert slider.value() == 360
+    w.on_external_color_changed(*w.current_rgb, 0)
+    w._project_color(w.color_state.current, source="slot_change")
+    assert slider.value() == 360
+
+
+@pytest.mark.parametrize('mode, light', [
+    ('hls', 100), ('hls', 0), ('lch', 0), ('rgb', 0), ('hsv', 0), ('vhsv', 0),
+])
+@pytest.mark.parametrize('lock', [None, 'oklch', 'lch'])
+def test_ring_keeps_endpoint_saturation(w, mode, light, lock):
+    w._apply_module(mode)
+    w._project_color(w.color_state.set_from('hls', (120, light, 46)), source='picker')
+    if lock:
+        w.sv_lock.set_space(lock)
+        w.toggle_sv_lock()
+    wheel = w.color_wheel
+    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 210))
+    assert w.slider_widgets['S_hsl'][0].value() == 46
+    color = w.color_state.current
+    assert (color.oklch[2] if mode == 'lch' else color.hsv[0]) == pytest.approx(210, abs=1)
+    assert w.current_rgb == ((255, 255, 255) if light else (0, 0, 0))
+
+
+@pytest.mark.parametrize('space, coords, target', [
+    ('lab', (52.45, 12.1, -7.48), 18),
+    ('oklab', (0.5245, 0.031, -0.0748), 5),
+])
+def test_lab_axis_edit_does_not_round_the_other_axes(w, space, coords, target):
+    w._project_color(w.color_state.set_from(space, coords), source='picker')
+    w.slider_widgets['a_' + space][0].setValue(target)
+    light, _, b = w.color_state.current.to(space)
+    assert (light, b) == pytest.approx((coords[0], coords[2]))
+
+
+@pytest.mark.parametrize('lock', ['oklch', 'lch'])
+def test_locked_chroma_at_black_settles_at_available_chroma(w, lock):
+    w.on_external_color_changed(0, 0, 0, 0)
+    w.sv_lock.set_space(lock)
+    w.toggle_sv_lock()
+    slider, label = w.slider_widgets['C_oklch']
+    slider.setSliderDown(True)
+    slider.setValue(100)
+    slider.setSliderDown(False)
+    assert w.current_rgb == (0, 0, 0)
+    assert slider.value() == 0
+    assert label.text() == '0.000'
+
+
+def test_unreachable_locked_saturation_settles_to_the_wheel(w):
+    w._apply_module('vhsv')
+    w.on_external_color_changed(30, 50, 40, 0)
+    w.toggle_sv_lock()
+    slider = w.slider_widgets['S_vhsv'][0]
+    slider.setSliderDown(True)
+    slider.setValue(100)
+    assert slider.value() == 100
+    slider.setSliderDown(False)
+    assert slider.value() == round(w.color_wheel.native_color_values()[1][1]) < 100
 
 
 def test_vhsv_ring_keeps_native_hue_when_hsv_clips(w):

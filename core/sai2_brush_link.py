@@ -779,6 +779,13 @@ class SAI2Sync:
         SAI re-renders its stroke-preview cache in that colour, so the
         refresher records it and retries the preview discovery immediately.
         """
+        if self.panel_mode == "auto":
+            try:
+                picker = self.ui_picker()
+                if picker is not None:
+                    picker.observe(self, external_rgb=rgb)
+            except Exception:
+                pass  # A missing colour panel must not interrupt colour polling.
         refresher = getattr(self, "ui_refresher", None)
         if refresher is not None:
             try:
@@ -1027,7 +1034,7 @@ class SAI2Sync:
         _log("write read-back still mismatched")
         return False
 
-    def apply_write_plan(self, plan: SwapWritePlan) -> bool:
+    def apply_write_plan(self, plan: SwapWritePlan, *, main_source=None, sub_source=None) -> bool:
         """Execute a :class:`SwapWritePlan` and commit it on success."""
         if plan.is_noop:
             return True
@@ -1152,7 +1159,7 @@ class SAI2Sync:
               and plan.sub_rgb is not None and layout.sub_picker_addr is not None
               and picker is not None):
             try:
-                picker.sync_sub_picker(self, plan.sub_rgb)
+                picker.sync_sub_picker(self, plan.sub_rgb, picker_source=sub_source)
             except Exception as exc:
                 log_throttled(_logger, "sai2_sub_sync", "sync_sub_picker failed: %s", exc)
 
@@ -1162,7 +1169,7 @@ class SAI2Sync:
                 self.ui_refresher.refresh(
                     self._pid, plan.main_rgb, previous=previous)
                 if picker is not None:
-                    picker.sync(self, plan.main_rgb)
+                    picker.sync(self, plan.main_rgb, picker_source=main_source)
             elif plan.refresh_scope == "swatch_only" and self._pid:
                 self.ui_refresher.refresh_swatch_only(self._pid)
         except Exception as exc:
@@ -1189,6 +1196,7 @@ class SAI2Sync:
         color_index: int = 0,
         transparent: bool = False,
         slot_change: bool = False,
+        picker_source=None,
     ) -> bool:
         """Write one virtual slot's colour through the swap coordinator."""
         plan = self.coordinator.plan_write(
@@ -1197,7 +1205,7 @@ class SAI2Sync:
             transparent=bool(transparent),
             slot_change=bool(slot_change),
         )
-        return self.apply_write_plan(plan)
+        return self.apply_write_plan(plan, main_source=picker_source)
 
     def set_both_colors(
         self,
@@ -1207,6 +1215,7 @@ class SAI2Sync:
         active_slot: int = 0,
         fg_transparent: bool = False,
         bg_transparent: bool = False,
+        picker_sources=(None, None),
     ) -> bool:
         """Atomically seed both virtual slots (initial app attach/switch)."""
         plan = self.coordinator.seed_palette(
@@ -1216,7 +1225,9 @@ class SAI2Sync:
             slot0_transparent=bool(fg_transparent),
             slot1_transparent=bool(bg_transparent),
         )
-        return self.apply_write_plan(plan)
+        active = plan.target_active_slot
+        return self.apply_write_plan(plan, main_source=picker_sources[active],
+                                     sub_source=picker_sources[1 - active])
 
     def reset_slot_mapping(self, active_slot: int = 0) -> None:
         """Forget the virtual slot mapping (software switch / reconnect)."""

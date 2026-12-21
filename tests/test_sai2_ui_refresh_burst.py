@@ -76,6 +76,9 @@ class _Backend:
     def input_busy(self, main: int) -> bool:
         return False
 
+    def is_preview_target(self, pid, hwnd, swatch, side):
+        return True
+
     def click(self, hwnd: int, times: int = 1) -> bool:
         self.clicks.append((hwnd, times))
         return True

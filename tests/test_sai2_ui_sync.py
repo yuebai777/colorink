@@ -53,6 +53,55 @@ def test_is_grey(rgb, expected):
 
 
 # ── fields_for: HSV ───────────────────────────────────────────────────────
+@pytest.mark.parametrize("mode,source,rgb,expected", [
+    ("vhsv", ("vhsv", dict(h=103, s=100, v=50)), (0, 128, 0), (.50, 1, 103/60)),
+    ("vhsv", ("vhsv", dict(h=127, s=46, v=1)), (0, 3, 0), (.01, .46, 127/60)),
+    ("hsv", ("hsv", dict(h=127, s=46, v=1)), (1, 3, 2), (.01, .46, 127/60)),
+    ("hsl", ("hls", dict(h=248, l=100, s=55)), (255, 255, 255), (1, .55, 248/60)),
+    ("hsv", ("vhsv", dict(h=103, s=100, v=50)), (0, 128, 0), (.50, 1, 2)),
+    ("vhsv", ("hsv", dict(h=127, s=46, v=0)), (0, 0, 0), (0, .46, 127/60)),
+    ("hsl", ("vhsv", dict(h=127, s=46, v=0)), (0, 0, 0), (0, .46, 127/60)),
+    ("hsv", ("hls", dict(h=248, l=100, s=55)), (255, 255, 255), (1, 0, 248/60)),
+    ("vhsv", ("vhsv", dict(h=250, s=0, v=50)), (128, 128, 128), (.50, 0, 250/60)),
+    ("hsv", ("hsv", dict(h=359, s=.1, v=50)), (128, 127, 127), (.50, .001, 359/60)),
+])
+def test_panel_uses_original_coordinates_in_its_own_mode(monkeypatch, mode, source, rgb, expected):
+    panel = ui.SAI2UiSync(mode)
+    writes = []
+    monkeypatch.setattr(panel, "_get_controls", lambda _: {"wheel": True})
+    monkeypatch.setattr(panel, "_trigger_repaint", lambda _: None)
+    monkeypatch.setattr(panel, "_write_fields", lambda _, fields, grey: writes.append((fields, grey)) or True)
+    assert panel.sync(None, rgb, picker_source=source)
+    fields, keep_old_hue = writes[0]
+    assert not keep_old_hue
+    assert fields == pytest.approx(expected)
+    assert ui.rgb_from_fields(mode, fields) == pytest.approx(rgb, abs=.500001)
+
+
+@pytest.mark.parametrize("source", [
+    None, ("rgb", dict(r=0, g=0, b=0)), ("vhsv", dict(h=103, s=100, v=50)),
+    ("hsv", dict(h=90)), ("hsv", dict(h=float("nan"), s=50, v=0)),
+])
+def test_black_without_valid_picker_source_keeps_sai_hue(monkeypatch, source):
+    panel = ui.SAI2UiSync("vhsv")
+    writes = []
+    monkeypatch.setattr(panel, "_get_controls", lambda _: {"wheel": True})
+    monkeypatch.setattr(panel, "_trigger_repaint", lambda _: None)
+    monkeypatch.setattr(panel, "_write_fields", lambda _, fields, grey: writes.append((fields, grey)) or True)
+    assert panel.sync(None, (0, 0, 0), picker_source=source)
+    assert writes == [((0, 0, 0), True)]
+
+
+@pytest.mark.parametrize("mode,source,rgb,expected", [
+    ("hsv", ("hsv", dict(h=0, s=10, v=30)), (76, 69, 69), (.3, .1, 0)),
+    ("vhsv", ("vhsv", dict(h=0, s=10, v=30)), (76, 52, 52), (.3, .1, 0)),
+    ("hsl", ("hls", dict(h=2, s=100, l=50)), (255, 8, 0), (.5, 1, 2/60)),
+])
+def test_panel_passes_native_values_unchanged_even_at_rgb_rounding_ties(mode, source, rgb, expected):
+    fields, _ = ui.picker_fields(mode, rgb, source)
+    assert fields == expected
+
+
 def test_fields_hsv_primaries():
     assert ui.fields_for("hsv", (255, 0, 0)) == pytest.approx((1.0, 1.0, 0.0))
     assert ui.fields_for("hsv", (0, 255, 0)) == pytest.approx((1.0, 1.0, 2.0))
@@ -187,7 +236,12 @@ def test_detect_mode_from_tolerates_the_8bit_slot_rounding():
             for off in offsets:
                 true_rgb = [c + d for c, d in zip(rgb, off)]
                 fields = ui.fields_for(mode, true_rgb)
-                assert ui.detect_mode_from(rgb, fields) == mode
+                if mode == "hsv" and rgb == (128, 0, 0):
+                    # Both HSV and clipped VHSV can produce this exact red.
+                    assert ui.detect_mode_from(rgb, fields) is None
+                    assert ui.detect_mode_from(rgb, fields, prefer=mode) == mode
+                else:
+                    assert ui.detect_mode_from(rgb, fields) == mode
 
 
 @pytest.mark.parametrize("mode", ui.MODES)
@@ -199,25 +253,31 @@ def test_detect_mode_from_near_neutral_colours(mode, rgb):
     0.149 for a slot of (1, 2, 3)), so the old field-delta comparison could
     never have worked; colour-space scoring does not care.
     """
-    assert ui.detect_mode_from(rgb, ui.fields_for(mode, rgb)) == mode
+    fields = ui.fields_for(mode, rgb)
+    if mode == "hsl" and rgb == (10, 10, 11):
+        # HSV is within half a level here. SAI's L label settles this case.
+        assert ui.detect_mode_from(rgb, fields) is None
+        assert ui.detect_mode_from(rgb, fields, prefer="hsl") == "hsl"
+    else:
+        assert ui.detect_mode_from(rgb, fields) == mode
 
 
 def test_detect_mode_fields_are_identical_once_a_channel_hits_255():
     """With V = 1 SAI's VHSV saturation collapses onto HSV's (k = 0 -> s = δ).
 
     Both modes then store exactly the same fields, so the marker cannot land
-    anywhere else and resolving to either mode is correct.
+    anywhere else. The next colour can distinguish the two, so don't guess.
     """
     slot = (255, 254, 255)
     assert ui.fields_for("hsv", slot) == pytest.approx(ui.fields_for("vhsv", slot))
-    assert ui.detect_mode_from(slot, ui.fields_for("vhsv", slot)) in ("hsv", "vhsv")
+    assert ui.detect_mode_from(slot, ui.fields_for("vhsv", slot)) is None
 
 
 def test_detect_mode_from_keeps_the_previous_mode_on_a_tie():
     """Two modes that describe the colour equally well must not flip-flop."""
     slot = (240, 245, 250)                    # near-neutral: HSV and VHSV agree
     fields = ui.fields_for("vhsv", slot)
-    assert ui.detect_mode_from(slot, fields) == "vhsv"
+    assert ui.detect_mode_from(slot, fields) is None
     assert ui.detect_mode_from(slot, fields, prefer="hsv") == "hsv"
     # A mode that is genuinely wrong is still never preferred back in.
     wrong = ui.fields_for("vhsv", (128, 0, 0))       # VHSV decisively, not a tie
@@ -356,8 +416,7 @@ def test_set_mode_changes_and_reports():
 def test_grey_fields_identical_across_modes(grey):
     """Grey has no hue, and all three modes store the same first two fields.
 
-    This is what makes the "assume vhsv until we can detect" fallback safe:
-    for a grey colour every mode writes the same values.
+    This lets us move the marker on grey without guessing a mode.
     """
     values = [ui.fields_for(mode, grey) for mode in ("vhsv", "hsv", "hsl")]
     assert all(v is not None for v in values)
@@ -409,9 +468,112 @@ def test_observe_uses_fields_when_labels_are_ambiguous(monkeypatch):
     assert s.observe(fake) == "vhsv"
 
 
-def test_resolve_mode_falls_back_to_vhsv():
+def test_unknown_mode_does_not_assume_vhsv(monkeypatch):
     s = ui.SAI2UiSync("auto")
-    assert s._resolve_mode(_FakeSync()) == "vhsv"
+    fake = _FakeSync()
+    assert s._resolve_mode(fake) is None
+    writes = []
+    monkeypatch.setattr(s, "_get_controls", lambda _: {"wheel": True})
+    monkeypatch.setattr(s, "_trigger_repaint", lambda _: None)
+    monkeypatch.setattr(s, "_write_fields", lambda _, fields, grey: writes.append(fields) or True)
+    for _ in range(6):
+        assert not s.sync(fake, (59, 106, 153))
+    assert not writes
+    assert s.fail_streak == 0
+    assert s.sync(fake, (0, 0, 0), picker_source=("vhsv", dict(h=127, s=46, v=0)))
+    assert writes[-1] == pytest.approx((0, .46, 127/60))
+    s.set_mode("hsv")
+    assert s.sync(fake, (59, 106, 153))
+    assert writes[-1] == ui.fields_for("hsv", (59, 106, 153))
+
+
+@pytest.mark.parametrize("actual,previous", [("hsv", "vhsv"), ("vhsv", "hsv")])
+def test_auto_ignores_own_coordinates_and_uses_sai_readouts(monkeypatch, actual, previous):
+    s = ui.SAI2UiSync("auto")
+    fake = _FakeSync()
+    fake._pid = 42
+    rgb = (59, 106, 153)
+    old = ui.fields_for(previous, rgb)
+    s._last_fields = old
+    monkeypatch.setattr(s, "_read_fields", lambda _: tuple(round(v, 7) for v in old))
+    monkeypatch.setattr(s, "_read_slot", lambda _: rgb)
+    monkeypatch.setattr(ui, "detect_mode_by_labels", lambda _: "hsv_or_vhsv")
+    monkeypatch.setattr(ui, "read_panel_labels", lambda _: ("0",) * 6)
+    assert s.observe(fake) is None
+    sat = "61" if actual == "hsv" else "40"
+    monkeypatch.setattr(ui, "read_panel_labels", lambda _: ("59", "106", "153", "210", sat, "60"))
+    assert s.observe(fake) == actual
+    fields, _ = ui.picker_fields(s._resolve_mode(fake), rgb, ("vhsv", dict(h=210, s=40, v=60)))
+    assert fields[1] == pytest.approx(.613333333 if actual == "hsv" else .4)
+
+
+def test_auto_does_not_learn_from_indistinguishable_modes(monkeypatch):
+    s = ui.SAI2UiSync("auto")
+    fake = _FakeSync()
+    fake._pid = 42
+    monkeypatch.setattr(ui, "detect_mode_by_labels", lambda _: "hsv_or_vhsv")
+    monkeypatch.setattr(ui, "read_panel_labels", lambda _: None)
+    monkeypatch.setattr(s, "_read_slot", lambda _: (255, 0, 0))
+    monkeypatch.setattr(s, "_read_fields", lambda _: (1., 1., 0.))
+    assert s.observe(fake) is None
+    assert s._target_fields(fake, (255, 0, 0), None)[0] == (1., 1., 0.)
+    assert s._target_fields(fake, (59, 106, 153), None)[0] is None
+    monkeypatch.setattr(ui, "read_panel_labels", lambda _: ("59", "106", "153", "210", "40", "60"))
+    assert s.observe(fake) == "vhsv"
+
+
+def test_auto_switch_from_hsl_and_back_to_hsv_without_waiting(monkeypatch):
+    s = ui.SAI2UiSync("auto")
+    fake = _FakeSync()
+    fake._pid = 42
+    monkeypatch.setattr(ui, "detect_mode_by_labels", lambda _: "hsl")
+    assert s.observe(fake) == "hsl"
+    s._last_fields = (.5, .5, 1.)
+    monkeypatch.setattr(ui, "detect_mode_by_labels", lambda _: "hsv_or_vhsv")
+    monkeypatch.setattr(ui, "read_panel_labels", lambda _: None)
+    monkeypatch.setattr(s, "_read_slot", lambda _: (0, 0, 0))
+    monkeypatch.setattr(s, "_read_fields", lambda _: (0., 0., 1.))
+    assert s.observe(fake) is None
+    rgb = (59, 106, 153)
+    monkeypatch.setattr(s, "_read_slot", lambda _: rgb)
+    monkeypatch.setattr(s, "_read_fields", lambda _: ui.fields_for("hsv", rgb))
+    assert s.observe(fake) == "hsv"
+    s._last_fields = ui.fields_for("hsv", rgb)
+    monkeypatch.setattr(s, "_read_fields", lambda _: ui.fields_for("vhsv", rgb))
+    assert s.observe(fake) == "vhsv"
+    s.reset()
+    assert s._last_fields is None
+    assert s._resolve_mode(fake) is None
+    assert s.observe(fake) == "vhsv"
+
+
+def test_auto_remembers_sai_colour_seen_before_first_black_edit(monkeypatch):
+    from core.sai2_brush_link import SAI2Sync
+
+    app = SAI2Sync()
+    app.ui_refresher = None
+    panel = app.ui_picker()
+    rgb = (59, 106, 153)
+    monkeypatch.setattr(panel, "_read_fields", lambda _: ui.fields_for("hsv", rgb))
+    app.on_external_colour(rgb)
+    monkeypatch.setattr(panel, "_read_fields", lambda _: (0., 0., 0.))
+    monkeypatch.setattr(panel, "_read_slot", lambda _: (0, 0, 0))
+    assert panel.observe(app) == "hsv"
+    source = ("vhsv", dict(h=210, s=40, v=60))
+    fields, _ = panel._target_fields(app, rgb, source)
+    assert fields[1] == pytest.approx(.613333333)
+
+
+def test_auto_does_not_pair_stale_panel_with_new_brush_after_skipped_dot(monkeypatch):
+    s = ui.SAI2UiSync("auto")
+    fake = _FakeSync()
+    rgb = (59, 106, 153)
+    monkeypatch.setattr(s, "_read_fields", lambda _: ui.fields_for("hsv", rgb))
+    monkeypatch.setattr(s, "_read_slot", lambda _: (0, 0, 0))
+    assert s.observe(fake) is None
+    assert not s.sync(fake, rgb)
+    monkeypatch.setattr(s, "_read_slot", lambda _: rgb)
+    assert s.observe(fake) is None
 
 
 # ── live panel-mode switching (SAI rewrites the fields) ───────────────────
@@ -424,7 +586,7 @@ def test_external_field_change_bypasses_throttle(monkeypatch):
     fake = _FakeSync()
     fake._pid = 99
     assert s.observe(fake) == "hsl"          # first detection
-    s._last_written = (0.5, 1.0, 0.0)        # what we last wrote
+    s._last_fields = (0.5, 1.0, 0.0)        # what we last wrote
     monkeypatch.setattr(ui.SAI2UiSync, "_read_fields",
                         staticmethod(lambda sync: (0.3, 0.6, 0.0)))
     assert s.observe(fake) == "hsl"          # re-detected despite the throttle
@@ -439,7 +601,7 @@ def test_unchanged_fields_keep_throttle(monkeypatch):
     fake = _FakeSync()
     fake._pid = 100
     assert s.observe(fake) == "hsl"
-    s._last_written = (0.5, 1.0, 0.0)
+    s._last_fields = (0.5, 1.0, 0.0)
     monkeypatch.setattr(ui.SAI2UiSync, "_read_fields",
                         staticmethod(lambda sync: (0.5, 1.0, 0.0)))
     s.observe(fake)
@@ -450,7 +612,7 @@ def test_unchanged_fields_keep_throttle(monkeypatch):
 def test_fields_changed_externally_without_history():
     """No baseline yet -> not treated as an external change."""
     s = ui.SAI2UiSync("auto")
-    assert s._fields_changed_externally(_FakeSync()) is False
+    assert s._fields_changed_externally((.8, .6, 0.)) is False
 
 
 # ── wiring: SAI2Sync exposes the picker synchroniser ──────────────────────

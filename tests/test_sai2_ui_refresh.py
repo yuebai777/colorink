@@ -25,6 +25,7 @@ from core.sai2_ui_refresh import (
     RESOLVE_RETRY_INTERVAL,
     Candidate,
     SAIUiRefresher,
+    Win32Backend,
     is_preview_band,
     is_preview_strip,
     is_square_control,
@@ -229,6 +230,9 @@ class FakeBackend:
     def input_busy(self, _hwnd):
         return self.busy
 
+    def is_preview_target(self, pid, hwnd, swatch, side):
+        return self.is_window(hwnd)
+
     # actions
     def invalidate(self, hwnd):
         self.invalidated.append(hwnd)
@@ -270,6 +274,126 @@ def prime(refresher, backend, clock, pid=4321, rgb=(10, 80, 220), previous=None)
     backend.clicked.clear()
     backend.click_counts.clear()
     return refresher
+
+
+class ToolPanelBackend(FakeBackend, Win32Backend):
+    """Replay the 150% SAI layout, keeping the real Win32 target checks."""
+
+    tools = Candidate(101, 293, 79)
+    sample = Candidate(102, 287, 76)
+    sizes = Candidate(103, 262, 73)
+
+    def __init__(self):
+        super().__init__(
+            candidates=[SWATCH_150, self.tools, self.sample, self.sizes],
+            fills={SWATCH_150.hwnd: 0.25, self.tools.hwnd: 0.027,
+                   self.sample.hwnd: 0.54, self.sizes.hwnd: 0.60},
+        )
+        self._user32 = self
+        self.panels = {SWATCH_150.hwnd: 1, 101: 1, 102: 2, 103: 2, 2: 1}
+        self.rects = {1: (0, 0, 293, 2003), 2: (0, 345, 293, 1968),
+                      101: (0, 0, 293, 79), 102: (0, 345, 293, 427),
+                      103: (0, 432, 293, 511)}
+
+    def is_preview_target(self, pid, hwnd, swatch, side):
+        return Win32Backend.is_preview_target(self, pid, hwnd, swatch, side)
+
+    def _pid_of(self, hwnd):
+        return 4321
+
+    def _class_of(self, hwnd):
+        return "sflChildWindow"
+
+    def _client_size(self, hwnd):
+        c = next(c for c in self._candidates if c.hwnd == hwnd)
+        return c.width, c.height
+
+    def IsWindowVisible(self, hwnd):
+        return self.is_window(hwnd)
+
+    def GetParent(self, hwnd):
+        return self.panels.get(hwnd)
+
+    def GetWindowRect(self, hwnd, ptr):
+        rect = ptr._obj
+        rect.left, rect.top, rect.right, rect.bottom = self.rects[hwnd]
+        return True
+
+    def content_probe(self, hwnd):
+        return True  # Even a false positive must not bypass layout checks.
+
+
+def test_black_tool_text_cannot_steal_the_preview_click():
+    backend = ToolPanelBackend()
+    clock = FakeClock()
+    refresher = make_refresher(backend, clock=clock)
+    refresher.refresh(4321, (0, 0, 0), previous=(0, 0, 0))
+    clock.advance(0.2)
+    refresher.tick(4321)
+    assert backend.clicked == [backend.sample.hwnd]
+    assert backend.click_counts == [3]
+
+
+def test_preview_frame_scales_with_the_panel_at_100_percent():
+    backend = ToolPanelBackend()
+    backend._candidates = [SWATCH, Candidate(102, 191, 50)]
+    backend.rects[2] = (100, 230, 295, 1312)
+    backend.rects[102] = (100, 230, 295, 284)
+    clock = FakeClock()
+    refresher = make_refresher(backend, clock=clock)
+    refresher.refresh(4321, (0, 0, 0), previous=(0, 0, 0))
+    clock.advance(0.2)
+    refresher.tick(4321)
+    assert backend.clicked == [102]
+
+
+@pytest.mark.parametrize("rect", [
+    (0, 345, 293, 421),  # no vertical frame
+    (0, 345, 293, 450),  # asymmetric frame
+    (0, 432, 293, 514),  # below the preview
+])
+def test_other_strips_in_settings_panel_are_not_clicked(rect):
+    backend = ToolPanelBackend()
+    backend.rects[102] = rect
+    clock = FakeClock()
+    refresher = make_refresher(backend, clock=clock)
+    refresher.refresh(4321, (0, 0, 0), previous=(0, 0, 0))
+    clock.advance(0.2)
+    refresher.tick(4321)
+    assert backend.clicked == []
+
+
+def test_missing_preview_never_clicks_tool_or_size_grid_even_on_retry():
+    backend = ToolPanelBackend()
+    backend._candidates.remove(backend.sample)
+    clock = FakeClock()
+    refresher = make_refresher(backend, clock=clock)
+    for _ in range(4):
+        refresher.refresh(4321, (255, 255, 255), previous=(0, 0, 0))
+        clock.advance(10)
+        refresher.tick(4321)
+    assert backend.invalidated
+    assert backend.clicked == []
+    assert refresher.status()["preview"] is None
+
+
+def test_verified_preview_is_checked_again_when_the_layout_changes():
+    backend = ToolPanelBackend()
+    backend._candidates = [SWATCH_150, backend.sample]
+    clock = FakeClock()
+    refresher = prime(make_refresher(backend, clock=clock), backend, clock)
+    clock.advance(0.2)
+    refresher.tick(4321)
+    assert refresher.status()["clickVerified"]
+    backend.clicked.clear()
+    backend.panels[102] = 1  # now a sibling of the colour swatch
+    clock.advance(1)
+    refresher.refresh(4321, (180, 0, 0), previous=OLD)
+    assert backend.clicked == []
+    backend.panels[102] = 2
+    clock.advance(0.2)
+    refresher.tick(4321)
+    assert backend.clicked == [backend.sample.hwnd]
 
 
 # ── refresh behaviour: the write path is the fast lane ───────────────────

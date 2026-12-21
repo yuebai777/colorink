@@ -351,11 +351,13 @@ class FakePicker:
         self.sub_raw = bytes(raw16)
         return True
 
-    def sync_sub_picker(self, _sync, rgb):
+    def sync_sub_picker(self, _sync, rgb, *, picker_source=None):
+        self.sub_source = picker_source
         self.sub_rgb = tuple(rgb)
         return True
 
-    def sync(self, _sync, rgb):
+    def sync(self, _sync, rgb, *, picker_source=None):
+        self.main_source = picker_source
         self.synced = tuple(rgb)
         return True
 
@@ -407,6 +409,18 @@ def test_set_both_colors_active_bg_puts_bg_in_main(monkeypatch):
     data = memory.read(0x1, main, 8)
     assert data[:3] == bytes((BG[2], BG[1], BG[0]))
     assert data[4:7] == bytes((FG[2], FG[1], FG[0]))
+
+
+def test_picker_source_follows_active_slot_even_for_two_blacks(monkeypatch):
+    main = 0x140321700
+    sync = _make_sync(monkeypatch, FakeMemory((main, _slot_bytes())), _full_layout(main))
+    fg = ("vhsv", dict(h=103, s=100, v=0))
+    bg = ("hsv", dict(h=127, s=46, v=0))
+    assert sync.set_both_colors(0, 0, 0, 0, 0, 0, active_slot=1, picker_sources=(fg, bg))
+    assert sync._ui_picker.main_source == bg
+    assert sync._ui_picker.sub_source == fg
+    assert sync.set_slot_color(0, 0, 0, color_index=0, slot_change=True, picker_source=fg)
+    assert sync._ui_picker.main_source == fg
 
 
 def test_switch_slot_writes_both_slots_and_swaps_the_picker(monkeypatch):
@@ -526,7 +540,7 @@ class FakeSai:
             return True
 
     def set_slot_color(self, r, g, b, *, color_index=0, transparent=False,
-                       slot_change=False):
+                       slot_change=False, picker_source=None):
         self.set_slot_calls.append((color_index, (r, g, b), transparent, slot_change))
         plan = self.coordinator.plan_write(
             color_index, (r, g, b), transparent=transparent,
@@ -534,7 +548,7 @@ class FakeSai:
         return self._apply(plan)
 
     def set_both_colors(self, fr, fg_, fb, br, bg_, bb, *, active_slot=0,
-                        fg_transparent=False, bg_transparent=False):
+                        fg_transparent=False, bg_transparent=False, picker_sources=None):
         self.set_both_calls.append(
             ((fr, fg_, fb), (br, bg_, bb), active_slot,
              fg_transparent, bg_transparent))
@@ -633,6 +647,28 @@ class _Harness:
 
     def stop(self):
         self.thread.stop()
+
+
+def test_sai_sync_forwards_picker_sources_per_slot(qapp):
+    fake = FakeSai()
+    h = _Harness(qapp, fake)
+    fg = dict(h=127, s=46, v=0)
+    bg = dict(h=103, s=100, v=50)
+    calls = []
+    fake.set_both_colors = lambda *rgb, **opts: calls.append(opts) or True
+    fake.set_slot_color = lambda *rgb, **opts: calls.append(opts) or True
+    h.thread.write_color(0, 0, 0, source_space="hsv", source_values=fg)
+    h.thread.write_color(0, 128, 0, source_space="vhsv", source_values=bg, color_index=1)
+    h.start()
+    try:
+        assert h.wait_for(lambda: len(calls) == 1)
+        assert calls[0]["picker_sources"] == (("hsv", fg), ("vhsv", bg))
+        assert calls[0]["active_slot"] == 1
+        h.thread.write_color(0, 0, 0, source_space="hsv", source_values=fg)
+        assert h.wait_for(lambda: len(calls) == 2)
+        assert calls[1]["picker_source"] == ("hsv", fg)
+    finally:
+        h.stop()
 
 
 def test_sai_click_bg_paints_with_bg_immediately(qapp):

@@ -23,6 +23,12 @@ from core.logging_utils import get_logger, log_throttled
 _logger = get_logger("memory_sync")
 
 
+def _sai_picker_source(pending):
+    space = pending.get("source_space")
+    values = pending.get("source_values")
+    return (space, values) if space and values else None
+
+
 def _rgb_close(a: tuple | None, b: tuple | None, tolerance: int = 2) -> bool:
     """Return True when two RGB triples match within *tolerance* per channel."""
     if a is None or b is None:
@@ -527,6 +533,7 @@ class MemorySyncThread(QThread):
                                         active_slot=desired_slot,
                                         fg_transparent=bool(p0.get("transparent", False)),
                                         bg_transparent=bool(p1.get("transparent", False)),
+                                        picker_sources=(_sai_picker_source(p0), _sai_picker_source(p1)),
                                     )
                                 except TypeError:
                                     # Partial test stub: fall back to per-slot
@@ -671,6 +678,7 @@ class MemorySyncThread(QThread):
                                     r, g, b, color_index=color_index,
                                     transparent=False,
                                     slot_change=bool(pending.get("slot_change", False)),
+                                    picker_source=_sai_picker_source(pending),
                                 )
                             else:
                                 self.sai2_sync.set_color(r, g, b)

@@ -69,11 +69,12 @@ class _FakeSync:
 def test_external_off_slot_color_change_updates_source_tracking(qapp):
     sync = _FakeSync()
 
-    SyncMixin.on_external_color_changed(sync, 0, 0, 255, 1)
+    # The fixture starts at (0, 0, 255). Even a one-step change must win.
+    SyncMixin.on_external_color_changed(sync, 0, 0, 254, 1)
 
-    assert sync.preview_box.bg_color.getRgb()[:3] == (0, 0, 255)
+    assert sync.preview_box.bg_color.getRgb()[:3] == (0, 0, 254)
     assert sync._bg_source_space == "rgb"
-    assert sync._bg_source_values == {"r": 0.0, "g": 0.0, "b": 255.0}
+    assert sync._bg_source_values == {"r": 0.0, "g": 0.0, "b": 254.0}
     # The active slot / wheel state must be left untouched.
     assert sync.active_slot == "fg"
     assert sync.projected is None
@@ -201,7 +202,7 @@ def test_switch_sync_software_mode_pushes_initial_palette(qapp):
     sync = _FakeSync()
     sync.sync_thread = FakeSyncThread()
     sync.current_rgb = (255, 128, 64)
-    sync._resolve_sync_source = lambda: ("rgb", {"r": 255.0, "g": 128.0, "b": 64.0})
+    sync._resolve_sync_source = lambda mode: ("rgb", {"r": 255.0, "g": 128.0, "b": 64.0})
 
     SyncMixin.switch_sync_software_mode(sync, "ps")
 

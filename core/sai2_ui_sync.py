@@ -33,8 +33,8 @@ Background — all measured against a live SAI Ver.2 (Preview.2024.08.14,
 
   ``vhsv`` is SAI's own conversion; colorink already implements it exactly
   (``ui.color_conversions.rgb_to_vhsv``), so no new colour maths is needed.
-* Grey colours (max == min) have no hue: SAI keeps the previous hue field, so
-  this module deliberately leaves field 3 untouched for grey targets.
+* Grey RGB alone has no hue. Keep SAI's previous hue unless Colorink supplied
+  an explicit selection (including a pending saturation at black).
 * SAI only repaints the panel when it observes a *changed* mouse position.
   Two ``WM_MOUSEMOVE`` messages (wheel -> R track) are therefore posted.
   **No click is ever sent**, so nothing in SAI can be activated by accident.
@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import colorsys
 import ctypes
+import math
 import struct
 import sys
 import time
@@ -71,6 +72,7 @@ ZONE_LEN = 0xA0
 
 # ── panel modes ───────────────────────────────────────────────────────────
 MODES = ("vhsv", "hsv", "hsl")
+VALUE_MODES = ("vhsv", "hsv")
 DEFAULT_MODE = "auto"
 _MODE_ALIASES = {
     "": DEFAULT_MODE,
@@ -191,9 +193,44 @@ def rgb_from_fields(mode: str, fields: Sequence[float] | None
     return None
 
 
+def _source_color(source):
+    """Rebuild a selection from the existing sync payload, if present."""
+    if source is None:
+        return None
+    try:
+        from ui.color_model import Color
+
+        space, values = source
+        keys = {"hsv": "hsv", "vhsv": "hsv", "hls": "hls", "rgb": "rgb"}[space]
+        coords = tuple(float(values[key]) for key in keys)
+        if not all(math.isfinite(v) for v in coords):
+            return None
+        return Color.from_space(space, coords)
+    except (ImportError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def picker_fields(mode: str, rgb: Sequence[int], source=None):
+    """Return (panel coordinates, keep previous hue) for the brush colour.
+
+    The mode belongs to SAI. The immutable Color retains the exact native
+    coordinates and converts across modes before 8-bit rounding. Ignore stale
+    slot metadata and never infer a hue from plain grey RGB.
+    """
+    color = _source_color(source)
+    if (color is None or mode not in MODES or color.rgb != tuple(rgb)
+            or (color.source_space == "rgb" and is_grey(rgb))):
+        return fields_for(mode, rgb), is_grey(rgb)
+    if mode == "hsl":
+        h, level, s = color.hls
+    else:
+        h, s, level = color.to(mode)
+    return (level / 100, s / 100, h / 60), False
+
+
 def detect_mode_from(slot: Sequence[int] | None, fields: Sequence[float] | None,
                      tol_levels: float = MODE_TOL_LEVELS,
-                     prefer: str | None = None) -> str | None:
+                     prefer: str | None = None, *, modes=MODES) -> str | None:
     """Infer the panel mode from a slot colour and the three picker fields.
 
     Each candidate mode *interprets* the fields and is scored by how far the
@@ -204,10 +241,8 @@ def detect_mode_from(slot: Sequence[int] | None, fields: Sequence[float] | None,
     rounding of SAI's float colour, worth up to 0.0034 in the hue field, while
     the old tolerance was 1e-4.
 
-    Returns ``None`` for grey colours (hue undefined, every mode stores the
-    same fields) or when no mode reproduces the slot within *tol_levels*.
-    ``prefer`` keeps a previously resolved mode on a tie, so detection cannot
-    flip-flop between two modes that describe the colour equally well.
+    A tie is not evidence for a mode. Return the preferred mode if it is
+    one of the plausible candidates, otherwise leave it unresolved.
     """
     if slot is None or fields is None:
         return None
@@ -215,7 +250,7 @@ def detect_mode_from(slot: Sequence[int] | None, fields: Sequence[float] | None,
     if len(slot) < 3 or is_grey(slot):
         return None
     scored = []
-    for mode in MODES:
+    for mode in modes:
         back = rgb_from_fields(mode, fields)
         if back is None:
             continue
@@ -226,10 +261,11 @@ def detect_mode_from(slot: Sequence[int] | None, fields: Sequence[float] | None,
     best_err, best_mode = scored[0]
     if best_err > tol_levels:
         return None
-    if prefer:
-        for err, mode in scored:
-            if mode == prefer and err <= best_err + 1.0:
-                return mode
+    # Two modes can round to the exact same 8-bit colour. In particular,
+    # HSV and VHSV coincide at V=100. Don't break ties alphabetically.
+    plausible = [m for err, m in scored if err <= max(best_err, .5001)]
+    if len(plausible) > 1:
+        return prefer if prefer in plausible else None
     return best_mode
 
 
@@ -562,14 +598,15 @@ class SAI2UiSync:
     def __init__(self, mode: object = None) -> None:
         self._mode = normalize_mode(mode)
         self._resolved: str | None = None      # last successfully detected mode
+        self._candidates = MODES
         self._controls: dict | None = None
         self._controls_pid: int | None = None
         self._fail_streak = 0
         self.max_fail_streak = 5               # give up quietly after this many
         self._last_observe = 0.0
-        # Fields we last wrote; SAI rewrites them whenever the user switches
-        # the panel mode, which is how a live mode change is noticed.
-        self._last_written: tuple[float, float, float] | None = None
+        # The last panel position we observed or wrote. An unchanged dot
+        # cannot tell us anything new about a subsequently changed brush.
+        self._last_fields: tuple[float, float, float | None] | None = None
         # Re-checking SAI's labels walks the whole window tree; once the mode
         # is known there is no need to do that on every colour change.
         self.observe_interval = 2.0            # seconds
@@ -586,6 +623,9 @@ class SAI2UiSync:
         self._mode = normalized
         if changed:
             self._resolved = None
+            self._candidates = MODES
+            self._fail_streak = 0
+            self._last_observe = 0.0
         return changed
 
     @property
@@ -593,7 +633,7 @@ class SAI2UiSync:
         return self._fail_streak
 
     # -- public API -------------------------------------------------------
-    def sync(self, sync, rgb: Iterable[int]) -> bool:
+    def sync(self, sync, rgb: Iterable[int], *, picker_source=None) -> bool:
         """Make SAI's colour panel show *rgb*.
 
         ``sync`` is a connected :class:`core.sai2_brush_link.SAI2Sync`; the
@@ -607,18 +647,16 @@ class SAI2UiSync:
                 return False
             if self._fail_streak >= self.max_fail_streak:
                 return False
-            mode = self._resolve_mode(sync)
-            if mode is None:
-                return self._fail("no panel mode")
-            fields = fields_for(mode, rgb)
+            fields, keep_hue = self._target_fields(sync, rgb, picker_source)
             if fields is None:
-                return self._fail("mode %s unavailable" % mode)
+                # Waiting for SAI to identify its mode is not a write failure.
+                return False
             controls = self._get_controls(sync)
             if not controls or (not controls.get("tracks") and not controls.get("wheel")):
                 return self._fail("colour panel controls not found")
-            if not self._write_fields(sync, fields, grey=is_grey(rgb)):
+            if not self._write_fields(sync, fields, grey=keep_hue):
                 return self._fail("field write failed")
-            self._last_written = tuple(fields)
+            self._last_fields = (fields[0], fields[1], None if keep_hue else fields[2])
             self._trigger_repaint(controls)
             self._fail_streak = 0
             return True
@@ -628,6 +666,9 @@ class SAI2UiSync:
     def reset(self) -> None:
         """Forget cached mode/controls (e.g. after a SAI restart)."""
         self._resolved = None
+        self._candidates = MODES
+        self._last_fields = None
+        self._last_observe = 0.0
         self._controls = None
         self._controls_pid = None
         self._fail_streak = 0
@@ -690,7 +731,7 @@ class SAI2UiSync:
         except Exception:  # noqa: BLE001
             return False
 
-    def sync_sub_picker(self, sync, rgb: Iterable[int]) -> bool:
+    def sync_sub_picker(self, sync, rgb: Iterable[int], *, picker_source=None) -> bool:
         """Write picker fields for the parked (sub) colour, alpha opaque."""
         layout = self._sync_layout(sync)
         addr = getattr(layout, "sub_picker_addr", None)
@@ -700,10 +741,7 @@ class SAI2UiSync:
             rgb = tuple(int(c) for c in rgb)[:3]
             if len(rgb) != 3:
                 return False
-            mode = self._resolve_mode(sync)
-            if mode is None:
-                return False
-            fields = fields_for(mode, rgb)
+            fields, _ = self._target_fields(sync, rgb, picker_source)
             if fields is None:
                 return False
             payload = b"".join(pack_field(value) for value in fields)
@@ -719,98 +757,80 @@ class SAI2UiSync:
         _log("skip: %s (streak %d)" % (why, self._fail_streak))
         return False
 
-    def observe(self, sync) -> str | None:
-        """Refresh the cached panel mode from SAI's own state.
-
-        Called by the writer **before** it touches the colour slot.  Three
-        independent sources are used, most trustworthy first:
-
-        1. SAI's slider labels — ``L`` means HSL, ``V`` means HSV or VHSV.
-           They are drawn by SAI and cannot be fooled by our field writes.
-        2. SAI's slot colour interpreted by each candidate mode's own
-           conversion; the mode that reproduces the slot is the panel's mode.
-           Valid while the fields are still SAI's own, which is why
-           :meth:`_fields_changed_externally` watches for SAI rewriting them.
-        3. SAI's numeric read-outs (R, G, B, H, S, V), which SAI never
-           refreshes from our writes — so they still describe the last colour
-           SAI set itself and can settle the mode when the slot has gone grey
-           (grey has no hue, so source 2 has nothing to compare).
-        """
+    def observe(self, sync, *, external_rgb=None) -> str | None:
+        """Learn from SAI before a write or from an initial native colour."""
         if self._mode in MODES:
             return self._mode
-        now = time.time()
-        if (self._resolved is not None
+        now = time.monotonic()
+        if external_rgb is not None and (
+                self._resolved or is_grey(external_rgb)
+                or now - self._last_observe < self.observe_interval):
+            return self._resolved
+        try:
+            fields = self._read_fields(sync)
+        except Exception:  # UI observation must never block the brush
+            fields = None
+        changed = self._fields_changed_externally(fields)
+        if (self._resolved is not None and not changed
                 and now - self._last_observe < self.observe_interval):
-            # SAI rewrites the picker fields whenever the user switches its
-            # panel mode; if they no longer match what we last wrote, the mode
-            # changed and must be re-detected immediately (no throttle).
-            if not self._fields_changed_externally(sync):
-                return self._resolved
+            return self._resolved
+        fresh = fields is not None and (self._last_fields is None or changed)
+        if fresh:
+            self._last_fields = fields
         self._last_observe = now
         pid = getattr(sync, "_pid", None)
         try:
             label = detect_mode_by_labels(pid) if pid else None
-        except Exception:  # noqa: BLE001 - observation must never break a write
+        except Exception:
             label = None
         if label == "hsl":
-            if self._resolved != "hsl":
-                _log("panel mode observed from labels: hsl")
             self._resolved = "hsl"
             return "hsl"
-        try:
-            slot = self._read_slot(sync)
-            fields = self._read_fields(sync)
-            detected = (detect_mode_from(slot, fields, prefer=self._resolved)
-                        if slot and fields else None)
-        except Exception:  # noqa: BLE001
-            detected = None
+        self._candidates = VALUE_MODES if label == "hsv_or_vhsv" else MODES
+        if self._resolved not in self._candidates:
+            self._resolved = None
+
+        # Reinterpreting our own coordinates would always confirm whatever
+        # mode we just used. Only SAI's own changes can identify a new mode.
+        detected = None
+        if fresh:
+            try:
+                slot = external_rgb if external_rgb is not None else self._read_slot(sync)
+                detected = detect_mode_from(slot, fields, modes=self._candidates)
+            except Exception:
+                pass
         if detected is None and pid:
-            # The memory picture is inconclusive: SAI's own read-outs may
-            # still know, because they hold whatever colour SAI set last.
+            # SAI's numeric labels are independent of our wheel updates.
             try:
                 detected = detect_mode_from_labels(read_panel_labels(pid))
-            except Exception:  # noqa: BLE001
-                detected = None
-        # The slider labels are drawn by SAI, so they outrank anything inferred:
-        # a "V" row means the mode is HSV or VHSV whatever the maths says.
-        if detected is not None and (label is None
-                                     or (label == "hsv_or_vhsv") == (detected != "hsl")):
-            if self._resolved != detected:
-                _log("panel mode observed: %s" % detected)
+            except Exception:
+                pass
+        if detected in self._candidates:
             self._resolved = detected
         return self._resolved
 
-    def _fields_changed_externally(self, sync) -> bool:
-        """True when SAI rewrote the picker fields since our last write.
-
-        A live panel-mode switch makes SAI recompute all three fields, so this
-        is the cheapest reliable signal that the cached mode is stale. Only
-        the first two fields are compared: grey targets deliberately keep the
-        hue field, which would otherwise look like an external change.
-        """
-        if self._last_written is None:
-            # Nothing written yet: there is no baseline to compare against, so
-            # this is not evidence of a mode switch.
+    def _fields_changed_externally(self, current) -> bool:
+        """Ignore the untouched hue when we last sent a plain grey RGB."""
+        if self._last_fields is None or current is None:
             return False
-        try:
-            current = self._read_fields(sync)
-        except Exception:  # noqa: BLE001
-            return False
-        if current is None:
-            return False
-        return (abs(current[0] - self._last_written[0]) > MATCH_TOL
-                or abs(current[1] - self._last_written[1]) > MATCH_TOL)
+        return any(old is not None and abs(old - new) > MATCH_TOL
+                   for old, new in zip(self._last_fields, current))
 
     def _resolve_mode(self, sync) -> str | None:
-        if self._mode in MODES:
-            return self._mode
-        if self._resolved is not None:
-            return self._resolved
-        # Nothing observed yet (SAI started on a grey colour): all three modes
-        # produce identical fields for grey, so any mode is safe until a
-        # coloured slot lets :meth:`observe` pin the real one.
-        _log("panel mode unknown; assuming vhsv for this write")
-        return "vhsv"
+        return self._mode if self._mode in MODES else self._resolved
+
+    def _target_fields(self, sync, rgb, source):
+        """When undecided, only move the dot if all possible modes agree."""
+        mode = self._resolve_mode(sync)
+        if mode is not None:
+            return picker_fields(mode, rgb, source)
+        fields, keep_hue = picker_fields(self._candidates[0], rgb, source)
+        for candidate in self._candidates[1:]:
+            other, _ = picker_fields(candidate, rgb, source)
+            if (fields is None or other is None
+                    or any(abs(a - b) > MATCH_TOL for a, b in zip(fields, other))):
+                return None, False
+        return fields, keep_hue
 
     def _get_controls(self, sync) -> dict | None:
         pid = getattr(sync, "_pid", None)
@@ -874,7 +894,7 @@ class SAI2UiSync:
 
     @classmethod
     def _write_fields(cls, sync, fields: Sequence[float], grey: bool) -> bool:
-        """Write the picker fields; grey targets keep SAI's previous hue."""
+        """Keep SAI's previous hue for grey targets without an explicit hue."""
         addr_v, addr_s, addr_h = cls._field_addresses(sync)
         ok = sai2_brush_link._write_memory(
             sync._handle, addr_v, pack_field(fields[0]))

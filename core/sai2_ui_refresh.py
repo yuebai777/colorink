@@ -34,11 +34,10 @@ Safety rules, because this injects input into another process:
 
 * Clicks go to one specific child window via ``PostMessage``, never to the
   canvas, and never through the system cursor — so they cannot draw.
-* A control is only ever clicked once it has been *observed rendering a brush
-  colour we know about*. Shape alone is not enough: on the measured build the
-  brush-tool row is 195x52 against the preview's 191x50 (aspect 3.71 vs
-  3.78), and clicking it switches the user's tool. Colour evidence separates
-  them, and with no evidence nothing is clicked at all.
+* Check the brush settings panel and preview frame before considering
+  colour or stroke evidence, and again before clicking a cached target.
+  The tool grid is almost the same size and its black labels alone can
+  exceed the colour threshold. Clicking it can open tool properties.
 * The chosen target is then *verified* on the next colour change by rendering
   it offscreen: if the colour never shows up it is dropped after two tries
   and the refresher degrades to repaint-only.
@@ -131,8 +130,8 @@ PREVIEW_MIN_HEIGHT_RATIO = 0.70   # relative to the swatch side
 PREVIEW_MAX_HEIGHT_RATIO = 1.45   # measured 50/49; a mismatched yardstick fails
 PREVIEW_MIN_ASPECT = 3.0          # width / height; keeps the 125x49 tool row out
 PREVIEW_MAX_ASPECT = 5.5          # keeps 159x24 / 180x24 sliders out
-# The measured sample stroke covers ~5% of the preview, so 1% keeps a wide
-# margin while making it very unlikely that a control qualifies by accident.
+# The measured sample stroke covers ~5%. Only use this threshold on strips
+# already identified as possible preview frames by the window system.
 PREVIEW_MIN_FILL = 0.01
 
 
@@ -229,8 +228,8 @@ def pick_preview(
     tool row next to it is 195x52 against the preview's 191x50 — same height
     class, aspect 3.71 vs 3.78 — and on a 150%-DPI screen the tool row is
     even *larger* than the preview. Clicking the tool row switches the user's
-    brush tool, so geometry only narrows the field and the decision is made
-    on rendered content: the preview holds a sample stroke in the colour SAI
+    brush tool, so callers first exclude controls outside the preview layout.
+    The preview holds a sample stroke in the colour SAI
     last drew it with, and *references* are the colours we know about (the
     slot colour before the write, plus colours written or observed this
     session).
@@ -272,6 +271,7 @@ class RefreshBackend(Protocol):
     def is_hung(self, hwnd: int) -> bool: ...
     def main_window(self, pid: int) -> int | None: ...
     def candidates(self, pid: int) -> list[Candidate]: ...
+    def is_preview_target(self, pid: int, hwnd: int, swatch: int, side: int) -> bool: ...
     def fill_ratio(self, hwnd: int, rgb: tuple[int, int, int]) -> float: ...
     def invalidate(self, hwnd: int) -> bool: ...
     def click(self, hwnd: int, times: int = 1) -> bool: ...
@@ -332,6 +332,8 @@ class Win32Backend:
         u.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
         u.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
         u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        u.GetParent.argtypes = (wintypes.HWND,)
+        u.GetParent.restype = wintypes.HWND
         u.GetWindowThreadProcessId.argtypes = (
             wintypes.HWND, ctypes.POINTER(wintypes.DWORD),
         )
@@ -423,6 +425,35 @@ class Win32Backend:
                 continue
             out.append(cand)
         return out
+
+    def is_preview_target(self, pid: int, hwnd: int, swatch: int, side: int) -> bool:
+        """Check live window geometry without rendering on the write path."""
+        u = self._user32
+        if (not u.IsWindowVisible(hwnd) or self._pid_of(hwnd) != pid
+                or self._class_of(hwnd).lower() not in self.SAI_CHILD_CLASSES):
+            return False
+        # The tool grid is a sibling of the swatch. The preview sits one
+        # level deeper, across the top of the brush settings panel.
+        panel = u.GetParent(hwnd)
+        tools = u.GetParent(swatch)
+        if not panel or not tools or u.GetParent(panel) != tools:
+            return False
+        w, h = self._client_size(hwnd)
+        if not is_preview_strip(Candidate(hwnd, w, h), side):
+            return False
+        outer, parent = wintypes.RECT(), wintypes.RECT()
+        if (not u.GetWindowRect(hwnd, ctypes.byref(outer))
+                or not u.GetWindowRect(panel, ctypes.byref(parent))):
+            return False
+        # At 150% the preview has a 6x6 non-client frame, the tool grid
+        # has none, and the size grid has a 31x6 frame (scrollbar). Allow
+        # rounding at fractional DPI without depending on absolute sizes.
+        dx = outer.right - outer.left - w
+        dy = outer.bottom - outer.top - h
+        return (dx > 0 and dy > 0 and abs(dx - dy) <= 1
+                and abs(outer.top - parent.top) <= 1
+                and abs(outer.left - parent.left) <= 1
+                and abs(outer.right - parent.right) <= 1)
 
     def _render_bgra(self, hwnd: int) -> tuple[int, int, bytes] | None:
         """Render a control offscreen; returns (width, height, BGRA bytes)."""
@@ -749,6 +780,7 @@ CONTENT_SCAN_INTERVAL = 8.0   # between content scans while still degraded
 CLICK_SENT = "sent"
 CLICK_DEFERRED = "deferred"        # SAI mid-interaction, retry on the next tick
 CLICK_UNAVAILABLE = "unavailable"  # no usable target
+CLICK_STALE = "stale"              # layout changed, rediscover on the next tick
 
 
 @dataclass
@@ -934,6 +966,14 @@ class SAIUiRefresher:
         if n:
             self._ref_rot = (self._ref_rot + (MAX_REFERENCES - 1)) % n
 
+    @staticmethod
+    def _preview_candidates(
+        backend: RefreshBackend, candidates: Sequence[Candidate],
+        pid: int, swatch: int, side: int,
+    ) -> list[Candidate]:
+        return [c for c in candidates if is_preview_strip(c, side)
+                and backend.is_preview_target(pid, c.hwnd, swatch, side)]
+
     def _resolve(
         self,
         pid: int,
@@ -980,9 +1020,10 @@ class SAIUiRefresher:
             candidates, lambda hwnd: backend.fill_ratio(hwnd, rgb),
         )
         preview = None
-        if side and self.mode == MODE_FULL:
+        if swatch is not None and side and self.mode == MODE_FULL:
             preview = pick_preview(
-                candidates, side, backend.fill_ratio,
+                self._preview_candidates(backend, candidates, pid, swatch, side),
+                side, backend.fill_ratio,
                 self._references(previous, self._ref_rot),
             )
             self._advance_ref_rotation()
@@ -1093,6 +1134,12 @@ class SAIUiRefresher:
             # caller keep the colour dirty for the trailing tick.
             _log("SAI is mid-interaction; deferring the preview click")
             return CLICK_DEFERRED
+        # Even a verified handle can be hidden or repurposed on a tool
+        # switch. Drop the cached layout and retry off the write path.
+        if resolved.swatch is None or not backend.is_preview_target(
+            resolved.pid, resolved.preview, resolved.swatch, resolved.swatch_side,
+        ):
+            return CLICK_STALE
         # A whole cycle, so the preview background ends up where it started.
         if not backend.click(resolved.preview, times=CLICK_CYCLE):
             return CLICK_UNAVAILABLE
@@ -1167,6 +1214,7 @@ class SAIUiRefresher:
             outcome = CLICK_UNAVAILABLE
             if self.mode == MODE_FULL and not stale:
                 outcome = self._click_preview(resolved, rgb, probe=probe)
+                stale = outcome == CLICK_STALE
                 delivered |= outcome == CLICK_SENT
 
             if stale:
@@ -1248,7 +1296,9 @@ class SAIUiRefresher:
             return
 
         preview = pick_preview(
-            backend.candidates(pid), resolved.swatch_side,
+            self._preview_candidates(backend, backend.candidates(pid), pid,
+                                     resolved.swatch, resolved.swatch_side),
+            resolved.swatch_side,
             backend.fill_ratio,
             self._references(self._last_previous, self._ref_rot),
         )
@@ -1279,12 +1329,12 @@ class SAIUiRefresher:
         backend = self._get_backend()
         resolved = self._resolved
         probe = getattr(backend, "content_probe", None) if backend else None
-        if (probe is None or resolved is None or resolved.pid != pid
+        if (backend is None or probe is None or resolved is None or resolved.pid != pid
                 or resolved.swatch is None or resolved.preview is not None):
             return
         strips = sorted(
-            (c for c in backend.candidates(pid)
-             if is_preview_strip(c, resolved.swatch_side)),
+            self._preview_candidates(backend, backend.candidates(pid), pid,
+                                     resolved.swatch, resolved.swatch_side),
             key=lambda c: (-c.area, c.hwnd),
         )
         for cand in strips:

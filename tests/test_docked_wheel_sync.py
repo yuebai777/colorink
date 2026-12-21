@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer
+from PyQt6.QtGui import QColor
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication
 
@@ -41,6 +42,52 @@ def w(app, tmp_path, monkeypatch):
             timer.stop()
         window.deleteLater()
         app.processEvents()
+
+
+@pytest.mark.parametrize("space,coords", [
+    ("hsv", (127, 46, 1)), ("hls", (127, .8, 46)), ("vhsv", (103, 100, 50)),
+])
+def test_rounded_rgb_echo_keeps_picker_hue_in_both_slots(w, space, coords):
+    w._project_color(w.color_state.set_from(space, coords), source="picker")
+    rgb = w.current_rgb
+    w.on_external_color_changed(*rgb, 0)
+    assert w.color_state.current.to(space) == pytest.approx(coords)
+    w.select_bg_slot()
+    w.on_external_color_changed(*rgb, 0)
+    w.select_fg_slot()
+    assert w.color_state.current.to(space) == pytest.approx(coords)
+    w.on_external_color_changed(0, 0, 1, 0)
+    assert w.color_state.current.hsv[0] == 240
+
+
+def test_sai_vhsv_source_survives_release_transparency_and_app_switch(w):
+    from tests.test_picker_decoupling import _FakeSyncThread
+    from ui.color_model import Color
+
+    sync = w.sync_thread = _FakeSyncThread()
+    sync.software_mode = "sai"
+    w._apply_module("vhsv")
+    w._project_color(Color.from_space("vhsv", (103, 100, 0)), source="picker")
+    slider = w.slider_widgets["V_vhsv"][0]
+    slider.setSliderDown(True)
+    slider.setValue(50)
+    slider.setSliderDown(False)
+
+    def check(item):
+        assert item["rgb"] == (0, 128, 0)
+        assert item["source_space"] == "vhsv"
+        assert item["source_values"] == dict(h=103, s=100, v=50)
+
+    check(sync.calls[-1])
+    w._set_slot_transparent("fg", True)
+    w._set_slot_transparent("fg", False)
+    check(sync.calls[-1])
+    palettes = []
+    sync.set_software_mode = lambda mode, initial_palette: palettes.append(initial_palette)
+    sync.software_mode = "csp"
+    assert w._resolve_sync_source()[0] == "rgb"
+    w.switch_sync_software_mode("sai")
+    check(palettes[-1][0])
 
 
 @pytest.mark.parametrize('restore', ['popup', 'toggle', 'show'])
@@ -92,6 +139,98 @@ def test_hidden_pick_restores_visible_slider_gradients(w):
     w._apply_deferred_color_updates()
     w.show()
     assert gradients() == expected
+
+
+@pytest.mark.parametrize('locked', [False, True])
+@pytest.mark.parametrize('space', ['hsv', 'vhsv'])
+def test_vhsv_saturation_moves_indicator_at_black(w, locked, space):
+    w._apply_module('vhsv')
+    wheel = w.color_wheel
+    sat = w.slider_widgets['S_' + space][0]
+    value = w.slider_widgets['V_' + space][0]
+    sat.setValue(0)
+    value.setValue(0)
+    w.slider_widgets['H_' + space][0].setValue(127)
+    w.sv_lock.set_enabled(locked, w.color_state.current)
+    sat.setSliderDown(True)
+    sat.setValue(46)
+    assert w.color_state.current.rgb == (0, 0, 0)
+    assert wheel.native_color_values() == ('vhsv', (127, 46, 0))
+    sat.setSliderDown(False)
+    assert value.gradient_colors[-1][1].name() == '#8aff97'
+    w._apply_module('hsv')
+    assert w.color_wheel.native_color_values() == ('hsv', (127, 46, 0))
+    w.slider_widgets['H_' + space][0].setValue(210)
+    value.setValue(100)
+    assert w.current_rgb == (138, 196, 255)
+
+
+@pytest.mark.parametrize('rgb, space, hue', [
+    ((0, 0, 1), 'hsv', 240),
+    ((254, 255, 254), 'vhsv', 120),
+    ((255, 254, 254), 'hsl', 0),
+])
+def test_saturation_edit_uses_picked_hue_and_unrounded_brightness(w, rgb, space, hue):
+    w.on_external_color_changed(255, 0, 255, 0)
+    w.on_external_color_changed(*rgb, 0)
+    assert w.slider_widgets['H_' + space][0].value() == hue
+    w.slider_widgets['S_' + space][0].setValue(55)
+    color = w.color_state.current
+    assert color.hsv[0] == pytest.approx(hue)
+    if space == 'hsl':
+        assert color.hls[1] == pytest.approx(99.8039215686)
+    else:
+        assert color.hsv[2] == pytest.approx(max(rgb) * 100 / 255)
+
+
+def test_vhsv_saturation_does_not_round_other_channels_or_recover_from_clipped_rgb(w):
+    w._apply_module('vhsv')
+    w._project_color(w.color_state.set_from('vhsv', (103.25, 100, 43.6)), source='picker')
+    w.slider_widgets['S_vhsv'][0].setValue(97)
+    assert w.color_wheel.native_color_values() == ('vhsv', (103.25, 97, 43.6))
+    w.on_external_color_changed(*w.current_rgb, 0)
+    assert w.color_wheel.native_color_values() == ('vhsv', (103.25, 97, 43.6))
+    w.slider_widgets['S_vhsv'][0].setValue(0)
+    assert w.color_wheel.native_color_values() == ('vhsv', (103.25, 0, 43.6))
+
+
+@pytest.mark.parametrize('lightness', [0, 100])
+@pytest.mark.parametrize('locked', [False, True])
+def test_hsl_endpoint_remembers_saturation_through_hue_edit(w, lightness, locked):
+    w._project_color(w.color_state.set_from('hls', (180, lightness, 0)), source='picker')
+    w.sv_lock.set_enabled(locked, w.color_state.current)
+    w.slider_widgets['S_hsl'][0].setValue(80)
+    w.slider_widgets['H_hsl'][0].setValue(240)
+    assert w.slider_widgets['S_hsl'][0].value() == 80
+    w.slider_widgets['L_hsl'][0].setValue(50)
+    assert w.current_rgb == pytest.approx((26, 26, 230), abs=1)
+
+
+@pytest.mark.parametrize('restore', ['slot', 'history'])
+def test_black_selection_survives_restore_and_an_rgb_echo(w, restore):
+    w._apply_module('vhsv')
+    w._project_color(w.color_state.set_from('hsv', (127, 46, 0)), source='picker')
+    w._record_color_history()
+    black = w.preview_box.fg_color
+    if restore == 'slot':
+        w.select_bg_slot()
+        w.on_external_color_changed(0, 0, 0, 0)
+        w.select_fg_slot()
+    else:
+        w.on_external_color_changed(255, 0, 255, 0)
+        w.on_history_color_picked(black)
+    assert w.color_wheel.native_color_values() == ('vhsv', (127, 46, 0))
+    w.slider_widgets['V_hsv'][0].setValue(100)
+    assert w.current_rgb == (138, 255, 151)
+
+
+@pytest.mark.parametrize('space', ['vhsv', 'hsl'])
+def test_restored_rgb_gray_uses_the_displayed_hue_for_next_edit(w, space):
+    w.on_external_color_changed(0, 255, 0, 0)
+    w.on_history_color_picked(QColor(128, 128, 128))
+    assert w.slider_widgets['H_' + space][0].value() == 120
+    w.slider_widgets['S_' + space][0].setValue(40)
+    assert w.color_state.current.hsv[0] == pytest.approx(120)
 
 
 def test_show_restores_native_wheel_coordinates_and_companion_hint(w):

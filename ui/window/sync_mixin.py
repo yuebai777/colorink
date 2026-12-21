@@ -27,6 +27,11 @@ from ui.color_model import Color
 from ui.window.lab_pages import standalone_lab_drags
 
 
+def _preserve_picker_coordinates(space):
+    """An 8-bit RGB echo loses exact hue even for dark, non-grey colours."""
+    return space in ("vhsv", "hsv", "hls")
+
+
 def _defer_setup_prompt(window) -> bool:
     """Leave sync status visible, but keep dialogs out of an automatic launch."""
     if not getattr(QApplication.instance(), "started_from_drawing_app", False):
@@ -156,6 +161,15 @@ class SyncMixin:
         # swatch regardless of the local active slot.
         slot = "fg" if color_index == 0 else "bg"
         if slot != self.active_slot:
+            # Inactive slots also get RGB-only readbacks during a swap.
+            # Don't discard a neutral's selected H/S or a clipped VHSV
+            # position when the slot still has the same opaque colour.
+            space = self._fg_source_space if slot == "fg" else self._bg_source_space
+            swatch = self.preview_box.fg_color if slot == "fg" else self.preview_box.bg_color
+            transparent = self._fg_transparent if slot == "fg" else self._bg_transparent
+            if (not transparent and _preserve_picker_coordinates(space)
+                    and swatch.getRgb()[:3] == (r, g, b)):
+                return
             # Off-slot change: update the swatch and that slot's source
             # tracking.  If we only update the QColor, switching to this slot
             # later would rebuild from stale source coords and revert the
@@ -188,7 +202,6 @@ class SyncMixin:
             if callable(on_off):
                 on_off()
             return
-        self.current_rgb = (r, g, b)
         # Companion mode reports its own HSV: honour it so picking a
         # grayscale/black colour in CSP keeps the reported hue/saturation
         # (RGB alone carries neither for gray/black).
@@ -197,6 +210,13 @@ class SyncMixin:
             chsv = getattr(self.sync_thread, 'companion_hsv', None)
             if chsv is not None:
                 hsv = chsv
+        # Retain exact coordinates. A new RGB or companion hint still wins.
+        current = self.color_state.current
+        if (hsv is None and current is not None and current.rgb == (r, g, b)
+                and _preserve_picker_coordinates(current.source_space)
+                and not (self._fg_transparent if slot == "fg" else self._bg_transparent)):
+            return
+        self.current_rgb = (r, g, b)
         # Record the just-read RGB as the active source BEFORE projecting.
         # _record_color_history reads self._source_space/_source_values; if
         # they still hold the previous interaction's coordinates they end up
@@ -211,7 +231,10 @@ class SyncMixin:
         # _project_color compares the incoming sample to the previous one
         # before updating the lock. Do not overwrite current in advance.
         if hsv is not None and r == g == b:
-            color = Color.from_hue_edit("rgb", (r, g, b), hsv[0])
+            if r == 0 and hsv[2] == 0:
+                color = Color.from_hue_edit("hsv", hsv, hsv[0])
+            else:
+                color = Color.from_hue_edit("rgb", (r, g, b), hsv[0])
             self.color_state.remember_hue_edit(color)
         else:
             color = self.color_state.preview("rgb", (r, g, b))
@@ -936,17 +959,21 @@ class SyncMixin:
         if st is not None and hasattr(st, "reset_photocraft_reconnect_state"):
             QTimer.singleShot(2500, st.reset_photocraft_reconnect_state)
 
-    def _resolve_sync_source(self):
-        """Return (space_name, values) for CSP memory-mode sync.
+    def _resolve_sync_source(self, software_mode=None):
+        """Return coordinates supported by the destination application.
 
-        Only spaces in SPACE_ORDER (rgb/cmyk/hsv/hls) are passed directly;
-        lab/oklab/oklch are converted to float RGB.
+        SAI's picker can represent native VHSV even when the RGB is clipped.
+        Other backends still receive float RGB for this space.
         """
         src = self._source_space
         vals = self._source_values
         if not src or not vals:
             return (None, None)
         if src in ("rgb", "cmyk", "hsv", "hls"):
+            return (src, vals)
+        if software_mode is None:
+            software_mode = getattr(getattr(self, "sync_thread", None), "software_mode", None)
+        if src == "vhsv" and software_mode == "sai":
             return (src, vals)
         # Fallback: convert non-SPACE_ORDER sources to float RGB
         try:
@@ -990,7 +1017,7 @@ class SyncMixin:
                 pass
         h, s, v = rgb_to_hsv(r, g, b)
         hue_memory = getattr(state, "_hue_hsv", None)
-        if s < 0.5 and hue_memory is not None:
+        if s == 0 and hue_memory is not None:
             h = hue_memory
         return (float(h), float(s), float(v))
 
@@ -1143,7 +1170,7 @@ class SyncMixin:
         fg_rgb = (fg_col.red(), fg_col.green(), fg_col.blue()) if (fg_col and fg_col.isValid()) else getattr(self, "current_rgb", (255, 255, 255))
         bg_rgb = (bg_col.red(), bg_col.green(), bg_col.blue()) if (bg_col and bg_col.isValid()) else (255, 255, 255)
 
-        src_sp, src_v = self._resolve_sync_source()
+        src_sp, src_v = self._resolve_sync_source(new_mode)
         get_hsv = getattr(self, "_get_hsv_u32_for_sync", None)
         hsv_0 = get_hsv(0) if callable(get_hsv) else None
         hsv_1 = get_hsv(1) if callable(get_hsv) else None

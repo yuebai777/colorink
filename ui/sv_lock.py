@@ -80,9 +80,10 @@ SLIDER_CHANNEL_EDIT_KINDS: dict[str, str] = {
     "h_oklch": "hue",
 }
 
-_CHROMA_EPS_OKLCH = 0.002
-_CHROMA_EPS_LCH = 0.5
-_SAT_EPS_HSV = 0.5
+# Only suppress matrix noise. A visible one-code RGB tint can have C* < 0.5.
+_CHROMA_EPS_OKLCH = 1e-9
+_CHROMA_EPS_LCH = 1e-4
+_SAT_EPS_HSV = 1e-9
 
 
 def channel_edit_kind(channel: str) -> str:
@@ -432,6 +433,8 @@ class SvLockState:
         # than stale pre-drag hue_hsv/hue_oklch (fixes gray hue-slider freeze).
         resolved_hsv = h_in if src in _HSV_FAMILY else convert_hue(h_in, src, "hsv")
         resolved_oklch = h_in if src == "oklch" else convert_hue(h_in, src, "oklch")
+        if fallback_color is not None and fallback_color.has_endpoint_saturation:
+            return fallback_color.with_endpoint_hue(resolved_hsv, resolved_oklch)
 
         return _build_color_in_space(
             self.space,
@@ -458,6 +461,12 @@ class SvLockState:
         """
         src = _source_space(sat_space)
         lightness = self._ensure_anchor(fallback_color)[0]
+        if fallback_color is not None and src in _HSV_FAMILY:
+            h, light, _ = fallback_color.hls
+            if light == 0 or (light == 100 and src == "hls"):
+                self._update_anchor_chroma(0.0, fallback_color)
+                values = (h, light, sat_val) if src == "hls" else (h, sat_val, 0.0)
+                return Color.from_space(src, values, h, fallback_color.oklch[2])
         target_h = self._current_hue_in_lock_space(fallback_color, hue_hsv, hue_oklch)
 
         if src == self.space:

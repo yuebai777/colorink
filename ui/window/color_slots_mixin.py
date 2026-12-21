@@ -276,9 +276,15 @@ class ColorSlotsMixin:
         _logger.debug("[Transparent] %s transparent=%s", slot, transparent)
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
             color_index = 0 if slot == "fg" else 1
+            source = {}
+            if not transparent and getattr(self.sync_thread, "software_mode", None) == "sai":
+                # Restoring opacity refreshes SAI's picker, even if RGB is unchanged.
+                prefix = "" if slot == self.active_slot else slot + "_"
+                source = dict(source_space=getattr(self, f"_{prefix}source_space", None),
+                              source_values=getattr(self, f"_{prefix}source_values", None))
             self.sync_thread.write_color(
                 color.red(), color.green(), color.blue(),
-                transparent=transparent, color_index=color_index)
+                transparent=transparent, color_index=color_index, **source)
         sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
         if callable(sync_cap):
             sync_cap()
