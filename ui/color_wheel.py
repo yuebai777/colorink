@@ -40,6 +40,7 @@ class ColorWheel(
 ):
     # Emits (r, g, b)
     colorChanged = pyqtSignal(int, int, int)
+    interactionStarted = pyqtSignal()
     interactionFinished = pyqtSignal()
 
     _PREWARM_MODES = (
@@ -96,10 +97,28 @@ class ColorWheel(
         self._prewarm_generation = 0
         self._prewarm_timer = QTimer(self)
         self._prewarm_timer.setSingleShot(True)
-        self._prewarm_timer.timeout.connect(self.prewarm_all_slices)
+        self._prewarm_timer.timeout.connect(self._prewarm_visible_slice)
         self._prewarm_pool = PrewarmPool(self)
         self._prewarm_pool.finished.connect(self._on_slice_prewarm_finished)
         self._prewarm_pool.failed.connect(self._on_slice_prewarm_failed)
+
+    def hideEvent(self, event):
+        # A tab, popup or docking operation can swallow the real release.
+        # Use the capture-loss path so we never simulate a physical pen-up.
+        if self.dragging:
+            # A dock reflow can hide and immediately re-show its contents.
+            # Preserve that live gesture until the layout has settled.
+            if self.window().isVisible():
+                QTimer.singleShot(0, self._finish_hidden_drag)
+            else:
+                self.mouseReleaseEvent(None)
+        self._prewarm_timer.stop()
+        self._prewarm_pool.discard()
+        super().hideEvent(event)
+
+    def _finish_hidden_drag(self):
+        if self.dragging and not self.isVisible():
+            self.mouseReleaseEvent(None)
 
     def resizeEvent(self, event):
         """Invalidate cached ring image on resize and force a full repaint.

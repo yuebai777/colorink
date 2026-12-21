@@ -1536,6 +1536,9 @@ class LayoutMixin:
 
     def enterEvent(self, event):
         super().enterEvent(event)
+        self._recover_lost_release()
+
+    def _recover_lost_release(self):
         try:
             import win32api
             import win32con
@@ -1544,43 +1547,31 @@ class LayoutMixin:
             is_down = True
             
         if not is_down:
+            # Tablet drags can cross a window boundary without ever setting
+            # VK_LBUTTON. Only the tablet's release can settle that slider.
+            pen_ref = getattr(self, "_slider_pen_down", None)
+            pen_slider = pen_ref() if pen_ref is not None else None
             if hasattr(self, 'slider_widgets'):
                 for chan, (slider, _) in self.slider_widgets.items():
-                    if slider.isSliderDown():
+                    if slider is not pen_slider and slider.isSliderDown():
                         slider.setSliderDown(False)
             
-            wheel_dragging = hasattr(self, 'color_wheel') and bool(self.color_wheel.dragging)
-            for _wp in (getattr(self, 'wheel_panels', None) or {}).values():
-                if getattr(getattr(_wp, 'wheel', None), 'dragging', None):
-                    wheel_dragging = True
-            lab_dragging = hasattr(self, 'lab_square') and bool(self.lab_square.dragging)
-            lab_drags = standalone_lab_drags(self)
-            if lab_drags:
-                lab_dragging = True
-            
-            if wheel_dragging or lab_dragging:
-                if wheel_dragging:
-                    try:
-                        if hasattr(self, 'color_wheel') and self.color_wheel.dragging:
-                            self.color_wheel.mouseReleaseEvent(None)
-                        for _wp in (getattr(self, 'wheel_panels', None) or {}).values():
-                            if getattr(getattr(_wp, 'wheel', None), 'dragging', None):
-                                _wp.wheel.mouseReleaseEvent(None)
-                    except Exception:
-                        pass
-                if lab_dragging:
-                    try:
-                        if hasattr(self, 'lab_square') and self.lab_square.dragging:
-                            self.lab_square.mouseReleaseEvent(None)
-                    except Exception:
-                        pass
-                    for control in lab_drags:
-                        try:
-                            control.mouseReleaseEvent(None)
-                        except (RuntimeError, AttributeError):
-                            continue
-                    # Wheel and slider releases already commit via their Qt signals.
-                    self.on_interaction_finished()
+            # Every control already commits through its release signal. A
+            # second explicit commit duplicates history and host writes.
+            panels = (getattr(self, "wheel_panels", None) or {}).values()
+            controls = (
+                getattr(self, "color_wheel", None),
+                *(getattr(panel, "wheel", None) for panel in panels),
+                getattr(self, "lab_square", None),
+                getattr(self, "lab_slider", None),
+                *standalone_lab_drags(self),
+            )
+            for control in controls:
+                try:
+                    if control is not pen_slider and getattr(control, "dragging", False):
+                        control.mouseReleaseEvent(None)
+                except RuntimeError:  # An earlier release can retire a page.
+                    continue
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and not self.cfg.get("lockWindowSize", False):
@@ -1931,6 +1922,11 @@ class LayoutMixin:
             # Qt routes a tablet packet through QWindow before QWidget. Only
             # the widget knows whether its slider still has a commit pending.
             kind = event.type()
+            # Entering a torn-off panel never calls the main window's enterEvent.
+            if (kind == QEvent.Type.Enter and isinstance(watched, QWidget)
+                    and watched.isWindow()
+                    and watched in getattr(self, "_floating_windows_map", {}).values()):
+                self._recover_lost_release()
             if (kind in (QEvent.Type.TabletPress, QEvent.Type.TabletRelease, QEvent.Type.TabletMove)
                     and getattr(getattr(self, "picker_overlay", None), "is_active", False)):
                 # The picker owns the blank cursor and the delayed hand-back.

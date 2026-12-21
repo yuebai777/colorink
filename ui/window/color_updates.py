@@ -132,7 +132,7 @@ def lab_lightness_range(mode, a, b, lightness, include_current=False):
     """Vertical L-bar mask, shared only for identical native coordinates."""
     def in_gamut(L):
         if mode == "oklab":
-            r, g, bv = oklab_to_rgb(L / 100.0, a, b)
+            r, g, bv = oklab_to_rgb(L / 100.0, a, b, snap_gray=False)
         else:
             r, g, bv = lab_to_rgb(L, a, b)
         return 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= bv <= 255.0
@@ -862,30 +862,22 @@ class ColorUpdatesMixin:
         a_val = self.slider_widgets["a_oklab"][0].value() / 100.0
         b_val = self.slider_widgets["b_oklab"][0].value() / 100.0
 
-        # L_oklab — fixed a, b, L varies 0→1
-        okl0_r, okl0_g, okl0_b = oklab_to_rgb(0.0, a_val, b_val)
-        okl_mid_r, okl_mid_g, okl_mid_b = oklab_to_rgb(0.5, a_val, b_val)
-        okl1_r, okl1_g, okl1_b = oklab_to_rgb(1.0, a_val, b_val)
+        self._set_oklab_gradients(L_cur, a_val, b_val)
+
+    def _set_oklab_gradients(self, lightness, a, b):
+        """Use the same colour conversion for slider edits and projected picks."""
+        def swatch(level, a_val, b_val):
+            rgb = oklab_to_rgb(level, a_val, b_val, snap_gray=False)
+            return QColor(*(int(max(0, min(255, c))) for c in rgb))
+
         self.slider_widgets["L_oklab"][0].set_gradient([
-            (0.0, QColor(int(max(0, min(255, okl0_r))), int(max(0, min(255, okl0_g))), int(max(0, min(255, okl0_b))))),
-            (0.5, QColor(int(max(0, min(255, okl_mid_r))), int(max(0, min(255, okl_mid_g))), int(max(0, min(255, okl_mid_b))))),
-            (1.0, QColor(int(max(0, min(255, okl1_r))), int(max(0, min(255, okl1_g))), int(max(0, min(255, okl1_b))))),
+            (level, swatch(level, a, b)) for level in (0., .5, 1.)
         ])
-
-        # a_oklab — fixed L, b, a varies -0.4→0.4
-        oka0_r, oka0_g, oka0_b = oklab_to_rgb(L_cur, -0.4, b_val)
-        oka1_r, oka1_g, oka1_b = oklab_to_rgb(L_cur, 0.4, b_val)
         self.slider_widgets["a_oklab"][0].set_gradient([
-            (0.0, QColor(int(max(0, min(255, oka0_r))), int(max(0, min(255, oka0_g))), int(max(0, min(255, oka0_b))))),
-            (1.0, QColor(int(max(0, min(255, oka1_r))), int(max(0, min(255, oka1_g))), int(max(0, min(255, oka1_b))))),
+            (0., swatch(lightness, -.4, b)), (1., swatch(lightness, .4, b))
         ])
-
-        # b_oklab — fixed L, a, b varies -0.4→0.4
-        okb0_r, okb0_g, okb0_b = oklab_to_rgb(L_cur, a_val, -0.4)
-        okb1_r, okb1_g, okb1_b = oklab_to_rgb(L_cur, a_val, 0.4)
         self.slider_widgets["b_oklab"][0].set_gradient([
-            (0.0, QColor(int(max(0, min(255, okb0_r))), int(max(0, min(255, okb0_g))), int(max(0, min(255, okb0_b))))),
-            (1.0, QColor(int(max(0, min(255, okb1_r))), int(max(0, min(255, okb1_g))), int(max(0, min(255, okb1_b))))),
+            (0., swatch(lightness, a, -.4)), (1., swatch(lightness, a, .4))
         ])
 
     def _on_lab_lightness_changed(self, lightness):
@@ -943,6 +935,8 @@ class ColorUpdatesMixin:
         for page in standalone_lab_pages(self):
             try:
                 square = page.lab_square
+                if not square.isVisible():
+                    continue
                 square.schedule_full_prewarm(50)
                 square.update()
             except (RuntimeError, AttributeError):
@@ -1201,33 +1195,9 @@ class ColorUpdatesMixin:
             (1.0, QColor(max(0, min(255, int(blab1_r))), max(0, min(255, int(blab1_g))), max(0, min(255, int(blab1_b)))))
         ])
 
-        # 13) L_oklab Slider (L from 0 to 1 mapped to slider 0-100)
         if self.slider_containers.get("OKLab", QWidget()).isVisible():
-            okl0_r, okl0_g, okl0_b = oklab_to_rgb(0.0, a_oklab, b_oklab)
-            okl_mid_r, okl_mid_g, okl_mid_b = oklab_to_rgb(0.5, a_oklab, b_oklab)
-            okl1_r, okl1_g, okl1_b = oklab_to_rgb(1.0, a_oklab, b_oklab)
-            self.slider_widgets["L_oklab"][0].set_gradient([
-                (0.0, QColor(int(max(0, min(255, okl0_r))), int(max(0, min(255, okl0_g))), int(max(0, min(255, okl0_b))))),
-                (0.5, QColor(int(max(0, min(255, okl_mid_r))), int(max(0, min(255, okl_mid_g))), int(max(0, min(255, okl_mid_b))))),
-                (1.0, QColor(int(max(0, min(255, okl1_r))), int(max(0, min(255, okl1_g))), int(max(0, min(255, okl1_b)))))
-            ])
+            self._set_oklab_gradients(L_oklab, a_oklab, b_oklab)
 
-            # 14) a_oklab Slider (a from -0.4 to 0.4 mapped to slider -40..40)
-            oka0_r, oka0_g, oka0_b = oklab_to_rgb(L_oklab, -0.4, b_oklab)
-            oka1_r, oka1_g, oka1_b = oklab_to_rgb(L_oklab, 0.4, b_oklab)
-            self.slider_widgets["a_oklab"][0].set_gradient([
-                (0.0, QColor(int(max(0, min(255, oka0_r))), int(max(0, min(255, oka0_g))), int(max(0, min(255, oka0_b))))),
-                (1.0, QColor(int(max(0, min(255, oka1_r))), int(max(0, min(255, oka1_g))), int(max(0, min(255, oka1_b)))))
-            ])
-
-            # 15) b_oklab Slider
-            okb0_r, okb0_g, okb0_b = oklab_to_rgb(L_oklab, a_oklab, -0.4)
-            okb1_r, okb1_g, okb1_b = oklab_to_rgb(L_oklab, a_oklab, 0.4)
-            self.slider_widgets["b_oklab"][0].set_gradient([
-                (0.0, QColor(int(max(0, min(255, okb0_r))), int(max(0, min(255, okb0_g))), int(max(0, min(255, okb0_b))))),
-                (1.0, QColor(int(max(0, min(255, okb1_r))), int(max(0, min(255, okb1_g))), int(max(0, min(255, okb1_b)))))
-            ])
-        
         if self.slider_containers.get("OKLCh", QWidget()).isVisible():
             self._update_oklch_slider_gradients()
 
@@ -1322,7 +1292,7 @@ class ColorUpdatesMixin:
         if a_fixed is None or b_fixed is None:
             return 0, 100
         def in_gamut(L):
-            rr, gg, bb = oklab_to_rgb(L / 100.0, a_fixed, b_fixed)
+            rr, gg, bb = oklab_to_rgb(L / 100.0, a_fixed, b_fixed, snap_gray=False)
             return 0.0 <= rr <= 255.0 and 0.0 <= gg <= 255.0 and 0.0 <= bb <= 255.0
         current_L = None
         if "L_oklab" in self.slider_widgets:
@@ -1584,7 +1554,7 @@ class ColorUpdatesMixin:
         if (source == "init"
                 or (source != "lab" or lab_source is not self.lab_square)
                 and self.lab_square.isVisible()):
-            sync_lab_color(self, rgb_float=rgb_float, oklab=oklab)
+            sync_lab_color(self, rgb_float=rgb_float, oklab=oklab, lab=lab)
         # Every standalone LAB page follows the same central colour; the page
         # that produced this event already has it and is skipped.
         for lab_page in standalone_lab_pages(self):

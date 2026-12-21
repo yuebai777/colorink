@@ -169,121 +169,65 @@ class ColorWheelInteractionMixin:
         return "hsv", (self.h, self.s, self.v)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            # Issue #5：数位笔可能以普通鼠标事件到达 Qt，仅监听 TabletRelease 会漏掉。
-            # 在选色回调可能改变前台之前记住绘画窗口，并让上一次选色的延迟回调失效。
-            self._wintab_target = photoshop_wintab.capture_wheel_target()
-            self._clear_drag_anchor(keep_rgb_plane=True)
-            ringless = self._is_ringless()
-
-            if ringless:
-                # ── ringless: no hue ring; only slice-drag possible ──
-                sg = self.get_slice_geometry()
-                pos = event.position()
-                px, py = pos.x(), pos.y()
-                if not self._is_point_in_active_slice(px, py, sg.center_x, sg.center_y, sg.radius):
-                    return  # click outside slice — no drag starts
-
-                # Dispatch to mode-specific handler (same logic as full mode)
-                if self.wheel_mode in ("triangle", "hls-triangle"):
-                    self.dragging = self.wheel_mode
-                    if self.wheel_mode == "triangle":
-                        self.handle_triangle_drag(px, py, sg.center_x, sg.center_y, sg.radius)
-                    else:
-                        self.handle_hls_triangle_drag(px, py, sg.center_x, sg.center_y, sg.radius)
-                elif self.wheel_mode == "rgb-slice":
-                    self.dragging = "rgb-slice"
-                    self.handle_rgb_slice_drag(px, py, sg.center_x, sg.center_y, sg.radius)
-                elif self.wheel_mode == "oklch-slice":
-                    self.dragging = "oklch-slice"
-                    self.handle_oklch_slice_drag(px, py, sg.center_x, sg.center_y, sg.radius)
-                else:
-                    half = square_half(sg.radius)
-                    if self.wheel_mode == "vhsv-square":
-                        self.dragging = "vhsv-square"
-                        self.handle_vhsv_square_drag(px, py, sg.center_x, sg.center_y, half)
-                    elif self.wheel_mode == "hsv-square":
-                        self.dragging = "hsv-square"
-                        self.handle_hsv_square_drag(px, py, sg.center_x, sg.center_y, half)
-                    else:
-                        self.dragging = "square"
-                        self.handle_square_drag(px, py, sg.center_x, sg.center_y, half)
-
-                if self.dragging:
-                    self.setCursor(Qt.CursorShape.BlankCursor)
+        if event.button() != Qt.MouseButton.LeftButton or self.dragging:
+            return
+        pos = event.position()
+        px, py = pos.x(), pos.y()
+        mode = self.wheel_mode
+        if self._is_ringless():
+            sg = self.get_slice_geometry()
+            cx, cy, radius = sg.center_x, sg.center_y, sg.radius
+            if not self._is_point_in_active_slice(px, py, cx, cy, radius):
                 return
+        else:
+            cx, cy, _, outer, inner, radius = self.get_wheel_geometry()
+            distance = math.hypot(px - cx, py - cy)
+            if distance > outer + 4:
+                return
+            if distance >= inner:
+                mode = "hue"
 
-            # ── full mode: legacy flow ──
-            cx, cy, _, outer_radius, inner_radius, triangle_radius = self.get_wheel_geometry()
-            pos = event.position()
-            dx = pos.x() - cx
-            dy = pos.y() - cy
-            d = math.sqrt(dx*dx + dy*dy)
-
-            if inner_radius <= d <= outer_radius + 4:
-                self.dragging = "hue"
-                self.handle_hue_drag(pos.x(), pos.y(), cx, cy)
-            elif d < inner_radius:
-                if self.wheel_mode in ("triangle", "hls-triangle"):
-                    self.dragging = self.wheel_mode
-                    if self.wheel_mode == "triangle":
-                        self.handle_triangle_drag(pos.x(), pos.y(), cx, cy, triangle_radius)
-                    else:
-                        self.handle_hls_triangle_drag(pos.x(), pos.y(), cx, cy, triangle_radius)
-                elif self.wheel_mode == "rgb-slice":
-                    self.dragging = "rgb-slice"
-                    self.handle_rgb_slice_drag(pos.x(), pos.y(), cx, cy, triangle_radius)
-                elif self.wheel_mode == "oklch-slice":
-                    self.dragging = "oklch-slice"
-                    self.handle_oklch_slice_drag(pos.x(), pos.y(), cx, cy, triangle_radius)
-                else:
-                    half = square_half(triangle_radius)
-                    if self.wheel_mode == "vhsv-square":
-                        self.dragging = "vhsv-square"
-                        self.handle_vhsv_square_drag(pos.x(), pos.y(), cx, cy, half)
-                    elif self.wheel_mode == "hsv-square":
-                        self.dragging = "hsv-square"
-                        self.handle_hsv_square_drag(pos.x(), pos.y(), cx, cy, half)
-                    else:
-                        self.dragging = "square"
-                        self.handle_square_drag(pos.x(), pos.y(), cx, cy, half)
-
-            if self.dragging:
-                self.setCursor(Qt.CursorShape.BlankCursor)
+        # Capture the pen target before any callbacks can change focus.
+        self._wintab_target = photoshop_wintab.capture_wheel_target()
+        self._clear_drag_anchor(keep_rgb_plane=True)
+        self.dragging = mode if mode in (
+            "hue", "triangle", "hls-triangle", "rgb-slice", "oklch-slice", "hsv-square", "vhsv-square"
+        ) else "square"
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self.interactionStarted.emit()
+        self._drag_at(px, py, cx, cy, radius)
 
     def mouseMoveEvent(self, event):
-        if self.dragging:
-            ringless = self._is_ringless()
-            if ringless:
-                sg = self.get_slice_geometry()
-                pos = event.position()
-                px, py = pos.x(), pos.y()
-                cx, cy, r = sg.center_x, sg.center_y, sg.radius
-            else:
-                cx, cy, _, _, _, triangle_radius = self.get_wheel_geometry()
-                pos = event.position()
-                px, py = pos.x(), pos.y()
-                r = triangle_radius
+        if not self.dragging:
+            return
+        if self._is_ringless():
+            sg = self.get_slice_geometry()
+            cx, cy, radius = sg.center_x, sg.center_y, sg.radius
+        else:
+            cx, cy, _, _, _, radius = self.get_wheel_geometry()
+        pos = event.position()
+        self._drag_at(pos.x(), pos.y(), cx, cy, radius)
 
-            if self.dragging == "hue":
-                self.handle_hue_drag(px, py, cx, cy)
-            elif self.dragging == "triangle":
-                self.handle_triangle_drag(px, py, cx, cy, r)
-            elif self.dragging == "hls-triangle":
-                self.handle_hls_triangle_drag(px, py, cx, cy, r)
-            elif self.dragging == "rgb-slice":
-                self.handle_rgb_slice_drag(px, py, cx, cy, r)
-            elif self.dragging == "oklch-slice":
-                self.handle_oklch_slice_drag(px, py, cx, cy, r)
-            elif self.dragging == "square":
-                half = square_half(r)
-                self.handle_square_drag(px, py, cx, cy, half)
-            elif self.dragging == "hsv-square":
-                half = square_half(r)
-                self.handle_hsv_square_drag(px, py, cx, cy, half)
-            elif self.dragging == "vhsv-square":
-                half = square_half(r)
-                self.handle_vhsv_square_drag(px, py, cx, cy, half)
+    def _drag_at(self, px, py, cx, cy, r):
+        if self.dragging == "hue":
+            self.handle_hue_drag(px, py, cx, cy)
+        elif self.dragging == "triangle":
+            self.handle_triangle_drag(px, py, cx, cy, r)
+        elif self.dragging == "hls-triangle":
+            self.handle_hls_triangle_drag(px, py, cx, cy, r)
+        elif self.dragging == "rgb-slice":
+            self.handle_rgb_slice_drag(px, py, cx, cy, r)
+        elif self.dragging == "oklch-slice":
+            self.handle_oklch_slice_drag(px, py, cx, cy, r)
+        elif self.dragging == "square":
+            half = square_half(r)
+            self.handle_square_drag(px, py, cx, cy, half)
+        elif self.dragging == "hsv-square":
+            half = square_half(r)
+            self.handle_hsv_square_drag(px, py, cx, cy, half)
+        elif self.dragging == "vhsv-square":
+            half = square_half(r)
+            self.handle_vhsv_square_drag(px, py, cx, cy, half)
 
     def mouseReleaseEvent(self, event):
         # Issue #5：先取走目标，避免 end_drag 发出 interactionFinished 时重入。
@@ -298,6 +242,8 @@ class ColorWheelInteractionMixin:
                 photoshop_wintab.release_wheel_target(target)
 
     def end_drag(self):
+        if not self.dragging:
+            return
         self.dragging = None
         self._drag_oklch_position = None
         self._drag_ring_hue = None

@@ -71,10 +71,19 @@ class ColorWheelPrewarmMixin:
                 delattr(self, attr)
 
     def prewarm_all_slices(self) -> None:
-        """Queue one background full-resolution render for every module slice."""
+        """Explicit warmup for a wheel that switches modes in place."""
+        self._prewarm_slices((self.wheel_mode,) + tuple(
+            mode for mode in self._PREWARM_MODES if mode != self.wheel_mode
+        ))
+
+    def _prewarm_visible_slice(self) -> None:
+        # Each module owns a different widget, even after tear-off. Other
+        # modules can never consume entries cached on this one.
+        if self.isVisible():
+            self._prewarm_slices((self.wheel_mode,))
+
+    def _prewarm_slices(self, modes) -> None:
         self._prewarm_pool.discard()
-        # Don't run five redundant CPU conversions per wheel after each
-        # gesture when the live GPU path is already within the frame budget.
         if (picker_renderer.renderer.status == "gpu"
                 and getattr(self, "_slice_cost_ms", 0) <= self._SLICE_BUDGET_MS):
             return
@@ -83,10 +92,7 @@ class ColorWheelPrewarmMixin:
         self._prewarm_generation += 1
         generation = self._prewarm_generation
         pixel_ratio = max(1.0, self.devicePixelRatioF())
-        ordered_modes = (self.wheel_mode,) + tuple(
-            mode for mode in self._PREWARM_MODES if mode != self.wheel_mode
-        )
-        for mode in ordered_modes:
+        for mode in modes:
             if mode not in self._PREWARM_MODES:
                 continue
             geometry = self.get_slice_geometry(mode)

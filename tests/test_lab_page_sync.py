@@ -22,7 +22,7 @@ from ui.window.sync_mixin import SyncMixin
 def _page(mode):
     window = SimpleNamespace(_title_override=None, _update_window_title=Mock())
     return SimpleNamespace(
-        lab_square=SimpleNamespace(render_mode=mode, dragging=False,
+        lab_square=SimpleNamespace(render_mode=mode, dragging=False, isVisible=lambda: True,
                                    schedule_full_prewarm=Mock(), update=Mock()),
         lab_slider=SimpleNamespace(dragging=False), preview=object(),
         sync_lab_settings=Mock(), _sync_lab_from_owner=Mock(),
@@ -143,7 +143,9 @@ def test_lost_release_clears_all_dragging_controls(pair, monkeypatch):
     window.enterEvent(None)
     for control in controls:
         control.mouseReleaseEvent.assert_called_once_with(None)
-    window.on_interaction_finished.assert_called_once_with()
+    # Each real control emits interactionFinished on release. The recovery
+    # handler must never commit an additional colour itself.
+    window.on_interaction_finished.assert_not_called()
 
 
 def test_prewarm_both_pages_once_on_release(pair):

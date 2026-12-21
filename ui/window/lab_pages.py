@@ -55,7 +55,7 @@ def docked_lab_pages(owner) -> tuple:
     return tuple(page for page in pages.values() if _live(page))
 
 
-def sync_lab_color(owner, page=None, *, rgb_float=None, oklab=None) -> None:
+def sync_lab_color(owner, page=None, *, rgb_float=None, oklab=None, lab=None) -> None:
     """Restore a plane and its L bar without emitting a pick or rounding to RGB8.
 
     With no page this targets the primary view. A live projection can pass
@@ -70,14 +70,23 @@ def sync_lab_color(owner, page=None, *, rgb_float=None, oklab=None) -> None:
         color = getattr(getattr(owner, "color_state", None), "current", None)
         if color is not None:
             rgb_float, oklab = color.rgb_float, color.oklab
+            lab = getattr(color, "lab", None)
         else:
             rgb_float = getattr(owner, "current_rgb", None)
-    if oklab is not None and square.render_mode == "oklab":
-        square.set_oklab(*oklab, block_signals=True)
-    elif rgb_float is not None:
-        square.set_color(*rgb_float, block_signals=True)
-    else:
-        return
+    # Showing a tab or changing the renderer must not turn a selected
+    # harmony dot into a new anchor. Compare native values before the RGB
+    # round trip, allowing only floating-point noise from polar conversion.
+    is_oklab = getattr(square, "render_mode", None) == "oklab"
+    native = oklab if is_oklab else lab
+    unchanged = (native is not None and getattr(square, "shape", None) == "disc"
+                 and all(abs(a - b) < 1e-9 for a, b in zip(square.native_color_values()[1], native)))
+    if not unchanged:
+        if oklab is not None and is_oklab:
+            square.set_oklab(*oklab, block_signals=True)
+        elif rgb_float is not None:
+            square.set_color(*rgb_float, block_signals=True)
+        else:
+            return
     slider = getattr(page, "lab_slider", None)
     if slider is not None:
         slider.set_lightness(square.L)

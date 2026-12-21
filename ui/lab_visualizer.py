@@ -40,6 +40,7 @@ from ui.lab_prewarm import (
 class LabSquare(QWidget):
     # Emits (r, g, b)
     colorChanged = pyqtSignal(int, int, int)
+    interactionStarted = pyqtSignal()
     interactionFinished = pyqtSignal()
     # Emitted whenever the painted plane box may have moved or resized
     # (resize, avoid_top, shape switch) so MainWindow can re-align the
@@ -139,6 +140,14 @@ class LabSquare(QWidget):
         # _RESIZE_QUANTUM_PX); _last_full_px is how that is noticed.
         self._resize_settles_at = 0.0
         self._last_full_px = 0
+
+    def hideEvent(self, event):
+        if self.dragging:
+            self.mouseReleaseEvent(None)
+        self._prewarm_timer.stop()
+        self._prewarm_pool.discard()
+        self._prewarm_inflight = False
+        super().hideEvent(event)
 
     def resizeEvent(self, event):
         cached_size = None
@@ -905,10 +914,11 @@ class LabSquare(QWidget):
         self._press_origin = QPointF(pos) if on_point else None
         self._drag_armed = False
         self.dragging = True
+        self.interactionStarted.emit()
         self.setCursor(Qt.CursorShape.BlankCursor)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and not self.dragging:
             pos = event.position()
             # A harmony dot (including the anchor when it is currently a small
             # dot) is clickable as a *selection*: it becomes the current main
@@ -971,6 +981,8 @@ class LabSquare(QWidget):
         self.end_drag()
 
     def end_drag(self):
+        if not self.dragging:
+            return
         self.dragging = False
         self._drag_from_dot = False
         self._press_on_point = False
@@ -1201,7 +1213,14 @@ class LabSlider(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255) if self.L < 50.0 else QColor(0, 0, 0), 2))
         painter.drawLine(0, cy, w, cy)
 
+    def hideEvent(self, event):
+        if self.dragging:
+            self._end_drag()
+        super().hideEvent(event)
+
     def _begin_drag(self, pos):
+        if self.dragging:
+            return
         self.dragging = True
         self.setCursor(Qt.CursorShape.BlankCursor)
         self.interactionStarted.emit()

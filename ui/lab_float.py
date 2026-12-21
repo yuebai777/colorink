@@ -25,24 +25,6 @@ LAB_SWATCH_KEYS = {
 }
 
 
-class _PageLabSquare(LabSquare):
-    """Make plane drags participate in the same session as the L slider."""
-
-    def _begin_press(self, pos, on_point):
-        session = getattr(self, "_color_session", None)
-        if session is not None and not self.dragging:
-            session.begin_interaction()
-        super()._begin_press(pos, on_point)
-
-    def end_drag(self):
-        if not self.dragging:  # a hide or lost-release recovery already ended it
-            return
-        session = getattr(self, "_color_session", None)
-        if session is not None:
-            session.end_interaction()
-        super().end_drag()
-
-
 class FloatingLabPage(QWidget):
     """One canvas and its controls; a dock never borrows a floating page."""
 
@@ -63,12 +45,14 @@ class FloatingLabPage(QWidget):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
 
-        self.lab_square = _PageLabSquare(self)
+        self.lab_square = LabSquare(self)
         self.lab_square.setSizePolicy(QSizePolicy.Policy.Expanding,
                                       QSizePolicy.Policy.Expanding)
         session = getattr(owner, "color_session", None)
         if session is not None:
             self.lab_square._color_session = session
+            self.lab_square.interactionStarted.connect(session.begin_interaction)
+            self.lab_square.interactionFinished.connect(session.end_interaction)
         box.addWidget(self.lab_square, 1)
 
         cfg = getattr(owner, "cfg", {}) or {}
@@ -149,14 +133,6 @@ class FloatingLabPage(QWidget):
         self.sync_lab_settings()
         self._sync_lab_from_owner()
         self.sync_from_owner()
-
-    def hideEvent(self, event):
-        # A tab switch can swallow the release. Balance the shared session
-        # before parking the controls, or future colour writes stay deferred.
-        for control in (self.lab_square, self.lab_slider):
-            if control.dragging:
-                control.mouseReleaseEvent(None)
-        super().hideEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

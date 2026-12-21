@@ -459,6 +459,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
             _panel.wheel.sv_lock = self.sv_lock
             _panel.shown.connect(self._on_wheel_panel_shown)
             _panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
+            _panel.wheel.interactionStarted.connect(self.color_session.begin_interaction)
+            _panel.wheel.interactionFinished.connect(self.color_session.end_interaction)
             _panel.wheel.interactionFinished.connect(self.on_interaction_finished)
             self.wheel_panels[_module_key] = _panel
             self.wheel_stack.addWidget(_panel)
@@ -505,6 +507,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         
         self.lab_square = LabSquare()
         self.lab_square.colorChanged.connect(self.on_lab_square_color_changed)
+        self.lab_square.interactionStarted.connect(self.color_session.begin_interaction)
+        self.lab_square.interactionFinished.connect(self.color_session.end_interaction)
         self.lab_square.interactionFinished.connect(self.on_interaction_finished)
         # Whenever the plane's box moves (resize, preview-box avoidance,
         # square ⇄ disc) the lightness bar must be re-aligned with it.
@@ -524,13 +528,13 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         
         self.lab_slider = LabSlider()
         self.lab_slider.lightnessChanged.connect(self._on_lab_lightness_changed)
-        self.lab_slider.interactionFinished.connect(self.on_interaction_finished)
         # Feed the shared session: the LAB plane asks it whether anything is
         # being dragged instead of reaching up to this window for the answer.
         self.lab_slider.interactionStarted.connect(
             self.color_session.begin_interaction)
         self.lab_slider.interactionFinished.connect(
             self.color_session.end_interaction)
+        self.lab_slider.interactionFinished.connect(self.on_interaction_finished)
         slider_col_layout.addWidget(self.lab_slider)
         
         self.lab_layout.addWidget(self.lab_square, stretch=1)

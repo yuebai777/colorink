@@ -4,11 +4,12 @@
 
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtGui import QEnterEvent, QMouseEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from ui.lab_visualizer import LabSlider
+from ui.panels import registry
 from ui.window import layout
 from .test_docked_wheel_sync import app, w  # noqa: F401
 from .test_float_slider_properties import _scroll
@@ -100,6 +101,19 @@ def test_unmarked_mouse_up_does_not_commit_live_pen_drag(w, pen, handoff, sync):
     send_pen(slider, pen, QEvent.Type.TabletMove, 180, 15)
     send_pen(slider, pen, QEvent.Type.TabletRelease, 180, 15)
     assert len(sync.calls) == 1 and sync.calls[0]["rgb"][0] > 200
+    assert handoff == ["capture", ("restore", False, 1)]
+
+
+@pytest.mark.parametrize("lab", [False, True])
+def test_entering_float_during_pen_drag_ignores_mouse_button_state(w, pen, handoff, sync, monkeypatch, lab):
+    assert w.float_lab_view(pid=registry.OKLAB_FLOAT_ID)
+    window = w.floating_windows()[registry.OKLAB_FLOAT_ID]
+    slider = w._floating_lab_pages[registry.OKLAB_FLOAT_ID].lab_slider if lab else w.slider_widgets["R"][0]
+    monkeypatch.setattr("win32api.GetKeyState", lambda key: 0)
+    send_pen(slider, pen, QEvent.Type.TabletPress, 8, 15)
+    QApplication.sendEvent(window, QEnterEvent(QPointF(), QPointF(), QPointF()))
+    assert w.color_session.interacting and not sync.calls
+    send_pen(slider, pen, QEvent.Type.TabletRelease, 8, 15)
     assert handoff == ["capture", ("restore", False, 1)]
 
 
