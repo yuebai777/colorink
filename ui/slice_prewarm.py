@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
-from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
+from ui import picker_renderer as gpu
 from ui.color_conversions import (
     find_max_lab_c,
     lab_to_linear_array,
@@ -14,6 +16,11 @@ from ui.color_conversions import (
     srgb_encode_u8,
 )
 from ui.color_wheel_geometry import hsv_to_rgb, oklch_slice, square_half
+
+SLICE_KINDS = {
+    "hsv-square": gpu.HSV, "hsl-square": gpu.HSL, "vhsv-square": gpu.VHSV,
+    "hls-triangle": gpu.HLS_TRIANGLE, "rgb-slice": gpu.RGB, "oklch-slice": gpu.OKLCH,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +39,7 @@ class SlicePrewarmRequest:
     # Render at 1/subsample of the device resolution. The caller upscales
     # the returned image to the logical size for interactive paints.
     subsample: int = 1
+    live: bool = False  # Live Qt clips the opaque texture. Thumbnails need raster alpha.
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,34 +51,9 @@ class SlicePrewarmResult:
     height: int
     image_width: int
     image_height: int
-    image_bytes: bytes
+    image_bytes: bytes | memoryview
     # RGB boundary at the interior divisions of the white-to-black axis.
     edge_x: tuple[float, ...] | None = None
-
-
-class SlicePrewarmSignals(QObject):
-    finished = pyqtSignal(object)
-    failed = pyqtSignal(object)
-
-
-class SlicePrewarmTask(QRunnable):
-    def __init__(self, request: SlicePrewarmRequest) -> None:
-        super().__init__()
-        self.request = request
-        self.signals = SlicePrewarmSignals()
-
-    def run(self) -> None:
-        try:
-            result = render_slice(self.request)
-            try:
-                self.signals.finished.emit(result)
-            except RuntimeError:
-                pass
-        except Exception as exc:  # pragma: no cover - defensive worker boundary
-            try:
-                self.signals.failed.emit((self.request, repr(exc)))
-            except RuntimeError:
-                pass
 
 
 def render_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
@@ -177,6 +160,14 @@ def _render_square(request: SlicePrewarmRequest, mode: str) -> SlicePrewarmResul
     subsample = max(1, int(request.subsample))
     image_width = max(1, int(round(width * ratio)) // subsample)
     image_height = max(1, int(round(height * ratio)) // subsample)
+    if request.live:
+        kind = SLICE_KINDS[mode]
+        pure = colorsys.hsv_to_rgb(request.hue % 360 / 360, 1, 1)
+        pixels = gpu.renderer.render(image_width, image_height, kind, (0, 0, 0, 0, *pure, 0))
+        if pixels is not None:
+            return SlicePrewarmResult(request, int(round(request.center_x - half)),
+                                      int(round(request.center_y - half)), width, height,
+                                      image_width, image_height, pixels)
     x = np.linspace(0.0, 1.0, image_width, dtype=np.float32)
     y = np.linspace(1.0, 0.0, image_height, dtype=np.float32)
     xx, yy = np.meshgrid(x, y)
@@ -221,6 +212,14 @@ def _render_hls_triangle(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     image_width = max(1, int(round(width * ratio)) // subsample)
     image_height = max(1, int(round(height * ratio)) // subsample)
     hy = request.radius * 0.866
+    if request.live:
+        pure = colorsys.hsv_to_rgb(request.hue % 360 / 360, 1, 1)
+        span = 3.0 * request.radius
+        params = ((min_x - request.center_x + request.radius / 2) / span,
+                  min_y - request.center_y, width / span, height, *pure, .5 / hy)
+        pixels = gpu.renderer.render(image_width, image_height, gpu.HLS_TRIANGLE, params)
+        if pixels is not None:
+            return SlicePrewarmResult(request, min_x, min_y, width, height, image_width, image_height, pixels)
     grid_x = _pixel_centres(min_x, width, image_width)[None, :]
     grid_y = _pixel_centres(min_y, height, image_height)[:, None]
     lightness = np.clip((request.center_y + hy - grid_y) / (2.0 * hy), 0.0, 1.0)
@@ -242,6 +241,25 @@ def _render_hls_triangle(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     )
 
 
+@lru_cache(maxsize=128)
+def _rgb_profile(hue, radius, min_x, height):
+    # Match the hue ray used by the indicator and boundary snapping.
+    _, a_p, b_p = rgb_to_lab(*hsv_to_rgb(hue, 100.0, 100.0))
+    pure_c = float(np.hypot(a_p, b_p))
+    a_dir = a_p / pure_c if pure_c > 0.001 else 0.0
+    b_dir = b_p / pure_c if pure_c > 0.001 else 0.0
+    max_c = max(find_max_lab_c(20.0, a_dir, b_dir), find_max_lab_c(50.0, a_dir, b_dir), find_max_lab_c(80.0, a_dir, b_dir))
+    scale = (radius * 1.05) / max(max_c, 0.001)
+    # Search every logical row regardless of preview resolution. Preserve
+    # fractional positions until Qt rasterises the path at the screen DPI.
+    levels = np.linspace(100.0, 0.0, height + 2)[1:-1]
+    limits = gpu.native_lab_limits(levels, a_dir, b_dir)
+    if limits is None:
+        limits = max_chroma_array(levels, a_dir, b_dir, "lab")
+    edge_x = tuple((min_x + limits * scale).tolist())
+    return a_dir, b_dir, scale, edge_x
+
+
 def _render_rgb_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     min_x, min_y, width, height = _triangle_bounds(request, 1.5)
     ratio = max(1.0, request.pixel_ratio)
@@ -249,13 +267,14 @@ def _render_rgb_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     image_width = max(1, int(round(width * ratio)) // subsample)
     image_height = max(1, int(round(height * ratio)) // subsample)
     hy = request.radius * 0.866
-    # Match the hue ray used by the indicator and boundary snapping.
-    _, a_p, b_p = rgb_to_lab(*hsv_to_rgb(request.hue, 100.0, 100.0))
-    pure_c = float(np.hypot(a_p, b_p))
-    a_dir = a_p / pure_c if pure_c > 0.001 else 0.0
-    b_dir = b_p / pure_c if pure_c > 0.001 else 0.0
-    max_c = max(find_max_lab_c(20.0, a_dir, b_dir), find_max_lab_c(50.0, a_dir, b_dir), find_max_lab_c(80.0, a_dir, b_dir))
-    scale = (request.radius * 1.05) / max(max_c, 0.001)
+    a_dir, b_dir, scale, edge_x = _rgb_profile(request.hue, request.radius, min_x, height)
+    if request.live:
+        params = (0, (request.center_y + hy - min_y) / (2 * hy), width / scale,
+                  -height / (2 * hy), a_dir, b_dir, 0, 0)
+        pixels = gpu.renderer.render(image_width, image_height, gpu.RGB, params)
+        if pixels is not None:
+            return SlicePrewarmResult(request, min_x, min_y, width, height,
+                                      image_width, image_height, pixels, edge_x)
     x = _pixel_centres(min_x, width, image_width)[None, :]
     y = _pixel_centres(min_y, height, image_height)[:, None]
     lightness = np.clip((request.center_y + hy - y) / (2.0 * hy), 0.0, 1.0) * 100.0
@@ -264,11 +283,6 @@ def _render_rgb_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     b = chroma * b_dir
     red, green, blue = lab_to_linear_array(lightness, a, b)
 
-    # Search every logical row regardless of preview resolution. Preserve
-    # fractional positions until Qt rasterises the path at the screen DPI.
-    levels = np.linspace(100.0, 0.0, height + 2)[1:-1]
-    limits = max_chroma_array(levels, a_dir, b_dir, "lab")
-    edge_x = tuple((min_x + limits * scale).tolist())
     return SlicePrewarmResult(
         request=request, min_x=min_x, min_y=min_y, width=width, height=height,
         image_width=image_width, image_height=image_height,
@@ -290,12 +304,19 @@ def _render_oklch_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
     image_width = max(1, int(round(width * ratio)) // subsample)
     image_height = max(1, int(round(height * ratio)) // subsample)
     hue = request.hue % 360.0
+    angle = np.deg2rad(hue)
+    if request.live:
+        scale = request.scale or shape.scale
+        params = ((min_x - shape.left) / scale, (request.center_y + hy - min_y) / (2 * hy),
+                  width / scale, -height / (2 * hy), np.cos(angle), np.sin(angle), 0, 0)
+        pixels = gpu.renderer.render(image_width, image_height, gpu.OKLCH, params)
+        if pixels is not None:
+            return SlicePrewarmResult(request, min_x, min_y, width, height, image_width, image_height, pixels)
     # Sample pixel centres relative to the exact (subpixel) neutral axis.
     x = _pixel_centres(min_x, width, image_width)[None, :]
     y = _pixel_centres(min_y, height, image_height)[:, None]
     lightness = np.clip((request.center_y + hy - y) / (2.0 * hy), 0.0, 1.0)
     chroma = np.maximum(0.0, (x - shape.left) / (request.scale or shape.scale))
-    angle = np.deg2rad(hue)
     a = chroma * np.cos(angle)
     b = chroma * np.sin(angle)
     red, green, blue = oklab_to_linear_array(lightness, a, b)

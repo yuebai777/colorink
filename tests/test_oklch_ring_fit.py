@@ -41,7 +41,11 @@ def test_three_corners_match_hsv_clearance_for_every_hue_family(qapp, size):  # 
 
 
 @pytest.mark.parametrize("hue", [29, 109.77, 195, 255, 285])
-def test_tip_selection_and_warm_image_agree_after_resize(qapp, hue):  # noqa: F811
+def test_tip_selection_and_warm_image_agree_after_resize(qapp, hue, monkeypatch):  # noqa: F811
+    # The worker always uses CPU. Keep this byte-exact test on the same
+    # backend even if a previous main-window test started GPU detection.
+    from ui import picker_renderer
+    monkeypatch.setattr(picker_renderer, "renderer", picker_renderer.PickerRenderer())
     wheel = make_wheel(450, 480)
     wheel.set_wheel_mode("oklch-slice")
     positions = []

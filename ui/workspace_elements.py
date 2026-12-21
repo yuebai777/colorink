@@ -135,19 +135,6 @@ class PreviewChoice(QAbstractButton):
                 p.drawText(box, _CENTER, self.text())
 
 
-class _PreviewPlane(LabSquare):
-    """A still preview only needs the current L, not 101 startup gamut scans."""
-
-    def _precompute_bboxes(self):
-        pass
-
-    def _get_display_range(self):
-        key = self.render_mode, int(self.L)
-        if key not in self._bbox_table:
-            self._bbox_table[key] = self._compute_gamut_bbox(key[1])
-        return self._bbox_table[key]
-
-
 class PreviewHotspot(PickerIconButton):
     """Retain a hit target even where the live pane packs a control away."""
 
@@ -291,7 +278,7 @@ class ElementsEditor(PreviewWithSunLock):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._wheel = ColorWheel(self)
         self._grid = LabPane(self)
-        self._plane = _PreviewPlane(self._grid)
+        self._plane = LabSquare(self._grid)
         self._readout = ColorValueReadout(self)
         self._slider = LabSlider(self)
         for widget in (self._wheel, self._grid, self._plane, self._readout, self._slider):

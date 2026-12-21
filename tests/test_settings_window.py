@@ -381,6 +381,15 @@ class TestReorganizedSettings:
         assert eyedropper_page.isAncestorOf(sidebar.combo_picker_sample_size)
         assert eyedropper_page.isAncestorOf(sidebar.cb_picker_shortcuts_hint)
 
+    def test_picker_renderer_round_trip(self, sidebar):
+        combo = sidebar.combo_picker_renderer
+        assert combo.currentData() == "auto"
+        for mode in ("gpu", "cpu", "auto"):
+            combo.setCurrentIndex(combo.findData(mode))
+            assert load_hotkey_config()["pickerRenderer"] == mode
+            sidebar.refresh_ui()
+            assert combo.currentData() == mode
+
     def test_eyedropper_settings_round_trip(self, sidebar):
         idx = sidebar.combo_picker_sample_size.findData(5)
         assert idx >= 0

@@ -9,11 +9,10 @@ from typing import TypedDict
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QImage
 
-from ui.color_wheel_geometry import square_half
+from ui import picker_renderer
 from ui.slice_prewarm import (
     SlicePrewarmRequest,
     SlicePrewarmResult,
-    SlicePrewarmTask,
     render_slice,
 )
 
@@ -56,10 +55,6 @@ class ColorWheelPrewarmMixin:
     def _slice_cache_key(self, mode: str, center_x: float, center_y: float, radius: float,
                          width: float | None = None, hue: float | None = None,
                          pixel_ratio: float | None = None) -> tuple[object, ...]:
-        if mode in {"hsv-square", "hsl-square"}:
-            half = square_half(radius)
-            tag = "hsv-square" if mode == "hsv-square" else "square"
-            return (int(self.h), half * 2, half * 2, tag)
         if hue is None:
             hue = self._slice_hue(mode)
         if pixel_ratio is None:
@@ -68,6 +63,7 @@ class ColorWheelPrewarmMixin:
 
     def _invalidate_slice_caches(self) -> None:
         self._prewarm_generation += 1
+        self._prewarm_pool.discard()
         self._prewarmed_slices.clear()
         self._cached_img_key = None
         for attr in ("_cached_hls_key", "_cached_rgb_key", "_cached_oklch_key"):
@@ -76,11 +72,16 @@ class ColorWheelPrewarmMixin:
 
     def prewarm_all_slices(self) -> None:
         """Queue one background full-resolution render for every module slice."""
+        self._prewarm_pool.discard()
+        # Don't run five redundant CPU conversions per wheel after each
+        # gesture when the live GPU path is already within the frame budget.
+        if (picker_renderer.renderer.status == "gpu"
+                and getattr(self, "_slice_cost_ms", 0) <= self._SLICE_BUDGET_MS):
+            return
         if self.width() < 40 or self.height() < 40:
             return
         self._prewarm_generation += 1
         generation = self._prewarm_generation
-        self._prewarmed_slices.clear()
         pixel_ratio = max(1.0, self.devicePixelRatioF())
         ordered_modes = (self.wheel_mode,) + tuple(
             mode for mode in self._PREWARM_MODES if mode != self.wheel_mode
@@ -91,16 +92,19 @@ class ColorWheelPrewarmMixin:
             geometry = self.get_slice_geometry(mode)
             hue = self._slice_hue(mode)
             box_w = self._oklch_slice_box_width(geometry.radius) if mode == "oklch-slice" else None
+            key = self._slice_cache_key(mode, geometry.center_x, geometry.center_y,
+                                        geometry.radius, box_w, hue, pixel_ratio)
+            tag = "img" if mode.endswith("-square") else mode.split("-", 1)[0]
+            if (getattr(self, f"_cached_{tag}_key", None) == (key, 1)
+                    or self._prewarmed_slices.get(mode, {}).get("key") == key):
+                continue
             request = SlicePrewarmRequest(
                 generation=generation, mode=mode, hue=hue,
                 center_x=geometry.center_x, center_y=geometry.center_y,
                 radius=geometry.radius, pixel_ratio=pixel_ratio,
                 width=box_w,
             )
-            task = SlicePrewarmTask(request)
-            task.signals.finished.connect(self._on_slice_prewarm_finished)
-            task.signals.failed.connect(self._on_slice_prewarm_failed)
-            self._prewarm_pool.start(task)
+            self._prewarm_pool.submit(request, render_slice)
 
     def _on_slice_prewarm_finished(self, result: object) -> None:
         if not isinstance(result, SlicePrewarmResult):
@@ -130,17 +134,18 @@ class ColorWheelPrewarmMixin:
         """Resolve a clipped slice, preferring any matching full-resolution image."""
         hue = self._slice_hue(mode)
         key = self._slice_cache_key(mode, cx, cy, radius, width, hue)
-        warmed = self._prewarmed_slices.get(mode)
-        if warmed is not None and warmed["key"] == key:
-            return warmed
-
         tag = mode.split("-", 1)[0]
         prefix = f"_cached_{tag}_"
         cached_key = getattr(self, prefix + "key", None)
         # Other widgets can start a preview without calling this wheel's
         # end_drag(). Never reuse that preview after the session settles.
         step = self._slice_subsample(coarse=5 if mode == "rgb-slice" else 3)
-        if cached_key == (key, 1) or cached_key == (key, step):
+        if cached_key == (key, 1):
+            return getattr(self, prefix + "entry")
+        warmed = self._prewarmed_slices.get(mode)
+        if warmed is not None and warmed["key"] == key:
+            return warmed
+        if cached_key == (key, step):
             return getattr(self, prefix + "entry")
 
         result, image = self._render_slice_timed(
@@ -161,7 +166,7 @@ class ColorWheelPrewarmMixin:
         radius: float, width: float | None = None,
         scale: float | None = None, subsample: int = 1,
     ) -> tuple[SlicePrewarmResult, QImage]:
-        """Synchronously render a slice through the vectorized numpy path.
+        """Render a live slice through the selected backend.
 
         Only square modes need a pre-scaled image. Irregular shapes are
         sampled directly into their exact logical rectangle under a clip.
@@ -171,13 +176,13 @@ class ColorWheelPrewarmMixin:
             generation=0, mode=mode, hue=hue,
             center_x=center_x, center_y=center_y, radius=radius,
             pixel_ratio=ratio, width=width, scale=scale,
-            subsample=subsample,
+            subsample=subsample, live=True,
         )
         result = render_slice(request)
         image = _wheel_texture(result)
         if subsample > 1 and mode.endswith("-square"):
             image = image.scaled(
-                int(result.width * ratio), int(result.height * ratio),
+                round(result.width * ratio), round(result.height * ratio),
                 Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation,
             )
             image.setDevicePixelRatio(ratio)

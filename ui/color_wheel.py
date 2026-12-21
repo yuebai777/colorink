@@ -10,7 +10,7 @@ etc.).
 
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QWidget
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ from ui.color_wheel_geometry import (
 from ui.color_wheel_interaction import ColorWheelInteractionMixin
 from ui.color_wheel_prewarm import ColorWheelPrewarmMixin, _PrewarmedSlice
 from ui.color_wheel_rendering import ColorWheelRenderingMixin
+from ui.picker_prewarm import PrewarmPool
 
 
 class ColorWheel(
@@ -96,8 +97,9 @@ class ColorWheel(
         self._prewarm_timer = QTimer(self)
         self._prewarm_timer.setSingleShot(True)
         self._prewarm_timer.timeout.connect(self.prewarm_all_slices)
-        self._prewarm_pool = QThreadPool(self)
-        self._prewarm_pool.setMaxThreadCount(1)
+        self._prewarm_pool = PrewarmPool(self)
+        self._prewarm_pool.finished.connect(self._on_slice_prewarm_finished)
+        self._prewarm_pool.failed.connect(self._on_slice_prewarm_failed)
 
     def resizeEvent(self, event):
         """Invalidate cached ring image on resize and force a full repaint.

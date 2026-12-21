@@ -18,7 +18,7 @@ from ui.color_session import (
 from ui.color_wheel import ColorWheel
 from ui.lab_visualizer import LabSlider, LabSquare
 
-from .test_ringless_support import qapp  # noqa: F401
+from .test_ringless_support import qapp as qapp
 
 
 # ── 交互计数 ─────────────────────────────────────────────────────────────
@@ -148,7 +148,10 @@ def test_transparent_command_goes_through_the_session(qapp):
 def test_lab_plane_reads_quality_from_the_session(qapp):
     """LAB 平面靠会话判断"别人是不是在拖"，不再扫窗口里的滑块。"""
     square = LabSquare()
-    square.resize(200, 200)
+    # Use a settled size above the minimum preview resolution. Only a slow
+    # renderer needs to reduce detail during an active session.
+    square.resize(320, 320)
+    square._last_full_px = 320
     session = ColorSession()
     square._color_session = session
 
@@ -157,6 +160,7 @@ def test_lab_plane_reads_quality_from_the_session(qapp):
 
     session.begin_interaction()
     square._invalidate_full_cache()
+    square._render_cost_per_px = 1e-3
     square._render_ab_plane()
     assert square._cached_key[2] is True           # 有人拖 → 低精度
 

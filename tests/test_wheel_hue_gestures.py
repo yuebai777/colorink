@@ -10,6 +10,7 @@ from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtGui import QEnterEvent
 from PyQt6.QtTest import QSignalSpy, QTest
 
+from core import photoshop_wintab as wintab
 from ui.color_conversions import (
     OklchPosition,
     find_max_oklch_c,
@@ -124,6 +125,55 @@ def test_hue_drag_projects_one_mapped_color_to_every_view(w, app, host):
         _green(w)
     if host == 'floating':
         assert w.dock_panel('wheel.lch')
+
+
+def test_ringless_wintab_release_only_for_a_real_slice_edit(app, monkeypatch):
+    from .test_ringless_support import canonical_layout, make_wheel
+
+    wheel = make_wheel(400, 400, canonical_layout())
+    sg = wheel.get_slice_geometry()
+    target = wintab._Target(11, 222, 33)
+    monkeypatch.setattr(wintab, 'capture_wheel_target', lambda: target)
+    release = Mock()
+    monkeypatch.setattr(wintab, 'release_wheel_target', release)
+    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=QPoint(3, 3))
+    release.assert_not_called()
+    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=QPoint(round(sg.center_x), round(sg.center_y)))
+    release.assert_called_once_with(target)
+
+
+def test_each_wheel_queues_one_wintab_check_after_commit(w, app, monkeypatch):
+    assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
+    assert w.float_wheel_module('hls')
+    app.processEvents()
+    target = wintab._Target(11, 222, 33)
+    monkeypatch.setattr(wintab, '_pending', None)
+    monkeypatch.setattr(wintab, '_foreground', lambda: target)
+    monkeypatch.setattr(wintab, '_resolve_process_exe', lambda pid: 'sai2.exe')
+    monkeypatch.setattr(wintab, '_enabled', lambda: True)
+    events = []
+    monkeypatch.setattr(wintab, '_restore', lambda window, deadline: events.append(('restore', window)))
+    wheels = [w.color_wheel, w.wheel_panels['lch'].wheel, w.wheel_panels['hls'].wheel]
+    for wheel in wheels:
+        assert wheel.isVisible()
+        wheel.interactionFinished.connect(lambda source=wheel: events.append(('commit', source)))
+    left = Qt.MouseButton.LeftButton
+    for wheel in wheels:
+        events.clear()
+        QTest.mouseClick(wheel, left, pos=_ring_point(wheel, 155))
+        assert events == [('commit', wheel)]
+        app.processEvents()
+        assert events == [('commit', wheel), ('restore', target)]
+    # A second wheel takes over before the queued callback runs. Cancelling
+    # its drag must leave neither wheel with a pending driver call.
+    events.clear()
+    QTest.mouseClick(wheels[0], left, pos=_ring_point(wheels[0], 35))
+    QTest.mousePress(wheels[2], left, pos=_ring_point(wheels[2], 75))
+    wheels[2].mouseReleaseEvent(None)
+    QTest.mouseRelease(wheels[2], left, pos=_ring_point(wheels[2], 75))
+    app.processEvents()
+    assert events == [('commit', wheels[0]), ('commit', wheels[2])]
+    assert w.dock_panel('wheel.hls')
 
 
 def test_hue_gestures_keep_relative_position_or_locked_lightness(w):

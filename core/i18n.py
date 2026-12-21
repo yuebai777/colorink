@@ -22,6 +22,41 @@ _listeners: list = []
 
 # English catalog: Chinese source text → English translation.
 _EN: dict[str, str] = {
+    # Photoshop pen settings advisory
+    "Photoshop 压感设置建议…": (
+        "Photoshop pen pressure tips…"
+    ),
+    "{product} 压感设置可能不匹配": (
+        "Possible pen settings mismatch in {product}"
+    ),
+    "请核对 {product} 的压感设置": "Check pen settings for {product}",
+    "PS 已配置为 WinTab。未能确认数位板驱动的 Windows Ink 设置，请在驱动中核对。": (
+        "Photoshop is set to WinTab. Colorink couldn't verify the Windows Ink setting. Check it in your tablet driver."
+    ),
+    "PS 已配置为 WinTab，数位板驱动配置中开启了 Windows Ink。": (
+        "Photoshop is set to WinTab and your tablet driver's settings show Windows Ink is on."
+    ),
+    "PS 已配置为 Windows Ink，数位板驱动配置中关闭了 Windows Ink。": (
+        "Photoshop is set to Windows Ink and your tablet driver's settings show Windows Ink is off."
+    ),
+    "压感正常可忽略。右键 Colorink 托盘图标查看「Photoshop 压感设置建议」。": (
+        "If pressure works, ignore this. Right-click the Colorink tray icon for Photoshop pen pressure tips."
+    ),
+    "压感正常无需修改。若首笔无压感或无法落笔，请先保存作品，优先检查 PS 专属的驱动设置。": (
+        "If pressure works, no changes are needed. If the first stroke is missing or has no pressure, save your work and check your driver's Photoshop profile first."
+    ),
+    "在数位板驱动中为 {product} 开启 Windows Ink，再重启 PS 测试。": (
+        "Enable Windows Ink for {product} in the tablet driver, then restart Photoshop and test."
+    ),
+    "保留 WinTab 时，在数位板驱动中为 {product} 关闭 Windows Ink，再重启 PS 测试。": (
+        "To keep WinTab, turn off Windows Ink for {product} in the tablet driver, then restart Photoshop and test."
+    ),
+    "若改用 Windows Ink，请在驱动中开启该选项。退出 PS，备份该版本的 PSUserConfig.txt，仅移除 UseSystemStylus 0 这一行，再重启 PS 测试。": (
+        "To use Windows Ink, enable it in the tablet driver. Quit Photoshop, back up this version's PSUserConfig.txt, remove only the UseSystemStylus 0 line, then restart Photoshop and test."
+    ),
+    "Colorink 未修改任何设置。若无改善，请恢复原设置。": (
+        "Colorink has not changed your settings. Restore them if the issue persists."
+    ),
     # First-run guide
     "新手引导": "Getting started",
     "重新打开新手引导": "Reopen getting started",
@@ -238,6 +273,17 @@ _EN: dict[str, str] = {
     "跟随滑块样式": "Match slider style",
     "字体大小": "Font size",
     "界面缩放": "UI scale",
+    "色盘渲染": "Color picker rendering",
+    "自动选择（推荐）": "Automatic (recommended)",
+    "GPU 硬件加速": "GPU acceleration",
+    "CPU 兼容模式": "CPU compatibility mode",
+    "自动模式会分别测试不同色盘的绘制速度。GPU 持续过慢或不可用时，会切换到 CPU。": "Automatic mode benchmarks each type of picker and switches to the CPU if the GPU stays slow or becomes unavailable.",
+    "正在检测 GPU，暂用 CPU": "Checking GPU availability. Using CPU for now.",
+    "GPU 不可用，已切换到 CPU": "GPU unavailable. Switched to CPU.",
+    "当前使用 CPU": "Using CPU",
+    "GPU 加速已启用": "GPU acceleration enabled",
+    "已启用自动加速，按色盘类型、大小和负载选择 CPU 或 GPU": "Automatic acceleration is on. CPU or GPU use depends on picker type, size and load.",
+    "部分色盘暂用 CPU，稍后自动恢复 GPU 检测": "Some pickers are temporarily using the CPU. The GPU will be checked again shortly.",
     "背景不透明度": "Background opacity",
     "框色": "Frame color",
     "底色": "Canvas color",

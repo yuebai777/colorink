@@ -8,6 +8,7 @@ import math
 
 from PyQt6.QtCore import Qt
 
+from core import photoshop_wintab
 from ui.color_conversions import (
     OklchPosition,
     find_max_lab_c,
@@ -169,6 +170,9 @@ class ColorWheelInteractionMixin:
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            # Issue #5：数位笔可能以普通鼠标事件到达 Qt，仅监听 TabletRelease 会漏掉。
+            # 在选色回调可能改变前台之前记住绘画窗口，并让上一次选色的延迟回调失效。
+            self._wintab_target = photoshop_wintab.capture_wheel_target()
             self._clear_drag_anchor(keep_rgb_plane=True)
             ringless = self._is_ringless()
 
@@ -282,22 +286,24 @@ class ColorWheelInteractionMixin:
                 self.handle_vhsv_square_drag(px, py, cx, cy, half)
 
     def mouseReleaseEvent(self, event):
+        # Issue #5：先取走目标，避免 end_drag 发出 interactionFinished 时重入。
+        target = getattr(self, "_wintab_target", None)
+        self._wintab_target = None
         if self.dragging:
             self.end_drag()
+            # 必须先提交颜色，再让 core/photoshop_wintab.py 排队检查压感。
+            # 失去捕获时也会调用 mouseReleaseEvent(None) 清理拖动，此时笔可能
+            # 仍按着，不能把恢复逻辑移到所有拖动共用的 end_drag 里。
+            if target and event is not None and event.button() == Qt.MouseButton.LeftButton:
+                photoshop_wintab.release_wheel_target(target)
 
     def end_drag(self):
         self.dragging = None
         self._drag_oklch_position = None
         self._drag_ring_hue = None
         self.setCursor(Qt.CursorShape.CrossCursor)
-        # Clear all caches to force a high-quality redraw on release
-        self._cached_img_key = None
-        if hasattr(self, "_cached_hls_key"):
-            delattr(self, "_cached_hls_key")
-        if hasattr(self, "_cached_rgb_key"):
-            delattr(self, "_cached_rgb_key")
-        if hasattr(self, "_cached_oklch_key"):
-            delattr(self, "_cached_oklch_key")
+        # Each slice key includes its sampling step. A settled paint can
+        # keep the full texture and automatically rejects a coarse preview.
         # Keep the last exact slice anchor through the release repaint.
         # Clearing it here makes the indicator round-trip through quantized
         # RGB/HSV and visibly jump away from the point the user selected.

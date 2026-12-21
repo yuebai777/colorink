@@ -104,6 +104,9 @@ _LAB_D50_TO_RGB = (
 )
 
 _LAB_WHITE = (0.96422, 1.0, 0.82521)  # D50 white point
+LAB_TO_LINEAR_MATRIX = np.ascontiguousarray(
+    (np.asarray(_LAB_D50_TO_RGB) @ _LAB_D50_TO_D65) * _LAB_WHITE, dtype=np.float64)
+OKLAB_TO_LINEAR_MATRICES = np.ascontiguousarray((_M2_INV, _M1_INV), dtype=np.float64)
 
 
 def _lab_f(t: float) -> float:
@@ -184,14 +187,16 @@ def _oklab_to_linear(L, a, b):
     return r_lin, g_lin, b_lin
 
 
-def oklab_to_rgb(L: float, a: float, b: float) -> tuple[float, float, float]:
+def oklab_to_rgb(L: float, a: float, b: float, *, snap_gray: bool = True) -> tuple[float, float, float]:
     """
     Convert OKLab to sRGB (0-255 floats, may be out of gamut).
 
     Pipeline: OKLab → LMS' (M2_inv) → (LMS')^3 → linear RGB (M1_inv) → sRGB gamma encode → 0-255
     """
-    # Snap near-achromatic to exact gray — prevents HSV hue noise
-    if abs(a) < 0.002 and abs(b) < 0.002:
+    # Suppress HSV hue noise for derived colours. Explicit OKLab picks
+    # must retain small tints that are visible in the rendered plane.
+    tolerance = .002 if snap_gray else 1e-9
+    if abs(a) < tolerance and abs(b) < tolerance:
         # Keep all channels identical and remove sub-picounit noise
         # before 8-bit rounding (e.g. HSL lightness 50% = 127.5).
         gray = round(srgb_gamma_encode(L * L * L) * 255.0, 12)

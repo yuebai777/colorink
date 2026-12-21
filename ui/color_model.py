@@ -75,7 +75,7 @@ def _space_to_rgb(space: str, values: tuple[float, ...]) -> tuple[float, float, 
     if space == "lab":
         return cc.lab_to_rgb(*values)
     if space == "oklab":
-        return cc.oklab_to_rgb(*values)
+        return cc.oklab_to_rgb(*values, snap_gray=False)
     if space == "oklch":
         return cc.oklch_to_rgb(*values)
     raise ValueError(f"unknown colour space: {space}")

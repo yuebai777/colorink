@@ -1,0 +1,341 @@
+//! Dedicated offscreen D3D11 compute device. No HWND or desktop capture.
+use crate::shader::compile_shader;
+use windows::core::{Error, Result};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+const PARAMS: usize = 8 + 2048;
+const MAX_SIDE: u32 = 4096;
+
+fn lab_inverse(t: f64) -> f64 {
+    if t > 0.206893 {
+        t * t * t
+    } else {
+        (t - 16.0 / 116.0) / 7.787
+    }
+}
+
+/// CPU path shared by both backends. Use the same 16 bisections as
+/// max_chroma_array without allocating intermediate arrays per iteration.
+/// The D50-white-to-linear-sRGB matrix comes from ui/color_conversions.py.
+///
+/// # Safety
+/// matrix must point to nine doubles, and levels to count writable doubles.
+#[no_mangle]
+pub unsafe extern "C" fn picker_lab_limits(
+    matrix: *const f64,
+    levels: *mut f64,
+    count: usize,
+    a: f64,
+    b: f64,
+) -> bool {
+    if matrix.is_null() || levels.is_null() || count > 65536 {
+        return false;
+    }
+    let m = &*matrix.cast::<[[f64; 3]; 3]>();
+    for level in std::slice::from_raw_parts_mut(levels, count) {
+        let fy = (*level + 16.0) / 116.0;
+        let y = lab_inverse(fy);
+        let (mut lo, mut hi) = (0.0, 150.0);
+        for _ in 0..16 {
+            let c = (lo + hi) * 0.5;
+            let x = lab_inverse(fy + c * a / 500.0);
+            let z = lab_inverse(fy - c * b / 200.0);
+            if m.iter()
+                .all(|row| (0.0..=1.0).contains(&(row[0] * x + row[1] * y + row[2] * z)))
+            {
+                lo = c;
+            } else {
+                hi = c;
+            }
+        }
+        *level = lo;
+    }
+    true
+}
+
+/// # Safety
+/// matrix points to one Lab matrix or two OKLab matrices (9 doubles each).
+/// a and b each contain count doubles. dst is a distinct writable array.
+#[no_mangle]
+pub unsafe extern "C" fn picker_disc_limits(
+    matrix: *const f64,
+    ok: bool,
+    lightness: f64,
+    a: *const f64,
+    b: *const f64,
+    dst: *mut f64,
+    count: usize,
+) -> bool {
+    if matrix.is_null() || a.is_null() || b.is_null() || dst.is_null() || count > 65536 {
+        return false;
+    }
+    let first = &*matrix.cast::<[[f64; 3]; 3]>();
+    let rgb = if ok {
+        &*matrix.add(9).cast::<[[f64; 3]; 3]>()
+    } else {
+        first
+    };
+    let fy = (lightness + 16.0) / 116.0;
+    let y = lab_inverse(fy);
+    for i in 0..count {
+        let (u, v) = (*a.add(i), *b.add(i));
+        let (mut lo, mut hi) = (0.0, if ok { 0.6 } else { 150.0 });
+        for _ in 0..16 {
+            let c = (lo + hi) * 0.5;
+            let (a, b) = (c * u, c * v);
+            let [x, y, z] = if ok {
+                first.map(|row| {
+                    let t = lightness + row[1] * a + row[2] * b;
+                    t * t * t
+                })
+            } else {
+                [lab_inverse(fy + a / 500.0), y, lab_inverse(fy - b / 200.0)]
+            };
+            if rgb
+                .iter()
+                .all(|m| (0.0..=1.0).contains(&(m[0] * x + m[1] * y + m[2] * z)))
+            {
+                lo = c;
+            } else {
+                hi = c;
+            }
+        }
+        *dst.add(i) = lo;
+    }
+    true
+}
+
+struct Target {
+    width: u32,
+    height: u32,
+    output: ID3D11Texture2D,
+    view: ID3D11UnorderedAccessView,
+    readback: ID3D11Texture2D,
+    lower: Option<ID3D11Texture2D>,
+}
+
+impl Target {
+    unsafe fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            ..Default::default()
+        };
+        let mut output = None;
+        device.CreateTexture2D(&desc, None, Some(&mut output))?;
+        let output = output.ok_or_else(Error::empty)?;
+        let mut view = None;
+        device.CreateUnorderedAccessView(&output, None, Some(&mut view))?;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        // Large fields use two half-height slots. Queue both GPU transfers
+        // before mapping the first so the second can overlap the CPU copy.
+        // Both slots always belong to this frame, even across a mode change.
+        let mut lower = None;
+        if width * height >= 512 * 1024 {
+            desc.Height = height / 2;
+            device.CreateTexture2D(&desc, None, Some(&mut lower))?;
+        }
+        let mut readback = None;
+        device.CreateTexture2D(&desc, None, Some(&mut readback))?;
+        Ok(Self {
+            width,
+            height,
+            output,
+            view: view.ok_or_else(Error::empty)?,
+            readback: readback.ok_or_else(Error::empty)?,
+            lower,
+        })
+    }
+}
+
+pub struct Picker {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    params: ID3D11Buffer,
+    target: Option<Target>,
+}
+
+impl Picker {
+    unsafe fn new() -> Result<Self> {
+        let (mut device, mut context) = (None, None);
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        let device = device.ok_or_else(Error::empty)?;
+        let context = context.ok_or_else(Error::empty)?;
+        let code = compile_shader(include_str!("picker.hlsl"), "CS", "cs_5_0")?;
+        let mut shader = None;
+        device.CreateComputeShader(
+            std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()),
+            None,
+            Some(&mut shader),
+        )?;
+        context.CSSetShader(&shader.ok_or_else(Error::empty)?, None);
+        let mut params = None;
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: ((4 + PARAMS) * 4) as u32,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                ..Default::default()
+            },
+            None,
+            Some(&mut params),
+        )?;
+        context.CSSetConstantBuffers(0, Some(&[params.clone()]));
+        Ok(Self {
+            device,
+            context,
+            params: params.ok_or_else(Error::empty)?,
+            target: None,
+        })
+    }
+
+    unsafe fn draw(
+        &mut self,
+        width: u32,
+        height: u32,
+        mode: u32,
+        params: &[f32],
+        dst: *mut u8,
+    ) -> Result<()> {
+        // Grow in blocks to avoid allocating a staging texture every resize.
+        let mut w = width.next_multiple_of(64);
+        let mut h = height.next_multiple_of(64);
+        if let Some(t) = &self.target {
+            w = w.max(t.width);
+            h = h.max(t.height);
+        }
+        if self.target.as_ref().map(|t| (t.width, t.height)) != Some((w, h)) {
+            self.target = Some(Target::new(&self.device, w, h)?);
+        }
+        let target = self.target.as_ref().ok_or_else(Error::empty)?;
+        let ctx = &self.context;
+        let mut data = [0.0f32; 4 + PARAMS];
+        data[0..3].copy_from_slice(&[mode, width, height].map(f32::from_bits));
+        data[4..4 + params.len()].copy_from_slice(params);
+        ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
+        ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(target.view.clone())), None);
+        ctx.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+        ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        let rows = if target.lower.is_some() {
+            height.min(target.height / 2)
+        } else {
+            height
+        };
+        let copy = |slot: &ID3D11Texture2D, top, bottom| {
+            let area = D3D11_BOX {
+                top,
+                right: width,
+                bottom,
+                back: 1,
+                ..Default::default()
+            };
+            ctx.CopySubresourceRegion(slot, 0, 0, 0, 0, &target.output, 0, Some(&area));
+        };
+        copy(&target.readback, 0, rows);
+        if let Some(lower) = &target.lower {
+            if rows < height {
+                copy(lower, rows, height);
+            }
+        }
+        let row = width as usize * 4;
+        let read = |slot: &ID3D11Texture2D, top: u32, bottom: u32| -> Result<()> {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(slot, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let src = mapped.pData.cast::<u8>();
+            let pitch = mapped.RowPitch as usize;
+            let dest = dst.add(top as usize * row);
+            let count = (bottom - top) as usize;
+            if pitch == row {
+                std::ptr::copy_nonoverlapping(src, dest, row * count);
+            } else {
+                for y in 0..count {
+                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dest.add(y * row), row);
+                }
+            }
+            ctx.Unmap(slot, 0);
+            Ok(())
+        };
+        read(&target.readback, 0, rows)?;
+        if let Some(lower) = &target.lower {
+            if rows < height {
+                read(lower, rows, height)?;
+            }
+        }
+        self.device.GetDeviceRemovedReason()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn picker_create() -> *mut Picker {
+    unsafe { Picker::new() }
+        .map(|p| Box::into_raw(Box::new(p)))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// The caller owns a live, exclusively accessed picker handle, count floats
+/// of input, and a writable output buffer of at least len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn picker_render(
+    handle: *mut Picker,
+    width: u32,
+    height: u32,
+    mode: u32,
+    params: *const f32,
+    count: usize,
+    dst: *mut u8,
+    len: usize,
+) -> bool {
+    if handle.is_null()
+        || params.is_null()
+        || dst.is_null()
+        || mode > 9
+        || count != (if mode >= 8 { PARAMS } else { 8 })
+        || !(1..=MAX_SIDE).contains(&width)
+        || !(1..=MAX_SIDE).contains(&height)
+        || len < (width * height * 4) as usize
+    {
+        return false;
+    }
+    (*handle)
+        .draw(
+            width,
+            height,
+            mode,
+            std::slice::from_raw_parts(params, count),
+            dst,
+        )
+        .is_ok()
+}
+
+/// # Safety
+/// Pass the handle from picker_create once after all draws have completed.
+#[no_mangle]
+pub unsafe extern "C" fn picker_destroy(handle: *mut Picker) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}

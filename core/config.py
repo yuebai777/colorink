@@ -291,6 +291,7 @@ def default_hotkey_config():
         # 永远不透明，取值范围见 ui/chrome_opacity.py。
         "backgroundOpacity": 100,
         "flipColorWheelHorizontally": True,
+        "pickerRenderer": "auto",
         "pickerZoom": 6,
         "pickerSampleSize": 1,
         "pickerShowShortcutsHint": True,
@@ -765,6 +766,8 @@ def _sanitize_types(cfg: dict) -> dict:
         cfg["mixerSteps"] = 5 if raw_steps <= 1 else min(32, raw_steps)
     if "mixerColors" in cfg and not isinstance(cfg.get("mixerColors"), list):
         cfg.pop("mixerColors", None)
+    if "pickerRenderer" in cfg and cfg["pickerRenderer"] not in ("auto", "gpu", "cpu"):
+        cfg["pickerRenderer"] = "auto"
     if "grayscaleFilterBackend" in cfg:
         if cfg.get("grayscaleFilterBackend") not in ("dcomp", "mag"):
             cfg["grayscaleFilterBackend"] = "dcomp"

@@ -20,6 +20,17 @@ Switch modules from the top **PickerTabBar** via click, drag-to-reorder, or scro
 
 All five wheels place the same colors at the same positions on the ring, with bright yellow at the top. The OKLCh wheel converts the ring position to its own hue angle. Check the preview swatch for the selected color at the current lightness and chroma.
 
+### If the picker lags while dragging
+
+Open **Settings → Interface → Color picker rendering**. The default **Automatic (recommended)** mode benchmarks simple gradients, complex color conversions and discs separately in the background. Timing includes transferring the image back to the interface. Different picker types and sizes can use different engines at the same time. If the GPU stays significantly slower than the CPU for several frames, affected pickers temporarily use the CPU and try again later. Check the status below the menu for the result.
+
+- Try **GPU acceleration** for large pickers or multiple linked panels. This requires Direct3D 11 hardware and drivers. If initialization or rendering fails, Colorink switches to the CPU.
+- Try **CPU compatibility mode** if your painting app is already using most of the GPU, or if you notice stuttering or display issues.
+
+Changes apply the next time a gradient is rendered. After a device failure, Colorink retries a limited number of times during subsequent draws and checks again after the system wakes. **CPU compatibility mode** disables GPU detection.
+
+This setting also applies to floating pickers and Lab and OKLab panels. Disc gradients, picking, indicators and harmony points share the same gamut boundary at the current lightness. Switching engines preserves the selected color.
+
 > [!TIP] Customize tabs and create a floating picker
 > In the main window, open **Edit workspace → Modules** and click the adjustment icon at the bottom right of a wheel card. Choose **Global options → Modules shown as tabs**. Drag tabs to reorder them or scroll to switch tabs.
 >

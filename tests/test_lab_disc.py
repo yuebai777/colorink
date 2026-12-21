@@ -24,7 +24,7 @@ from ui.lab_prewarm import (
 )
 from ui.lab_visualizer import LabSquare
 
-from .test_ringless_support import qapp  # noqa: F401
+from .test_ringless_support import qapp as qapp
 
 
 def _disc_request(size=64, mode="lab", shape="disc", lightness=50.0):
@@ -639,7 +639,8 @@ def test_disc_rim_keeps_each_hues_square_plane_colour(
     L_mode = lightness_internal / 100.0 if mode == "oklab" else lightness_internal
 
     raw, smoothed = _disc_chroma_profile(L_mode, mode)
-    rr_grid, a_dir_grid, b_dir_grid, bins_grid = _disc_grid(size)
+    rr_grid, a_dir_grid, b_dir_grid, _ = _disc_grid(size)
+    angles = (np.arange(raw.size) + .5) * math.tau / raw.size
 
     for i in range(72):
         ang = 2.0 * math.pi * i / 72.0
@@ -651,8 +652,8 @@ def test_disc_rim_keeps_each_hues_square_plane_colour(
         rr_here = float(rr_grid[y_in, x_in])
         a_here = float(a_dir_grid[y_in, x_in])
         b_here = float(b_dir_grid[y_in, x_in])
-        bin_idx = int(bins_grid[y_in, x_in])
-        max_c = float(np.minimum(smoothed[bin_idx], raw[bin_idx]))
+        max_c = np.interp(math.atan2(b_here, a_here), angles,
+                          np.minimum(raw, smoothed), period=math.tau)
         C = rr_here * max_c
 
         if mode == "lab":

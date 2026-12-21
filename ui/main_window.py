@@ -148,6 +148,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
     def __init__(self):
         super().__init__()
         self.cfg = config.load_hotkey_config()
+        from ui.picker_renderer import renderer
+        renderer.configure(self.cfg.get("pickerRenderer", "auto"))
         # Resolve the UI language before any widget is built so every tr()
         # lookup sees the configured language.
         from core import i18n

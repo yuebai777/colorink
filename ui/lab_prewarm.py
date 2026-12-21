@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
-from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
+from ui import picker_renderer as gpu
 from ui.color_conversions import (
-    find_max_lab_c,
-    find_max_oklch_c,
     lab_to_linear_array,
+    lab_to_rgb,
     max_chroma_array,
     oklab_to_linear_array,
     srgb_encode_u8,
@@ -45,6 +45,7 @@ class LabPrewarmRequest:
     max_b: float
     pixel_ratio: float
     shape: str = "square"
+    live: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,25 +53,7 @@ class LabPrewarmResult:
     request: LabPrewarmRequest
     image_width: int
     image_height: int
-    image_bytes: bytes
-
-
-class LabPrewarmSignals(QObject):
-    finished = pyqtSignal(object)
-    failed = pyqtSignal(object)
-
-
-class LabPrewarmTask(QRunnable):
-    def __init__(self, request: LabPrewarmRequest) -> None:
-        super().__init__()
-        self.request = request
-        self.signals = LabPrewarmSignals()
-
-    def run(self) -> None:
-        try:
-            self.signals.finished.emit(render_lab_plane(self.request))
-        except Exception as exc:  # pragma: no cover - defensive worker boundary
-            self.signals.failed.emit((self.request, repr(exc)))
+    image_bytes: bytes | memoryview
 
 
 def _rgba_bytes(red: np.ndarray, green: np.ndarray, blue: np.ndarray, alpha: np.ndarray) -> bytes:
@@ -83,60 +66,96 @@ def _rgba_bytes(red: np.ndarray, green: np.ndarray, blue: np.ndarray, alpha: np.
     return rgba.tobytes()
 
 
-def _raw_boundary_chroma(mode: str, lightness: float, hue_deg: float) -> float:
-    """Max in-gamut chroma along the *hue_deg* direction (no smoothing)."""
-    hue_deg = hue_deg % 360.0
-    if mode == "oklab":
-        return find_max_oklch_c(lightness, hue_deg)
-    return find_max_lab_c(
-        lightness, math.cos(math.radians(hue_deg)), math.sin(math.radians(hue_deg)))
+@lru_cache(maxsize=202)
+def gamut_bbox(mode: str, level: int, max_v: float) -> tuple[float, float, float, float]:
+    """Share the two planes' 101 integer lightness ranges across all windows.
+
+    Compute just the requested level. Preserve the original sampling grid,
+    including its floating-point endpoints, so existing positions stay fixed.
+    """
+    ok = mode == "oklab"
+    step = 0.01 if ok else 5.0
+    samples = []
+    value = -max_v
+    while value <= max_v:
+        samples.append(value)
+        value += step
+    axis = np.asarray(samples)
+    a, b = axis[:, None], axis[None, :]
+    if ok:
+        red, green, blue = oklab_to_linear_array(level / 100., a, b)
+    else:
+        red, green, blue = lab_to_linear_array(level, a, b)
+    valid = ((red >= 0) & (red <= 1) & (green >= 0) & (green <= 1)
+             & (blue >= 0) & (blue <= 1))
+    if ok:
+        # The scalar OKLab conversion snaps the neutral sample to grey.
+        valid[(np.abs(a) < .002) & (np.abs(b) < .002)] = True
+    ia, ib = np.nonzero(valid)
+    if not ia.size:
+        return -max_v, max_v, -max_v, max_v
+    min_a, max_a = samples[ia.min()], samples[ia.max()]
+    min_b, max_b = samples[ib.min()], samples[ib.max()]
+    pad = step * 3
+    min_a = max(-max_v, min_a - pad)
+    max_a = min(max_v, max_a + pad)
+    min_b = max(-max_v, min_b - pad)
+    max_b = min(max_v, max_b + pad)
+    # Guard against degenerate ranges near black/white where the gamut is
+    # essentially a single point - widen around the midpoint so the cursor
+    # doesn't stick to the very edge.
+    min_span = step * 8
+    if max_a - min_a < min_span:
+        mid = (min_a + max_a) * 0.5
+        min_a = max(-max_v, mid - min_span / 2)
+        max_a = min(max_v, mid + min_span / 2)
+    if max_b - min_b < min_span:
+        mid = (min_b + max_b) * 0.5
+        min_b = max(-max_v, mid - min_span / 2)
+        max_b = min(max_v, mid + min_span / 2)
+    return min_a, max_a, min_b, max_b
 
 
 def smoothed_boundary_chroma(mode: str, lightness: float, hue_deg: float) -> float:
-    """Max in-gamut chroma, relaxed to the disc's smoothed boundary.
-
-    Samples the raw boundary at ``+-DISC_BOUNDARY_SMOOTH_DEG`` (plus the
-    midpoints), takes the circular moving average and clamps it to the raw
-    boundary for the requested direction — the renderer's exact recipe, so
-    the indicator / harmony dots land on the chroma the disc actually paints.
-    """
-    w = DISC_BOUNDARY_SMOOTH_DEG
-    half = w / 2.0
-    raw = _raw_boundary_chroma(mode, lightness, hue_deg)
-    values = [
-        _raw_boundary_chroma(mode, lightness, hue_deg + offset)
-        for offset in (-w, -half, half, w)
-    ]
-    avg = (raw + sum(values)) / 5.0
-    return min(avg, raw)
+    """Interpolate between sample centres, wrapping continuously through red."""
+    profile = _cached_chroma_profile(lightness, mode)
+    position = (hue_deg % 360.0) * (_DISC_DIRECTION_BINS / 360.0) - .5
+    index = math.floor(position)
+    first = float(profile[index])
+    second = float(profile[(index + 1) % _DISC_DIRECTION_BINS])
+    return first + (second - first) * (position - index)
 
 
-# The boundary profile costs the same whether the disc is 200px or 700px —
-# 2048 directions x a 16-step binary search — and it only depends on (mode,
-# lightness). Dragging the indicator around the disc does not change either,
-# and a lightness drag repeats each bucket, so a handful of cached profiles
-# removes most of the disc's fixed cost.
-_PROFILE_CACHE: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
-_PROFILE_CACHE_LIMIT = 24
-
-
-def _cached_chroma_profile(lightness: float, mode: str) -> tuple[np.ndarray, np.ndarray]:
-    """Boundary profile for this lightness, reused across renders.
-
-    Keyed on the same 0.5-step lightness bucket the plane cache uses, so a
-    cache hit here means the whole disc can be redrawn without re-deriving
-    the gamut boundary.
-    """
-    scale = 200.0 if mode == "oklab" else 2.0
-    key = (mode, int(round(lightness * scale)))
-    hit = _PROFILE_CACHE.get(key)
-    if hit is not None:
-        return hit
-    profile = _disc_chroma_profile(lightness, mode)
-    if len(_PROFILE_CACHE) >= _PROFILE_CACHE_LIMIT:
-        _PROFILE_CACHE.pop(next(iter(_PROFILE_CACHE)))
-    _PROFILE_CACHE[key] = profile
+@lru_cache(maxsize=24)
+def _cached_chroma_profile(lightness: float, mode: str) -> np.ndarray:
+    """One immutable profile per exact L, shared by painting and picking."""
+    raw, smooth = _disc_chroma_profile(lightness, mode)
+    # Allow one bisection step at the raw boundary. Interpolated samples
+    # can otherwise exceed the conservative scalar limit between bins.
+    step = (0.6 if mode == "oklab" else 150.) / 65536
+    profile = np.minimum(np.maximum(0., raw - step), smooth).astype(np.float32)
+    if mode == "lab" and 0 < lightness < 100:
+        # Near bright yellow a ray can leave and re-enter sRGB. The outer
+        # limit may be valid while its smoothed radius lies inside the gap.
+        # Refine only those radii against the first crossing from neutral.
+        rgb = lab_to_linear_array(lightness, profile * _DISC_A, profile * _DISC_B)
+        invalid = np.logical_or.reduce([(c < 0) | (c > 1) for c in rgb])
+        for i in np.flatnonzero(invalid):
+            lo, hi = 0., float(profile[i])
+            a, b = float(_DISC_A[i]), float(_DISC_B[i])
+            for _ in range(16):
+                mid = (lo + hi) * .5
+                if all(0 <= c <= 255 for c in lab_to_rgb(lightness, mid * a, mid * b)):
+                    lo = mid
+                else:
+                    hi = mid
+            profile[i] = lo
+    profile.flags.writeable = False
     return profile
+
+
+_THETA = (np.arange(_DISC_DIRECTION_BINS) + 0.5) * (math.tau / _DISC_DIRECTION_BINS)
+_DISC_A, _DISC_B = np.cos(_THETA), np.sin(_THETA)
 
 
 def _disc_chroma_profile(lightness: float, mode: str) -> tuple[np.ndarray, np.ndarray]:
@@ -149,12 +168,20 @@ def _disc_chroma_profile(lightness: float, mode: str) -> tuple[np.ndarray, np.nd
     the clamp keeps each direction inside its displayable boundary.
     """
     n = _DISC_DIRECTION_BINS
-    theta = (np.arange(n, dtype=np.float32) + 0.5) * (2.0 * np.pi / n)
-    raw = max_chroma_array(np.full(n, lightness), np.cos(theta), np.sin(theta), mode)
+    raw = gpu.native_disc_limits(lightness, mode, _DISC_A, _DISC_B)
+    if raw is None:
+        raw = max_chroma_array(np.full(n, lightness, dtype=np.float64), _DISC_A, _DISC_B, mode)
     w = max(1, int(round(DISC_BOUNDARY_SMOOTH_DEG / 360.0 * n)))
     ext = np.concatenate([raw[-w:], raw, raw[:w]])
     window = np.lib.stride_tricks.sliding_window_view(ext, 2 * w + 1)
     return raw, window.mean(axis=1)
+
+
+# Keep at most 96 MiB of polar grids (six sizes, four float32 planes).
+# Larger surfaces stream through a limited number of rows, including on
+# fallback from a device that cannot allocate the full texture.
+_GRID_CACHE_SIDE = 1024
+_STRIP_PIXELS = 128 * 1024
 
 
 # The polar grid (radius, direction, angular bin) depends only on the image
@@ -162,17 +189,15 @@ def _disc_chroma_profile(lightness: float, mode: str) -> tuple[np.ndarray, np.nd
 # sqrt on every pixel. Caching it per size turns a lightness drag into just
 # "chroma x direction -> colour", which is what lets the disc stay at full
 # resolution while the bar is moving.
-_GRID_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-_GRID_CACHE_LIMIT = 6
-
-
+@lru_cache(maxsize=6)
 def _disc_grid(image_size: int):
     """(radius, a_dir, b_dir, angle_bin) for a square image of this size."""
-    hit = _GRID_CACHE.get(image_size)
-    if hit is not None:
-        return hit
+    return _disc_grid_rows(image_size, 0, image_size)
+
+
+def _disc_grid_rows(image_size: int, start: int, stop: int):
     coords = (np.arange(image_size, dtype=np.float32) + 0.5) / image_size * 2.0 - 1.0
-    xx, yy = np.meshgrid(coords, -coords)  # x right, y up
+    xx, yy = np.meshgrid(coords, -coords[start:stop])  # x right, y up
     rr = np.sqrt(xx * xx + yy * yy)
     # cos(atan2(y, x)) == x / r and sin(...) == y / r, so the direction comes
     # straight out of the coordinates.
@@ -180,13 +205,8 @@ def _disc_grid(image_size: int):
     a_dir = xx / safe_r
     b_dir = yy / safe_r
     theta = np.arctan2(yy, xx) % (2.0 * np.pi)
-    bins = np.floor(theta * _DISC_DIRECTION_BINS / (2.0 * np.pi)).astype(np.intp)
-    bins %= _DISC_DIRECTION_BINS
-    grid = (rr, a_dir, b_dir, bins)
-    if len(_GRID_CACHE) >= _GRID_CACHE_LIMIT:
-        _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
-    _GRID_CACHE[image_size] = grid
-    return grid
+    bins = theta * (_DISC_DIRECTION_BINS / math.tau) - .5
+    return rr, a_dir, b_dir, bins
 
 
 def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
@@ -198,7 +218,6 @@ def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
     """
     ratio = max(1.0, request.pixel_ratio)
     image_size = max(1, int(round(request.size * ratio)))
-    rr, a_dir, b_dir, bins = _disc_grid(image_size)
 
     if request.render_mode == "oklab":
         lightness = request.lightness / 100.0
@@ -208,9 +227,35 @@ def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
     # Smoothed boundary profile: the moving average kills the knife-cut seam
     # at the concave gamut bay (blue direction); clamping to the raw boundary
     # per bin keeps every pixel displayable.
-    raw_profile, smoothed_profile = _cached_chroma_profile(
-        lightness, request.render_mode)
-    max_c = np.minimum(smoothed_profile, raw_profile)[bins]
+    profile = _cached_chroma_profile(lightness, request.render_mode)
+    if request.live:
+        kind = gpu.OKLAB_DISC if request.render_mode == "oklab" else gpu.LAB_DISC
+        params = np.empty(8 + _DISC_DIRECTION_BINS, dtype=np.float32)
+        params[:8] = (0, 0, 0, 0, lightness, 0, 0, 0)
+        params[8:] = profile
+        pixels = gpu.renderer.render(image_size, image_size, kind, params)
+        if pixels is not None:
+            return LabPrewarmResult(request, image_size, image_size, pixels)
+    # Pad the seam so even the last half-bin has a valid next sample.
+    extended = np.concatenate((profile[-1:], profile, profile[:1]))
+    if image_size <= _GRID_CACHE_SIDE:
+        pixels = _disc_pixels(request.render_mode, lightness, image_size, extended, _disc_grid(image_size))
+    else:
+        rows = max(1, _STRIP_PIXELS // image_size)
+        pixels = b"".join(
+            _disc_pixels(request.render_mode, lightness, image_size, extended,
+                         _disc_grid_rows(image_size, start, start + rows))
+            for start in range(0, image_size, rows)
+        )
+    return LabPrewarmResult(request, image_size, image_size, pixels)
+
+
+def _disc_pixels(mode, lightness, image_size, extended, grid) -> bytes:
+    rr, a_dir, b_dir, bins = grid
+    coords = bins + 1
+    index = coords.astype(np.uint16)
+    first = extended[index]
+    max_c = first + (extended[index + 1] - first) * (coords - index)
 
     # Per-hue gamut boundary as the rim: each hue reaches its own maximum
     # chroma, i.e. exactly the colours the square a*b* plane shows, so no
@@ -221,7 +266,7 @@ def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
     b = chroma * b_dir
 
     light = np.float32(lightness)
-    if request.render_mode == "oklab":
+    if mode == "oklab":
         red, green, blue = oklab_to_linear_array(light, a, b)
     else:
         red, green, blue = lab_to_linear_array(light, a, b)
@@ -229,12 +274,7 @@ def render_lab_disc(request: LabPrewarmRequest) -> LabPrewarmResult:
     # Signed distance from the circular rim in device pixels. Gamut
     # rounding must never punch transparent holes inside this circle.
     alpha = np.clip((1.0 - rr) * (image_size * 0.5) + 0.5, 0.0, 1.0) * 255.0
-    return LabPrewarmResult(
-        request=request,
-        image_width=image_size,
-        image_height=image_size,
-        image_bytes=_rgba_bytes(red, green, blue, alpha),
-    )
+    return _rgba_bytes(red, green, blue, alpha)
 
 
 def _gamut_alpha(red, green, blue):
@@ -274,17 +314,39 @@ def render_lab_plane(request: LabPrewarmRequest) -> LabPrewarmResult:
         return render_lab_disc(request)
     ratio = max(1.0, request.pixel_ratio)
     image_size = max(1, int(round(request.size * ratio)))
+    if request.live:
+        ok = request.render_mode == "oklab"
+        params = (request.min_a, request.max_b, request.max_a, request.min_b,
+                  request.lightness / 100 if ok else request.lightness, 0, 0, 0)
+        pixels = gpu.renderer.render(image_size, image_size, gpu.OKLAB if ok else gpu.LAB, params)
+        if pixels is not None:
+            return LabPrewarmResult(request, image_size, image_size, pixels)
     x = np.linspace(request.min_a, request.max_a, image_size, dtype=np.float32)
     y = np.linspace(request.max_b, request.min_b, image_size, dtype=np.float32)
+    if image_size <= _GRID_CACHE_SIDE:
+        pixels = _plane_pixels(request, x, y)
+    else:
+        rows = max(1, _STRIP_PIXELS // image_size)
+        pixels = b"".join(
+            _plane_strip(request, x, y, start, min(start + rows, image_size))
+            for start in range(0, image_size, rows)
+        )
+    return LabPrewarmResult(request, image_size, image_size, pixels)
+
+
+def _plane_strip(request, x, y, start, stop) -> bytes:
+    # The coverage filter needs one neighbouring row on both sides.
+    first = max(0, start - 1)
+    pixels = _plane_pixels(request, x, y[first:stop + 1])
+    stride = len(x) * 4
+    return pixels[(start - first) * stride:(stop - first) * stride]
+
+
+def _plane_pixels(request, x, y) -> bytes:
     aa, bb = np.meshgrid(x, y)
     if request.render_mode == "oklab":
         red, green, blue = oklab_to_linear_array(np.float32(request.lightness / 100.0), aa, bb)
     else:
         red, green, blue = lab_to_linear_array(np.float32(request.lightness), aa, bb)
     alpha = _gamut_alpha(red, green, blue)
-    return LabPrewarmResult(
-        request=request,
-        image_width=image_size,
-        image_height=image_size,
-        image_bytes=_rgba_bytes(red, green, blue, alpha),
-    )
+    return _rgba_bytes(red, green, blue, alpha)

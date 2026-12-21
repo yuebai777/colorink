@@ -57,6 +57,41 @@ from ui.theme_point_picker import (
 )
 
 
+class _RendererStatus(QLabel):
+    """Poll only while the interface page is visible, including driver failure."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("StatusHint")
+        self.setWordWrap(True)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+        self._timer.start(750)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def refresh(self):
+        from ui.picker_renderer import renderer
+        messages = {
+            "starting": i18n.tr("正在检测 GPU，暂用 CPU"),
+            "fallback": i18n.tr("GPU 不可用，已切换到 CPU"),
+            "cpu": i18n.tr("当前使用 CPU"),
+            "gpu": (i18n.tr("已启用自动加速，按色盘类型、大小和负载选择 CPU 或 GPU")
+                    if renderer.mode == "auto" else i18n.tr("GPU 加速已启用")),
+        }
+        message = messages[renderer.status]
+        if renderer.cooling_down:
+            message = i18n.tr("部分色盘暂用 CPU，稍后自动恢复 GPU 检测")
+        if message != self.text():
+            self.setText(message)
+
+
 class _PercentageLabel(QLabel):
     """Keep both tracks aligned when the displayed percentage loses a digit."""
 
@@ -1428,6 +1463,18 @@ class AppearancePanelMixin:
 
         cl_scale.addLayout(grid_scale)
         page_interface.addWidget(card_scale)
+
+        card_render, layout = self._begin_card(page_interface, i18n.tr("色盘渲染"))
+        self.combo_picker_renderer = NonScrollComboBox()
+        self.combo_picker_renderer.setAccessibleName(i18n.tr("色盘渲染"))
+        self.combo_picker_renderer.addItem(i18n.tr("自动选择（推荐）"), "auto")
+        self.combo_picker_renderer.addItem(i18n.tr("GPU 硬件加速"), "gpu")
+        self.combo_picker_renderer.addItem(i18n.tr("CPU 兼容模式"), "cpu")
+        self.combo_picker_renderer.setToolTip(i18n.tr("自动模式会分别测试不同色盘的绘制速度。GPU 持续过慢或不可用时，会切换到 CPU。"))
+        self.combo_picker_renderer.currentIndexChanged.connect(self.save_settings)
+        layout.addWidget(self.combo_picker_renderer)
+        layout.addWidget(_RendererStatus())
+        page_interface.addWidget(card_render)
 
     def _build_window_page(self, page_window):
         # ═══════════════════ Page: 窗口 ═══════════════════

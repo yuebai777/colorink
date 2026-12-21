@@ -349,6 +349,9 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
         self._sync_hotkey_none_buttons()
         self.refresh_floating_hotkeys_ui()
+        self.combo_picker_renderer.blockSignals(True)
+        self._select_combo_data(self.combo_picker_renderer, self.cfg.get("pickerRenderer", "auto"))
+        self.combo_picker_renderer.blockSignals(False)
         
         self.combo_grayscale_mode.blockSignals(True)
         backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
@@ -828,6 +831,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         }
 
     def save_settings(self):
+        self.cfg["pickerRenderer"] = self.combo_picker_renderer.currentData() or "auto"
         target_app = self._current_appearance_target()
         self.cfg["perAppAppearanceEnabled"] = bool(
             self.cb_per_app_appearance.isChecked())

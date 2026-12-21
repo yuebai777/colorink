@@ -20,6 +20,7 @@ from PyQt6.QtGui import (
     QPen,
 )
 
+from ui import picker_renderer
 from ui.color_conversions import (
     find_max_lab_c,
     find_max_oklch_c,
@@ -28,6 +29,7 @@ from ui.color_conversions import (
     rgb_to_oklch,
 )
 from ui.color_wheel_geometry import hsv_to_rgb, oklch_slice, square_half
+from ui.slice_prewarm import SLICE_KINDS
 
 
 class ColorWheelRenderingMixin:
@@ -41,6 +43,13 @@ class ColorWheelRenderingMixin:
 
     def _slice_subsample(self, coarse: int = 3) -> int:
         """Pixel step for the next slice render (1 = full resolution)."""
+        engine = picker_renderer.renderer
+        size = getattr(self, "_slice_cost_size", None)
+        backend = (engine.backend_for(SLICE_KINDS.get(self.wheel_mode, picker_renderer.HSV), *size)
+                   if size else engine.status)
+        if (getattr(self, "_slice_cost_backend", backend) != backend
+                or getattr(self, "_slice_cost_mode", self.wheel_mode) != self.wheel_mode):
+            self._slice_cost_ms = 0.0
         if not self.is_active_interaction():
             return 1
         measured = getattr(self, "_slice_cost_ms", 0.0)
@@ -49,10 +58,15 @@ class ColorWheelRenderingMixin:
     def _render_slice_timed(self, *args, **kwargs):
         """_render_slice_image plus a cost sample for _slice_subsample."""
         started = time.perf_counter()
+        frames = picker_renderer.renderer.frames
         result = self._render_slice_image(*args, **kwargs)
         if kwargs.get("subsample", 1) == 1:
             elapsed = (time.perf_counter() - started) * 1000.0
             previous = getattr(self, "_slice_cost_ms", 0.0)
+            texture = result[0]
+            self._slice_cost_size = (texture.image_width, texture.image_height)
+            self._slice_cost_mode = texture.request.mode
+            self._slice_cost_backend = "gpu" if picker_renderer.renderer.frames != frames else "cpu"
             self._slice_cost_ms = (
                 elapsed if not previous else previous * 0.6 + elapsed * 0.4)
         return result
@@ -223,91 +237,32 @@ class ColorWheelRenderingMixin:
         painter.restore()
 
     def draw_hsl_square(self, painter, cx, cy, r):
-        half = square_half(r)
-        width = half * 2
-        height = half * 2
-        if width <= 0 or height <= 0:
-            return
-            
-        # Check cache
-        cache_key = (int(self.h), width, height, "square")
-        prewarmed = self._prewarmed_slices.get("hsl-square")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            painter.drawImage(int(cx - half), int(cy - half), prewarmed["image"])
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
-        if self._cached_img_key == cache_key and self._cached_img is not None:
-            painter.drawImage(int(cx - half), int(cy - half), self._cached_img)
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
-
-        subsample = 3 if self.is_active_interaction() else 1
-        _, img = self._render_slice_image(
-            "hsl-square", self.h, cx, cy, r, subsample=subsample)
-
-        self._cached_img = img
-        self._cached_img_key = cache_key
-
-        painter.drawImage(int(cx - half), int(cy - half), img)
-        self._draw_square_outline(painter, cx, cy, half, width, height)
+        self._draw_square(painter, "hsl-square", cx, cy, r)
 
     def draw_hsv_square(self, painter, cx, cy, r):
-        half = square_half(r)
-        width = half * 2
-        height = half * 2
-        if width <= 0 or height <= 0:
-            return
-            
-        # Check cache
-        cache_key = (int(self.h), width, height, "hsv-square")
-        prewarmed = self._prewarmed_slices.get("hsv-square")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            painter.drawImage(int(cx - half), int(cy - half), prewarmed["image"])
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
-        if self._cached_img_key == cache_key and self._cached_img is not None:
-            painter.drawImage(int(cx - half), int(cy - half), self._cached_img)
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
-
-        subsample = self._slice_subsample()
-        _, img = self._render_slice_timed(
-            "hsv-square", self.h, cx, cy, r, subsample=subsample)
-
-        self._cached_img = img
-        self._cached_img_key = cache_key
-
-        painter.drawImage(int(cx - half), int(cy - half), img)
-        self._draw_square_outline(painter, cx, cy, half, width, height)
+        self._draw_square(painter, "hsv-square", cx, cy, r)
 
     def draw_vhsv_square(self, painter, cx, cy, r):
-        half = square_half(r)
-        width = half * 2
-        height = half * 2
-        if width <= 0 or height <= 0:
-            return
-            
-        # Check cache
-        cache_key = (int(self.h), width, height, "vhsv-square")
-        prewarmed = self._prewarmed_slices.get("vhsv-square")
-        if prewarmed is not None and prewarmed.get("key") == cache_key:
-            painter.drawImage(int(cx - half), int(cy - half), prewarmed["image"])
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
-        if self._cached_img_key == cache_key and self._cached_img is not None:
-            painter.drawImage(int(cx - half), int(cy - half), self._cached_img)
-            self._draw_square_outline(painter, cx, cy, half, width, height)
-            return
+        self._draw_square(painter, "vhsv-square", cx, cy, r)
 
-        subsample = self._slice_subsample()
-        _, img = self._render_slice_timed(
-            "vhsv-square", self.h, cx, cy, r, subsample=subsample)
-
-        self._cached_img = img
-        self._cached_img_key = cache_key
-
-        painter.drawImage(int(cx - half), int(cy - half), img)
-        self._draw_square_outline(painter, cx, cy, half, width, height)
+    def _draw_square(self, painter, mode, cx, cy, radius):
+        half = square_half(radius)
+        key = self._slice_cache_key(mode, cx, cy, radius)
+        step = self._slice_subsample()
+        warmed = self._prewarmed_slices.get(mode)
+        if self._cached_img_key == (key, 1):
+            image = self._cached_img
+        elif warmed is not None and warmed["key"] == key:
+            image = warmed["image"]
+        elif self._cached_img_key == (key, step):
+            image = self._cached_img
+        else:
+            _, image = self._render_slice_timed(
+                mode, self.h, cx, cy, radius, subsample=step)
+            self._cached_img = image
+            self._cached_img_key = (key, step)
+        painter.drawImage(int(cx - half), int(cy - half), image)
+        self._draw_square_outline(painter, cx, cy, half, half * 2, half * 2)
 
     def _oklch_hue_for_ring(self) -> float:
         """OKLCh hue currently represented on screen, in degrees.

@@ -8,6 +8,7 @@
 #![allow(non_snake_case)]
 
 mod geometry;
+mod picker;
 mod shader;
 
 use geometry::{

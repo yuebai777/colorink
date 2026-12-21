@@ -4,7 +4,7 @@ import math
 import time
 
 import numpy as np
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -17,6 +17,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QWidget
 
+from ui import picker_renderer
+from ui.picker_prewarm import PrewarmPool
 from ui.color_conversions import (
     lab_to_rgb,
     oklab_to_rgb,
@@ -29,7 +31,7 @@ from ui.window_layout import resolve_picker_geometry
 from ui.lab_prewarm import (
     LabPrewarmRequest,
     LabPrewarmResult,
-    LabPrewarmTask,
+    gamut_bbox,
     render_lab_plane,
     smoothed_boundary_chroma,
 )
@@ -103,19 +105,15 @@ class LabSquare(QWidget):
         self._cached_img = None
         self._cached_key = None
         self._prerender_img = None
+        self._prerender_key = None
         self._prewarm_generation = 0
         self._prewarm_inflight = False
         self._prewarm_timer = QTimer(self)
         self._prewarm_timer.setSingleShot(True)
         self._prewarm_timer.timeout.connect(self.prewarm_full)
-        self._prewarm_pool = QThreadPool(self)
-        self._prewarm_pool.setMaxThreadCount(1)
-
-        # Precomputed gamut bbox table: key = (render_mode, int(L)) →
-        # (min_a, max_a, min_b, max_b). Filled once per mode at startup /
-        # mode-switch so that dragging the L slider costs zero extra samples.
-        self._bbox_table = {}
-        self._precompute_bboxes()
+        self._prewarm_pool = PrewarmPool(self)
+        self._prewarm_pool.finished.connect(self._on_prewarm_finished)
+        self._prewarm_pool.failed.connect(self._on_prewarm_failed)
 
         # Height of the top strip to keep clear of the floating preview box,
         # so the ab plane isn't hidden behind it. Set by MainWindow based on
@@ -230,8 +228,8 @@ class LabSquare(QWidget):
         self.update()
 
     def _cache_key(self, active: bool = False) -> tuple[object, ...]:
-        return (int(self.L * 2), self._plane_size(), active,
-                self.render_mode, self.shape)
+        return (self.L, self._plane_size(), active, self.render_mode,
+                self.shape, max(1.0, self.devicePixelRatioF()))
 
     def _invalidate_full_cache(self) -> None:
         self._prewarm_generation += 1
@@ -265,6 +263,8 @@ class LabSquare(QWidget):
     def prewarm_full(self) -> None:
         if self._prewarm_inflight:
             return
+        if self._cached_img is not None and self._cached_key == self._cache_key(False):
+            return
         size = self._plane_size()
         if size <= 10:
             return
@@ -275,25 +275,22 @@ class LabSquare(QWidget):
         request = LabPrewarmRequest(
             generation=generation, render_mode=self.render_mode,
             lightness=self.L, size=size, min_a=min_a, max_a=max_a,
-            min_b=min_b, max_b=max_b, pixel_ratio=max(1.0, float(self.devicePixelRatio())),
+            min_b=min_b, max_b=max_b, pixel_ratio=max(1.0, self.devicePixelRatioF()),
             shape=self.shape,
         )
-        task = LabPrewarmTask(request)
-        task.signals.finished.connect(self._on_prewarm_finished)
-        task.signals.failed.connect(self._on_prewarm_failed)
-        self._prewarm_pool.start(task)
+        self._prewarm_pool.submit(request, render_lab_plane)
 
     def _on_prewarm_finished(self, result: object) -> None:
         self._prewarm_inflight = False
         if not isinstance(result, LabPrewarmResult):
             return
         request = result.request
-        if request.generation != self._prewarm_generation:
+        key = (request.lightness, request.size, False, request.render_mode,
+               request.shape, request.pixel_ratio)
+        if self._cached_img is not None and self._cached_key == self._cache_key(False):
+            return
+        if request.generation != self._prewarm_generation or key != self._cache_key(False):
             self.schedule_full_prewarm(0)
-            return
-        if request.shape != self.shape:
-            return
-        if request.render_mode != self.render_mode or int(request.lightness * 2) != int(self.L * 2):
             return
         image = QImage(
             result.image_bytes, result.image_width, result.image_height,
@@ -318,7 +315,6 @@ class LabSquare(QWidget):
             self._picked_harmony_index = 0
             self._drag_from_dot = False
             self._invalidate_full_cache()
-            self._precompute_bboxes()
             self.update()
 
     def set_shape(self, shape: str) -> None:
@@ -347,7 +343,7 @@ class LabSquare(QWidget):
             self.update()
 
     def set_color(self, r, g, b, block_signals=False, update_widget=True):
-        old_l_bucket = int(self.L * 2)
+        old_lightness = self.L
         if self.render_mode == "oklab":
             l, a, b_val = rgb_to_oklab(r, g, b)
             # Scale OKLab L from [0,1] to [0,100] for internal storage consistency
@@ -363,7 +359,7 @@ class LabSquare(QWidget):
         self._picked_ab = (self.a, self.b)
         self._picked_harmony_index = 0
         self._drag_from_dot = False
-        if int(self.L * 2) != old_l_bucket:
+        if self.L != old_lightness:
             self._invalidate_full_cache()
         if update_widget:
             self.update()
@@ -373,6 +369,8 @@ class LabSquare(QWidget):
     def set_oklab(self, L, a, b, block_signals=False, update_widget=True):
         """Direct OKLab state — avoids HSV→RGB→OKLab round-trip drift."""
         # L is expected in [0, 1], convert to internal [0, 100]
+        if self.L != L * 100.0:
+            self._invalidate_full_cache()
         self.L = L * 100.0
         self.a = a
         self.b = b
@@ -395,9 +393,9 @@ class LabSquare(QWidget):
         return "lab", (self.L, picked_a, picked_b)
 
     def set_lightness(self, lightness, update_widget=True):
-        old_l_bucket = int(self.L * 2)
+        old_lightness = self.L
         self.L = lightness
-        if int(self.L * 2) != old_l_bucket:
+        if self.L != old_lightness:
             self._invalidate_full_cache()
         # Keep the anchor and the current main point inside the gamut at the
         # new L.
@@ -425,15 +423,7 @@ class LabSquare(QWidget):
         self.colorChanged.emit(r, g, b)
 
     def get_current_rgb(self):
-        picked_a, picked_b = self._picked_ab
-        if self.render_mode == "oklab":
-            r, g, b = oklab_to_rgb(self.L / 100.0, picked_a, picked_b)
-        else:
-            r, g, b = lab_to_rgb(self.L, picked_a, picked_b)
-        r = max(0, min(255, int(r)))
-        g = max(0, min(255, int(g)))
-        b = max(0, min(255, int(b)))
-        return r, g, b
+        return self._ab_to_rgb(*self._picked_ab)
 
     def prerender(self):
         """Show low-res only when the current full cache is not ready."""
@@ -443,77 +433,21 @@ class LabSquare(QWidget):
         self._cached_img = None
         self._cached_key = None
         self._render_ab_plane(low_quality=True)
+        if self._cached_key == self._cache_key(False):
+            self._prerender_img = None
+            return
+        self._prerender_key = self._cache_key(False)
         self._prerender_img = self._cached_img
         self._cached_img = None
         self._cached_key = None
         self.schedule_full_prewarm(0)
 
-    def _compute_gamut_bbox(self, L):
-        """Sample the ab grid at lightness L and return (min_a, max_a,
-        min_b, max_b) covering only in-gamut colors, with padding. Falls back
-        to the full fixed range when no in-gamut sample is found (extreme L)."""
-        step = 0.01 if self.render_mode == "oklab" else 5.0
-        max_v = self.max_val
-        min_a, max_a = max_v, -max_v
-        min_b, max_b = max_v, -max_v
-        found = False
-        a = -max_v
-        while a <= max_v:
-            b = -max_v
-            while b <= max_v:
-                if self.render_mode == "oklab":
-                    r, g, bv = oklab_to_rgb(L / 100.0, a, b)
-                else:
-                    r, g, bv = lab_to_rgb(L, a, b)
-                if 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= bv <= 255.0:
-                    if a < min_a: min_a = a
-                    if a > max_a: max_a = a
-                    if b < min_b: min_b = b
-                    if b > max_b: max_b = b
-                    found = True
-                b += step
-            a += step
-        if not found:
-            return -max_v, max_v, -max_v, max_v
-        pad = step * 3
-        min_a = max(-max_v, min_a - pad)
-        max_a = min(max_v, max_a + pad)
-        min_b = max(-max_v, min_b - pad)
-        max_b = min(max_v, max_b + pad)
-        # Guard against degenerate ranges near black/white where the gamut is
-        # essentially a single point - widen around the midpoint so the cursor
-        # doesn't stick to the very edge.
-        min_span = step * 8
-        if max_a - min_a < min_span:
-            mid = (min_a + max_a) * 0.5
-            min_a = max(-max_v, mid - min_span / 2)
-            max_a = min(max_v, mid + min_span / 2)
-        if max_b - min_b < min_span:
-            mid = (min_b + max_b) * 0.5
-            min_b = max(-max_v, mid - min_span / 2)
-            max_b = min(max_v, mid + min_span / 2)
-        return min_a, max_a, min_b, max_b
-
     def _get_display_range(self):
-        """Look up the precomputed gamut bbox for current render_mode and L.
-        Falls back to the full fixed range if the key is somehow missing."""
-        return self._bbox_table.get(
-            (self.render_mode, int(self.L)),
-            (-self.max_val, self.max_val, -self.max_val, self.max_val),
-        )
-
-    def _precompute_bboxes(self):
-        """Precompute gamut bboxes for every L (0..100) in the current
-        render_mode. Called once at startup / mode-switch."""
-        mode = self.render_mode
-        for L_int in range(101):
-            key = (mode, L_int)
-            if key not in self._bbox_table:
-                self._bbox_table[key] = self._compute_gamut_bbox(float(L_int))
+        return gamut_bbox(self.render_mode, int(self.L), self.max_val)
 
     def _is_in_gamut(self, a, b):
         if self.render_mode == "oklab":
-            r, g, bv = oklab_to_rgb(self.L / 100.0, a, b)
+            r, g, bv = oklab_to_rgb(self.L / 100.0, a, b, snap_gray=False)
         else:
             r, g, bv = lab_to_rgb(self.L, a, b)
         return 0.0 <= r <= 255.0 and 0.0 <= g <= 255.0 and 0.0 <= bv <= 255.0
@@ -674,8 +608,14 @@ class LabSquare(QWidget):
         if not low_quality and self._cached_key == cache_key and self._cached_img is not None:
             return
 
-        ratio = self.devicePixelRatio()
-        full_px = max(1, int(size * ratio))
+        ratio = max(1.0, self.devicePixelRatioF())
+        full_px = max(1, round(size * ratio))
+        kind = picker_renderer.LAB_DISC if self.shape == "disc" else picker_renderer.LAB
+        backend = picker_renderer.renderer.backend_for(kind, full_px, full_px)
+        path = (backend, self.shape, self.render_mode)
+        if getattr(self, "_render_backend", path) != path:
+            self._render_cost_per_px = 0.0
+        self._render_backend = path
         if is_active or low_quality:
             gen_size = self._interactive_px(full_px)
         else:
@@ -689,7 +629,7 @@ class LabSquare(QWidget):
             self._resize_settles_at = started + self._RESIZE_SETTLE_S
         if started < self._resize_settles_at:
             quantum = self._RESIZE_QUANTUM_PX
-            gen_size = max(64, min(full_px, (gen_size // quantum) * quantum))
+            gen_size = min(full_px, max(64, (gen_size // quantum) * quantum))
 
         # Both shapes go through the same renderer (ui.lab_prewarm): the
         # square used to carry a second, slower copy of the conversion here,
@@ -704,7 +644,7 @@ class LabSquare(QWidget):
             generation=0, render_mode=self.render_mode,
             lightness=self.L, size=gen_size,
             min_a=min_a, max_a=max_a, min_b=min_b, max_b=max_b,
-            pixel_ratio=1.0, shape=self.shape,
+            pixel_ratio=1.0, shape=self.shape, live=True,
         )
         result = render_lab_plane(request)
         img = QImage(
@@ -715,14 +655,15 @@ class LabSquare(QWidget):
         self._note_render_cost(gen_size, time.perf_counter() - started)
 
         # Save to cache
-        if is_active or gen_size < full_px:
-            final_img = img.scaled(int(size * ratio), int(size * ratio), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        if gen_size < full_px:
+            final_img = img.scaled(full_px, full_px, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
             final_img.setDevicePixelRatio(ratio)
         else:
             final_img = img
             final_img.setDevicePixelRatio(ratio)
         self._cached_img = final_img
-        self._cached_key = cache_key
+        # A full-sized live render can be reused directly on release.
+        self._cached_key = self._cache_key(gen_size < full_px)
 
     # ── circulant-disc helpers ────────────────────────────────────────────
 
@@ -797,7 +738,9 @@ class LabSquare(QWidget):
         b_dir = math.sin(hue)
         max_c = self._max_chroma_for_direction(a_dir, b_dir)
         C = rho * max_c
-        return C * a_dir, C * b_dir
+        # Interpolation can straddle a curved gamut edge by a fraction of
+        # one sample. Keep the actual picked coordinates inside sRGB.
+        return self._clamp_to_gamut(C * a_dir, C * b_dir)
 
     def _harmony_points_ab(self) -> list[tuple[float, float]]:
         """Harmony points for the active preset, in a/b coordinates.
@@ -821,7 +764,7 @@ class LabSquare(QWidget):
             b_dir = math.sin(hue)
             hue_max = self._max_chroma_for_direction(a_dir, b_dir)
             C = rho * hue_max
-            points.append((C * a_dir, C * b_dir))
+            points.append(self._clamp_to_gamut(C * a_dir, C * b_dir))
         return points
 
     def _anchor_from_harmony_point(self, a: float, b: float, index: int) -> tuple[float, float]:
@@ -843,17 +786,17 @@ class LabSquare(QWidget):
         h0 = hue_i - math.radians(offsets[index])
         max_c_0 = self._max_chroma_for_direction(math.cos(h0), math.sin(h0))
         C0 = rho * max_c_0
-        return C0 * math.cos(h0), C0 * math.sin(h0)
+        return self._clamp_to_gamut(C0 * math.cos(h0), C0 * math.sin(h0))
 
     def _ab_to_rgb(self, a: float, b: float) -> tuple[int, int, int]:
         if self.render_mode == "oklab":
-            rgb = oklab_to_rgb(self.L / 100.0, a, b)
+            rgb = oklab_to_rgb(self.L / 100.0, a, b, snap_gray=False)
         else:
             rgb = lab_to_rgb(self.L, a, b)
         return (
-            max(0, min(255, int(rgb[0]))),
-            max(0, min(255, int(rgb[1]))),
-            max(0, min(255, int(rgb[2]))),
+            max(0, min(255, round(rgb[0]))),
+            max(0, min(255, round(rgb[1]))),
+            max(0, min(255, round(rgb[2]))),
         )
 
     def _hit_harmony_point(self, pos: QPointF) -> tuple[float, float] | None:
@@ -913,17 +856,14 @@ class LabSquare(QWidget):
         # running the full pixel loop on the page-switch event.
         used_prerender = False
         full_key = self._cache_key(False)
+        if (self._cached_key != full_key or self._cached_img is None) and (
+                self._prerender_img is None or self._prerender_key != full_key):
+            self.prerender()
         if self._cached_img is not None and self._cached_key == full_key:
             self._prerender_img = None
-            painter.drawImage(int(offset_x), int(offset_y), self._cached_img)
+            painter.drawImage(QRectF(offset_x, offset_y, size, size), self._cached_img)
         else:
-            prerender_img = getattr(self, "_prerender_img", None)
-            if prerender_img is None:
-                self._render_ab_plane(low_quality=True)
-                prerender_img = self._cached_img
-                self._cached_img = None
-                self._cached_key = None
-                self._prerender_img = prerender_img
+            prerender_img = self._prerender_img
             if prerender_img is not None:
                 target = QRectF(offset_x, offset_y, size, size)
                 painter.drawImage(target, prerender_img)
