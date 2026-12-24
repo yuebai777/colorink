@@ -290,3 +290,53 @@ def test_external_transparent_clear_on_off_slot_does_not_hijack_active_slot(qapp
     assert selected == []
 
 
+def test_external_sai2_native_vhsv_preserves_dead_zone_coordinates(qapp):
+    """SAI2 native V-HSV coords survive clipped dead-zone RGB (41, 0, 0)."""
+    from ui.color_model import ColorState
+
+    class _NativeSyncThread(_FakeSyncThread):
+        def __init__(self):
+            super().__init__()
+            self.native = None
+
+        def get_external_picker_source(self, color_index, rgb):
+            if self.native and self.native[0] == color_index and self.native[1] == rgb:
+                return self.native[2]
+            return None
+
+    sync = _FakeSync()
+    sync.color_state = ColorState()
+    sync.sync_thread = _NativeSyncThread()
+    sync._color_source_dict = lambda c: dict(zip(("h", "s", "v"), c.vhsv)) if c.source_space == "vhsv" else None
+    sync._record_color_history = lambda: None
+    projected = []
+
+    def _capture(color, source="", hsv=None):
+        sync.color_state.apply(color)
+        projected.append((color, source))
+
+    sync._project_color = _capture
+
+    # First clipped dead-zone read: RGB (41, 0, 0) but native V-HSV (339, 90, 16).
+    sync.sync_thread.native = (0, (41, 0, 0), ("vhsv", (339.0, 90.0, 16.0)))
+    SyncMixin.on_external_color_changed(sync, 41, 0, 0, 0)
+    assert len(projected) == 1
+    c1, src1 = projected[0]
+    assert src1 == "sync"
+    assert c1.source_space == "vhsv"
+    assert c1.vhsv == pytest.approx((339.0, 90.0, 16.0))
+    assert sync._source_space == "vhsv"
+
+    # Exact duplicate re-poll is skipped.
+    SyncMixin.on_external_color_changed(sync, 41, 0, 0, 0)
+    assert len(projected) == 1
+
+    # Dead-zone move at the exact same RGB (41, 0, 0) still updates the wheel.
+    sync.sync_thread.native = (0, (41, 0, 0), ("vhsv", (355.0, 60.0, 16.0)))
+    SyncMixin.on_external_color_changed(sync, 41, 0, 0, 0)
+    assert len(projected) == 2
+    c2, _ = projected[1]
+    assert c2.source_space == "vhsv"
+    assert c2.vhsv == pytest.approx((355.0, 60.0, 16.0))
+
+

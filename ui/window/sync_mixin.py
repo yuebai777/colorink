@@ -65,14 +65,7 @@ class SyncMixin:
     def init_memory_sync(self):
         # Start background memory syncing thread
         self.sync_thread = memory_sync.MemorySyncThread(self)
-        self.sync_thread.signals.color_changed.connect(self.on_external_color_changed)
-        self.sync_thread.signals.transparent_changed.connect(self.on_external_transparent_changed)
-        self.sync_thread.signals.active_slot_changed.connect(self.on_external_active_slot_changed)
-        self.sync_thread.signals.status_changed.connect(self.on_sync_status_changed)
-        self.sync_thread.signals.error_changed.connect(self.on_sync_error_changed)
-        self.sync_thread.signals.companion_reconnect_needed.connect(
-            self.on_companion_reconnect_needed
-        )
+        self.sync_thread.signals.session_event.connect(self._on_sync_session_event)
         self._sync_error = None
         self._ps_perm_prompted = False
         self._udm_perm_prompted = False
@@ -153,6 +146,29 @@ class SyncMixin:
         # Start syncing
         self.sync_thread.start()
 
+    @pyqtSlot(int, str, str, object)
+    def _on_sync_session_event(self, generation, mode, kind, payload):
+        st = getattr(self, "sync_thread", None)
+        if st is None:
+            return
+        if generation != getattr(st, "sync_generation", generation):
+            return
+        if mode != getattr(st, "software_mode", mode):
+            return
+        args = payload if isinstance(payload, tuple) else tuple(payload)
+        if kind == "color_changed":
+            self.on_external_color_changed(*args)
+        elif kind == "transparent_changed":
+            self.on_external_transparent_changed(*args)
+        elif kind == "active_slot_changed":
+            self.on_external_active_slot_changed(*args)
+        elif kind == "status_changed":
+            self.on_sync_status_changed(*args)
+        elif kind == "error_changed":
+            self.on_sync_error_changed(*args)
+        elif kind == "companion_reconnect_needed":
+            self.on_companion_reconnect_needed(*args)
+
     @pyqtSlot(int, int, int, int)
     def on_external_color_changed(self, r, g, b, color_index):
         # Drawing software (CSP/SAI/UDM/PS) color changed — e.g. the user
@@ -201,6 +217,9 @@ class SyncMixin:
             on_off = getattr(self, "_on_external_off_slot_color_for_history", None)
             if callable(on_off):
                 on_off()
+            pulse_fn = getattr(self, "_pulse_swatches", None)
+            if callable(pulse_fn):
+                pulse_fn(slot)
             return
         # Companion mode reports its own HSV: honour it so picking a
         # grayscale/black colour in CSP keeps the reported hue/saturation
@@ -210,13 +229,45 @@ class SyncMixin:
             chsv = getattr(self.sync_thread, 'companion_hsv', None)
             if chsv is not None:
                 hsv = chsv
-        # Retain exact coordinates. A new RGB or companion hint still wins.
+        native_source = None
+        if hasattr(self, "sync_thread") and self.sync_thread.software_mode == "sai":
+            getter = getattr(self.sync_thread, "get_external_picker_source", None)
+            if callable(getter):
+                native_source = getter(color_index, (r, g, b))
+        # Retain exact coordinates. A new RGB or companion/native hint still wins.
         current = self.color_state.current
-        if (hsv is None and current is not None and current.rgb == (r, g, b)
+        active_transparent = self._fg_transparent if slot == "fg" else self._bg_transparent
+        if (hsv is None and native_source is None
+                and current is not None and current.rgb == (r, g, b)
                 and _preserve_picker_coordinates(current.source_space)
-                and not (self._fg_transparent if slot == "fg" else self._bg_transparent)):
+                and not active_transparent):
             return
+        if (native_source is not None and current is not None
+                and not active_transparent
+                and current.rgb == (r, g, b)
+                and current.source_space == native_source[0]):
+            c_now = current.to(native_source[0])
+            n_vals = native_source[1]
+            dh = abs((c_now[0] - n_vals[0] + 180.0) % 360.0 - 180.0)
+            if dh <= 0.05 and abs(c_now[1] - n_vals[1]) <= 0.05 and abs(c_now[2] - n_vals[2]) <= 0.05:
+                return
         self.current_rgb = (r, g, b)
+        if native_source is not None:
+            n_space, n_coords = native_source
+            color = self.color_state.preview(n_space, n_coords)
+            self._source_space = n_space
+            src_dict = self._color_source_dict(color) if hasattr(self, "_color_source_dict") else None
+            self._source_values = src_dict if src_dict is not None else {"r": float(r), "g": float(g), "b": float(b)}
+            on_settled = getattr(self, "_on_color_settled_for_history", None)
+            if callable(on_settled):
+                on_settled("sync")
+            else:
+                self._record_color_history()
+            self._project_color(color, source="sync", hsv=None)
+            pulse_fn = getattr(self, "_pulse_swatches", None)
+            if callable(pulse_fn):
+                pulse_fn(slot)
+            return
         # Record the just-read RGB as the active source BEFORE projecting.
         # _record_color_history reads self._source_space/_source_values; if
         # they still hold the previous interaction's coordinates they end up
@@ -239,6 +290,9 @@ class SyncMixin:
         else:
             color = self.color_state.preview("rgb", (r, g, b))
         self._project_color(color, source="sync", hsv=hsv)
+        pulse_fn = getattr(self, "_pulse_swatches", None)
+        if callable(pulse_fn):
+            pulse_fn(slot)
 
     @pyqtSlot(int)
     def on_external_active_slot_changed(self, color_index):
@@ -297,6 +351,9 @@ class SyncMixin:
         sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
         if callable(sync_cap):
             sync_cap()
+        pulse_fn = getattr(self, "_pulse_swatches", None)
+        if callable(pulse_fn):
+            pulse_fn(slot)
 
     @pyqtSlot(int, bool)
     def on_external_transparent_changed(self, color_index, transparent):
@@ -352,6 +409,10 @@ class SyncMixin:
 
     @pyqtSlot(str, bool)
     def on_sync_status_changed(self, mode, connected):
+        st = getattr(self, "sync_thread", None)
+        cur_mode = getattr(st, "software_mode", None) if st is not None else None
+        if cur_mode and mode != cur_mode:
+            return
         self._sync_status = (mode, connected)
         # Optionally update title bar text or border to show connection status
         mode_display = {
@@ -395,6 +456,10 @@ class SyncMixin:
     @pyqtSlot(str, str, bool)
     def on_sync_error_changed(self, mode, error, permission_issue):
         """Show *why* the sync backend failed to connect (e.g. Photoshop)."""
+        st = getattr(self, "sync_thread", None)
+        cur_mode = getattr(st, "software_mode", None) if st is not None else None
+        if cur_mode and mode != cur_mode:
+            return
         self._sync_error = (mode, error, permission_issue) if error else None
         if hasattr(self, 'title_bar'):
             self.title_bar.title_label.setToolTip(error if error else "")
@@ -615,8 +680,8 @@ class SyncMixin:
             if dlg is not None and dlg.isVisible():
                 dlg_rect = get_widget_screen_rect(dlg)
                 if dlg_rect is not None and rects_overlap(dlg_rect, qr_rect, margin=16):
-                    from core.csp_companion_sync import CSPCompanionSync
-                    CSPCompanionSync._position_dialog_clear_of_qr(dlg, qr_rect=qr_rect)
+                    from ui.companion_dialog import position_dialog_clear_of_qr
+                    position_dialog_clear_of_qr(dlg, qr_rect=qr_rect)
                     dlg_rect2 = get_widget_screen_rect(dlg)
                     if dlg_rect2 is not None and rects_overlap(dlg_rect2, qr_rect, margin=12):
                         self._qr_hidden_dialog = True
@@ -729,8 +794,8 @@ class SyncMixin:
                 pass
             self._companion_dialog = None
 
-        from core.csp_companion_sync import CSPCompanionSync
-        dlg = CSPCompanionSync.create_companion_dialog(
+        from ui.companion_dialog import create_companion_dialog
+        dlg = create_companion_dialog(
             None,
             reconnect_mode=reconnect_mode,
             auto_show_without_activating=auto_prompt,

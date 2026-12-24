@@ -34,7 +34,7 @@ def _group(*front):
 
 
 def test_catalog_preserves_order_and_config_group_names():
-    groups = (*registry.SLIDER_GROUPS, "History", "Mixer", "SwatchBar")
+    groups = (*registry.SLIDER_GROUPS, "History", "Mixer", "SwatchBar", "ShadingRamp", "MixingPad")
     panels = tuple(map(registry.panel_id_for_group, groups))
     assert tuple(map(registry.group_of, panels)) == groups
     assert registry.library_ids() == (*registry.WHEEL_PANELS, registry.LAB_FLOAT_ID, registry.OKLAB_FLOAT_ID, *panels)

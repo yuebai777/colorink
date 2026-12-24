@@ -116,13 +116,20 @@ class PopupPanelMixin:
             window=win,
             orig_pos=orig_pos,
         )
+        from ui.panels.transitions import cancel_window_animations, reveal_floating_window
+
+        cancel_window_animations(win, restore_opacity=1.0)
         win.move(target_pos)
-        if hasattr(win, "show_without_stealing_focus"):
-            win.show_without_stealing_focus()
-        else:
-            win.show()
-        if callable(getattr(win, "raise_", None)):
-            win.raise_()
+
+        def _show_popup() -> None:
+            if hasattr(win, "show_without_stealing_focus"):
+                win.show_without_stealing_focus()
+            else:
+                win.show()
+            if callable(getattr(win, "raise_", None)):
+                win.raise_()
+
+        reveal_floating_window(win, _show_popup, duration_ms=75)
         if self.cfg.get("popupBlockOutsideClick", False):
             # Don't race the native press with an asynchronous mouse-hook signal.
             self._active_popup.shield = PopupClickShield(self, win)
@@ -134,27 +141,53 @@ class PopupPanelMixin:
         """Dismiss the active pop-up, optionally snapping it back to its home pos."""
         active = getattr(self, "_active_popup", None)
         self._active_popup = None
-        global_hotkeys.set_outside_click_watch_enabled(False)
+        quick = getattr(self, "_inspection_quick_picker", None)
+        quick_visible = bool(quick is not None and not self._is_popup_window_dead(quick) and quick.isVisible())
+        if not quick_visible:
+            global_hotkeys.set_outside_click_watch_enabled(False)
         if active is None:
             return False
         if active.shield is not None:
             active.shield.disarm()
         win = active.window
         if restore_pos and not self._is_popup_window_dead(win):
-            if win is self and getattr(self, "_user_hidden", False):
+            from ui.panels.transitions import (
+                cancel_window_animations,
+                reveal_floating_window,
+                spawn_fade_out_ghost,
+            )
+
+            cancel_window_animations(win, restore_opacity=1.0)
+            was_visible = bool(callable(getattr(win, "isVisible", None)) and win.isVisible())
+            hiding_self = win is self and bool(getattr(self, "_user_hidden", False))
+            moved = win.pos() != active.orig_pos
+            if was_visible and (moved or hiding_self):
+                spawn_fade_out_ghost(win, duration_ms=65)
+            if hiding_self:
                 # Hide before moving so the home position never flashes.
                 win.hide()
             win.move(active.orig_pos)
+            if was_visible and not hiding_self and moved and win.isVisible():
+                reveal_floating_window(win, lambda: None, duration_ms=75)
         return True
 
     def _on_global_mouse_clicked(self, _button: str, cursor_pos: QPoint | None = None) -> None:
         """Snap back when the user clicks outside the active popped-up window."""
+        pos = cursor_pos if cursor_pos is not None else QCursor.pos()
+        quick = getattr(self, "_inspection_quick_picker", None)
+        if quick is not None and not self._is_popup_window_dead(quick) and quick.isVisible():
+            if not self._window_contains_global_pos(quick, pos):
+                dismiss_quick = getattr(self, "dismiss_inspection_quick_picker", None)
+                if callable(dismiss_quick):
+                    dismiss_quick()
+            else:
+                return
         active = getattr(self, "_active_popup", None)
         if active is None:
             global_hotkeys.set_outside_click_watch_enabled(False)
             return
         if active.shield is None:
-            self._dismiss_on_outside_press(cursor_pos if cursor_pos is not None else QCursor.pos())
+            self._dismiss_on_outside_press(pos)
 
     def _dismiss_on_outside_press(self, pos: QPoint) -> None:
         win = self._active_popup.window

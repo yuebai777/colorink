@@ -15,6 +15,7 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from core import config, global_hotkeys, i18n
+from core.color_groups import ColorGroupsStore
 from core.history_commit import (
     CommitDecision,
     HistoryCommitController,
@@ -66,6 +67,26 @@ class ColorSlotsMixin:
             seen.add(id(swatch_bar))
             yield swatch_bar
 
+    def _pulse_swatches(self, slot: str | None = None, color=None) -> None:
+        """Broadcast a brief micro-pulse to main and floating swatch previews."""
+        preview = getattr(self, "preview_box", None)
+        if preview is not None:
+            fn = getattr(preview, "trigger_pulse", None)
+            if callable(fn):
+                try:
+                    fn(slot=slot, color=color)
+                except RuntimeError:
+                    pass
+        iter_previews = getattr(self, "_iter_floating_previews", None)
+        boxes = iter_previews() if callable(iter_previews) else getattr(self, "_floating_preview_boxes", ())
+        for box in boxes:
+            fn = getattr(box, "trigger_pulse", None)
+            if callable(fn):
+                try:
+                    fn(slot=slot, color=color)
+                except RuntimeError:
+                    continue
+
     def select_fg_slot(self):
         # Clicking the fg swatch restores an opaque fg: clear any transparent
         # state so its highlight returns immediately.
@@ -100,6 +121,7 @@ class ColorSlotsMixin:
             sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
             if callable(sync_cap):
                 sync_cap()
+            ColorSlotsMixin._pulse_swatches(self, "fg")
         else:
             sync_thread = getattr(self, "sync_thread", None)
             sync_slot = getattr(sync_thread, "sync_active_slot", None)
@@ -139,6 +161,7 @@ class ColorSlotsMixin:
             sync_cap = getattr(self, "_sync_wintab_capture_timer", None)
             if callable(sync_cap):
                 sync_cap()
+            ColorSlotsMixin._pulse_swatches(self, "bg")
         else:
             sync_thread = getattr(self, "sync_thread", None)
             sync_slot = getattr(sync_thread, "sync_active_slot", None)
@@ -311,6 +334,9 @@ class ColorSlotsMixin:
             self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
         color = self._color_from_source(self._source_space, self._source_values, (r, g, b))
         self._project_color(color, source="history")
+        undo_stack = getattr(self, "color_undo_stack", None)
+        if undo_stack is not None:
+            undo_stack.push(self.active_slot, (color.r, color.g, color.b))
         if hasattr(self, "color_history"):
             stroke_fn = getattr(self, "_history_record_on_stroke_enabled", None)
             if callable(stroke_fn) and stroke_fn():
@@ -337,6 +363,416 @@ class ColorSlotsMixin:
         updated = self.color_mixer.set_endpoint_color(row_idx, side, QColor(r, g, b))
         self.cfg["mixerColors"] = updated
         config.save_hotkey_config(self.cfg)
+
+    def on_mixer_endpoints_changed(self, pairs: list):
+        """Persist mixer endpoint changes triggered by swap/reset context actions."""
+        self.cfg["mixerColors"] = pairs
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixer_fill_fg_bg(self, row_idx: int):
+        """Fill both endpoints of a mixer row with the current FG and BG colors."""
+        if not hasattr(self, "color_mixer") or not hasattr(self, "preview_box"):
+            return
+        updated = self.color_mixer.set_row_endpoints(
+            row_idx, QColor(self.preview_box.fg_color), QColor(self.preview_box.bg_color)
+        )
+        self.cfg["mixerColors"] = updated
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixer_save_ramp(self, colors: list):
+        """Create a new Color Group populated from sampled mixer row colors."""
+        if not colors:
+            return
+        entries = [self._color_entry_from_qcolor(QColor(*rgb[:3])) for rgb in colors]
+        self.ensure_color_groups_store().create_group_with_colors(i18n.tr("混色色阶"), entries)
+
+    def on_harmony_save_to_group(self, colors: list):
+        """Create a new Color Group populated from active LAB disc harmony colors."""
+        if not colors:
+            return
+        entries = [self._color_entry_from_qcolor(QColor(*rgb[:3])) for rgb in colors]
+        self.ensure_color_groups_store().create_group_with_colors(i18n.tr("和弦配色"), entries)
+
+    def on_harmony_send_to_mixer(self, colors: list):
+        """Populate intermediate mixer rows with pairs anchored at the harmony base color."""
+        if not hasattr(self, "color_mixer") or len(colors) < 2:
+            return
+        base = QColor(*colors[0][:3])
+        updated = None
+        max_rows = getattr(self.color_mixer, "_rows", 0)
+        for idx, rgb in enumerate(colors[1:]):
+            if idx >= max_rows:
+                break
+            updated = self.color_mixer.set_row_endpoints(idx, base, QColor(*rgb[:3]))
+        if updated is not None:
+            self.cfg["mixerColors"] = updated
+            config.save_hotkey_config(self.cfg)
+
+    def on_shading_ramp_color_picked(self, rf: float, gf: float, bf: float):
+        """User clicked or dragged a swatch in the OKLCh shading ramp."""
+        color = self.color_state.set_from("rgb", (rf, gf, bf))
+        self._project_color(color, source="shading_ramp")
+
+    def on_shading_ramp_config_changed(self, changes: dict):
+        """Persist shading ramp configuration updates."""
+        if not isinstance(changes, dict):
+            return
+        self.cfg.update(changes)
+        config.save_hotkey_config(self.cfg)
+
+    def on_shading_ramp_save_group(self, colors: list):
+        """Create a new Color Group populated from the current shading ramp."""
+        if not colors:
+            return
+        entries = [self._color_entry_from_qcolor(QColor(*rgb[:3])) for rgb in colors]
+        self.ensure_color_groups_store().create_group_with_colors(i18n.tr("明暗色阶"), entries)
+
+    def on_shading_ramp_send_to_mixer(self, shadow_rgb: tuple, highlight_rgb: tuple):
+        """Populate mixer row 0 with shadow and highlight endpoints."""
+        if not hasattr(self, "color_mixer"):
+            return
+        updated = self.color_mixer.set_row_endpoints(
+            0, QColor(*shadow_rgb[:3]), QColor(*highlight_rgb[:3])
+        )
+        self.cfg["mixerColors"] = updated
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixing_pad_color_picked(self, rf: float, gf: float, bf: float):
+        """User clicked or dragged inside the 2D 4-corner mixing pad."""
+        color = self.color_state.set_from("rgb", (rf, gf, bf))
+        self._project_color(color, source="mixing_pad")
+
+    def on_mixing_pad_corner_fill(self, corner_idx: int):
+        """Fill one mixing pad corner bucket with the current active color."""
+        if not hasattr(self, "mixing_pad"):
+            return
+        updated = self.mixing_pad.set_corner_color(corner_idx, QColor(*self.current_rgb))
+        self.cfg["mixingPadCorners"] = updated
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixing_pad_corners_changed(self, corners: list):
+        """Persist mixing pad corners after reset or update."""
+        self.cfg["mixingPadCorners"] = corners
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixing_pad_config_changed(self, changes: dict):
+        """Persist mixing pad settings updates."""
+        if not isinstance(changes, dict):
+            return
+        self.cfg.update(changes)
+        config.save_hotkey_config(self.cfg)
+
+    def on_mixing_pad_save_palette(self, colors: list):
+        """Create a new Color Group populated from sampled mixing pad colors."""
+        if not colors:
+            return
+        entries = [self._color_entry_from_qcolor(QColor(*rgb[:3])) for rgb in colors]
+        self.ensure_color_groups_store().create_group_with_colors(i18n.tr("调色盘配色"), entries)
+
+    def open_palette_extractor(self):
+        """Open (lazily creating) the reference image / clipboard palette extractor."""
+        dlg = getattr(self, "_palette_extractor_dialog", None)
+        if dlg is None:
+            from ui.palette_extractor_dialog import PaletteExtractorDialog
+
+            dlg = PaletteExtractorDialog(self)
+            dlg.color_picked.connect(
+                lambda r, g, b: (
+                    self._project_color(self.color_state.set_from("rgb", (float(r), float(g), float(b))), source="palette_extractor"),
+                    self.on_interaction_finished(),
+                )
+            )
+            dlg.create_group_requested.connect(
+                lambda name, colors: self.ensure_color_groups_store().create_group_with_colors(
+                    name, [self._color_entry_from_qcolor(QColor(*rgb[:3])) for rgb in colors]
+                )
+            )
+            dlg.send_to_mixer_requested.connect(self.on_harmony_send_to_mixer)
+            self._palette_extractor_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
+
+    def undo_color_edit(self) -> bool:
+        """Undo the last settled color change on the active slot."""
+        stack = getattr(self, "color_undo_stack", None)
+        if stack is None:
+            return False
+        rgb = stack.undo(self.active_slot)
+        if rgb is None:
+            return False
+        color = self.color_state.set_from("rgb", (float(rgb[0]), float(rgb[1]), float(rgb[2])))
+        self._project_color(color, source="undo")
+        return True
+
+    def redo_color_edit(self) -> bool:
+        """Redo the next settled color change on the active slot."""
+        stack = getattr(self, "color_undo_stack", None)
+        if stack is None:
+            return False
+        rgb = stack.redo(self.active_slot)
+        if rgb is None:
+            return False
+        color = self.color_state.set_from("rgb", (float(rgb[0]), float(rgb[1]), float(rgb[2])))
+        self._project_color(color, source="redo")
+        return True
+
+    # ─────────────── Named color groups (palettes) ───────────────
+
+    def ensure_color_groups_store(self) -> ColorGroupsStore:
+        store = getattr(self, "color_groups_store", None)
+        if store is None:
+            from ui.panels import registry as _panel_registry
+            store = ColorGroupsStore(path=config.get_color_groups_path())
+            self.color_groups_store = store
+            _panel_registry.register_color_groups(store.groups)
+            store.subscribe(self._on_color_groups_store_changed)
+        return store
+
+    def ensure_color_group_panel(self, group_id: str):
+        """Return (creating lazily) the single real ColorGroupPanel for *group_id*."""
+        from ui.color_group_panel import ColorGroupPanel
+        panels = getattr(self, "color_group_panels", None)
+        if panels is None:
+            panels = {}
+            self.color_group_panels = panels
+        store = self.ensure_color_groups_store()
+        if store.get_group(group_id) is None:
+            return None
+        panel = panels.get(group_id)
+        if panel is None:
+            panel = ColorGroupPanel(store, group_id, self.sliders_container if hasattr(self, "sliders_container") else None)
+            panel.hide()  # Only the mounting host decides when to show it.
+            panel.configure_defaults(
+                cols=self.cfg.get("colorGroupsCols", 8),
+                rows=min(2, int(self.cfg.get("colorGroupsRows", 2))),
+                allow_duplicates=bool(self.cfg.get("colorGroupsAllowDuplicates", False)),
+            )
+            panel.color_picked.connect(self.on_color_group_picked)
+            panel.add_current_color_requested.connect(self.on_color_group_add_current)
+            panel.replace_color_requested.connect(self.on_color_group_replace_current)
+            panel.extract_palette_requested.connect(self.open_palette_extractor)
+            panel.height_changed.connect(
+                lambda _h, p=panel: self._on_color_group_height_changed(p)
+            )
+            panels[group_id] = panel
+            theme_kw = getattr(self, "_last_cg_theme_kw", None)
+            if theme_kw is not None:
+                panel.apply_theme(**theme_kw)
+        return panel
+
+    def _refresh_color_group_layout(self) -> None:
+        refresh = getattr(self, "refresh_slider_visibility_and_order", None)
+        if callable(refresh):
+            refresh()
+
+    def _on_color_group_height_changed(self, panel) -> None:
+        """Keep the owning window's height and wheel swatch cluster in sync when a group expands or collapses."""
+        if panel is None:
+            return
+        win = panel.window()
+        if win is not None and win is not self and hasattr(win, "adjust_size_for_content"):
+            win.adjust_size_for_content(shrink=True)
+            return
+        if not self.isVisible():
+            self._content_height_adjust_pending = True
+            return
+        if getattr(self, "_adjusting_content_height", False) or getattr(self, "_adjusting_cg_height", False):
+            return
+        if getattr(self, "resizing", False) or getattr(self, "_in_native_move", False):
+            self._settle_needs_height = True
+            return
+        self._adjusting_cg_height = True
+        try:
+            from ui.window.layout import _activate_slider_layouts
+            _activate_slider_layouts(self)
+            adjust = getattr(self, "_adjust_content_height", None)
+            if callable(adjust):
+                adjust()
+            self._preview_fit_signature = None
+            place = getattr(self, "_place_floating_chrome", None)
+            if callable(place):
+                place(self.cfg.get("uiScale", 100) / 100.0)
+        finally:
+            self._adjusting_cg_height = False
+
+    def _sync_color_group_panels(self, *, refresh_layout: bool = True) -> None:
+        """Create panels for new groups and cleanly remove panels for deleted groups."""
+        from ui.panels import flip as _flip
+        from ui.panels import registry as _panel_registry
+
+        store = self.ensure_color_groups_store()
+        groups = store.groups
+        panels = getattr(self, "color_group_panels", None)
+        if panels is None:
+            panels = {}
+            self.color_group_panels = panels
+
+        live_ids = {g["id"] for g in groups}
+        registered_removed = {
+            gid
+            for pid in _panel_registry.dynamic_color_group_ids()
+            if (gid := _panel_registry.color_group_id(pid)) is not None and gid not in live_ids
+        }
+        removed_gids = list(dict.fromkeys([
+            *(gid for gid in list(panels) if gid not in live_ids),
+            *sorted(registered_removed),
+        ]))
+        flips_dirty = False
+        for gid in removed_gids:
+            pid = _panel_registry.color_group_panel_id(gid)
+            if hasattr(self, "floating_windows") and pid in self.floating_windows():
+                try:
+                    self.dock_panel(pid, refresh=False)
+                except Exception:
+                    pass
+            panel = panels.pop(gid, None)
+            if panel is not None:
+                panel.hide()
+                panel.setParent(None)
+                panel.deleteLater()
+            # Clean main and floating flip-group assignments BEFORE unregistering pid.
+            fg = _flip.groups(self.cfg)
+            if pid in _flip.members(fg):
+                cleaned = _flip.remove_module(fg, pid)
+                if cleaned:
+                    self.cfg[_flip.KEY] = cleaned
+                else:
+                    self.cfg.pop(_flip.KEY, None)
+                flips_dirty = True
+            float_cfgs = self.cfg.get(_flip.FLOATS)
+            if isinstance(float_cfgs, dict):
+                for opts in float_cfgs.values():
+                    if isinstance(opts, dict) and isinstance(opts.get("groups"), list):
+                        fg_local = opts["groups"]
+                        if any(
+                            isinstance(g, dict) and any(pid in g.get(s, ()) for s in _flip.SIDES)
+                            for g in fg_local
+                        ):
+                            opts["groups"] = _flip.remove_module(fg_local, pid, floating=True)
+                            flips_dirty = True
+            if hasattr(self, "floating_windows"):
+                for win in set(self.floating_windows().values()):
+                    opts = getattr(win, "_workspace_options", None)
+                    if isinstance(opts, dict) and isinstance(opts.get("groups"), list):
+                        fg_win = opts["groups"]
+                        if any(
+                            isinstance(g, dict) and any(pid in g.get(s, ()) for s in _flip.SIDES)
+                            for g in fg_win
+                        ):
+                            opts["groups"] = _flip.remove_module(fg_win, pid, floating=True)
+                            flips_dirty = True
+
+        _panel_registry.register_color_groups(groups)
+        if flips_dirty:
+            config.save_hotkey_config(self.cfg)
+
+        for g in groups:
+            self.ensure_color_group_panel(g["id"])
+
+        sig = tuple(
+            (g["id"], g["name"], bool(g.get("visible", True)))
+            for g in groups
+        )
+        prev_sig = getattr(self, "_cg_layout_signature", None)
+        self._cg_layout_signature = sig
+        if refresh_layout and sig != prev_sig:
+            self._refresh_color_group_layout()
+            refresh_editors = getattr(self, "_refresh_editor_libraries", None)
+            if callable(refresh_editors):
+                refresh_editors()
+            for ed_name in ("workspace_editor",):
+                ed = getattr(self, ed_name, None)
+                if ed is not None and hasattr(ed, "refresh_placements"):
+                    ed.refresh_placements()
+
+    def _on_color_groups_store_changed(self, _groups: list[dict], _active_id: str) -> None:
+        self._sync_color_group_panels(refresh_layout=True)
+
+    def _current_color_group_entry(self) -> dict:
+        r, g, b = (int(v) for v in self.current_rgb)
+        entry: dict = {"rgb": [r, g, b]}
+        src = getattr(self, "_source_space", None)
+        vals = getattr(self, "_source_values", None)
+        channels = (getattr(self, "_SOURCE_CHANNELS", None) or {}).get(src)
+        if src and isinstance(vals, dict) and channels:
+            try:
+                entry["s"] = src
+                entry["v"] = [float(vals[ch]) for ch in channels]
+            except (KeyError, TypeError, ValueError):
+                pass
+        return entry
+
+    def _color_entry_from_qcolor(self, color: QColor) -> dict:
+        r, g, b = color.red(), color.green(), color.blue()
+        entry: dict = {"rgb": [r, g, b]}
+        hex_key = f"#{r:02x}{g:02x}{b:02x}"
+        stored = (getattr(self, "_color_source_store", None) or {}).get(hex_key)
+        if stored and stored.get("s") and isinstance(stored.get("v"), (list, tuple)):
+            entry["s"] = stored["s"]
+            entry["v"] = list(stored["v"])
+        return entry
+
+    def on_color_group_picked(self, entry: dict):
+        """Load a swatch from a color group, preserving source-space precision."""
+        rgb = entry.get("rgb", (0, 0, 0))
+        r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+        src = entry.get("s")
+        vals = entry.get("v")
+        if src and isinstance(vals, (list, tuple)) and hasattr(self, "_SOURCE_CHANNELS"):
+            ch_names = self._SOURCE_CHANNELS.get(src, ())
+            self._source_space = src
+            self._source_values = {
+                ch: float(vals[i]) for i, ch in enumerate(ch_names) if i < len(vals)
+            }
+        else:
+            self._source_space = "rgb"
+            self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
+        color = self._color_from_source(self._source_space, self._source_values, (r, g, b))
+        self._project_color(color, source="color_group")
+        undo_stack = getattr(self, "color_undo_stack", None)
+        if undo_stack is not None:
+            undo_stack.push(self.active_slot, (color.r, color.g, color.b))
+
+    def on_color_group_add_current(self, group_id: str):
+        entry = self._current_color_group_entry()
+        panel = (getattr(self, "color_group_panels", None) or {}).get(group_id)
+        if panel is not None:
+            panel.add_entry(entry)
+            return
+        store = self.ensure_color_groups_store()
+        if not group_id or not store.groups:
+            store.create_group_with_colors(None, [entry])
+        else:
+            store.add_color(
+                group_id,
+                entry,
+                allow_duplicates=bool(self.cfg.get("colorGroupsAllowDuplicates", False)),
+            )
+
+    def on_color_group_replace_current(self, group_id: str, index: int):
+        self.ensure_color_groups_store().replace_color(
+            group_id, index, self._current_color_group_entry()
+        )
+
+    def on_color_group_import_history(self):
+        history = getattr(self, "color_history", None)
+        colors = list(getattr(history, "_colors", [])) if history is not None else []
+        if not colors:
+            return
+        # Show newest colors first, matching the visual top-left order in History.
+        entries = [self._color_entry_from_qcolor(c) for c in reversed(colors)]
+        self.ensure_color_groups_store().create_group_with_colors(None, entries)
+
+    def add_color_to_group(self, group_id: str, color: QColor):
+        entry = self._color_entry_from_qcolor(color)
+        allow_dup = bool(self.cfg.get("colorGroupsAllowDuplicates", False))
+        self.ensure_color_groups_store().add_color(group_id, entry, allow_duplicates=allow_dup)
+
+    def create_color_group_with_color(self, color: QColor):
+        entry = self._color_entry_from_qcolor(color)
+        self.ensure_color_groups_store().create_group_with_colors(None, [entry])
 
     # ─────────────── SAI2-style stroke-committed history ───────────────
 

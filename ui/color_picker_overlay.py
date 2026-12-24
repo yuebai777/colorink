@@ -14,10 +14,11 @@ from typing import Any, cast
 
 import win32api
 import win32con
-from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPen
+from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from core import i18n
 from core.foreground import focus_guard
 from core.logging_utils import get_logger
 from ui.chrome_opacity import CHROME_ALPHA_FLOOR
@@ -175,17 +176,65 @@ class CursorDot(QWidget):
         return _handle_win_mouseactivate(eventType, message)
 
 
-_SHORTCUT_HINT_ROWS: list[tuple[list[tuple[str, bool]], str]] = [
-    ([("滚轮", True)], "调节放大倍率 (2×–20×)"),
-    ([("1", True), ("2", True), ("3", True)], "采样半径 1×1 / 3×3 / 5×5"),
-    ([("R", True)], "循环切换采样半径"),
-    ([("Ctrl", True), ("+", False), ("左键", True)], "连取颜色（松开 Ctrl 退出）"),
-    ([("Alt", True)], "按住冻结采样位置"),
-    ([("Shift", True)], "按住锁定水平 / 垂直"),
-    ([("Space", True)], "按住隐藏准星"),
-    ([("H", True)], "显示 / 隐藏此提示"),
-    ([("右键", True), ("/", False), ("Esc", True)], "退出取色"),
-]
+def _compute_panel_pos(
+    cursor_pos: QPoint,
+    panel_size: QSize,
+    screen_rect: QRect,
+    offset: int = 8,
+) -> QPoint:
+    """Place the magnifier near *cursor_pos*, flipping away from screen edges."""
+    pw = max(1, panel_size.width())
+    ph = max(1, panel_size.height())
+    x = cursor_pos.x() + offset
+    y = cursor_pos.y() + offset
+    if x + pw > screen_rect.right() + 1:
+        x = cursor_pos.x() - offset - pw
+    if y + ph > screen_rect.bottom() + 1:
+        y = cursor_pos.y() - offset - ph
+    max_x = max(screen_rect.left(), screen_rect.right() - pw + 1)
+    max_y = max(screen_rect.top(), screen_rect.bottom() - ph + 1)
+    x = max(screen_rect.left(), min(max_x, x))
+    y = max(screen_rect.top(), min(max_y, y))
+    return QPoint(x, y)
+
+
+def _extract_magnifier_image(img: QImage, lx: int, ly: int, half: int) -> QImage:
+    """Extract a ``(2*half+1)`` square crop centered at ``(lx, ly)`` in C++."""
+    side = half * 2 + 1
+    x0 = lx - half
+    y0 = ly - half
+    iw = img.width()
+    ih = img.height()
+    if x0 >= 0 and y0 >= 0 and x0 + side <= iw and y0 + side <= ih:
+        return img.copy(x0, y0, side, side)
+    out = QImage(side, side, QImage.Format.Format_RGB32)
+    out.fill(Qt.GlobalColor.black)
+    src = QRect(x0, y0, side, side).intersected(QRect(0, 0, iw, ih))
+    if not src.isEmpty():
+        painter = QPainter(out)
+        try:
+            painter.drawImage(src.x() - x0, src.y() - y0, img, src.x(), src.y(), src.width(), src.height())
+        finally:
+            painter.end()
+    return out
+
+
+def _shortcut_hint_rows() -> list[tuple[list[tuple[str, bool]], str]]:
+    """Build translated shortcut hint rows for the active UI language."""
+    return [
+        ([(i18n.tr("滚轮"), True)], i18n.tr("调节放大倍率 (2×–20×)")),
+        ([("1", True), ("2", True), ("3", True)], i18n.tr("采样半径 1×1 / 3×3 / 5×5")),
+        ([("R", True)], i18n.tr("循环切换采样半径")),
+        ([("Ctrl", True), ("+", False), (i18n.tr("左键"), True)], i18n.tr("连取颜色（松开 Ctrl 退出）")),
+        ([("Alt", True)], i18n.tr("按住冻结采样位置")),
+        ([("Shift", True)], i18n.tr("按住锁定水平 / 垂直")),
+        ([(i18n.tr("方向键"), True)], i18n.tr("微移采样位置 (1px)")),
+        ([("C", True)], i18n.tr("复制当前 HEX 色值")),
+        ([("X", True)], i18n.tr("切换取入前景 / 背景槽")),
+        ([("Space", True)], i18n.tr("按住隐藏准星")),
+        ([("H", True)], i18n.tr("显示 / 隐藏此提示")),
+        ([(i18n.tr("右键"), True), ("/", False), ("Esc", True)], i18n.tr("退出取色")),
+    ]
 
 
 class ShortcutHintOverlay(QWidget):
@@ -220,14 +269,22 @@ class ShortcutHintOverlay(QWidget):
         desc_font.setBold(False)
         self._key_font = key_font
         self._desc_font = desc_font
+        self._rows: list[tuple[list[tuple[str, bool]], str]] = []
+        self._key_col_w = 0
+        self.retranslate()
 
+    def retranslate(self) -> None:
+        """Rebuild hint rows and resize to match the active UI language."""
         from PyQt6.QtGui import QFontMetrics
-        kfm = QFontMetrics(key_font)
-        dfm = QFontMetrics(desc_font)
+
+        rows = _shortcut_hint_rows()
+        self._rows = rows
+        kfm = QFontMetrics(self._key_font)
+        dfm = QFontMetrics(self._desc_font)
 
         max_key_col_w = 0
         max_desc_w = 0
-        for tokens, desc in _SHORTCUT_HINT_ROWS:
+        for tokens, desc in rows:
             row_w = 0
             for idx, (text, is_key) in enumerate(tokens):
                 if idx > 0:
@@ -241,8 +298,9 @@ class ShortcutHintOverlay(QWidget):
 
         self._key_col_w = max_key_col_w
         total_w = self._pad_x * 2 + max_key_col_w + self._col_gap + max_desc_w + 4
-        total_h = self._pad_y * 2 + len(_SHORTCUT_HINT_ROWS) * self._row_h
+        total_h = self._pad_y * 2 + len(rows) * self._row_h
         self.setFixedSize(total_w, total_h)
+        self.update()
 
     def _apply_noactivate(self):
         _apply_win_noactivate(self)
@@ -278,7 +336,7 @@ class ShortcutHintOverlay(QWidget):
             from PyQt6.QtGui import QFontMetrics
             kfm = QFontMetrics(self._key_font)
 
-            for i, (tokens, desc) in enumerate(_SHORTCUT_HINT_ROWS):
+            for i, (tokens, desc) in enumerate(self._rows):
                 row_top = self._pad_y + i * self._row_h
                 # Measure row token width to right-align keycaps cleanly
                 tok_widths = []
@@ -317,6 +375,7 @@ class ShortcutHintOverlay(QWidget):
 
 class ColorPickerOverlay(QWidget):
     colorPicked = pyqtSignal(int, int, int)
+    colorPickedForSlot = pyqtSignal(int, int, int, str)
     zoomChanged = pyqtSignal(int)
     sampleSizeChanged = pyqtSignal(int)
     shortcutsHintVisibleChanged = pyqtSignal(bool)
@@ -331,7 +390,12 @@ class ColorPickerOverlay(QWidget):
         super().__init__(parent)
         self._active = False
         self._center_color = (128, 128, 128)
+        self._ref_color: tuple[int, int, int] | None = None
         self._pixel_grid = None
+        self._magnifier_img: QImage | None = None
+        self._last_tick_key = None
+        self._target_slot: str = "fg"
+        self._copied_flash_until: float = 0.0
         self._cursor_pos = QPoint(0, 0)
         self._dot = CursorDot()
         self._hint_hud = ShortcutHintOverlay()
@@ -475,6 +539,60 @@ class ColorPickerOverlay(QWidget):
         if self.size().width() != self._panel_w or self.size().height() != target_h:
             self.setFixedSize(self._panel_w, target_h)
 
+    def set_reference_color(self, r: int, g: int, b: int) -> None:
+        """Set the pre-pick comparison color shown in the left half of the preview circle."""
+        self._ref_color = (
+            max(0, min(255, int(r))),
+            max(0, min(255, int(g))),
+            max(0, min(255, int(b))),
+        )
+        self._last_tick_key = None
+
+    @property
+    def target_slot(self) -> str:
+        """Return the color slot ('fg' or 'bg') targeted by the next pick."""
+        return self._target_slot
+
+    def set_target_slot(self, slot: str) -> None:
+        self._target_slot = "bg" if slot == "bg" else "fg"
+        self._last_tick_key = None
+
+    def toggle_target_slot(self) -> str:
+        """Toggle the pick destination between foreground ('fg') and background ('bg')."""
+        self._target_slot = "bg" if self._target_slot == "fg" else "fg"
+        self._last_tick_key = None
+        if self._active:
+            self.update()
+        return self._target_slot
+
+    def copy_current_hex(self) -> str:
+        """Copy the current sampled color as #RRGGBB without activating focus."""
+        r_, g_, b_ = self._center_color
+        hex_text = f"#{r_:02X}{g_:02X}{b_:02X}"
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(hex_text)
+        self._copied_flash_until = time.monotonic() + 0.7
+        self._last_tick_key = None
+        if self._active:
+            self.update()
+        return hex_text
+
+    def nudge_sample(self, dx: int, dy: int) -> None:
+        """Move the sampling point by (dx, dy) physical/logical pixels."""
+        if self._frozen and self._freeze_pos is not None:
+            self._freeze_pos = QPoint(self._freeze_pos.x() + dx, self._freeze_pos.y() + dy)
+        else:
+            cur = QCursor.pos()
+            target = QPoint(cur.x() + dx, cur.y() + dy)
+            QCursor.setPos(target)
+            if self._shift_origin is not None:
+                if self._shift_axis == "X":
+                    self._shift_origin = QPoint(self._shift_origin.x(), self._shift_origin.y() + dy)
+                elif self._shift_axis == "Y":
+                    self._shift_origin = QPoint(self._shift_origin.x() + dx, self._shift_origin.y())
+        self._last_tick_key = None
+
     def set_sample_size(self, size: int) -> None:
         """Inject the sampling box size (1, 3, or 5)."""
         try:
@@ -488,9 +606,15 @@ class ColorPickerOverlay(QWidget):
         s = int(size) if int(size) in _SAMPLE_SIZES else 1
         if s != self._sample_size:
             self._sample_size = s
+            self._last_tick_key = None
             if self._active:
                 if self._active_sample_pos is not None:
                     avg = self._sample_pos(self._active_sample_pos)
+                    if avg is not None:
+                        self._center_color = avg
+                elif self._magnifier_img is not None:
+                    mid = self._magnifier_img.width() // 2
+                    avg = self._average_from_image(self._magnifier_img, mid, mid, s)
                     if avg is not None:
                         self._center_color = avg
                 elif self._pixel_grid is not None:
@@ -531,6 +655,7 @@ class ColorPickerOverlay(QWidget):
             self.set_zoom(new_zoom)
             (self._cap_size, self._radius, _grid_disp,
              self._panel_w, self._panel_h) = _zoom_geometry(self._zoom)
+            self._last_tick_key = None
             self._sync_panel_size()
             if self._active:
                 self.update()
@@ -565,6 +690,9 @@ class ColorPickerOverlay(QWidget):
         self._ctrl_down = False
         self._continuous_active = False
         self._continuous_colors = []
+        self._magnifier_img = None
+        self._last_tick_key = None
+        self._copied_flash_until = 0.0
         self._seed_key_edges()
         self._active_sample_pos = None
         # Recalc source region + panel from the injected zoom level. The
@@ -603,6 +731,7 @@ class ColorPickerOverlay(QWidget):
         # with WS_EX_NOACTIVATE and Qt cannot activate them while showing;
         # re-apply after show() in case show recreated the native handle.
         if self._show_shortcuts_hint:
+            self._hint_hud.retranslate()
             self._hint_hud.position_on_screen(QCursor.pos())
             self._hint_hud._apply_noactivate()
             self._hint_hud.show()
@@ -755,6 +884,9 @@ class ColorPickerOverlay(QWidget):
         self._ctrl_down = False
         self._continuous_active = False
         self._continuous_colors = []
+        self._magnifier_img = None
+        self._last_tick_key = None
+        self._copied_flash_until = 0.0
         self._prev_key_down = {}
         self._active_sample_pos = None
         self._sync_panel_size()
@@ -874,6 +1006,12 @@ class ColorPickerOverlay(QWidget):
         ("3", (0x33, 0x63)),  # '3' / Numpad 3
         ("R", (0x52,)),       # 'R'
         ("H", (0x48,)),       # 'H'
+        ("C", (0x43,)),       # 'C' copy HEX
+        ("X", (0x58,)),       # 'X' toggle FG / BG target slot
+        ("LEFT", (0x25,)),
+        ("UP", (0x26,)),
+        ("RIGHT", (0x27,)),
+        ("DOWN", (0x28,)),
     )
 
     @staticmethod
@@ -890,7 +1028,7 @@ class ColorPickerOverlay(QWidget):
         }
 
     def _consume_key_edges(self) -> None:
-        """Poll radius & hint toggle shortcuts on rising edges."""
+        """Poll radius, hint, copy, slot-toggle & nudge shortcuts on rising edges."""
         for name, vks in self._POLL_KEYS:
             down = self._any_vk_down(vks)
             was_down = self._prev_key_down.get(name, False)
@@ -906,6 +1044,18 @@ class ColorPickerOverlay(QWidget):
                     self.cycle_sample_size()
                 elif name == "H":
                     self.toggle_shortcuts_hint()
+                elif name == "C":
+                    self.copy_current_hex()
+                elif name == "X":
+                    self.toggle_target_slot()
+                elif name == "LEFT":
+                    self.nudge_sample(-1, 0)
+                elif name == "RIGHT":
+                    self.nudge_sample(1, 0)
+                elif name == "UP":
+                    self.nudge_sample(0, -1)
+                elif name == "DOWN":
+                    self.nudge_sample(0, 1)
 
     def _handle_left_pick(self, sample_pos: QPoint, ctrl_down: bool) -> bool:
         """Emit picked color; stay active in continuous mode when Ctrl is held.
@@ -914,14 +1064,17 @@ class ColorPickerOverlay(QWidget):
         """
         exact = self._sample_pos(sample_pos)
         r, g, b = exact if exact is not None else self._center_color
+        target_slot = self._target_slot
         if not ctrl_down:
             # Qt delivers colorPicked synchronously. Remove the input surfaces
             # and reticle before rebuilding gradients or dispatching the write.
             self.stop()
+        self.colorPickedForSlot.emit(r, g, b, target_slot)
         self.colorPicked.emit(r, g, b)
         if ctrl_down:
             self._continuous_active = True
             self._continuous_colors.append((r, g, b))
+            self._last_tick_key = None
             self._sync_panel_size()
             self._watchdog.start()  # extend timeout across multi-pick sessions
             self.update()
@@ -1034,33 +1187,44 @@ class ColorPickerOverlay(QWidget):
             self.stop()
             return
 
-        # 7. Sample pixels from snapshots
+        # 7. Sample pixels from snapshots (skip redraw when stationary & unchanged)
         try:
+            copied_active = time.monotonic() < self._copied_flash_until
+            tick_key = (
+                raw_cursor.x(),
+                raw_cursor.y(),
+                sample_pos.x(),
+                sample_pos.y(),
+                self._zoom,
+                self._sample_size,
+                self._frozen,
+                self._shift_axis,
+                self._hide_reticle,
+                self._ctrl_down,
+                len(self._continuous_colors),
+                self._target_slot,
+                copied_active,
+            )
+            if tick_key == self._last_tick_key and self._magnifier_img is not None:
+                return
             x, y = sample_pos.x(), sample_pos.y()
             resolved = self._resolve_shot_at(sample_pos)
             if resolved is None:
                 return
             img, lx, ly = resolved
-            iw = img.width()
-            ih = img.height()
             half = self._radius
-            grid = []
-            for dy in range(-half, half + 1):
-                py = ly + dy
-                row = []
-                for dx in range(-half, half + 1):
-                    px = lx + dx
-                    if px < 0 or px >= iw or py < 0 or py >= ih:
-                        row.append((0, 0, 0))
-                    else:
-                        rgb = img.pixel(px, py)  # QRgb = 0xffRRGGBB for RGB32
-                        row.append(((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF))
-                grid.append(row)
-            self._pixel_grid = grid
+            self._magnifier_img = _extract_magnifier_image(img, lx, ly, half)
+            self._pixel_grid = None
             avg = self._average_from_image(img, lx, ly, self._sample_size)
-            self._center_color = avg if avg is not None else grid[half][half]
+            self._center_color = avg if avg is not None else (0, 0, 0)
+            self._last_tick_key = tick_key
 
-            self.move(raw_cursor.x() + 8, raw_cursor.y() + 8)
+            sc = QApplication.screenAt(raw_cursor) or QApplication.primaryScreen()
+            if sc is not None:
+                pos = _compute_panel_pos(raw_cursor, self.size(), sc.geometry(), offset=8)
+            else:
+                pos = QPoint(raw_cursor.x() + 8, raw_cursor.y() + 8)
+            self.move(pos)
             if not self._hide_reticle:
                 self._dot.follow(x, y)
             self.update()
@@ -1068,7 +1232,7 @@ class ColorPickerOverlay(QWidget):
             pass
 
     def paintEvent(self, ev):
-        if self._pixel_grid is None:
+        if self._magnifier_img is None and self._pixel_grid is None:
             return
         p = QPainter(self)
         try:
@@ -1087,17 +1251,29 @@ class ColorPickerOverlay(QWidget):
 
             p.save()
             p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
             p.setClipRect(mr)
             p.setPen(Qt.PenStyle.NoPen)
-            half = len(self._pixel_grid) // 2
             center_left = cx_ - cell // 2
             center_top = cy_ - cell // 2
-            for ri, row in enumerate(self._pixel_grid):
-                dy = ri - half
-                for ci, (r_, g_, b_) in enumerate(row):
-                    dx = ci - half
-                    p.setBrush(QBrush(QColor(r_, g_, b_)))
-                    p.drawRect(center_left + dx * cell, center_top + dy * cell, cell, cell)
+            if self._magnifier_img is not None:
+                side = self._magnifier_img.width()
+                half = side // 2
+                target_rect = QRect(
+                    center_left - half * cell,
+                    center_top - half * cell,
+                    side * cell,
+                    side * cell,
+                )
+                p.drawImage(target_rect, self._magnifier_img)
+            else:
+                half = len(self._pixel_grid) // 2
+                for ri, row in enumerate(self._pixel_grid):
+                    dy = ri - half
+                    for ci, (r_, g_, b_) in enumerate(row):
+                        dx = ci - half
+                        p.setBrush(QBrush(QColor(r_, g_, b_)))
+                        p.drawRect(center_left + dx * cell, center_top + dy * cell, cell, cell)
 
             # Dashed sampling box when averaging 3×3 or 5×5
             if self._sample_size > 1 and not self._hide_reticle:
@@ -1136,9 +1312,27 @@ class ColorPickerOverlay(QWidget):
             r_, g_, b_ = self._center_color
             pry = _PAD + mr.height() + _PAD
             pr = QRectF(_PAD + 0.5, pry + 0.5, _PREVIEW - 1.0, _PREVIEW - 1.0)
-            p.setPen(QPen(QColor(80, 80, 80), 1.0))
-            p.setBrush(QBrush(QColor(r_, g_, b_)))
-            p.drawEllipse(pr)
+            if self._ref_color is not None:
+                circle_path = QPainterPath()
+                circle_path.addEllipse(pr)
+                p.save()
+                p.setClipPath(circle_path)
+                p.setPen(Qt.PenStyle.NoPen)
+                mid_x = pr.center().x()
+                p.setBrush(QBrush(QColor(*self._ref_color)))
+                p.drawRect(QRectF(pr.left(), pr.top(), pr.width() / 2.0, pr.height()))
+                p.setBrush(QBrush(QColor(r_, g_, b_)))
+                p.drawRect(QRectF(mid_x, pr.top(), pr.width() / 2.0 + 1.0, pr.height()))
+                p.setPen(QPen(QColor(0, 0, 0, 90), 1.0))
+                p.drawLine(QPoint(round(mid_x), round(pr.top())), QPoint(round(mid_x), round(pr.bottom())))
+                p.restore()
+                p.setPen(QPen(QColor(80, 80, 80), 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(pr)
+            else:
+                p.setPen(QPen(QColor(80, 80, 80), 1.0))
+                p.setBrush(QBrush(QColor(r_, g_, b_)))
+                p.drawEllipse(pr)
 
             # Zoom + sampling size text next to preview circle
             f = p.font()
@@ -1161,26 +1355,32 @@ class ColorPickerOverlay(QWidget):
                 f"{self._sample_size}×{self._sample_size}",
             )
 
-            # Interactive state indicator badge
+            # Interactive state indicator badge (all localized)
             f_status = p.font()
             f_status.setPointSize(6)
             f_status.setBold(False)
             p.setFont(f_status)
-            if self._frozen:
+            if time.monotonic() < self._copied_flash_until:
+                p.setPen(QPen(QColor(95, 220, 165)))
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("已复制"))
+            elif self._frozen:
                 p.setPen(QPen(QColor(100, 200, 255)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "冻结中")
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("冻结中"))
             elif self._shift_axis == 'X':
                 p.setPen(QPen(QColor(130, 220, 130)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "水平锁定")
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("水平锁定"))
             elif self._shift_axis == 'Y':
                 p.setPen(QPen(QColor(130, 220, 130)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "垂直锁定")
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("垂直锁定"))
             elif self._hide_reticle:
                 p.setPen(QPen(QColor(255, 215, 100)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "隐藏准星")
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("隐藏准星"))
             elif self._continuous_active or self._ctrl_down:
                 p.setPen(QPen(QColor(255, 175, 110)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "连取中")
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("连取中"))
+            elif self._target_slot == "bg":
+                p.setPen(QPen(QColor(255, 195, 110)))
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, "BG")
 
             # Hex and RGB values
             f_val = p.font()
@@ -1192,6 +1392,17 @@ class ColorPickerOverlay(QWidget):
             p.drawText(tx, ty + 8, f"#{r_:02X}{g_:02X}{b_:02X}")
             p.setPen(QPen(QColor(160, 160, 160)))
             p.drawText(tx, ty + 18, f"{r_}, {g_}, {b_}")
+            if self._target_slot == "bg":
+                f_slot = p.font()
+                f_slot.setPointSize(6)
+                f_slot.setBold(True)
+                p.setFont(f_slot)
+                p.setPen(QPen(QColor(255, 195, 110)))
+                p.drawText(
+                    QRectF(_PAD, ty, w - _PAD * 2, 18),
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    "BG",
+                )
 
             # Continuous pick swatch strip at bottom
             if self._continuous_colors:
@@ -1249,4 +1460,16 @@ class ColorPickerOverlay(QWidget):
             self.cycle_sample_size()
         elif key == Qt.Key.Key_H:
             self.toggle_shortcuts_hint()
+        elif key == Qt.Key.Key_C:
+            self.copy_current_hex()
+        elif key == Qt.Key.Key_X:
+            self.toggle_target_slot()
+        elif key == Qt.Key.Key_Left:
+            self.nudge_sample(-1, 0)
+        elif key == Qt.Key.Key_Right:
+            self.nudge_sample(1, 0)
+        elif key == Qt.Key.Key_Up:
+            self.nudge_sample(0, -1)
+        elif key == Qt.Key.Key_Down:
+            self.nudge_sample(0, 1)
         ev.accept()

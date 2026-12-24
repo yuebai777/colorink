@@ -1,8 +1,10 @@
 // Offscreen picker textures, independent of the desktop capture pipeline.
 // Match ui/color_conversions.py and ui/slice_prewarm.py. Qt owns the wheel clip.
-cbuffer Picker : register(b0) {
+cbuffer PickerParams : register(b0) {
     uint mode, width, height, reserved;
     float4 geom, color;
+};
+cbuffer DiscProfile : register(b1) {
     float4 profile[512]; // 2048 smoothed Lab disc radii
 };
 RWTexture2D<float4> pixels : register(u0);

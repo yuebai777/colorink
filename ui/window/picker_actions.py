@@ -875,6 +875,17 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 config.save_hotkey_config(self.cfg)
         self._update_sv_lock_button()
         self._refresh_oklch_lock_mode()
+        for target_btn in [
+            getattr(self, "btn_sv_lock", None),
+            getattr(getattr(self, "swatch_bar", None), "btn_sv_lock", None),
+            *(getattr(page, "sv_lock_btn", None) for page in decorated_wheels(self)),
+        ]:
+            pulse_fn = getattr(target_btn, "trigger_pulse", None)
+            if callable(pulse_fn):
+                try:
+                    pulse_fn("#f0ad4e")
+                except RuntimeError:
+                    continue
 
     def _sync_wheel_compare(self):
         compare = getattr(self, 'color_compare', None)
@@ -1304,16 +1315,21 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 mounted = flip.arrange(mounted, faces, placement.floating.keys() | pickers)
             host.set_tree(mounted)
         # A locally edited float owns visibility even when the main color space changes.
+        container = getattr(self, "sliders_container", None)
         local_ids = placement.local.union(placement.reserved)
         for g in groups:
             if registry.panel_id_for_group(g) in local_ids:
                 continue
             visible = desired_visibility.get(g, True)
             cont = self.slider_containers[g]
-            # Never show a parentless container when a panel_host manages layout
-            # (e.g. while owned/about to be mounted by pickerDocks): showing a
-            # parentless QWidget promotes it into a top-level HWND at (0, 0).
-            if not visible or host is None or cont.parentWidget() is not None:
+            # Never show a parentless container or one stranded directly under
+            # sliders_container when a panel_host manages layout: showing it
+            # either spawns a top-level HWND at (0, 0) or paints it behind the
+            # host at (0, 0).
+            parent = cont.parentWidget()
+            if host is not None and container is not None and parent is container:
+                cont.hide()
+            elif not visible or host is None or parent is not None:
                 cont.setVisible(visible)
             if host is None:
                 self.sliders_layout.addWidget(cont)
@@ -1324,7 +1340,6 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         # nothing the user can see, not just nothing mounted: the leftover
         # grey strip (with a dead 历史颜色 grip) after dragging the visible
         # groups out into their own window was exactly this.
-        container = getattr(self, "sliders_container", None)
         if container is not None and host is not None:
             visible = host.visible_panels()
             container.setVisible(bool(visible))
@@ -1337,8 +1352,16 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                     if registry.panel_id_for_group(g) in local_ids:
                         continue
                     cont = self.slider_containers[g]
-                    if cont.parentWidget() is not None or not visible:
+                    parent = cont.parentWidget()
+                    if container is not None and parent is container:
+                        cont.hide()
+                    elif parent is not None or not visible:
                         cont.setVisible(visible)
+
+        if host is not None and container is not None:
+            for cg_panel in (getattr(self, "color_group_panels", None) or {}).values():
+                if cg_panel.parentWidget() is container:
+                    cg_panel.hide()
 
         # Only persist when the user already had a saved arrangement for this
         # seed and reconciliation actually changed it (a panel appended, a
@@ -1446,6 +1469,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self.cfg = config.load_hotkey_config()
         from ui.picker_renderer import renderer
         renderer.configure(self.cfg.get("pickerRenderer", "auto"))
+        from ui.panels import transitions as _transitions
+        _transitions.set_animation_mode(self.cfg.get("uiAnimationMode", "standard"))
         if hasattr(self, "picker_overlay"):
             self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
             self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))

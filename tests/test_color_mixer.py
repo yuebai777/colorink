@@ -41,7 +41,7 @@ def _mouse_event(ev_type, pos: QPointF, button=Qt.MouseButton.LeftButton,
 def test_mix_colors_endpoints_and_spaces():
     c1 = (240, 40, 20)
     c2 = (20, 180, 220)
-    for space in ("srgb", "oklab", "lab", "oklch"):
+    for space in ("srgb", "oklab", "lab", "oklch", "pigment"):
         r0, g0, b0 = mix_colors_rgb_float(c1, c2, 0.0, space)
         r1, g1, b1 = mix_colors_rgb_float(c1, c2, 1.0, space)
         assert (round(r0), round(g0), round(b0)) == c1
@@ -274,3 +274,27 @@ def test_mixer_pairs_reload_and_dev_geometry_alignment(qapp):
     # Simulating config reset / import reloading pairs.
     w.configure(pairs=[[[11, 22, 33], [44, 55, 66]]])
     assert w.export_pairs()[0] == [[11, 22, 33], [44, 55, 66]]
+
+
+def test_mixer_swap_reset_sample_and_row_context_menu(qapp):  # noqa: F811
+    from ui.color_mixer import default_pair_for_row
+
+    w = ColorMixerWidget()
+    w.configure(rows=2, color_space="srgb", steps=0, pairs=[[[255, 0, 0], [0, 0, 255]]])
+    assert w.export_pairs()[0] == [[255, 0, 0], [0, 0, 255]]
+
+    swapped = w.swap_row_endpoints(0)
+    assert swapped[0] == [[0, 0, 255], [255, 0, 0]]
+
+    ramp = w.sample_row_colors(0)
+    assert len(ramp) == 7
+    assert ramp[0] == (0, 0, 255)
+    assert ramp[-1] == (255, 0, 0)
+
+    w.configure(steps=4)
+    stepped_ramp = w.sample_row_colors(0)
+    assert len(stepped_ramp) == 4
+
+    reset_pairs = w.reset_row(0)
+    left, right = default_pair_for_row(0)
+    assert reset_pairs[0] == [list(left), list(right)]

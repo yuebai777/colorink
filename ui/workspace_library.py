@@ -170,6 +170,22 @@ def _preview(p, pid, ink, edge):
             p.fillRect(4, y, 19, 19, QColor(a))
             p.fillRect(25, y, 78, 19, ramp)
             p.fillRect(105, y, 19, 19, QColor(b))
+    elif pid == registry.COLOR_GROUPS or registry.is_color_group_panel(pid):
+        p.setPen(QPen(edge, 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(4.5, 10.5, 96, 12))
+        p.drawRect(QRectF(104.5, 10.5, 18, 12))
+        p.fillRect(8, 14, 54, 5, ink)
+        p.fillRect(113, 13, 1, 7, ink)
+        p.fillRect(110, 16, 7, 1, ink)
+        swatches = (
+            "#f3d2c1 #e7a994 #c97c6d #8d4b4a #52383e #60999d "
+            "#97c4b8 #fff1c7 #ffbf76 #f27b5e #6b7aa1"
+        )
+        for i, shade in enumerate(swatches.split()):
+            p.fillRect(4 + i % 6 * 20, 27 + i // 6 * 15, 18, 13, QColor(shade))
+        p.setPen(QPen(edge, 1, Qt.PenStyle.DashLine))
+        p.drawRect(QRectF(4.5 + 5 * 20, 42.5, 17, 12))
     elif pid == registry.SWATCH_BAR:
         p.setPen(QPen(edge, 1))
         p.setBrush(QColor("#60c9ce"))
@@ -177,6 +193,33 @@ def _preview(p, pid, ink, edge):
         p.setPen(QPen(ink, 2))
         p.setBrush(QColor("#fd8862"))
         p.drawEllipse(22, 7, 46, 46)
+    elif pid == registry.SHADING_RAMP:
+        shades = ("#2c244b", "#59335c", "#994558", "#d86b4f", "#f29d5e", "#f9cb87", "#fff1cf")
+        sw = 120 / len(shades)
+        for i, shade in enumerate(shades):
+            p.fillRect(QRectF(4 + i * sw, 20, sw - 1, 32), QColor(shade))
+        p.setPen(QPen(QColor("#ffffff"), 1.5))
+        p.setBrush(QColor("#d86b4f"))
+        p.drawEllipse(QPointF(4 + 3.5 * sw - 0.5, 56), 2.5, 2.5)
+    elif pid == registry.MIXING_PAD:
+        grad_h = QLinearGradient(16, 0, 112, 0)
+        grad_h.setColorAt(0, QColor("#ffe03c"))
+        grad_h.setColorAt(0.5, QColor("#4ea363"))
+        grad_h.setColorAt(1, QColor("#235fe1"))
+        p.setPen(QPen(edge, 1))
+        p.setBrush(grad_h)
+        p.drawRoundedRect(QRectF(16, 8, 96, 56), 4, 4)
+        grad_v = QLinearGradient(0, 8, 0, 64)
+        grad_v.setColorAt(0, QColor(0, 0, 0, 0))
+        grad_v.setColorAt(1, QColor(235, 95, 115, 150))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad_v)
+        p.drawRoundedRect(QRectF(16, 8, 96, 56), 4, 4)
+        for cx, cy, col in ((22, 14, "#ffe03c"), (106, 14, "#235fe1"), (22, 58, "#eb4655"), (106, 58, "#f8f5ee")):
+            p.setPen(QPen(edge, 1))
+            p.setBrush(QColor(col))
+            p.drawRect(QRectF(cx - 5, cy - 5, 10, 10))
+        _marker(p, 64, 34)
     else:
         for row, (ramp, pos) in enumerate(_ramps(registry.group_of(pid))):
             y = 16 + row * 20
@@ -234,11 +277,107 @@ class _Customize(QAbstractButton):
             p.drawLine(x, y - 2, x, y + 2)
 
 
+def _preview_color_group(p, store, gid, ink, edge):
+    """Paint a group's live colors as a tight sharp grid matching ColorHistory."""
+    grp = store.get_group(gid) if store is not None else None
+    entries = grp["colors"] if grp is not None else []
+    if not entries:
+        p.setPen(QPen(edge, 1, Qt.PenStyle.DashLine))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(10, 22, 108, 28))
+        p.setPen(QPen(ink, 1.5))
+        p.drawLine(64, 30, 64, 42)
+        p.drawLine(58, 36, 70, 36)
+        return
+    cols = 6
+    max_rows = 3
+    shown = entries[:cols * max_rows]
+    cw, ch = 19, 18
+    ox = (128 - cols * cw) / 2
+    rows_used = max(1, (len(shown) + cols - 1) // cols)
+    oy = (72 - rows_used * ch) / 2
+    seam = QColor(127, 127, 127)
+    for i, entry in enumerate(shown):
+        r, c = divmod(i, cols)
+        x, y = ox + c * cw, oy + r * ch
+        if not entry.get("empty"):
+            rgb = entry.get("rgb", (120, 120, 120))
+            p.fillRect(QRectF(x, y, cw - 1, ch - 1), QColor(int(rgb[0]), int(rgb[1]), int(rgb[2])))
+        p.fillRect(QRectF(x + cw - 1, y, 1, ch), seam)
+        p.fillRect(QRectF(x, y + ch - 1, cw, 1), seam)
+
+
+class _ActionCard(QAbstractButton):
+    """Compact dashed action tile inside the Color groups section (+ New / Import)."""
+
+    def __init__(self, kind: str, library) -> None:
+        super().__init__(library._scroll.widget())
+        self.kind = kind
+        self.category = registry.COLOR_GROUP_CATEGORY
+        self.library = library
+        self._hovering = False
+        self.setObjectName("action_" + kind)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(64)
+
+    def sync_labels(self):
+        if self.kind == "new_group":
+            label = _tr("新建颜色组", "New color group")
+            tip = _tr("新建一个自定义颜色组", "Create a new custom color group")
+        else:
+            label = _tr("导入色板", "Import palette")
+            tip = _tr("从 ASE / ACO / CLS / GPL / JSON 导入色板", "Import palette from ASE / ACO / CLS / GPL / JSON")
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.setToolTip(tip)
+
+    def enterEvent(self, event):
+        self._hovering = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovering = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        theme = self.library._theme or {}
+        if not theme:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        edge = QColor(theme["accent"] if self._hovering else theme["subtle_border"])
+        ink = QColor(theme["accent"] if self._hovering else theme["text"])
+        fill = QColor(theme["card"] if self._hovering else theme["bg"])
+        p.setPen(QPen(edge, 1, Qt.PenStyle.DashLine))
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+        cx, cy = self.width() / 2, 22.0
+        p.setPen(QPen(ink, 1.8))
+        if self.kind == "new_group":
+            p.drawLine(QPointF(cx - 7, cy), QPointF(cx + 7, cy))
+            p.drawLine(QPointF(cx, cy - 7), QPointF(cx, cy + 7))
+            label = _tr("新建颜色组", "New color group")
+        else:
+            # Simple downward import arrow into tray.
+            p.drawLine(QPointF(cx, cy - 7), QPointF(cx, cy + 3))
+            p.drawLine(QPointF(cx - 4, cy - 1), QPointF(cx, cy + 3))
+            p.drawLine(QPointF(cx + 4, cy - 1), QPointF(cx, cy + 3))
+            p.drawLine(QPointF(cx - 7, cy + 6), QPointF(cx + 7, cy + 6))
+            label = _tr("导入色板", "Import palette")
+        p.setPen(ink)
+        p.drawText(QRectF(4, 34, self.width() - 8, 22), Qt.AlignmentFlag.AlignCenter, label)
+        p.end()
+
+
 class _Card(QAbstractButton):
     def __init__(self, pid, library):
         super().__init__(library._scroll.widget())
         self.pid = pid
-        self.category = registry.WORKSPACE_MODULES[pid].category
+        self.category = registry.module_category(pid)
         self.library = library
         self._origin = None
         self._hovering = False
@@ -389,7 +528,11 @@ class _Card(QAbstractButton):
         p.translate(self.width() / 2, center_y)
         p.scale(scale, scale)
         p.translate(-64, -36)
-        _preview(p, self.pid, ink, edge)
+        if registry.is_color_group_panel(self.pid):
+            store = self.library._color_groups_store()
+            _preview_color_group(p, store, registry.color_group_id(self.pid), ink, edge)
+        else:
+            _preview(p, self.pid, ink, edge)
         p.restore()
 
         if self.face:
@@ -495,9 +638,87 @@ class ModuleLibrary(QWidget):
         self.modules = {pid: _MODULES[pid] for pid in registry.library_ids()}
         self._sections = {key: _Section(body) for key in registry.MODULE_CATEGORIES}
         self._cards = {pid: _Card(pid, self) for pid in self.modules}
+        self._cg_actions = [
+            _ActionCard("new_group", self),
+            _ActionCard("import_palette", self),
+        ]
+        self._cg_actions[0].clicked.connect(self._create_color_group)
+        self._cg_actions[1].clicked.connect(self._import_color_palettes)
+        self._cg_subscribed = None
+        self._subscribe_color_groups()
         self._layout_sections = None
         self.refresh()
         on_language_change(self.refresh)
+
+    def _color_groups_store(self):
+        owner = getattr(self._main, "owner", None) or self._main
+        store = getattr(owner, "color_groups_store", None)
+        if store is None:
+            fn = getattr(owner, "ensure_color_groups_store", None)
+            if callable(fn):
+                store = fn()
+        return store
+
+    def _subscribe_color_groups(self):
+        store = self._color_groups_store()
+        if store is not None and store is not self._cg_subscribed:
+            store.subscribe(self._on_cg_store_changed)
+            self._cg_subscribed = store
+            cb = self._on_cg_store_changed
+            self.destroyed.connect(
+                lambda _obj=None, s=store, c=cb: s.unsubscribe(c)
+            )
+
+    def _on_cg_store_changed(self, _groups, _active_id):
+        self.refresh()
+
+    def _create_color_group(self):
+        store = self._color_groups_store()
+        if store is not None:
+            store.create_group(None, activate=True)
+
+    def _import_color_palettes(self):
+        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+        from core.swatch_formats import import_palettes_file
+
+        store = self._color_groups_store()
+        if store is None:
+            return
+        flt = i18n.tr(
+            "所有支持的色板 (*.ase *.aco *.cls *.gpl *.json);;"
+            "Adobe 色板交换 (*.ase);;"
+            "Photoshop 色板 (*.aco);;"
+            "CLIP STUDIO PAINT 色板 (*.cls);;"
+            "GIMP 色板 (*.gpl);;"
+            "Colorink 色板 (*.json)"
+        )
+        path, _ = QFileDialog.getOpenFileName(self, i18n.tr("导入色板"), "", flt)
+        if not path:
+            return
+        try:
+            incoming = import_palettes_file(path)
+            store.import_groups(incoming)
+        except Exception as exc:
+            QMessageBox.warning(self, i18n.tr("导入色板"), str(exc))
+
+    def _sync_dynamic_cards(self):
+        store = self._color_groups_store()
+        if store is not None:
+            registry.register_color_groups(store.groups)
+        dyn_ids = set(registry.dynamic_color_group_ids())
+        stale = [pid for pid in list(self._cards) if registry.is_color_group_panel(pid) and pid not in dyn_ids]
+        changed = bool(stale)
+        for pid in stale:
+            card = self._cards.pop(pid)
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        for pid in registry.dynamic_color_group_ids():
+            if pid not in self._cards:
+                self._cards[pid] = _Card(pid, self)
+                changed = True
+        if changed:
+            self._layout_sections = None
 
     def sizeHint(self):
         return QSize(312, 450)
@@ -514,6 +735,11 @@ class ModuleLibrary(QWidget):
 
     def _filter_cards(self):
         sections = {}
+        show_cg_actions = self._category in ("all", registry.COLOR_GROUP_CATEGORY)
+        for btn in self._cg_actions:
+            btn.setVisible(show_cg_actions)
+        if show_cg_actions:
+            sections[registry.COLOR_GROUP_CATEGORY] = list(self._cg_actions)
         for card in self._cards.values():
             category = card.category
             shown = self._category in ("all", category) or (
@@ -564,10 +790,14 @@ class ModuleLibrary(QWidget):
 
     def refresh(self):
         """Re-read host state, theme and language without resetting the active filter."""
+        self._subscribe_color_groups()
+        self._sync_dynamic_cards()
         self._apply_theme()
         self.setAccessibleName(_tr("模块库", "Module library"))
         self._scroll.setAccessibleName(self.accessibleName())
         self._empty.setText(_tr("尚未添加模块", "No modules added yet"))
+        for btn in self._cg_actions:
+            btn.sync_labels()
         for key, button in self._filters.items():
             name = _tr(*_FILTERS[key])
             if key in self._sections:

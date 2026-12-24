@@ -75,6 +75,9 @@ def handle_slider_tablet_event(
             return False
         if hide_cursor:
             slider.setCursor(Qt.CursorShape.BlankCursor)
+        reset_fine = getattr(slider, "_reset_fine_drag", None)
+        if callable(reset_fine):
+            reset_fine()
         # setSliderDown transitions emit sliderPressed / sliderReleased once.
         slider.setSliderDown(True)
         slider.setValue(_slider_value_at(slider, event.position().toPoint()))
@@ -83,6 +86,10 @@ def handle_slider_tablet_event(
     if kind == QEvent.Type.TabletMove:
         if not slider.isSliderDown():
             return False
+        apply_fine = getattr(slider, "_apply_fine_drag_pos", None)
+        if callable(apply_fine) and apply_fine(event.position(), event.modifiers()):
+            event.accept()
+            return True
         slider.setValue(_slider_value_at(slider, event.position().toPoint()))
         event.accept()
         return True
@@ -91,6 +98,9 @@ def handle_slider_tablet_event(
             return False
         if hide_cursor:
             slider.unsetCursor()
+        reset_fine = getattr(slider, "_reset_fine_drag", None)
+        if callable(reset_fine):
+            reset_fine()
         slider.setSliderDown(False)
         event.accept()
         return True
@@ -142,6 +152,8 @@ def handle_slider_jump_press(slider: QSlider, event: QMouseEvent) -> bool:
 
 
 class GradientSlider(QSlider):
+    _FINE_DRAG_SCALE = 0.2
+
     def __init__(self, orientation, parent=None):
         super().__init__(orientation, parent)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -160,6 +172,48 @@ class GradientSlider(QSlider):
         self.update_scale(1.0)
         self._gamut_min = None
         self._gamut_max = None
+        self._fine_active = False
+        self._fine_anchor_pos: float | None = None
+        self._fine_anchor_val: float | None = None
+
+    def _reset_fine_drag(self) -> None:
+        self._fine_active = False
+        self._fine_anchor_pos = None
+        self._fine_anchor_val = None
+
+    def _apply_fine_drag_pos(self, pos: QPoint | QPointF, modifiers) -> bool:
+        """Apply damped 0.2x drag sensitivity while Shift is held mid-drag."""
+        if not self.isSliderDown():
+            self._reset_fine_drag()
+            return False
+        shift = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        if not shift:
+            if self._fine_active:
+                self._reset_fine_drag()
+            return False
+        axis_coord = float(pos.x() if self.orientation() == Qt.Orientation.Horizontal else pos.y())
+        if not self._fine_active or self._fine_anchor_pos is None or self._fine_anchor_val is None:
+            self._fine_active = True
+            self._fine_anchor_pos = axis_coord
+            self._fine_anchor_val = float(self.value())
+            return True
+        if self.orientation() == Qt.Orientation.Horizontal:
+            axis_x0, axis_x1 = self.track_span()
+            span = max(1.0, axis_x1 - axis_x0)
+            delta_px = (axis_coord - self._fine_anchor_pos) * self._FINE_DRAG_SCALE
+            if self.invertedAppearance():
+                delta_px = -delta_px
+        else:
+            span = max(1.0, float(self.height()))
+            delta_px = (self._fine_anchor_pos - axis_coord) * self._FINE_DRAG_SCALE
+            if self.invertedAppearance():
+                delta_px = -delta_px
+        value_range = self.maximum() - self.minimum()
+        target = int(round(self._fine_anchor_val + (delta_px / span) * value_range))
+        target = max(self.minimum(), min(self.maximum(), target))
+        if target != self.value():
+            self.setValue(target)
+        return True
 
     def _preferred_height(self) -> int:
         """Height needed for groove and cursor indicator across all QStyles."""
@@ -191,6 +245,9 @@ class GradientSlider(QSlider):
         self.update()
 
     def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            event.ignore()
+            return
         # Sliders can move between windows; resolve the current host on each tick.
         win = self.window()
         options = getattr(win, "_workspace_options", None) or {}
@@ -200,6 +257,8 @@ class GradientSlider(QSlider):
             if cfg is None and win is not None:
                 cfg = getattr(win.parentWidget(), "cfg", None)
             step = (cfg or {}).get("sliderScrollStep", 1)
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            step = 1
 
         delta = event.angleDelta().y()
         if delta == 0:
@@ -209,13 +268,21 @@ class GradientSlider(QSlider):
         event.accept()
 
     def mousePressEvent(self, event):
+        self._reset_fine_drag()
         if event.button() == Qt.MouseButton.LeftButton:
             self.setCursor(Qt.CursorShape.BlankCursor)
         if handle_slider_jump_press(self, event):
             return
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self._apply_fine_drag_pos(event.position(), event.modifiers()):
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event):
+        self._reset_fine_drag()
         self.unsetCursor()
         super().mouseReleaseEvent(event)
 

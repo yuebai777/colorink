@@ -518,6 +518,83 @@ class PickerTabBar(QTabBar):
         self._tab_press = None
         self._minimum_before_hint = None
         self._hint_color = None
+        self._indicator_rect = None
+        self._indicator_anim = None
+        self._suppress_indicator_anim = False
+        self.currentChanged.connect(self._on_indicator_tab_changed)
+
+    def _target_indicator_rect(self, index: int | None = None):
+        from PyQt6.QtCore import QRectF
+
+        idx = self.currentIndex() if index is None else index
+        if idx < 0 or idx >= self.count():
+            return QRectF()
+        tab_rect = self.tabRect(idx)
+        if not tab_rect.isValid():
+            return QRectF()
+        return QRectF(
+            tab_rect.x() + 2.0,
+            tab_rect.bottom() - 1.5,
+            max(4.0, tab_rect.width() - 4.0),
+            2.0,
+        )
+
+    def _stop_indicator_anim(self) -> None:
+        anim = self._indicator_anim
+        self._indicator_anim = None
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _snap_indicator(self) -> None:
+        self._stop_indicator_anim()
+        self._indicator_rect = self._target_indicator_rect()
+        self.update()
+
+    def _on_indicator_tab_changed(self, index: int) -> None:
+        from PyQt6.QtCore import QEasingCurve, QRectF, QVariantAnimation
+        from ui.panels.transitions import scaled_duration_ms
+
+        target = self._target_indicator_rect(index)
+        if self._suppress_indicator_anim or not target.isValid():
+            self._snap_indicator()
+            return
+        start = QRectF(self._indicator_rect) if (
+            self._indicator_rect is not None and self._indicator_rect.isValid()
+        ) else QRectF(target)
+        eff_ms = scaled_duration_ms(100)
+        if eff_ms <= 0 or start == target:
+            self._snap_indicator()
+            return
+        self._stop_indicator_anim()
+        anim = QVariantAnimation(self)
+        anim.setDuration(eff_ms)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _on_val(val) -> None:
+            self._indicator_rect = QRectF(val)
+            self.update()
+
+        def _on_done() -> None:
+            if self._indicator_anim is anim:
+                self._indicator_anim = None
+            anim.deleteLater()
+            self._indicator_rect = self._target_indicator_rect()
+            self.update()
+
+        anim.valueChanged.connect(_on_val)
+        anim.finished.connect(_on_done)
+        self._indicator_anim = anim
+        anim.start()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._snap_indicator()
 
     def set_return_hint(self, enabled: bool) -> None:
         """Keep the empty strip tall enough to receive a wheel grip."""
@@ -533,7 +610,18 @@ class PickerTabBar(QTabBar):
         self.update()
 
     def paintEvent(self, event):
+        from PyQt6.QtGui import QColor
+
         super().paintEvent(event)
+        if self.count() > 0:
+            rect = self._indicator_rect
+            if rect is None or not rect.isValid():
+                rect = self._target_indicator_rect()
+                self._indicator_rect = rect
+            if rect.isValid():
+                painter = QPainter(self)
+                painter.fillRect(rect, QColor("#5a94e2"))
+                painter.end()
         if self._minimum_before_hint is None or self.count():
             return
         from core import i18n
@@ -691,6 +779,7 @@ class PickerTabBar(QTabBar):
             for i in range(self.count())
         ]
         self.blockSignals(True)
+        self._suppress_indicator_anim = True
         try:
             if current_items != items:
                 while self.count():
@@ -707,7 +796,9 @@ class PickerTabBar(QTabBar):
             if 0 <= target_idx < self.count():
                 self.setCurrentIndex(target_idx)
         finally:
+            self._suppress_indicator_anim = False
             self.blockSignals(False)
+            self._snap_indicator()
 
     def tab_keys(self) -> list[str]:
         """Return the ordered list of tab keys currently in the bar."""

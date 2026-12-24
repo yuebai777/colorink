@@ -705,3 +705,167 @@ def test_on_settings_saved_preserves_fullscreen_and_reactivates_on_backend_switc
     assert host.grayscale_overlay.is_active is True
     assert shared_dll.active is False
 
+
+def test_region_grayscale_refuses_silent_mag_fallback_for_non_grayscale_modes(monkeypatch):
+    from core import dcomp_grayscale as dg_mod
+
+    class FailingDComp:
+        def __init__(self, mode="oklch"):
+            self._mode = mode
+            self.last_error = "no GPU"
+            self.is_available = True
+            self.is_active = False
+            self.is_healthy = False
+
+        def set_target(self, target): pass
+        def set_mode(self, mode): self._mode = mode
+        def set_region(self, r): pass
+        def set_regions(self, rs): pass
+        def set_active(self, active, mode=None): return False
+        def close(self): pass
+
+    class FakeMag:
+        def __init__(self):
+            self.is_available = True
+            self.is_active = False
+            self.is_healthy = True
+            self.last_error = ""
+            self.activated = 0
+
+        def set_target(self, target): pass
+        def set_region(self, r): pass
+        def set_regions(self, rs): pass
+        def set_active(self, active, mode=None):
+            self.activated += 1
+            self.is_active = bool(active)
+            return True
+        def close(self): pass
+
+    monkeypatch.setattr(dg_mod, "DCompGrayscaleController", FailingDComp)
+    import core.region_grayscale as rg_mod
+    monkeypatch.setattr(rg_mod, "DCompGrayscaleController", FailingDComp)
+    monkeypatch.setattr(rg_mod, "WindowedMagGrayscale", FakeMag)
+
+    for mode in ("posterize_5", "chroma_heatmap", "cvd_protan", "mirror_h"):
+        ctrl = RegionGrayscaleController(mode=mode, backend="auto")
+        assert ctrl.set_active(True) is False
+        assert ctrl._mag.activated == 0
+        assert "DComp" in ctrl.last_error
+
+        ctrl_mag = RegionGrayscaleController(mode=mode, backend="mag")
+        assert ctrl_mag.set_active(True) is False
+        assert ctrl_mag.last_error != ""
+        assert ctrl_mag._mag.activated == 0
+
+
+def test_windowed_mag_live_overlay_click_through():
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only Win32 overlay test")
+
+    from core.region_grayscale import WindowedMagGrayscale
+    from tests._win32_overlay_helper import (
+        REQUIRED_OVERLAY_EX_STYLE,
+        CrossProcessTargetWindow,
+        enum_visible_pid_windows_by_title,
+        get_ex_style,
+        get_foreground_window,
+    )
+
+    mag = WindowedMagGrayscale()
+    with CrossProcessTargetWindow(140, 140, 240, 180) as target:
+        assert target.hit_test() == target.hwnd
+        try:
+            mag.set_regions([(140, 140, 240, 180)])
+            ok = mag.set_active(True)
+            if not ok:
+                if os.environ.get("CI"):
+                    pytest.skip(f"Headless CI cannot activate WindowedMagGrayscale: {mag.last_error}")
+                pytest.fail(f"WindowedMagGrayscale activation failed: {mag.last_error}")
+
+            mag.raise_overlays()
+            time.sleep(0.12)
+            deadline = time.monotonic() + 0.8
+            hosts = []
+            while time.monotonic() < deadline:
+                hosts = enum_visible_pid_windows_by_title(os.getpid(), "ColorinkRegionGrayscaleHost")
+                if hosts:
+                    break
+                time.sleep(0.02)
+            assert len(hosts) >= 1
+            for hwnd in hosts:
+                ex_style = get_ex_style(hwnd)
+                assert (ex_style & REQUIRED_OVERLAY_EX_STYLE) == REQUIRED_OVERLAY_EX_STYLE, (
+                    f"mag host 0x{hwnd:x} missing ex-styles: got 0x{ex_style:08x}, "
+                    f"need 0x{REQUIRED_OVERLAY_EX_STYLE:08x}"
+                )
+            hit = target.hit_test()
+            assert hit == target.hwnd, f"cross-process hit returned 0x{hit:x}, expected target 0x{target.hwnd:x}"
+            assert get_foreground_window() not in hosts
+        finally:
+            mag.set_active(False)
+            mag.close()
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if not enum_visible_pid_windows_by_title(os.getpid(), "ColorinkRegionGrayscaleHost"):
+                    break
+                time.sleep(0.02)
+            assert not enum_visible_pid_windows_by_title(os.getpid(), "ColorinkRegionGrayscaleHost")
+
+
+def test_windowed_mag_destroys_host_when_set_layered_fails():
+    from core.region_grayscale import WindowedMagGrayscale
+
+    mag = WindowedMagGrayscale()
+    destroyed: list[int] = []
+
+    fake_user32 = MagicMock()
+    fake_user32.CreateWindowExW.return_value = 0x1234
+    fake_user32.SetLayeredWindowAttributes.return_value = 0
+    fake_user32.DestroyWindow.side_effect = lambda h: destroyed.append(h)
+
+    fake_mag = MagicMock()
+    mag._user32 = fake_user32
+    mag._mag_dll = fake_mag
+
+    assert mag._create_mag_slot(0, 0, 0, 200, 200) is None
+    assert destroyed == [0x1234]
+    assert fake_user32.CreateWindowExW.call_count == 1
+    fake_mag.MagSetColorEffect.assert_not_called()
+
+
+def test_region_grayscale_controller_forwards_present_mode(monkeypatch):
+    import core.region_grayscale as rg_mod
+
+    seen: list[str] = []
+
+    class FakeDComp:
+        def __init__(self, mode="oklch"):
+            self.is_available = True
+            self.is_active = False
+            self.is_healthy = True
+            self.last_error = ""
+            self.present_mode = "gdi"
+
+        def set_present_mode(self, mode):
+            seen.append(mode)
+            self.present_mode = mode
+
+        def set_region(self, r): pass
+        def set_regions(self, rs): pass
+        def set_target(self, t): pass
+        def close(self): pass
+
+    monkeypatch.setattr(rg_mod, "DCompGrayscaleController", FakeDComp)
+    ctrl = RegionGrayscaleController(mode="oklch", backend="dcomp")
+    ctrl.set_present_mode("swapchain")
+    assert seen == ["swapchain"]
+    assert ctrl.present_mode == "swapchain"
+    ctrl.set_present_mode("invalid")
+    assert seen == ["swapchain", "gdi"]
+    assert ctrl.present_mode == "gdi"
+
+
+

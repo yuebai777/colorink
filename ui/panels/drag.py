@@ -808,7 +808,7 @@ class DropIndicator(QWidget):
 
     def show_drop(self, rect: QRect, zone: str = "", label: str | None = None) -> None:
         """Show or smoothly glide the preview overlay toward *rect*."""
-        from ui.panels.transitions import animations_enabled, zone_label
+        from ui.panels.transitions import animations_enabled, scaled_duration_ms, zone_label
 
         target = QRect(rect)
         new_zone = str(zone or "")
@@ -832,7 +832,8 @@ class DropIndicator(QWidget):
             self._rect_anim.deleteLater()
             self._rect_anim = None
 
-        if not was_visible or not animations_enabled() or start_rect == target:
+        dur_ms = scaled_duration_ms(85)
+        if not was_visible or dur_ms <= 0 or start_rect == target:
             self.setGeometry(target)
             self.show()
             self.raise_()
@@ -842,7 +843,7 @@ class DropIndicator(QWidget):
         self.show()
         self.raise_()
         anim = QVariantAnimation(self)
-        anim.setDuration(85)
+        anim.setDuration(dur_ms)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)

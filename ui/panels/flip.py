@@ -64,7 +64,7 @@ def hotkey_target(group):
 
 
 def valid_groups(value, floating=False):
-    modules = registry.face_ids(floating=floating)
+    modules = registry.all_face_ids(floating=floating)
     if not isinstance(value, list) or len(value) > len(modules):
         return False
     seen = set()
@@ -102,9 +102,36 @@ def member_for(source, pid, *, floating=False):
     return pid
 
 
+def prune_unknown_color_groups(value, *, floating=False):
+    """Drop unregistered dynamic ``color_group.*`` ids if the remainder is valid."""
+    if not isinstance(value, list):
+        return []
+    cleaned = deepcopy(value)
+    stale = set()
+    for group in cleaned:
+        if not isinstance(group, dict):
+            return []
+        for side in SIDES:
+            items = group.get(side)
+            if not isinstance(items, list) or not all(isinstance(p, str) for p in items):
+                return []
+            for pid in items:
+                if registry.is_color_group_panel(pid) and not registry.is_color_group_registered(pid):
+                    stale.add(pid)
+    if not stale:
+        return []
+    for pid in stale:
+        cleaned = remove_module(cleaned, pid, floating=floating)
+    return cleaned if valid_groups(cleaned, floating=floating) else []
+
+
 def groups(cfg, floating=False):
     raw = cfg.get(KEY) if isinstance(cfg, dict) else None
-    return raw if raw and valid_groups(raw, floating) else []
+    if not raw:
+        return []
+    if valid_groups(raw, floating):
+        return raw
+    return prune_unknown_color_groups(raw, floating=floating)
 
 
 def hidden(cfg, floating=False):

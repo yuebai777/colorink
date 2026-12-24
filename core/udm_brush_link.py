@@ -1611,6 +1611,8 @@ class UDMSync:
         source_values: Mapping[str, float] | None = None,
         transparent: bool = False,
         color_index: int = 0,
+        *,
+        activate: bool = True,
     ) -> bool:
         if self.pm is None and not self.connect():
             return False
@@ -1652,8 +1654,9 @@ class UDMSync:
                     for off, raw in zip(self.sub_space_offsets[space_name], encoded):
                         self._write_u32(self.target + off, raw)
 
-                # Activate the sub slot (writing 1 to +0x08)
-                self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 1)
+                # Activate the sub slot (writing 1 to +0x08) only when requested
+                if activate:
+                    self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 1)
                 _log(f"set_color (sub): RGB=[{rgb['r']}, {rgb['g']}, {rgb['b']}]")
                 return True
             except Exception as exc:
@@ -1701,8 +1704,9 @@ class UDMSync:
                 for addr, raw in zip(space_addrs[space_name], encoded):
                     self._write_u32(addr, raw)
 
-            # Activate main slot (writing 0 to +0x08, clearing transparent flag)
-            self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 0)
+            # Activate main slot (writing 0 to +0x08, clearing transparent flag) only when requested
+            if activate:
+                self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 0)
             _log(
                 "set_color (main): "
                 f"RGB=[{rgb['r']}, {rgb['g']}, {rgb['b']}] "

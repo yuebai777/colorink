@@ -32,9 +32,17 @@ class GrayscaleMixin:
         new_backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
         if new_backend not in ("dcomp", "mag"):
             new_backend = "dcomp"
+        from core.dcomp_grayscale import VALID_DCOMP_PRESENT_MODES, VALID_INSPECTION_MODES
+
+        new_present_mode = self.cfg.get("grayscaleDcompPresentMode", "gdi")
+        if new_present_mode not in VALID_DCOMP_PRESENT_MODES:
+            new_present_mode = "gdi"
         new_mode = self.cfg.get("grayscaleFilterMode", "oklch")
-        if new_mode not in ("oklch", "luma"):
+        if new_mode not in VALID_INSPECTION_MODES:
             new_mode = "oklch"
+        new_region_mode = self.cfg.get("regionGrayscaleFilterMode", "oklch")
+        if new_region_mode not in VALID_INSPECTION_MODES:
+            new_region_mode = "oklch"
         cls_name = type(self.grayscale_overlay).__name__
         if cls_name == "MagFilterController":
             current_backend = "mag"
@@ -60,6 +68,9 @@ class GrayscaleMixin:
                     self.grayscale_overlay = MagFilterController(mode="luma")
         screen_target = self.cfg.get("grayscaleFilterScreen", "all")
         self.grayscale_overlay.set_target(screen_target)
+        set_present_fn = getattr(self.grayscale_overlay, "set_present_mode", None)
+        if callable(set_present_fn):
+            set_present_fn(new_present_mode)
         self.grayscale_overlay.set_mode(
             "luma" if new_backend == "mag" else new_mode
         )
@@ -77,7 +88,10 @@ class GrayscaleMixin:
             )
             region_ctrl.set_backend("mag" if new_backend == "mag" else "auto")
             region_ctrl.set_target(screen_target)
-            region_ctrl.set_mode("luma" if new_backend == "mag" else new_mode)
+            region_set_present_fn = getattr(region_ctrl, "set_present_mode", None)
+            if callable(region_set_present_fn):
+                region_set_present_fn(new_present_mode)
+            region_ctrl.set_mode("luma" if new_backend == "mag" else new_region_mode)
             region_ctrl.set_regions(active_region_tuples(read_region_entries_from_config(self.cfg)))
         sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
         if callable(sync_ui):
@@ -108,7 +122,17 @@ class GrayscaleMixin:
             result = fs_ctrl.toggle()
             if result is False:
                 from core.mag_grayscale import MagFilterController
+                cur_mode = self.cfg.get("grayscaleFilterMode", "oklch")
+                dcomp_only = cur_mode not in ("oklch", "luma")
                 if not isinstance(fs_ctrl, MagFilterController):
+                    if dcomp_only:
+                        err = getattr(fs_ctrl, "last_error", "")
+                        msg = "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。"
+                        if err:
+                            msg = f"{msg}\n{err}"
+                        self._warn_grayscale("灰度滤镜", msg)
+                        self._sync_sidebar_grayscale_ui()
+                        return False
                     backend_name = type(fs_ctrl).__name__
                     err = getattr(fs_ctrl, "last_error", "")
                     _logger.warning("Grayscale backend %s failed (%s), falling back to Mag backend", backend_name, err)
@@ -131,14 +155,15 @@ class GrayscaleMixin:
                             return True
                 err = getattr(self.grayscale_overlay, "last_error", "")
                 if err:
-                    from PyQt6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "灰度滤镜", err)
+                    self._warn_grayscale("灰度滤镜", err)
             self._sync_sidebar_grayscale_ui()
             return bool(result)
         except Exception as exc:
             _logger.warning("Fullscreen grayscale toggle error: %s", exc)
             from core.mag_grayscale import MagFilterController
-            if not isinstance(getattr(self, "grayscale_overlay", None), MagFilterController):
+            cur_mode = self.cfg.get("grayscaleFilterMode", "oklch")
+            if (cur_mode in ("oklch", "luma")
+                    and not isinstance(getattr(self, "grayscale_overlay", None), MagFilterController)):
                 try:
                     mag_ctrl = MagFilterController(mode="luma")
                     if mag_ctrl.is_available:
@@ -150,10 +175,219 @@ class GrayscaleMixin:
                             return True
                 except Exception:
                     pass
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "灰度滤镜", f"切换失败: {exc}")
+            self._warn_grayscale("灰度滤镜", f"切换失败: {exc}")
             self._sync_sidebar_grayscale_ui()
             return False
+
+    def _warn_grayscale(self, title: str, message: str) -> None:
+        from PyQt6.QtWidgets import QMessageBox, QWidget
+
+        if isinstance(self, QWidget):
+            QMessageBox.warning(self, title, message)
+        else:
+            _logger.warning("%s: %s", title, message)
+
+    def _sync_sidebar_grayscale_mode_combo(self, scope: str, mode: str) -> None:
+        sidebar = getattr(self, "settings_sidebar", None)
+        if sidebar is None:
+            return
+        attr = "combo_region_grayscale_mode" if scope == "region" else "combo_grayscale_mode"
+        combo = getattr(sidebar, attr, None)
+        if combo is None:
+            return
+        combo.blockSignals(True)
+        pos = combo.findData(mode)
+        if pos >= 0:
+            combo.setCurrentIndex(pos)
+        combo.blockSignals(False)
+
+    def set_inspection_default_mode(self, mode: str, *, scope: str) -> bool:
+        """Persist the default inspection mode for 'fullscreen' or 'region' independently."""
+        from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+        if mode not in VALID_INSPECTION_MODES:
+            return False
+        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
+        fs_ctrl = getattr(self, "grayscale_overlay", None)
+        if (backend == "mag" or type(fs_ctrl).__name__ == "MagFilterController") and mode not in ("oklch", "luma"):
+            self._warn_grayscale(
+                "检视滤镜",
+                "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。",
+            )
+            return False
+        cfg_key = "regionGrayscaleFilterMode" if scope == "region" else "grayscaleFilterMode"
+        self.cfg[cfg_key] = mode
+        config.save_hotkey_config(self.cfg)
+        apply_fn = getattr(self, "_apply_grayscale_settings_from_cfg", None)
+        if callable(apply_fn):
+            apply_fn()
+        self._sync_sidebar_grayscale_mode_combo(scope, mode)
+        sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
+        if callable(sync_ui):
+            sync_ui()
+        return True
+
+    def activate_inspection_mode(
+        self,
+        mode: str,
+        *,
+        scope: str | None = None,
+        toggle_if_same: bool = True,
+    ) -> bool:
+        """Jump straight into *mode* on *scope* (or toggle off if already active with it)."""
+        from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+        if mode not in VALID_INSPECTION_MODES:
+            return False
+        fs_ctrl = getattr(self, "grayscale_overlay", None)
+        rg_ctrl = getattr(self, "region_grayscale_overlay", None)
+        fs_active = bool(getattr(fs_ctrl, "is_active", False))
+        rg_active = bool(getattr(rg_ctrl, "is_active", False))
+        target_scope = scope if scope in ("fullscreen", "region") else ("region" if rg_active else "fullscreen")
+        cfg_key = "regionGrayscaleFilterMode" if target_scope == "region" else "grayscaleFilterMode"
+        current_mode = self.cfg.get(cfg_key, "oklch")
+        target_active = rg_active if target_scope == "region" else fs_active
+
+        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
+        if (backend == "mag" or type(fs_ctrl).__name__ == "MagFilterController") and mode not in ("oklch", "luma"):
+            self._warn_grayscale(
+                "检视滤镜",
+                "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。",
+            )
+            return False
+
+        if toggle_if_same and target_active and current_mode == mode:
+            ctrl = rg_ctrl if target_scope == "region" else fs_ctrl
+            if ctrl is not None:
+                ctrl.set_active(False)
+            sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
+            if callable(sync_ui):
+                sync_ui()
+            return False
+
+        if not self.set_inspection_default_mode(mode, scope=target_scope):
+            return False
+
+        if target_scope == "region":
+            if fs_active and fs_ctrl is not None:
+                fs_ctrl.set_active(False)
+            if rg_ctrl is None:
+                return False
+            if rg_active:
+                rg_ctrl.set_mode(mode)
+                sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
+                if callable(sync_ui):
+                    sync_ui()
+                return True
+            return bool(self.toggle_region_grayscale())
+
+        if rg_active and rg_ctrl is not None:
+            rg_ctrl.set_active(False)
+        if fs_ctrl is None:
+            return False
+        if fs_active:
+            fs_ctrl.set_mode(mode)
+            sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
+            if callable(sync_ui):
+                sync_ui()
+            return True
+        return bool(self.toggle_fullscreen_grayscale())
+
+    def deactivate_inspection_filters(self) -> None:
+        """Turn off whichever inspection filter scope is currently active."""
+        for name in ("grayscale_overlay", "region_grayscale_overlay"):
+            ctrl = getattr(self, name, None)
+            if ctrl is not None and getattr(ctrl, "is_active", False):
+                ctrl.set_active(False)
+        sync_ui = getattr(self, "_sync_sidebar_grayscale_ui", None)
+        if callable(sync_ui):
+            sync_ui()
+
+    def _ensure_inspection_quick_picker(self):
+        picker = getattr(self, "_inspection_quick_picker", None)
+        if picker is None:
+            from ui.inspection_quick_picker import InspectionQuickPicker
+
+            picker = InspectionQuickPicker(None)
+
+            def _on_mode(mode: str, scope: str) -> None:
+                self.activate_inspection_mode(mode, scope=scope)
+                self.dismiss_inspection_quick_picker()
+
+            def _on_default(mode: str, scope: str) -> None:
+                self.set_inspection_default_mode(mode, scope=scope)
+
+            def _on_turn_off() -> None:
+                self.deactivate_inspection_filters()
+                self.dismiss_inspection_quick_picker()
+
+            def _on_dismissed() -> None:
+                active = getattr(self, "_active_popup", None)
+                if active is None or active.shield is not None:
+                    from core import global_hotkeys
+
+                    global_hotkeys.set_outside_click_watch_enabled(False)
+
+            picker.modeActivated.connect(_on_mode)
+            picker.defaultModeRequested.connect(_on_default)
+            picker.turnOffRequested.connect(_on_turn_off)
+            picker.dismissed.connect(_on_dismissed)
+            self._inspection_quick_picker = picker
+        return picker
+
+    def toggle_inspection_quick_picker(self, cursor_pos=None) -> bool:
+        """Toggle the non-activating pen-tip inspection filter quick picker."""
+        picker = self._ensure_inspection_quick_picker()
+        if picker.isVisible():
+            return self.dismiss_inspection_quick_picker()
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtGui import QCursor
+        from core import global_hotkeys
+        from ui.panels.transitions import cancel_window_animations, reveal_floating_window
+
+        fs_ctrl = getattr(self, "grayscale_overlay", None)
+        rg_ctrl = getattr(self, "region_grayscale_overlay", None)
+        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
+        if type(fs_ctrl).__name__ == "MagFilterController":
+            backend = "mag"
+        dark = True
+        pal_fn = getattr(self, "palette", None)
+        if callable(pal_fn):
+            try:
+                dark = pal_fn().window().color().lightness() < 128
+            except Exception:
+                dark = True
+        picker.sync_state(
+            backend=backend,
+            fs_mode=self.cfg.get("grayscaleFilterMode", "oklch"),
+            rg_mode=self.cfg.get("regionGrayscaleFilterMode", "oklch"),
+            fs_active=bool(getattr(fs_ctrl, "is_active", False)),
+            rg_active=bool(getattr(rg_ctrl, "is_active", False)),
+            dark=dark,
+            auto_scope=True,
+        )
+        pos = cursor_pos if isinstance(cursor_pos, QPoint) else QCursor.pos()
+        cancel_window_animations(picker, restore_opacity=1.0)
+        picker.position_near_cursor(pos)
+        reveal_floating_window(
+            picker,
+            lambda: (picker.show(), picker.raise_()),
+            duration_ms=75,
+        )
+        global_hotkeys.set_outside_click_watch_enabled(True)
+        return True
+
+    def dismiss_inspection_quick_picker(self) -> bool:
+        """Hide the pen-tip inspection filter quick picker cleanly."""
+        picker = getattr(self, "_inspection_quick_picker", None)
+        if picker is None or not picker.isVisible():
+            return False
+        from ui.panels.transitions import cancel_window_animations, spawn_fade_out_ghost
+
+        cancel_window_animations(picker, restore_opacity=1.0)
+        spawn_fade_out_ghost(picker, duration_ms=65)
+        picker.hide()
+        return True
 
     def toggle_region_grayscale(self) -> bool:
         """Toggle the window/region grayscale filter (maximized by default or custom regions)."""
@@ -170,6 +404,13 @@ class GrayscaleMixin:
                     active_region_tuples,
                     read_region_entries_from_config,
                 )
+                if self.cfg.get("grayscaleFilterBackend", "dcomp") != "mag":
+                    from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+                    rg_mode = self.cfg.get("regionGrayscaleFilterMode", "oklch")
+                    if rg_mode not in VALID_INSPECTION_MODES:
+                        rg_mode = "oklch"
+                    region_ctrl.set_mode(rg_mode)
                 entries = read_region_entries_from_config(self.cfg)
                 region_ctrl.set_regions(active_region_tuples(entries))
             ok = region_ctrl.toggle()

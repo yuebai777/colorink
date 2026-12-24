@@ -197,7 +197,10 @@ def _thumbnail(s, theme):
     p.setBrush(QColor(bg))
     p.drawRoundedRect(25, 1, 70, 78, 2, 2)
     accent = QColor(theme["accent"])
-    groups = [g for g in config.sorted_slider_groups(s) if s[f"showSliders{g}"]]
+    groups = [
+        g for g in config.sorted_slider_groups(s)
+        if s.get(f"showSliders{g}", config.default_group_visible(g))
+    ]
     tabs = s["slidersTabs"] and len(groups) > 2
     rows = groups[:2] if tabs else groups[:5]
     has_picker = s["showColorWheel"] or s["showLabVisualizer"]
@@ -245,8 +248,8 @@ def _thumbnail(s, theme):
             p.fillRect(30 + 12 * i, y, 10, 3, edge if i else accent)
         y += 5
     for group in rows:
-        if group in ("History", "SwatchBar"):
-            n = s["historyColumns"] if group == "History" else 2
+        if group in ("History", "SwatchBar", "ColorGroups"):
+            n = s["historyColumns"] if group == "History" else (6 if group == "ColorGroups" else 2)
             for i in range(n):
                 p.fillRect(30 + i * 60 // n, y, 60 // n - 1, 6, QColor.fromHsv((195 + 39 * i) % 360, 126, 220))
         else:
@@ -287,7 +290,7 @@ def _summary(name, snapshot):
                            if (registry.is_lab_panel(pid) or registry.is_wheel_panel(pid))
                            and pid not in modules and flip.member_for(source, pid) not in mask)
     modules.extend(registry.panel_id_for_group(g) for g in config.sorted_slider_groups(snapshot)
-                   if snapshot[f"showSliders{g}"])
+                   if snapshot.get(f"showSliders{g}", config.default_group_visible(g)))
     english = i18n.get_language() == i18n.LANG_EN
     parts = [registry.module_title(pid, english=english, qualified=True) for pid in modules]
     return _tr("应用：", "Apply: ") + name + "\n" + " · ".join(parts)

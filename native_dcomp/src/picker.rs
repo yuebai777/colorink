@@ -1,11 +1,13 @@
 //! Dedicated offscreen D3D11 compute device. No HWND or desktop capture.
-use crate::shader::compile_shader;
+use crate::shader::PICKER_CS_DXBC;
 use windows::core::{Error, Result};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const PARAMS: usize = 8 + 2048;
+const HEADER_FLOATS: usize = 12; // 48B b0 constant buffer: 4 uint + 2 float4
+const PROFILE_FLOATS: usize = 2048; // 8192B b1 constant buffer: float4 profile[512]
+const PARAMS: usize = 8 + PROFILE_FLOATS;
 const MAX_SIDE: u32 = 4096;
 
 fn lab_inverse(t: f64) -> f64 {
@@ -165,6 +167,8 @@ pub struct Picker {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     params: ID3D11Buffer,
+    profile: ID3D11Buffer,
+    last_profile_bits: Vec<u32>,
     target: Option<Target>,
 }
 
@@ -184,18 +188,13 @@ impl Picker {
         )?;
         let device = device.ok_or_else(Error::empty)?;
         let context = context.ok_or_else(Error::empty)?;
-        let code = compile_shader(include_str!("picker.hlsl"), "CS", "cs_5_0")?;
         let mut shader = None;
-        device.CreateComputeShader(
-            std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()),
-            None,
-            Some(&mut shader),
-        )?;
+        device.CreateComputeShader(PICKER_CS_DXBC, None, Some(&mut shader))?;
         context.CSSetShader(&shader.ok_or_else(Error::empty)?, None);
         let mut params = None;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: ((4 + PARAMS) * 4) as u32,
+                ByteWidth: (HEADER_FLOATS * 4) as u32,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 Usage: D3D11_USAGE_DEFAULT,
                 ..Default::default()
@@ -203,11 +202,26 @@ impl Picker {
             None,
             Some(&mut params),
         )?;
-        context.CSSetConstantBuffers(0, Some(&[params.clone()]));
+        let mut profile = None;
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: (PROFILE_FLOATS * 4) as u32,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                Usage: D3D11_USAGE_DEFAULT,
+                ..Default::default()
+            },
+            None,
+            Some(&mut profile),
+        )?;
+        let params = params.ok_or_else(Error::empty)?;
+        let profile = profile.ok_or_else(Error::empty)?;
+        context.CSSetConstantBuffers(0, Some(&[Some(params.clone()), Some(profile.clone())]));
         Ok(Self {
             device,
             context,
-            params: params.ok_or_else(Error::empty)?,
+            params,
+            profile,
+            last_profile_bits: Vec::new(),
             target: None,
         })
     }
@@ -232,10 +246,24 @@ impl Picker {
         }
         let target = self.target.as_ref().ok_or_else(Error::empty)?;
         let ctx = &self.context;
-        let mut data = [0.0f32; 4 + PARAMS];
-        data[0..3].copy_from_slice(&[mode, width, height].map(f32::from_bits));
-        data[4..4 + params.len()].copy_from_slice(params);
-        ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
+        let mut header = [0.0f32; HEADER_FLOATS];
+        header[0..3].copy_from_slice(&[mode, width, height].map(f32::from_bits));
+        header[4..12].copy_from_slice(&params[..8]);
+        ctx.UpdateSubresource(&self.params, 0, None, header.as_ptr().cast(), 0, 0);
+        if mode >= 8 {
+            let prof = &params[8..8 + PROFILE_FLOATS];
+            let changed = self.last_profile_bits.len() != PROFILE_FLOATS
+                || self
+                    .last_profile_bits
+                    .iter()
+                    .zip(prof.iter())
+                    .any(|(&prev, &cur)| prev != cur.to_bits());
+            if changed {
+                ctx.UpdateSubresource(&self.profile, 0, None, prof.as_ptr().cast(), 0, 0);
+                self.last_profile_bits.clear();
+                self.last_profile_bits.extend(prof.iter().map(|v| v.to_bits()));
+            }
+        }
         ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(target.view.clone())), None);
         ctx.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
         ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);

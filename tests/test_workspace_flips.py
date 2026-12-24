@@ -354,3 +354,33 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     for timer in w.findChildren(QTimer): timer.stop()
     w.hide(); w.deleteLater(); app.processEvents()
 '''
+
+
+def test_deleting_or_missing_color_group_prunes_without_wiping_other_flip_groups():
+    from ui.panels import flip, registry
+
+    try:
+        registry.register_color_groups([
+            {'id': 'grp_1', 'name': '组一', 'visible': True},
+            {'id': 'grp_2', 'name': '组二', 'visible': True},
+            {'id': 'grp_3', 'name': '组三', 'visible': True},
+        ])
+        cfg = {
+            flip.KEY: [
+                {'name': '取色', 'front': ['color_group.grp_1', 'history'], 'back': ['mixer'], 'flipped': False},
+                {'name': '仅色组', 'front': ['color_group.grp_2'], 'back': ['color_group.grp_3'], 'flipped': False},
+            ]
+        }
+        assert len(flip.groups(cfg)) == 2
+
+        # Unregister grp_1 and grp_2 (leaving only grp_3).
+        registry.register_color_groups([{'id': 'grp_3', 'name': '组三', 'visible': True}])
+        pruned = flip.groups(cfg)
+        assert len(pruned) == 2
+        assert pruned[0]['front'] == ['history']
+        assert pruned[0]['back'] == ['mixer']
+        assert pruned[1]['front'] == []
+        assert pruned[1]['back'] == ['color_group.grp_3']
+        assert pruned[1]['flipped'] is True
+    finally:
+        registry.register_color_groups([])

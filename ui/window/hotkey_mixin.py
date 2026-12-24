@@ -126,6 +126,8 @@ class HotkeyMixin:
         self._hotkey_resume_reason = reason
         self._last_watchdog_mono = time.monotonic()
         self._last_watchdog_unbiased = win_hotkey_hooks.query_unbiased_interrupt_seconds()
+        from ui.panels import transitions as _transitions
+        _transitions.system_animations_enabled(refresh=True)
         global_hotkeys.recover_hooks(reason=reason)
         settle_timer = getattr(self, "_hotkey_resume_settle_timer", None)
         if settle_timer is not None:
@@ -178,7 +180,9 @@ class HotkeyMixin:
         for hotkey_type in ("pickKey", "hideWindowKey", "toggleTitleBarKey",
                             "followMouseKey", "popupMainWindowKey",
                             "grayscaleFilterKey",
-                            "regionGrayscaleKey", "toggleLabGlobalKey",
+                            "regionGrayscaleKey", "inspectionQuickPickerKey",
+                            "colorUndoKey", "colorRedoKey",
+                            "toggleLabGlobalKey",
                             "toggleWheelTabGlobalKey", "toggleSliderTabGlobalKey"):
             value = cast(str, self.cfg.get(hotkey_type) or "")
             HotkeyMixin._bind_global_slot(hotkey_type, value)
@@ -374,10 +378,32 @@ class HotkeyMixin:
             toggle_fn = getattr(self, "toggle_region_grayscale", None)
             if callable(toggle_fn):
                 toggle_fn()
+        elif hotkey_type == "inspectionQuickPickerKey":
+            if getattr(self, "_theme_pick_hiding", False):
+                return
+            _logger.debug("Inspection quick picker toggled")
+            toggle_picker = getattr(self, "toggle_inspection_quick_picker", None)
+            if callable(toggle_picker):
+                toggle_picker()
+        elif hotkey_type == "colorUndoKey":
+            undo_fn = getattr(self, "undo_color_edit", None)
+            if callable(undo_fn):
+                undo_fn()
+        elif hotkey_type == "colorRedoKey":
+            redo_fn = getattr(self, "redo_color_edit", None)
+            if callable(redo_fn):
+                redo_fn()
 
     def _on_picker_activated(self):
         """Picker overlay is up — pause the sync thread so its GIL
         traffic and repaint signals cannot drop the picker's frames."""
+        picker = getattr(self, "picker_overlay", None)
+        if picker is not None:
+            rgb = getattr(self, "current_rgb", None)
+            if rgb is not None and len(rgb) >= 3 and hasattr(picker, "set_reference_color"):
+                picker.set_reference_color(rgb[0], rgb[1], rgb[2])
+            if hasattr(picker, "set_target_slot"):
+                picker.set_target_slot(getattr(self, "active_slot", "fg"))
         active = getattr(self, "_active_popup", None)
         if active is not None and active.shield is not None:
             active.shield.hide()
@@ -403,8 +429,61 @@ class HotkeyMixin:
             timer.stop()
             config.save_hotkey_config(self.cfg)
 
+    def _apply_picked_color_to_inactive_slot(self, r, g, b, target_slot: str):
+        """Apply an eyedropper pick directly to the non-active FG/BG slot."""
+        from PyQt6.QtGui import QColor
+
+        r_i, g_i, b_i = int(round(r)), int(round(g)), int(round(b))
+        color = QColor(r_i, g_i, b_i)
+        src_vals = {"r": float(r_i), "g": float(g_i), "b": float(b_i)}
+        if target_slot == "fg":
+            self._fg_transparent = False
+            self._fg_source_space = "rgb"
+            self._fg_source_values = src_vals
+            if hasattr(self, "preview_box"):
+                self.preview_box.fg_color = color
+                self.preview_box.set_transparent("fg", False)
+                self.preview_box.update()
+        else:
+            self._bg_transparent = False
+            self._bg_source_space = "rgb"
+            self._bg_source_values = src_vals
+            if hasattr(self, "preview_box"):
+                self.preview_box.bg_color = color
+                self.preview_box.set_transparent("bg", False)
+                self.preview_box.update()
+        iter_previews = getattr(self, "_iter_floating_previews", None)
+        if callable(iter_previews) and hasattr(self, "preview_box"):
+            for box in iter_previews():
+                try:
+                    box.set_colors(QColor(self.preview_box.fg_color), QColor(self.preview_box.bg_color))
+                    box.set_transparent("fg", getattr(self, "_fg_transparent", False))
+                    box.set_transparent("bg", getattr(self, "_bg_transparent", False))
+                except RuntimeError:
+                    continue
+        if hasattr(self, "sync_thread") and self.sync_thread.isRunning():
+            color_index = 0 if target_slot == "fg" else 1
+            self.sync_thread.write_color(
+                r_i, g_i, b_i,
+                source_space="rgb",
+                source_values=src_vals,
+                transparent=False,
+                color_index=color_index,
+                activate=False,
+            )
+            picker = getattr(self, "picker_overlay", None)
+            if picker is not None and picker.is_active:
+                self.sync_thread.request_paused_write_flush()
+            else:
+                self.sync_thread.flush_pending_writes(timeout=0)
+
     def _on_picker_color_picked(self, r, g, b):
         """Handle color picked from the global magnifier overlay."""
+        picker = getattr(self, "picker_overlay", None)
+        target_slot = getattr(picker, "target_slot", None) if picker is not None else None
+        if target_slot in ("fg", "bg") and target_slot != getattr(self, "active_slot", "fg"):
+            self._apply_picked_color_to_inactive_slot(r, g, b, target_slot)
+            return
         self.current_rgb = (r, g, b)
         self._source_space = "rgb"
         self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
@@ -415,6 +494,9 @@ class HotkeyMixin:
             self._record_color_history()
         color = self.color_state.set_from("rgb", (r, g, b))
         self._project_color(color, source="picker")
+        undo_stack = getattr(self, "color_undo_stack", None)
+        if undo_stack is not None:
+            undo_stack.push(self.active_slot, (r, g, b))
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
             picker = getattr(self, "picker_overlay", None)
             if picker is not None and picker.is_active:

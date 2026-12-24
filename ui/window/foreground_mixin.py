@@ -370,20 +370,33 @@ class ForegroundMixin:
                         if has_attr_api
                         else None
                     )
-                    if has_attr_api and not prev_no_activate:
-                        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-                    try:
-                        self.show()
-                    finally:
-                        if has_attr_api and prev_no_activate is False:
-                            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
-                    self.raise_()
+                    from ui.panels.transitions import reveal_floating_window
+
+                    def _show_auto() -> None:
+                        if has_attr_api and not prev_no_activate:
+                            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                        try:
+                            self.show()
+                        finally:
+                            if has_attr_api and prev_no_activate is False:
+                                self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+                        self.raise_()
+
+                    reveal_floating_window(self, _show_auto, duration_ms=85)
                 self.auto_hidden = False
             else:
                 dismiss = getattr(self, "dismiss_active_popup", None)
                 if callable(dismiss):
                     dismiss(restore_pos=True)
                 if self.isVisible():
+                    from ui.panels.transitions import (
+                        cancel_window_animations,
+                        spawn_fade_out_ghost,
+                    )
+
+                    cancel_window_animations(self, restore_opacity=1.0)
+                    if not (hide_on_popup_menu and menu_open):
+                        spawn_fade_out_ghost(self, duration_ms=85)
                     self.hide()
                 self.auto_hidden = True
 

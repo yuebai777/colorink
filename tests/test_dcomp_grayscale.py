@@ -245,4 +245,381 @@ def test_dcomp_ownership_isolation_between_fullscreen_and_region(monkeypatch):
     assert shared_dll.cleanup_calls == 1
 
 
+def test_dcomp_all_ten_inspection_modes_map_to_codes(monkeypatch):
+    from core.dcomp_grayscale import INSPECTION_MODES
+
+    assert len(INSPECTION_MODES) == 10
+    modes_seen: list[int] = []
+
+    class RecordingDLL:
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active): return True
+        def dcomp_filter_set_mode(self, mode): modes_seen.append(int(mode))
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_active(self): return True
+        def dcomp_filter_is_healthy(self): return True
+        def dcomp_filter_get_mode_count(self): return 10
+        def dcomp_filter_get_stats(self, buf): buf[4] = 1
+        def dcomp_filter_cleanup(self): pass
+
+    c = DCompGrayscaleController(mode="oklch")
+    c._dll = RecordingDLL()
+    c._session_claimed = True
+    DCompGrayscaleController._active_owner = None
+    assert c.supported_mode_count() == 10
+    for key, code, _ in INSPECTION_MODES:
+        modes_seen.clear()
+        c.set_mode(key)
+        assert c._mode == key
+        assert modes_seen == [code]
+
+
+def test_dcomp_dll_exports_and_no_d3dcompiler_import():
+    from pathlib import Path
+    from tools.release.build_native import verify_dcomp_dll
+
+    dll_path = Path(__file__).resolve().parents[1] / "native_dcomp" / "dcomp_filter.dll"
+    if not dll_path.is_file():
+        pytest.skip("dcomp_filter.dll not present")
+    assert verify_dcomp_dll(dll_path, check_freshness=False) == []
+    c = DCompGrayscaleController(mode="oklch")
+    assert c.is_available
+    assert c.supported_mode_count() == 10
+
+
+def test_toggle_fullscreen_does_not_silently_fallback_to_mag_for_inspection_modes(monkeypatch):
+    from ui.window.hotkey_mixin import HotkeyMixin
+    from ui.window.picker_actions import PickerActionsMixin
+    from core.mag_grayscale import MagFilterController
+
+    class FakeBrokenDComp:
+        last_error = "DComp 屏幕捕获失败"
+        def toggle(self): return False
+        def set_active(self, active): return False
+        def close(self): pass
+
+    class FakeHost(HotkeyMixin, PickerActionsMixin):
+        def __init__(self, mode):
+            self.cfg = {"grayscaleFilterBackend": "dcomp", "grayscaleFilterMode": mode}
+            self.grayscale_overlay = FakeBrokenDComp()
+            self.region_grayscale_overlay = None
+
+        def _sync_sidebar_grayscale_ui(self):
+            pass
+
+    monkeypatch.setattr(MagFilterController, "is_available", True)
+    monkeypatch.setattr(MagFilterController, "toggle", lambda self: True)
+
+    host = FakeHost("mirror_h")
+    assert host.toggle_fullscreen_grayscale() is False
+    assert isinstance(host.grayscale_overlay, FakeBrokenDComp)
+    assert host.cfg["grayscaleFilterBackend"] == "dcomp"
+
+
+def test_independent_scope_modes_and_activate_inspection_mode(tmp_path, monkeypatch):
+    from core import config
+    from core.mag_grayscale import MagFilterController
+    from ui.window.hotkey_mixin import HotkeyMixin
+    from ui.window.picker_actions import PickerActionsMixin
+
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+
+    class FakeCtrl:
+        def __init__(self, mode):
+            self.mode = mode
+            self.is_active = False
+            self.last_error = ""
+        def set_mode(self, mode): self.mode = mode
+        def set_target(self, target): pass
+        def set_backend(self, backend): pass
+        def set_regions(self, regions): pass
+        def set_active(self, active, mode=None):
+            if mode is not None:
+                self.mode = mode
+            self.is_active = bool(active)
+            return True
+        def toggle(self): return self.set_active(not self.is_active, self.mode)
+
+    class FakeHost(HotkeyMixin, PickerActionsMixin):
+        def __init__(self):
+            self.cfg = config.load_hotkey_config()
+            self.cfg["grayscaleFilterBackend"] = "dcomp"
+            self.cfg["grayscaleFilterMode"] = "oklch"
+            self.cfg["regionGrayscaleFilterMode"] = "mirror_h"
+            self.grayscale_overlay = FakeCtrl("oklch")
+            self.region_grayscale_overlay = FakeCtrl("mirror_h")
+
+        def _sync_sidebar_grayscale_ui(self):
+            pass
+
+    host = FakeHost()
+    assert host.activate_inspection_mode("posterize_5", scope="fullscreen") is True
+    assert host.cfg["grayscaleFilterMode"] == "posterize_5"
+    assert host.cfg["regionGrayscaleFilterMode"] == "mirror_h"
+    assert host.grayscale_overlay.is_active is True
+    assert host.region_grayscale_overlay.is_active is False
+
+    assert host.activate_inspection_mode("mirror_h", scope="region") is True
+    assert host.grayscale_overlay.is_active is False
+    assert host.region_grayscale_overlay.is_active is True
+    assert host.region_grayscale_overlay.mode == "mirror_h"
+
+    host.cfg["grayscaleFilterBackend"] = "mag"
+    host.grayscale_overlay = MagFilterController(mode="luma")
+    assert host.activate_inspection_mode("mirror_h", scope="fullscreen") is False
+    assert host.set_inspection_default_mode("chroma_heatmap", scope="region") is False
+
+
+@pytest.mark.parametrize("present_mode", ["gdi", "swapchain"])
+def test_dcomp_live_overlay_click_through_and_frame_refresh(present_mode):
+    import os
+    import sys
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only Win32 overlay test")
+
+    from tests._win32_overlay_helper import (
+        HTTRANSPARENT,
+        MA_NOACTIVATE,
+        REQUIRED_OVERLAY_EX_STYLE,
+        WDA_EXCLUDEFROMCAPTURE,
+        WM_MOUSEACTIVATE,
+        WM_NCHITTEST,
+        WS_EX_NOREDIRECTIONBITMAP,
+        CrossProcessTargetWindow,
+        enum_visible_pid_windows_by_title,
+        get_display_affinity,
+        get_ex_style,
+        get_foreground_window,
+        send_message,
+    )
+
+    required_style = REQUIRED_OVERLAY_EX_STYLE | (
+        WS_EX_NOREDIRECTIONBITMAP if present_mode == "swapchain" else 0
+    )
+
+    def _wait_for_overlays(timeout: float = 0.8) -> list[int]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            found = enum_visible_pid_windows_by_title(os.getpid(), "ColorinkDCompOverlay")
+            if found:
+                return found
+            time.sleep(0.02)
+        return enum_visible_pid_windows_by_title(os.getpid(), "ColorinkDCompOverlay")
+
+    def _wait_for_present_increment(ctrl, before: int, timeout: float = 0.8) -> int:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            now = ctrl.get_stats().get("present_frames", 0)
+            if now > before:
+                return now
+            time.sleep(0.02)
+        return ctrl.get_stats().get("present_frames", 0)
+
+    def _assert_overlay_invariants(overlays: list[int], target: CrossProcessTargetWindow) -> None:
+        assert len(overlays) >= 1
+        for hwnd in overlays:
+            ex_style = get_ex_style(hwnd)
+            assert (ex_style & required_style) == required_style, (
+                f"overlay 0x{hwnd:x} ({present_mode}) missing ex-styles: got 0x{ex_style:08x}, "
+                f"need 0x{required_style:08x}"
+            )
+            assert send_message(hwnd, WM_NCHITTEST) == HTTRANSPARENT
+            assert send_message(hwnd, WM_MOUSEACTIVATE) == MA_NOACTIVATE
+            assert get_display_affinity(hwnd) == WDA_EXCLUDEFROMCAPTURE
+        hit = target.hit_test()
+        assert hit == target.hwnd, f"cross-process hit returned 0x{hit:x}, expected target 0x{target.hwnd:x}"
+        assert get_foreground_window() not in overlays
+
+    ctrl = DCompGrayscaleController(mode="oklch")
+    if not ctrl.is_available:
+        if os.environ.get("CI"):
+            pytest.skip("dcomp_filter.dll unavailable on CI")
+        pytest.fail("dcomp_filter.dll unavailable locally")
+    ctrl.set_present_mode(present_mode)
+
+    with CrossProcessTargetWindow(120, 120, 260, 200) as target:
+        assert target.hit_test() == target.hwnd
+        try:
+            ok = ctrl.set_active(True)
+            if not ok:
+                if os.environ.get("CI"):
+                    pytest.skip(f"Headless CI has no DXGI Desktop Duplication output: {ctrl.last_error}")
+                pytest.fail(f"DComp activation ({present_mode}) failed: {ctrl.last_error}")
+
+            ctrl.raise_overlays()
+            time.sleep(0.12)
+            overlays = _wait_for_overlays()
+            _assert_overlay_invariants(overlays, target)
+
+            before = ctrl.get_stats().get("present_frames", 0)
+            target.toggle_color()
+            assert _wait_for_present_increment(ctrl, before) > before
+
+            # Switch to mirror_h mode and confirm hit-through and live refresh persist.
+            ctrl.set_mode("mirror_h")
+            ctrl.raise_overlays()
+            time.sleep(0.1)
+            before = ctrl.get_stats().get("present_frames", 0)
+            target.toggle_color()
+            assert _wait_for_present_increment(ctrl, before) > before
+            overlays = _wait_for_overlays()
+            _assert_overlay_invariants(overlays, target)
+
+            # Switch to region mode covering the target window.
+            assert ctrl.set_regions([(120, 120, 260, 200)]) is True
+            time.sleep(0.15)
+            ctrl.raise_overlays()
+            time.sleep(0.05)
+            overlays = _wait_for_overlays()
+            _assert_overlay_invariants(overlays, target)
+            before = ctrl.get_stats().get("present_frames", 0)
+            target.toggle_color()
+            assert _wait_for_present_increment(ctrl, before) > before
+        finally:
+            ctrl.set_active(False)
+            ctrl.set_present_mode("gdi")
+            ctrl.close()
+            DCompGrayscaleController._active_owner = None
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if not enum_visible_pid_windows_by_title(os.getpid(), "ColorinkDCompOverlay"):
+                    break
+                time.sleep(0.02)
+            assert not enum_visible_pid_windows_by_title(os.getpid(), "ColorinkDCompOverlay")
+
+
+def test_dcomp_present_mode_validation_and_sync(monkeypatch):
+    class FakeSharedDLL:
+        def __init__(self):
+            self.active = False
+            self.present_modes: list[int] = []
+
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active):
+            self.active = bool(active)
+            return True
+        def dcomp_filter_set_mode(self, mode): pass
+        def dcomp_filter_set_present_mode(self, mode):
+            self.present_modes.append(int(mode))
+            return True
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_active(self): return self.active
+        def dcomp_filter_is_healthy(self): return True
+        def dcomp_filter_get_stats(self, buf): buf[4] = 1
+        def dcomp_filter_cleanup(self): self.active = False
+
+    shared = FakeSharedDLL()
+    DCompGrayscaleController._dll_clients.clear()
+    DCompGrayscaleController._active_owner = None
+    monkeypatch.setattr(DCompGrayscaleController, "_find_dll", staticmethod(lambda: "fake.dll"))
+    monkeypatch.setattr(DCompGrayscaleController, "_load_dll", lambda self, _p: setattr(self, "_dll", shared))
+
+    fs = DCompGrayscaleController()
+    reg = DCompGrayscaleController()
+    assert fs.present_mode == "gdi"
+    with pytest.raises(ValueError):
+        fs.set_present_mode("invalid")
+
+    fs.set_present_mode("swapchain")
+    assert fs.present_mode == "swapchain"
+    assert shared.present_modes == [1]
+
+    assert fs.set_active(True) is True
+    # Non-owner must not overwrite active owner's DLL present mode
+    reg.set_present_mode("gdi")
+    assert reg.present_mode == "gdi"
+    assert shared.present_modes[-1] == 1
+
+    # Handing ownership to reg pushes reg's cached present mode on activation
+    assert fs.set_active(False) is True
+    assert reg.set_active(True) is True
+    assert shared.present_modes[-1] == 0
+
+    reg.close()
+    fs.close()
+
+
+def test_dcomp_wda_error_code_produces_actionable_message():
+    class WdaFailDLL:
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active): return True
+        def dcomp_filter_set_mode(self, mode): pass
+        def dcomp_filter_set_present_mode(self, mode): return True
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_healthy(self): return False
+        def dcomp_filter_get_last_error(self): return 1
+        def dcomp_filter_get_stats(self, buf): pass
+        def dcomp_filter_cleanup(self): pass
+
+    c = DCompGrayscaleController()
+    c._dll = WdaFailDLL()
+    assert c.set_active(True) is False
+    assert "WDA_EXCLUDEFROMCAPTURE" in c.last_error
+    assert "Mag" in c.last_error
+
+
+def test_grayscale_present_mode_config_and_diagnostics(tmp_path, monkeypatch):
+    from core import config
+    from core.diagnostics import collect_diagnostics
+
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    cfg = config.load_hotkey_config()
+    assert cfg["grayscaleDcompPresentMode"] == "gdi"
+
+    cfg["grayscaleDcompPresentMode"] = "bogus"
+    config.save_hotkey_config(cfg)
+    reloaded = config.load_hotkey_config()
+    assert reloaded["grayscaleDcompPresentMode"] == "gdi"
+
+    reloaded["grayscaleDcompPresentMode"] = "swapchain"
+    config.save_hotkey_config(reloaded)
+    assert config.load_hotkey_config()["grayscaleDcompPresentMode"] == "swapchain"
+
+    class DummyCtrl:
+        def status_lite(self):
+            return {"available": True, "active": False, "presentMode": "swapchain"}
+
+    class DummyMixin:
+        grayscale_overlay = DummyCtrl()
+        region_grayscale_overlay = DummyCtrl()
+
+    report = collect_diagnostics(cfg=reloaded, mixin=DummyMixin(), include_log=False)
+    assert "[检视滤镜 Filter]" in report
+    assert "presentMode=swapchain" in report
+
+
+def test_dcomp_present_errors_with_capture_timeout_fails_instead_of_silent_success():
+    class PresentErrorDLL:
+        def __init__(self):
+            self.active = False
+
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active):
+            self.active = bool(active)
+            return True
+        def dcomp_filter_set_mode(self, mode): pass
+        def dcomp_filter_set_present_mode(self, mode): return True
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_active(self): return True
+        def dcomp_filter_is_healthy(self): return True
+        def dcomp_filter_get_last_error(self): return 4
+        def dcomp_filter_get_stats(self, buf):
+            if self.active:
+                buf[1] = 2  # capture_timeouts incremented
+                buf[5] = 1  # present_errors incremented
+        def dcomp_filter_cleanup(self): pass
+
+    c = DCompGrayscaleController()
+    c._dll = PresentErrorDLL()
+    c._ACTIVATION_HEALTH_WAIT_S = 0.08
+    c._STATIC_TIMEOUT_MIN_WAIT_S = 0.02
+    assert c.set_active(True) is False
+    assert "呈现" in c.last_error
+
+
+
+
+
 

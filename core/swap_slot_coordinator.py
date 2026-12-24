@@ -158,11 +158,14 @@ class SwapSlotCoordinator:
         *,
         transparent: bool = False,
         slot_change: bool = False,
+        activate: bool = True,
     ) -> SwapWritePlan:
         """Plan a colour write for virtual slot *color_index*.
 
         ``slot_change`` distinguishes a normal swatch click (which may be a
         redundant re-push of the active slot) from an ordinary colour edit.
+        When ``activate`` is ``False`` and *color_index* is not the active
+        slot, only the parked physical ``sub`` slot is written.
         """
         index = _norm_slot(color_index)
         color = _norm_rgb(rgb)
@@ -211,6 +214,31 @@ class SwapSlotCoordinator:
                 cleared_transparent_slots=cleared,
             )
 
+        if not activate:
+            if transparent:
+                return SwapWritePlan(
+                    target_active_slot=self._active_slot,
+                    write_main=False,
+                    write_sub=False,
+                    main_rgb=None,
+                    sub_rgb=None,
+                    main_transparent=self._main_transparent,
+                    is_noop=True,
+                    refresh_scope="none",
+                )
+            return SwapWritePlan(
+                target_active_slot=self._active_slot,
+                write_main=False,
+                write_sub=True,
+                main_rgb=None,
+                sub_rgb=color,
+                main_transparent=self._main_transparent,
+                sub_transparent=False,
+                swap_picker=False,
+                refresh_scope="swatch_only",
+                cleared_transparent_slots=(),
+            )
+
         # Switching the virtual active slot.  SAI2 always exits transparent
         # mode when it swaps main/sub (and this is also what clicking the
         # other swatch does), so an old transparent highlight must be cleared
@@ -246,7 +274,8 @@ class SwapSlotCoordinator:
             if plan.sub_rgb is not None:
                 self._slot_rgb[1 - self._active_slot] = plan.sub_rgb
         self._main_transparent = bool(plan.main_transparent)
-        self._initialized = True
+        if plan.main_rgb is not None or self._raw_main is not None:
+            self._initialized = True
 
     # -- physical read-back ----------------------------------------------
     def ingest_poll(

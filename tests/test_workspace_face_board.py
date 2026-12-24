@@ -227,7 +227,7 @@ def test_library_scrolls_three_sections_of_two_column_cards(page, app):
     assert library._scroll.horizontalScrollBar().maximum() == 0
     assert bar.maximum() > 0
     cards = sorted(library._cards.values(), key=lambda card: (card.y(), card.x()))
-    assert len(cards) == 17 and tuple(card.pid for card in cards) == flip.FLOAT_MODULES
+    assert len(cards) == 19 and tuple(card.pid for card in cards) == flip.FLOAT_MODULES
     assert flip.WHEEL not in library._cards
     assert {card.pid for card in cards if card.isChecked()} == added
     assert len({card.x() for card in cards}) == 2
@@ -561,3 +561,52 @@ def test_scope_refresh_during_native_drag_does_not_destroy_source_or_apply_stale
     assert not page.main.edits
     assert member(page, 'history').index == 0
     assert RGB not in {m.pid for m in board.findChildren(_Member)}
+
+
+def test_choose_menu_handles_dynamic_color_groups_and_renames(page, app, monkeypatch):
+    from PyQt6.QtWidgets import QMenu
+    from ui.panels import registry
+
+    try:
+        registry.register_color_groups([{'id': 'grp_1', 'name': '皮肤色', 'visible': True}])
+        page.main.face_modules = registry.all_library_ids()
+        page.refresh()
+
+        seen = []
+
+        def fake_exec(self, _pos):
+            seen.clear()
+            for act in self.actions():
+                seen.append((act.isSeparator(), act.text(), act.data(), act.isEnabled(), act.icon()))
+            for act in self.actions():
+                if act.data() == 'color_group.grp_1':
+                    return act
+            return None
+
+        monkeypatch.setattr(QMenu, 'exec', fake_exec)
+        target_face = face(page, 0, 'front')
+        page.choose(0, 'front', target_face.add)
+
+        cg_rows = [row for row in seen if row[2] == 'color_group.grp_1']
+        assert len(cg_rows) == 1
+        _, text, pid, enabled, icon = cg_rows[0]
+        assert text.startswith('皮肤色')
+        assert pid == 'color_group.grp_1'
+        assert enabled is True
+        assert not icon.isNull()
+        # Dynamic color group sits in its own category after a separator.
+        idx = next(i for i, row in enumerate(seen) if row[2] == 'color_group.grp_1')
+        assert idx > 0 and seen[idx - 1][0] is True
+        assert 'color_group.grp_1' in page.main.cfg[flip.KEY][0]['front']
+
+        # Renaming grp_1 and adding a brand-new grp_2 without theme change must refresh cleanly.
+        registry.register_color_groups([
+            {'id': 'grp_1', 'name': '高光色', 'visible': True},
+            {'id': 'grp_2', 'name': '阴影色', 'visible': True},
+        ])
+        page.main.face_modules = registry.all_library_ids()
+        page.refresh()
+        assert not page.icon('color_group.grp_2').isNull()
+        assert member(page, 'color_group.grp_1').text() == '高光色'
+    finally:
+        registry.register_color_groups([])

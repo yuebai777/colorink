@@ -260,7 +260,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             action(views, name)
 
         picking = section('取色与灰度')
-        for name in ('pick', 'grayscale', 'region_grayscale'):
+        for name in ('pick', 'grayscale', 'region_grayscale', 'inspection_picker', 'color_undo', 'color_redo'):
             action(picking, name)
 
         self._floating_hotkey_entries = {}
@@ -352,19 +352,38 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.combo_picker_renderer.blockSignals(True)
         self._select_combo_data(self.combo_picker_renderer, self.cfg.get("pickerRenderer", "auto"))
         self.combo_picker_renderer.blockSignals(False)
+        if hasattr(self, "combo_animation_mode"):
+            self.combo_animation_mode.blockSignals(True)
+            self._select_combo_data(
+                self.combo_animation_mode, self.cfg.get("uiAnimationMode", "standard")
+            )
+            self.combo_animation_mode.blockSignals(False)
         
         self.combo_grayscale_mode.blockSignals(True)
+        if hasattr(self, "combo_region_grayscale_mode"):
+            self.combo_region_grayscale_mode.blockSignals(True)
         backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
         if backend not in ("dcomp", "mag"):
             backend = "dcomp"
         self._update_grayscale_screen_options(backend)
         self._update_grayscale_mode_options(backend)
         self.combo_grayscale_mode.blockSignals(False)
+        if hasattr(self, "combo_region_grayscale_mode"):
+            self.combo_region_grayscale_mode.blockSignals(False)
 
         self.combo_grayscale_backend.blockSignals(True)
         _idx = self.combo_grayscale_backend.findData(backend)
         self.combo_grayscale_backend.setCurrentIndex(_idx if _idx >= 0 else 0)
         self.combo_grayscale_backend.blockSignals(False)
+        if hasattr(self, "combo_grayscale_present_mode"):
+            present_mode = self.cfg.get("grayscaleDcompPresentMode", "gdi")
+            if present_mode not in ("gdi", "swapchain"):
+                present_mode = "gdi"
+            self.combo_grayscale_present_mode.blockSignals(True)
+            _pidx = self.combo_grayscale_present_mode.findData(present_mode)
+            self.combo_grayscale_present_mode.setCurrentIndex(_pidx if _pidx >= 0 else 0)
+            self.combo_grayscale_present_mode.blockSignals(False)
+        self._update_grayscale_present_mode_options(backend)
         self._refresh_grayscale_region_ui()
         self._refresh_grayscale_status_ui()
         self._update_grayscale_backend_note()
@@ -660,7 +679,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
     def _floating_window_display_title(win, pids: list[str], win_id: str) -> str:
         titles: list[str] = []
         for pid in (pids or ([win_id] if win_id else [])):
-            if pid in registry.WORKSPACE_MODULES:
+            if pid in registry.WORKSPACE_MODULES or registry.is_color_group_panel(pid):
                 titles.append(registry.module_title(pid, english=i18n.get_language() == i18n.LANG_EN, qualified=True))
             else:
                 titles.append(pid)
@@ -815,8 +834,17 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
     def _grayscale_filter_config(self) -> dict:
         """Map the grayscale controls to persisted config values."""
+        from core.dcomp_grayscale import VALID_DCOMP_PRESENT_MODES, VALID_INSPECTION_MODES
+
         screen_text = self.combo_grayscale_screen.currentText()
         backend = self.combo_grayscale_backend.currentData() or "dcomp"
+        present_mode = (
+            self.combo_grayscale_present_mode.currentData()
+            if hasattr(self, "combo_grayscale_present_mode")
+            else self.cfg.get("grayscaleDcompPresentMode", "gdi")
+        ) or "gdi"
+        if present_mode not in VALID_DCOMP_PRESENT_MODES:
+            present_mode = "gdi"
         mode = self.combo_grayscale_mode.currentData() or "oklch"
         use_mag = backend == "mag"
         return {
@@ -826,12 +854,22 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 else (screen_text.split(":")[0].strip()
                       if ":" in screen_text else screen_text)
             ),
-            "grayscaleFilterMode": "luma" if (mode == "luma" or use_mag) else "oklch",
+            "grayscaleFilterMode": (
+                "luma"
+                if use_mag
+                else (mode if mode in VALID_INSPECTION_MODES else "oklch")
+            ),
             "grayscaleFilterBackend": backend,
+            "grayscaleDcompPresentMode": present_mode,
         }
 
     def save_settings(self):
         self.cfg["pickerRenderer"] = self.combo_picker_renderer.currentData() or "auto"
+        if hasattr(self, "combo_animation_mode"):
+            anim_mode = self.combo_animation_mode.currentData()
+            self.cfg["uiAnimationMode"] = (
+                anim_mode if anim_mode in ("standard", "fast", "off") else "standard"
+            )
         target_app = self._current_appearance_target()
         self.cfg["perAppAppearanceEnabled"] = bool(
             self.cb_per_app_appearance.isChecked())
@@ -903,6 +941,16 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             self.cfg["pickerShowShortcutsHint"] = self.cb_picker_shortcuts_hint.isChecked()
         
         self.cfg.update(self._grayscale_filter_config())
+        if hasattr(self, "combo_region_grayscale_mode"):
+            from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+            rg_mode = self.combo_region_grayscale_mode.currentData() or "oklch"
+            use_mag = self.cfg.get("grayscaleFilterBackend") == "mag"
+            self.cfg["regionGrayscaleFilterMode"] = (
+                "luma"
+                if use_mag
+                else (rg_mode if rg_mode in VALID_INSPECTION_MODES else "oklch")
+            )
 
         self._persist_and_emit()
         self.update_version_visibility()

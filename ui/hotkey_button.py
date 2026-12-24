@@ -28,6 +28,9 @@ HOTKEY_ACTIONS = {
     'pick': ('pickKey', '全局取色', ''),
     'grayscale': ('grayscaleFilterKey', '全屏灰度滤镜', ''),
     'region_grayscale': ('regionGrayscaleKey', '区域灰度滤镜', ''),
+    'inspection_picker': ('inspectionQuickPickerKey', '笔尖检视快选盘', ''),
+    'color_undo': ('colorUndoKey', '撤销颜色编辑', ''),
+    'color_redo': ('colorRedoKey', '重做颜色编辑', ''),
     'popup_main': ('popupMainWindowKey', '主窗口', ''),
 }
 

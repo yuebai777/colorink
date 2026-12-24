@@ -63,6 +63,10 @@ class ColorWheelInteractionMixin:
         self._drag_oklch_h = None
         self._drag_oklch_position = None
         self._drag_ring_hue = None
+        self._slice_fine_active = False
+        self._slice_fine_raw_origin = None
+        self._slice_fine_eff_origin = None
+        self._last_eff_pos = None
         if not keep_rgb_plane:
             self._rgb_slice_hue = None
 
@@ -191,9 +195,10 @@ class ColorWheelInteractionMixin:
         self.dragging = mode if mode in (
             "hue", "triangle", "hls-triangle", "rgb-slice", "oklch-slice", "hsv-square", "vhsv-square"
         ) else "square"
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         self.setCursor(Qt.CursorShape.BlankCursor)
         self.interactionStarted.emit()
-        self._drag_at(px, py, cx, cy, radius)
+        self._drag_at(px, py, cx, cy, radius, shift=shift)
 
     def mouseMoveEvent(self, event):
         if not self.dragging:
@@ -204,28 +209,78 @@ class ColorWheelInteractionMixin:
         else:
             cx, cy, _, _, _, radius = self.get_wheel_geometry()
         pos = event.position()
-        self._drag_at(pos.x(), pos.y(), cx, cy, radius)
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._drag_at(pos.x(), pos.y(), cx, cy, radius, shift=shift)
 
-    def _drag_at(self, px, py, cx, cy, r):
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            event.ignore()
+            return
+        if self.dragging or self._is_ringless():
+            event.ignore()
+            return
+        pos = event.position()
+        cx, cy, _, outer, inner, _ = self.get_wheel_geometry()
+        distance = math.hypot(pos.x() - cx, pos.y() - cy)
+        if not (inner <= distance <= outer + 4):
+            event.ignore()
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        step_deg = 1.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 5.0
+        direction = 1.0 if delta > 0 else -1.0
+        if self.wheel_mode == "oklch-slice":
+            cur_hue = self._oklch_h
+            if cur_hue is None:
+                cur_hue = rgb_to_oklch(*self.get_color())[2]
+        else:
+            cur_hue = self.h
+        new_hue = (float(cur_hue) + direction * step_deg) % 360.0
+        self._invalidate_slice_caches()
+        self.interactionStarted.emit()
+        color = self.resolve_hue_color(new_hue)
+        self._emit_drag_color(color)
+        self._clear_drag_anchor()
+        self.interactionFinished.emit()
+        event.accept()
+
+    def _drag_at(self, px, py, cx, cy, r, *, shift: bool = False):
         if self.dragging == "hue":
-            self.handle_hue_drag(px, py, cx, cy)
-        elif self.dragging == "triangle":
-            self.handle_triangle_drag(px, py, cx, cy, r)
+            self.handle_hue_drag(px, py, cx, cy, snap_deg=15.0 if shift else 0.0)
+            return
+        if shift:
+            if not getattr(self, "_slice_fine_active", False):
+                self._slice_fine_active = True
+                self._slice_fine_raw_origin = (px, py)
+                self._slice_fine_eff_origin = getattr(self, "_last_eff_pos", None) or (px, py)
+            raw_x, raw_y = self._slice_fine_raw_origin
+            eff_x, eff_y = self._slice_fine_eff_origin
+            ex = eff_x + (px - raw_x) * 0.25
+            ey = eff_y + (py - raw_y) * 0.25
+        else:
+            self._slice_fine_active = False
+            self._slice_fine_raw_origin = None
+            self._slice_fine_eff_origin = None
+            ex, ey = px, py
+        self._last_eff_pos = (ex, ey)
+        if self.dragging == "triangle":
+            self.handle_triangle_drag(ex, ey, cx, cy, r)
         elif self.dragging == "hls-triangle":
-            self.handle_hls_triangle_drag(px, py, cx, cy, r)
+            self.handle_hls_triangle_drag(ex, ey, cx, cy, r)
         elif self.dragging == "rgb-slice":
-            self.handle_rgb_slice_drag(px, py, cx, cy, r)
+            self.handle_rgb_slice_drag(ex, ey, cx, cy, r)
         elif self.dragging == "oklch-slice":
-            self.handle_oklch_slice_drag(px, py, cx, cy, r)
+            self.handle_oklch_slice_drag(ex, ey, cx, cy, r)
         elif self.dragging == "square":
             half = square_half(r)
-            self.handle_square_drag(px, py, cx, cy, half)
+            self.handle_square_drag(ex, ey, cx, cy, half)
         elif self.dragging == "hsv-square":
             half = square_half(r)
-            self.handle_hsv_square_drag(px, py, cx, cy, half)
+            self.handle_hsv_square_drag(ex, ey, cx, cy, half)
         elif self.dragging == "vhsv-square":
             half = square_half(r)
-            self.handle_vhsv_square_drag(px, py, cx, cy, half)
+            self.handle_vhsv_square_drag(ex, ey, cx, cy, half)
 
     def mouseReleaseEvent(self, event):
         # Issue #5：先取走目标，避免 end_drag 发出 interactionFinished 时重入。
@@ -245,6 +300,10 @@ class ColorWheelInteractionMixin:
         self.dragging = None
         self._drag_oklch_position = None
         self._drag_ring_hue = None
+        self._slice_fine_active = False
+        self._slice_fine_raw_origin = None
+        self._slice_fine_eff_origin = None
+        self._last_eff_pos = None
         self.setCursor(Qt.CursorShape.CrossCursor)
         # Each slice key includes its sampling step. A settled paint can
         # keep the full texture and automatically rejects a coarse preview.
@@ -272,11 +331,13 @@ class ColorWheelInteractionMixin:
         space, values = self.native_color_values()
         return Color.from_hue_edit(space, values, hue, current=current)
 
-    def handle_hue_drag(self, px, py, cx, cy):
+    def handle_hue_drag(self, px, py, cx, cy, *, snap_deg: float = 0.0):
         self._invalidate_slice_caches()
         deg = math.degrees(math.atan2(cy - py, px - cx))
         flip = self.cfg.get("flipColorWheelHorizontally", False)
         hue = (150.0 - deg if flip else deg - 30.0) % 360.0
+        if snap_deg > 0.0:
+            hue = (round(hue / snap_deg) * snap_deg) % 360.0
         self._drag_ring_hue = hue
         if self.wheel_mode == "oklch-slice":
             hue = hsv_ring_oklch_hue(hue)

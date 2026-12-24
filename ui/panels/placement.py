@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from core import config
 from core.color_modules import normalize_lab_visualizer_tabs
 from ui.panels import flip, menu, registry
 
@@ -52,8 +53,10 @@ class WorkspaceLayout:
         choices = tuple(k for k in tabs if registry.wheel_panel_id(k) not in unavailable)
         # A card being available is not a placement. Only the current page,
         # explicit face assignments and physical docks reserve picker modules.
-        enabled = {pid for pid in registry.library_ids() if registry.group_of(pid)
-                   and cfg.get(visibility_key(pid), pid != registry.SWATCH_BAR)}
+        enabled = {pid for pid in registry.library_ids() if (group := registry.group_of(pid))
+                   and cfg.get(visibility_key(pid), config.default_group_visible(group))}
+        enabled.update(pid for pid in registry.dynamic_color_group_ids()
+                       if registry.is_color_group_visible(pid))
         assigned = flip.members(flip.groups(cfg))
         primary = None
         tab_wheels: set[str] = set()
@@ -98,8 +101,9 @@ class WorkspaceLayout:
         """Native moves are all-or-nothing; a tear-off must use the return path."""
         # Switching a shared LAB view is allowed even when its physical panel
         # belongs to a float. A main dock move cannot use that exception.
+        all_ids = registry.all_library_ids()
         return bool(ids) and len(set(ids)) == len(ids) and all(
-            p in registry.library_ids() and p not in self.floating and p not in self.reserved for p in ids)
+            p in all_ids and p not in self.floating and p not in self.reserved for p in ids)
 
     def can_place(self, pid: str, window: object | None) -> bool:
         """Can this window toggle/place the module, including its own undo?"""
@@ -111,7 +115,7 @@ class WorkspaceLayout:
             return False
         if window is None:
             return owner is None or (pid not in self.local and not registry.is_wheel_panel(pid))
-        if pid not in flip.FLOAT_MODULES:
+        if pid not in flip.FLOAT_MODULES and not registry.is_color_group_registered(pid):
             return False
         if owner is not None:
             return owner is window

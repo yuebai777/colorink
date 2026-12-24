@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QWidget
 
 from ui import color_compare as _cmp
 from ui.color_session import request_slot, request_transparent
+from ui.panels.transitions import PulseAnimator, paint_preview_pulse, trigger_preview_pulse
 from ui.ringless_mode import RINGLESS_ACTIVE_BORDER, RINGLESS_INACTIVE_BORDER, RinglessLayout, centered_control_offset, ringless_swatch_row
 from ui.transparent_swatch import TransparentTile, apply_preview_mouse_mask, clip_out_circle, hit_test_square_swatch, paint_legacy_square_swatches
 
@@ -42,7 +43,7 @@ class ColorPreviewBox(QWidget):
         self._legacy_tile_above = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
-        self._compare = _cmp.CompareAnimator(self)
+        self._compare = _cmp.CompareAnimator(self); self._pulse = PulseAnimator(self)
         self._compare_enabled = True
         self._trans_tile = TransparentTile(self)
         self._trans_tile.clicked.connect(lambda: request_transparent(self))
@@ -58,8 +59,7 @@ class ColorPreviewBox(QWidget):
         self.update()
 
     def set_colors(self, fg, bg):
-        self.fg_color = fg
-        self.bg_color = bg
+        self.fg_color, self.bg_color = fg, bg
         self.update()
 
     def set_compare_enabled(self, enabled: bool) -> None:
@@ -81,8 +81,10 @@ class ColorPreviewBox(QWidget):
 
     def update_slot_borders(self, active_slot):
         self.active_slot = active_slot
-        self.update()
-        self._trans_tile.update()
+        self.update(); self._trans_tile.update()
+
+    def trigger_pulse(self, slot=None, color=None, *, duration_ms=140):
+        return trigger_preview_pulse(self, slot, color, duration_ms=duration_ms)
 
     def set_ringless_layout(
         self, layout: RinglessLayout, window_width: int, title_bar_height: int,
@@ -109,10 +111,8 @@ class ColorPreviewBox(QWidget):
         # Row layout: FG stays left of BG; the transparent tile always takes
         # the innermost (window-centre) slot on either side.
         fg_x, bg_x, tile_x = ringless_swatch_row(layout.controls_side, pad, sw, gap)
-        self._cached_ringless_rects = (
-            QRectF(float(fg_x), float(pad), float(sw), float(sh)),
-            QRectF(float(bg_x), float(pad), float(sw), float(sh)),
-        )
+        self._cached_ringless_rects = (QRectF(float(fg_x), float(pad), float(sw), float(sh)),
+                                       QRectF(float(bg_x), float(pad), float(sw), float(sh)))
 
         # Size the widget to exactly fit the three-swatch row.
         widget_w = pad * 2 + sw * 3 + gap * 2
@@ -256,28 +256,23 @@ class ColorPreviewBox(QWidget):
 
             if self._ringless_layout is not None and self._ringless_layout.controls_enabled:
                 self._draw_ringless_paint(painter)
-                return
-
-            if self._swatch_shape == "square":
+            elif self._swatch_shape == "square":
                 paint_legacy_square_swatches(self, painter)
-                return
-
-            fg_cx, fg_cy, fg_r, bg_cx, bg_cy, bg_r = self.legacy_circle_geometry()
-
-            # Draw circles in correct z-order (active on top). A transparent
-            # active slot shows no blue border — only the tile is highlighted.
-            fg_active = self.active_slot == "fg" and not self.fg_transparent
-            bg_active = self.active_slot == "bg" and not self.bg_transparent
-            if self.active_slot == "fg":
-                clip_out_circle(painter, self.rect(), fg_cx, fg_cy, fg_r)
-                self.draw_circle(painter, bg_cx, bg_cy, bg_r, self.bg_color, bg_active)
-                painter.setClipping(False)
-                self.draw_circle(painter, fg_cx, fg_cy, fg_r, self.fg_color, fg_active)
             else:
-                clip_out_circle(painter, self.rect(), bg_cx, bg_cy, bg_r)
-                self.draw_circle(painter, fg_cx, fg_cy, fg_r, self.fg_color, fg_active)
-                painter.setClipping(False)
-                self.draw_circle(painter, bg_cx, bg_cy, bg_r, self.bg_color, bg_active)
+                fg_cx, fg_cy, fg_r, bg_cx, bg_cy, bg_r = self.legacy_circle_geometry()
+                fg_active = self.active_slot == "fg" and not self.fg_transparent
+                bg_active = self.active_slot == "bg" and not self.bg_transparent
+                if self.active_slot == "fg":
+                    clip_out_circle(painter, self.rect(), fg_cx, fg_cy, fg_r)
+                    self.draw_circle(painter, bg_cx, bg_cy, bg_r, self.bg_color, bg_active)
+                    painter.setClipping(False)
+                    self.draw_circle(painter, fg_cx, fg_cy, fg_r, self.fg_color, fg_active)
+                else:
+                    clip_out_circle(painter, self.rect(), bg_cx, bg_cy, bg_r)
+                    self.draw_circle(painter, fg_cx, fg_cy, fg_r, self.fg_color, fg_active)
+                    painter.setClipping(False)
+                    self.draw_circle(painter, bg_cx, bg_cy, bg_r, self.bg_color, bg_active)
+            paint_preview_pulse(self, painter)
         finally:
             painter.end()
 

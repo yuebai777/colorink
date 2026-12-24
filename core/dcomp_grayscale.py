@@ -45,16 +45,73 @@ def _parse_region_rect(
     return None
 
 
+_logger_placeholder = None  # keep module stdlib-only
+
+INSPECTION_MODES: tuple[tuple[str, int, str], ...] = (
+    ("oklch", 0, "OKLCh (感知均匀)"),
+    ("luma", 1, "Luma (BT.709 标准)"),
+    ("posterize_3", 2, "3 阶明度分层"),
+    ("posterize_5", 3, "5 阶明度分层"),
+    ("posterize_7", 4, "7 阶明度分层"),
+    ("chroma_heatmap", 5, "饱和度热力图 (Chroma)"),
+    ("cvd_protan", 6, "色盲模拟 · 红色盲 (Protan)"),
+    ("cvd_deutan", 7, "色盲模拟 · 绿色盲 (Deutan)"),
+    ("cvd_tritan", 8, "色盲模拟 · 蓝色盲 (Tritan)"),
+    ("mirror_h", 9, "实时水平镜像"),
+)
+INSPECTION_MODE_CODES: dict[str, int] = {key: code for key, code, _ in INSPECTION_MODES}
+VALID_INSPECTION_MODES: tuple[str, ...] = tuple(key for key, _, _ in INSPECTION_MODES)
+
+INSPECTION_MODE_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("明度灰度", (
+        ("oklch", "OKLCh 灰度"),
+        ("luma", "Luma 灰度"),
+        ("posterize_3", "3 阶明度"),
+        ("posterize_5", "5 阶明度"),
+        ("posterize_7", "7 阶明度"),
+    )),
+    ("色彩检视", (
+        ("chroma_heatmap", "饱和度热力图"),
+        ("cvd_protan", "红色盲"),
+        ("cvd_deutan", "绿色盲"),
+        ("cvd_tritan", "蓝色盲"),
+    )),
+    ("构图检视", (
+        ("mirror_h", "水平镜像"),
+    )),
+)
+INSPECTION_MODE_SHORT_LABELS: dict[str, str] = {
+    key: short for _, items in INSPECTION_MODE_GROUPS for key, short in items
+}
+
+DCOMP_PRESENT_MODES: tuple[tuple[str, int, str], ...] = (
+    ("gdi", 0, "标准分层 (GDI 兼容，默认)"),
+    ("swapchain", 1, "显存直通 (DirectComposition SwapChain)"),
+)
+DCOMP_PRESENT_MODE_CODES: dict[str, int] = {key: code for key, code, _ in DCOMP_PRESENT_MODES}
+VALID_DCOMP_PRESENT_MODES: tuple[str, ...] = tuple(key for key, _, _ in DCOMP_PRESENT_MODES)
+
+_DCOMP_ERROR_MESSAGES: dict[int, str] = {
+    1: "当前系统不支持 WDA_EXCLUDEFROMCAPTURE 窗口防自捕获（需 Windows 10 2004+），已拒绝显示以免死循环，请切换至「系统 Luma (Mag)」",
+    2: "DComp 屏幕捕获失败（可能是 HDR 屏幕、远程桌面或图形驱动限制）",
+    3: "DComp 渲染设备初始化失败",
+    4: "DComp 画面呈现失败（可尝试切换 DComp 呈现方式或使用 Mag 后端）",
+}
+
+
 class DCompGrayscaleController:
     """基于 DirectComposition 显存直通的零延迟 OKLCh 灰度滤镜控制器."""
 
     _dll_clients: weakref.WeakSet[DCompGrayscaleController] = weakref.WeakSet()
     _active_owner: weakref.ref[DCompGrayscaleController] | None = None
+    _ACTIVATION_HEALTH_WAIT_S = 0.55
+    _STATIC_TIMEOUT_MIN_WAIT_S = 0.15
 
     def __init__(self, mode: str = "oklch"):
         self._dll = None
         self._dll_path = self._find_dll()
-        self._mode = mode if mode in ("oklch", "luma") else "oklch"
+        self._mode = mode if mode in INSPECTION_MODE_CODES else "oklch"
+        self._present_mode = "gdi"
         self._target = "all"
         self._target_index = -1
         self._region: tuple[int, int, int, int] | None = None
@@ -120,6 +177,22 @@ class DCompGrayscaleController:
         if hasattr(dll, "dcomp_filter_get_stats"):
             dll.dcomp_filter_get_stats.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
             dll.dcomp_filter_get_stats.restype = None
+
+        if hasattr(dll, "dcomp_filter_get_mode_count"):
+            dll.dcomp_filter_get_mode_count.argtypes = []
+            dll.dcomp_filter_get_mode_count.restype = ctypes.c_int
+
+        if hasattr(dll, "dcomp_filter_set_present_mode"):
+            dll.dcomp_filter_set_present_mode.argtypes = [ctypes.c_int]
+            dll.dcomp_filter_set_present_mode.restype = ctypes.c_bool
+
+        if hasattr(dll, "dcomp_filter_get_present_mode"):
+            dll.dcomp_filter_get_present_mode.argtypes = []
+            dll.dcomp_filter_get_present_mode.restype = ctypes.c_int
+
+        if hasattr(dll, "dcomp_filter_get_last_error"):
+            dll.dcomp_filter_get_last_error.argtypes = []
+            dll.dcomp_filter_get_last_error.restype = ctypes.c_uint32
 
         if hasattr(dll, "dcomp_filter_set_region"):
             dll.dcomp_filter_set_region.argtypes = [
@@ -204,14 +277,68 @@ class DCompGrayscaleController:
         except Exception as exc:
             self.last_error = f"DComp 预热异常: {exc}"
 
+    def supported_mode_count(self) -> int:
+        """Return the number of filter modes supported by the loaded DLL."""
+        getter = getattr(self._dll, "dcomp_filter_get_mode_count", None)
+        if getter is not None:
+            try:
+                count = int(getter())
+                if count > 0:
+                    return count
+            except Exception:
+                pass
+        return 2
+
+    @property
+    def present_mode(self) -> str:
+        return self._present_mode
+
+    def _sync_present_mode(self) -> None:
+        setter = getattr(self._dll, "dcomp_filter_set_present_mode", None)
+        if setter is not None:
+            setter(DCOMP_PRESENT_MODE_CODES.get(self._present_mode, 0))
+
+    def set_present_mode(self, mode: str) -> None:
+        if mode not in DCOMP_PRESENT_MODE_CODES:
+            raise ValueError(f"DComp 后端不支持呈现方式: {mode!r}")
+        self._present_mode = mode
+        if not self._dll or self._is_owned_by_other():
+            return
+        try:
+            self._sync_present_mode()
+        except Exception as exc:
+            self.last_error = f"设置 DComp 呈现方式失败: {exc}"
+
+    def get_last_error_code(self) -> int:
+        getter = getattr(self._dll, "dcomp_filter_get_last_error", None)
+        if getter is None or not self._dll:
+            return 0
+        try:
+            return int(getter())
+        except Exception:
+            return 0
+
+    def status_lite(self) -> dict:
+        return {
+            "available": self.is_available,
+            "active": self.is_active,
+            "healthy": self.is_healthy,
+            "mode": self._mode,
+            "presentMode": self._present_mode,
+            "target": self._target,
+            "errorCode": self.get_last_error_code(),
+            "lastError": self.last_error,
+            "stats": self.get_stats(),
+        }
+
     def set_mode(self, mode: str) -> None:
-        if mode not in ("oklch", "luma"):
-            raise ValueError("DComp 后端仅支持 oklch 或 luma")
+        if mode not in INSPECTION_MODE_CODES:
+            raise ValueError(f"DComp 后端不支持模式: {mode!r}")
         self._mode = mode
         if not self._dll or self._is_owned_by_other():
             return
         try:
-            mode_code = 1 if mode == "luma" else 0
+            mode_code = INSPECTION_MODE_CODES[mode]
             self._dll.dcomp_filter_set_mode(mode_code)
         except Exception as exc:
             self.last_error = f"设置滤镜模式失败: {exc}"
@@ -319,9 +446,8 @@ class DCompGrayscaleController:
     def available_screens() -> list[str]:
         screens = ["all"]
         try:
-            from PyQt6.QtWidgets import QApplication
             from PyQt6.QtGui import QGuiApplication
-            app = QApplication.instance()
+            app = QGuiApplication.instance()
             if isinstance(app, QGuiApplication):
                 for i, screen in enumerate(app.screens()):
                     geo = screen.geometry()
@@ -354,7 +480,7 @@ class DCompGrayscaleController:
                 DCompGrayscaleController._active_owner = weakref.ref(self)
 
                 # 激活前确保同步当前模式、屏幕和区域设置
-                mode_code = 1 if self._mode == "luma" else 0
+                mode_code = INSPECTION_MODE_CODES.get(self._mode, 0)
                 can_recover = (
                     hasattr(self._dll, "dcomp_filter_cleanup")
                     and hasattr(self._dll, "dcomp_filter_init")
@@ -378,49 +504,77 @@ class DCompGrayscaleController:
                             return False
 
                     self._dll.dcomp_filter_set_mode(mode_code)
+                    self._sync_present_mode()
                     self._dll.dcomp_filter_set_target(self._target_index)
                     self._sync_region()
 
                     initial_stats = self.get_stats()
                     initial_presents = initial_stats.get("present_frames", 0)
+                    initial_present_errors = initial_stats.get("present_errors", 0)
                     initial_timeouts = initial_stats.get("capture_timeouts", 0)
+                    initial_captures = initial_stats.get("capture_frames", 0)
 
                     ok = bool(self._dll.dcomp_filter_set_active(True))
                     if not ok:
                         if attempt == 0 and can_recover:
                             continue
+                        err_code = self.get_last_error_code()
                         self._release_ownership()
-                        self.last_error = "激活 DComp 灰度滤镜失败"
+                        self.last_error = _DCOMP_ERROR_MESSAGES.get(
+                            err_code, "激活 DComp 灰度滤镜失败"
+                        )
                         return False
                     self._dll.dcomp_filter_set_target(self._target_index)
                     self._dll.dcomp_filter_set_mode(mode_code)
                     self._sync_region()
 
-                    # 快速验证后台抓取是否健康：等待确认本次激活捕获状态
+                    # 快速验证后台抓取与呈现是否健康：避免静态超时或呈现失败被误判为成功
                     t0 = time.monotonic()
                     unhealthy_early = False
-                    while time.monotonic() - t0 < 0.15:
+                    while time.monotonic() - t0 < self._ACTIVATION_HEALTH_WAIT_S:
                         if not self.is_healthy:
                             unhealthy_early = True
                             break
                         stats = self.get_stats()
-                        if (stats.get("present_frames", 0) > initial_presents
-                                or stats.get("capture_timeouts", 0) > initial_timeouts):
+                        if stats.get("present_frames", 0) > initial_presents:
+                            break
+                        if (
+                            stats.get("capture_timeouts", 0) > initial_timeouts
+                            and stats.get("present_errors", 0) == initial_present_errors
+                            and stats.get("capture_frames", 0) == initial_captures
+                            and time.monotonic() - t0 >= self._STATIC_TIMEOUT_MIN_WAIT_S
+                        ):
                             break
                         time.sleep(0.015)
 
-                    if unhealthy_early or not self.is_healthy:
+                    post_stats = self.get_stats()
+                    present_failed = (
+                        post_stats.get("present_frames", 0) <= initial_presents
+                        and post_stats.get("present_errors", 0) > initial_present_errors
+                    )
+                    dll_inactive = (
+                        hasattr(self._dll, "dcomp_filter_is_active")
+                        and not bool(self._dll.dcomp_filter_is_active())
+                    )
+
+                    if unhealthy_early or not self.is_healthy or present_failed or dll_inactive:
                         if attempt == 0 and can_recover:
                             try:
                                 self._dll.dcomp_filter_set_active(False)
                             except Exception:
                                 pass
                             continue
-                        self.last_error = (
-                            "DComp 屏幕捕获失败（可能是 HDR 屏幕或图形驱动限制）"
-                            if unhealthy_early
-                            else "DComp 屏幕捕获异常，已停止滤镜"
-                        )
+                        err_code = self.get_last_error_code()
+                        if err_code in _DCOMP_ERROR_MESSAGES:
+                            self.last_error = _DCOMP_ERROR_MESSAGES[err_code]
+                        elif present_failed:
+                            self.last_error = _DCOMP_ERROR_MESSAGES[4]
+                        else:
+                            self.last_error = (
+                                "DComp 屏幕捕获失败（可能是 HDR 屏幕或图形驱动限制）"
+                                if unhealthy_early
+                                else "DComp 屏幕捕获异常，已停止滤镜"
+                            )
                         self.set_active(False)
                         return False
 

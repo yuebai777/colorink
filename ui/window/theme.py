@@ -6,7 +6,7 @@ visual theme and per-widget geometry/stylesheet updates.
 
 from functools import lru_cache
 from math import ceil
-from typing import cast
+from typing import Any, cast
 
 from PyQt6.QtCore import QPoint, Qt
 from PyQt6.QtGui import QColor, QFontMetricsF
@@ -154,6 +154,603 @@ def resolve_window_frame_metrics(
     title_inset = bool(border_theme.get("title_bar_inset", False))
     needs_top_frame = win_bw > 0 and (title_inset or not bool(title_bar_visible))
     return win_bw, title_inset, needs_top_frame
+
+
+def resolve_style_tokens(owner, scale=None) -> dict[str, Any]:
+    """Compute immutable appearance, border, slider, and font tokens (no widget mutations)."""
+    if scale is None:
+        scale = owner.cfg.get("uiScale", 100) / 100.0
+    slider_theme, border_theme = owner._theme_presets()
+    ratio = owner._device_ratio()
+    title_visible = _title_bar_visible_in_window(owner, owner.title_bar)
+    win_bw, title_inset, needs_top_frame = resolve_window_frame_metrics(
+        owner.cfg, border_theme, title_visible, ratio
+    )
+
+    eff = owner.effective_appearance()
+    bg = eff.bg
+    text = eff.text
+    border_color = eff.border
+    bar_bg = eff.bar_bg
+
+    palette = derive_chrome_palette(bg, bar_bg, border_color)
+    channel_text_color = palette["channel_text"]
+    input_bg = palette["input_bg"]
+    input_border = palette["input_border"]
+    handle_border_global = "#999999" if QColor(text).lightness() < 128 else "#b0b0b0"
+
+    border = resolve_border_theme(
+        border_theme,
+        chrome_border=border_color,
+        input_bg=input_bg,
+        input_border=input_border,
+        text=text,
+        bg=bg,
+        bar_bg=bar_bg,
+    )
+    resolved_slider = resolve_slider_theme(slider_theme, bg=bg)
+    win_radius = border["window_border_radius"]
+    win_border_color = border["window_border_color"]
+
+    chrome_opacity = resolve_chrome_opacity(owner.cfg)
+    chrome_bg = with_opacity(bg, chrome_opacity)
+    chrome_bar_bg = with_opacity(bar_bg, chrome_opacity)
+    chrome_win_border = with_opacity(win_border_color, chrome_opacity)
+    chrome_divider = with_opacity(border["title_bar_divider_color"], chrome_opacity)
+    value_border_css = (
+        f"{border['value_box_border_width']}px solid {border['value_box_border']}"
+        if border["value_box"] and border["value_box_border_width"] > 0
+        else "none"
+    )
+    value_bg_css = border["value_box_bg"] if border["value_box"] else "transparent"
+    value_text_css = border["value_box_text"]
+
+    font_factor = (owner.cfg.get("fontSize", 100) / 100.0) * scale
+    lbl_font_size = int(11 * font_factor)
+    val_font_size = int(cast(int, slider_theme["value_font_size"]) * font_factor)
+    slider_font = '"Segoe UI", "PingFang SC", "Microsoft YaHei"'
+    if eff.slider_style == "csp":
+        slider_font = '"SimSun", "Times New Roman", ' + slider_font
+        if not border["value_box"]:
+            value_text_css = channel_text_color
+    elif eff.slider_style == "sai":
+        slider_font = '"Arial", ' + slider_font
+    label_bottom = round(cast(int, slider_theme["label_bottom_padding"]) * scale)
+
+    return {
+        "scale": scale,
+        "ratio": ratio,
+        "slider_theme": slider_theme,
+        "border_theme": border_theme,
+        "resolved_slider": resolved_slider,
+        "border": border,
+        "eff": eff,
+        "bg": bg,
+        "text": text,
+        "border_color": border_color,
+        "bar_bg": bar_bg,
+        "palette": palette,
+        "channel_text_color": channel_text_color,
+        "input_bg": input_bg,
+        "border_color_input": input_border,
+        "handle_border_global": handle_border_global,
+        "win_bw": win_bw,
+        "title_inset": title_inset,
+        "needs_top_frame": needs_top_frame,
+        "win_radius": win_radius,
+        "win_border_color": win_border_color,
+        "chrome_opacity": chrome_opacity,
+        "chrome_bg": chrome_bg,
+        "chrome_bar_bg": chrome_bar_bg,
+        "chrome_win_border": chrome_win_border,
+        "chrome_divider": chrome_divider,
+        "value_border_css": value_border_css,
+        "value_bg_css": value_bg_css,
+        "value_text_css": value_text_css,
+        "title_text_color": palette["bar_text"],
+        "hover_bg": palette["bar_hover_bg"],
+        "font_factor": font_factor,
+        "lbl_font_size": lbl_font_size,
+        "val_font_size": val_font_size,
+        "slider_font": slider_font,
+        "label_bottom": label_bottom,
+        "fs_settings": max(6, int(14 * font_factor / ratio)),
+        "fs_title": max(6, int(11 * font_factor / ratio)),
+        "fs_min": max(5, int(10 * font_factor / ratio)),
+        "fs_close": max(6, int(14 * font_factor / ratio)),
+    }
+
+
+def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
+    """Build PanelChrome, sync floating hosts/bars, and apply main window QSS."""
+    from ui.panels.floating import PanelChrome
+
+    scale = tokens["scale"]
+    border = tokens["border"]
+    palette = tokens["palette"]
+    win_bw = tokens["win_bw"]
+    win_radius = tokens["win_radius"]
+    chrome_bg = tokens["chrome_bg"]
+    chrome_bar_bg = tokens["chrome_bar_bg"]
+    chrome_win_border = tokens["chrome_win_border"]
+    chrome_divider = tokens["chrome_divider"]
+    title_text_color = tokens["title_text_color"]
+    hover_bg = tokens["hover_bg"]
+    fs_settings = tokens["fs_settings"]
+    fs_title = tokens["fs_title"]
+
+    win_border_css = f"{win_bw}px solid {chrome_win_border}" if win_bw > 0 else "none"
+    top_border = win_border_css if tokens["needs_top_frame"] else "none"
+    tb_divider_w = int(border["title_bar_divider_width"])
+    title_divider_css = f"{tb_divider_w}px solid {chrome_divider}" if tb_divider_w > 0 else "none"
+
+    owner._floating_chrome = PanelChrome(
+        background=chrome_bg,
+        border_color=chrome_win_border,
+        border_width=win_bw,
+        radius=int(win_radius),
+        text=tokens["text"],
+        bar_bg=tokens["bar_bg"],
+        bar_text=title_text_color,
+        divider_color=border["title_bar_divider_color"],
+        divider_width=tb_divider_w,
+        scale=scale,
+        font_size=fs_title,
+        opacity=tokens["chrome_opacity"] / 100.0,
+        title_inset=tokens["title_inset"],
+        grip_gap=max(2, int(4 * scale)),
+        content_margins=(int(4 * scale), int(6 * scale), int(4 * scale), int(6 * scale)),
+        top_gap=max(0, int(owner.cfg.get("panelTopGap", 6) * scale)),
+        diff_space=max(0, int(owner.cfg.get("sliderDiffSpace", 8) * scale)),
+        tab_style=str(border["tab_style"]),
+        tab_border_color=str(palette["tab_border"]),
+        tab_accent_bg=str(palette["tab_accent_bg"]),
+        tab_accent_border=str(palette["tab_accent_border"]),
+        button_radius=int(border["button_radius"]),
+        mode_btn_bg=str(palette["mode_btn_bg"]),
+        mode_btn_fg=str(palette["mode_btn_fg"]),
+        mode_btn_border=str(palette["mode_btn_border"]),
+        swatch_shape=str(border["swatch_shape"]),
+        swatch_inactive_border=str(palette["swatch_inactive_border"]),
+        wheel_style=str(border["wheel_style"]),
+        wheel_ring_border=str(border["wheel_ring_border_color"]),
+        wheel_slice_border=str(border["wheel_slice_border_color"]),
+        groove_border_w=int(border["groove_border_width"]),
+        groove_border_color=str(border["groove_border_color"]),
+        groove_inner_border_w=int(border["groove_inner_border_width"]),
+        groove_inner_border_color=str(border["groove_inner_border_color"]),
+    )
+    for attr in ("panel_host", "picker_drop", "picker_tab_bar", "wheel_grip_bar"):
+        widget = getattr(owner, attr, None)
+        if widget is not None:
+            widget.apply_chrome(owner._floating_chrome)
+    picker_gap = getattr(owner, "picker_top_gap", None)
+    if picker_gap is not None:
+        picker_gap.setFixedHeight(max(0, int(owner._floating_chrome.top_gap)))
+    _apply_floating_panel_chrome(owner, owner._floating_chrome)
+
+    _set_css(owner, f"""
+        QWidget#CentralWidget {{
+            background-color: {chrome_bg};
+            border-left: {win_border_css};
+            border-right: {win_border_css};
+            border-bottom: {win_border_css};
+            border-top: {top_border};
+            border-radius: {win_radius}px;
+        }}
+        TitleBar {{
+            background-color: {chrome_bar_bg};
+            color: {title_text_color};
+            border-bottom: {title_divider_css};
+        }}
+        TitleBar QLabel {{
+            color: {title_text_color};
+            font-size: {fs_title}px;
+            font-weight: bold;
+            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        }}
+        TitleBar QPushButton {{
+            color: {title_text_color};
+            font-size: {fs_settings}px;
+        }}
+        TitleBar QPushButton:hover {{
+            background-color: {hover_bg};
+            border-radius: 2px;
+        }}
+        QLabel {{
+            color: {tokens["text"]};
+            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
+            font-size: {tokens["lbl_font_size"]}px;
+        }}
+        QLabel#ChannelLabel {{
+            color: {tokens["channel_text_color"]};
+            font-family: {tokens["slider_font"]};
+            font-weight: {tokens["slider_theme"]["channel_label_weight"]};
+            font-size: {tokens["lbl_font_size"]}px;
+            padding-bottom: {tokens["label_bottom"]}px;
+        }}
+        QSlider::groove:horizontal {{
+            height: {int(6 * scale)}px;
+            background: transparent;
+        }}
+        QSlider::handle:horizontal {{
+            background: #ffffff;
+            border: 1px solid {tokens["handle_border_global"]};
+            width: {int(6 * scale)}px;
+            height: {int(14 * scale)}px;
+            margin-top: {-int(4 * scale)}px;
+            margin-bottom: {-int(4 * scale)}px;
+            border-radius: {int(3 * scale)}px;
+        }}
+        QSlider::handle:horizontal:hover {{
+            background: #eaeaea;
+            border-color: #5a94e2;
+        }}
+    """)
+
+
+def _apply_slider_and_label_styles(owner, tokens: dict[str, Any]) -> None:
+    """Style slider readouts, scale GradientSliders, apply bleed and group frames."""
+    scale = tokens["scale"]
+    slider_theme = tokens["slider_theme"]
+    resolved_slider = tokens["resolved_slider"]
+    border = tokens["border"]
+    eff = tokens["eff"]
+    bg = tokens["bg"]
+    border_color = tokens["border_color_input"]
+    value_bg_css = tokens["value_bg_css"]
+    value_text_css = tokens["value_text_css"]
+    value_border_css = tokens["value_border_css"]
+    font_factor = tokens["font_factor"]
+    label_bottom = tokens["label_bottom"]
+
+    val_radius = max(0, int(3 * scale * float(cast(float, slider_theme["value_label_radius_factor"]))))
+    pad_y, pad_x = cast(tuple[int, int], slider_theme["value_label_padding"])
+    pad_y = round(pad_y * scale)
+    pad_x = max(1, round(pad_x * scale))
+    val_align = {
+        "right": Qt.AlignmentFlag.AlignRight,
+        "center": Qt.AlignmentFlag.AlignHCenter,
+    }.get(str(slider_theme.get("value_label_align", "left")), Qt.AlignmentFlag.AlignLeft)
+    val_align |= Qt.AlignmentFlag.AlignVCenter
+    owner._slider_readout_style = eff.slider_style
+    brightness_label = getattr(owner, "slider_labels", {}).get("V_hsv")
+    if brightness_label is not None:
+        brightness_label.setText("B" if eff.slider_style == "ps" else "V")
+    for chan, (_, val_label) in owner.slider_widgets.items():
+        val_label.setAlignment(val_align)
+        if hasattr(val_label, "set_stepper_style"):
+            val_label.set_stepper_style(
+                value_text_css,
+                value_bg_css if border["value_box"] else bg,
+                border["value_box_border"] if border["value_box"] else border_color,
+                val_radius,
+                eff.slider_style,
+            )
+        unit = getattr(val_label, "unit_label", None)
+        if unit is not None:
+            unit.setText(slider_unit(chan))
+            unit.setFixedWidth(ceil(10 * font_factor))
+            unit.setVisible(eff.slider_style == "ps")
+        _set_css(val_label, f"""
+            background-color: {value_bg_css};
+            border: {value_border_css};
+            border-radius: {val_radius}px;
+            color: {value_text_css};
+            font-family: {tokens["slider_font"]};
+            font-size: {tokens["val_font_size"]}px;
+            padding: {pad_y}px {pad_x}px {pad_y + label_bottom}px;
+        """)
+
+    _fit_slider_columns(owner, scale, slider_theme)
+
+    for _chan, (slider, _val_label) in owner.slider_widgets.items():
+        if isinstance(slider, GradientSlider):
+            slider.update_scale(scale, resolved_slider, border)
+
+    spend = 0
+    caret_height = 0
+    for _chan, (slider, _val_label) in owner.slider_widgets.items():
+        if isinstance(slider, GradientSlider):
+            spend = max(spend, int(round(slider._cursor_pad())))
+            if resolved_slider["handle_tri_style"] == "caret":
+                caret_height = max(caret_height, slider._triangle_extent())
+    apply_slider_bleed(owner, spend)
+
+    frame_mode = str(border["group_frame"])
+    gf_w = int(border["group_frame_width"])
+    gf_color = border["group_frame_color"]
+    gf_radius = int(border["group_frame_radius"])
+    gf_pad = max(0, int(border["group_frame_padding"] * scale))
+    gf_pad_y = int(border["group_frame_padding_y"] * scale)
+    last_line_group = None
+    if frame_mode == "line":
+        shown = []
+        for group in config.sorted_slider_groups(owner.cfg):
+            if group in config.TOOL_GROUPS:
+                continue
+            candidate = getattr(owner, "slider_containers", {}).get(group)
+            if candidate is None:
+                continue
+            parent = candidate.parentWidget()
+            visible = candidate.isVisibleTo(parent) if parent is not None else candidate.isVisible()
+            if visible:
+                shown.append(group)
+        last_line_group = shown[-1] if shown else None
+    for group in [g for g in config.SLIDER_GROUPS if g not in config.TOOL_GROUPS]:
+        container = getattr(owner, "slider_containers", {}).get(group)
+        if container is None:
+            continue
+        container.setObjectName("SliderGroupFrame")
+        lay = container.layout()
+        if frame_mode == "box" and gf_w > 0:
+            container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            _set_css(
+                container,
+                f"QWidget#SliderGroupFrame {{ background: transparent;"
+                f" border: {gf_w}px solid {gf_color};"
+                f" border-radius: {gf_radius}px; }}",
+            )
+            if lay is not None:
+                inset_x, inset_y = gf_w + gf_pad, gf_w + gf_pad_y
+                lay.setContentsMargins(inset_x, inset_y + caret_height, inset_x, inset_y)
+        elif frame_mode == "line" and gf_w > 0 and group != last_line_group:
+            container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            _set_css(
+                container,
+                f"QWidget#SliderGroupFrame {{ background: transparent;"
+                f" border: none; border-bottom: {gf_w}px solid {gf_color}; }}",
+            )
+            if lay is not None:
+                lay.setContentsMargins(0, 0, 0, gf_w + gf_pad_y)
+        else:
+            container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+            _set_css(container, "")
+            if lay is not None:
+                lay.setContentsMargins(0, 0, 0, 0)
+        if lay is not None:
+            lay.invalidate()
+        container.updateGeometry()
+
+
+def _apply_title_bar_and_control_styles(owner, tokens: dict[str, Any]) -> None:
+    """Style title bar buttons, swatches, pickers, readouts, and tool panels."""
+    scale = tokens["scale"]
+    border = tokens["border"]
+    palette = tokens["palette"]
+    bg = tokens["bg"]
+    text = tokens["text"]
+    border_color = tokens["border_color_input"]
+    chrome_opacity = tokens["chrome_opacity"]
+    title_text_color = tokens["title_text_color"]
+    hover_bg = tokens["hover_bg"]
+    fs_settings = tokens["fs_settings"]
+    fs_title = tokens["fs_title"]
+    fs_min = tokens["fs_min"]
+    fs_close = tokens["fs_close"]
+
+    if hasattr(owner, "preview_box"):
+        owner.preview_box.set_theme_colors(
+            RINGLESS_ACTIVE_BORDER,
+            palette["swatch_inactive_border"],
+            swatch_shape=str(border["swatch_shape"]),
+        )
+
+    _set_css(owner.title_bar.btn_settings, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_settings}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
+    grips_btn = getattr(owner.title_bar, "btn_panels", None)
+    if grips_btn is not None:
+        grips_btn.set_workspace_style(title_text_color, palette["bar_accent"], palette["bar_accent_bg"], hover_bg)
+    if hasattr(owner.title_bar, "face_buttons"):
+        owner.title_bar.face_buttons.ink = QColor(title_text_color)
+        owner.title_bar.position_face_buttons()
+    _set_css(owner.title_bar.title_label, f"font-weight: bold; color: {title_text_color}; font-size: {fs_title}px;")
+    _set_css(owner.title_bar.btn_min, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_min}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
+    _set_css(owner.title_bar.btn_close, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_close}px; }} QPushButton:hover {{ background-color: #ff5050; color: white; border-radius: 2px; }}")
+
+    btn_w = int(28 * scale)
+    btn_h = int(28 * scale)
+    btn_radius = max(0, int(round(int(border["button_radius"]) * scale)))
+    mode_btn_bg = palette["mode_btn_bg"]
+    mode_btn_css = build_mode_button_css(
+        bg=bg,
+        bar_bg=mode_btn_bg,
+        fg=palette["mode_btn_fg"],
+        hover_fg=text,
+        border=palette["mode_btn_border"],
+        accent_border=palette["tab_accent_border"],
+        radius=btn_radius,
+        font_size=int(13 * scale),
+    )
+    for btn in (
+        owner.btn_mode_wheel,
+        owner.btn_mode_lab,
+        getattr(owner, "btn_module", None),
+        getattr(owner, "btn_lab_shape", None),
+        getattr(owner, "btn_lab_harmony", None),
+    ):
+        if btn is not None:
+            btn.setFixedSize(btn_w, btn_h)
+            _set_css(btn, mode_btn_css)
+    btn_sv_lock = getattr(owner, "btn_sv_lock", None)
+    if btn_sv_lock is not None and hasattr(btn_sv_lock, "set_circle_theme"):
+        btn_sv_lock.set_circle_theme(
+            bg=bg,
+            bar_bg=mode_btn_bg,
+            fg=palette["mode_btn_fg"],
+            hover_fg=text,
+            border=palette["mode_btn_border"],
+            accent_border=palette["tab_accent_border"],
+        )
+
+    wheel_theme_kw = dict(
+        wheel_style=str(border["wheel_style"]),
+        ring_border_color=str(border["wheel_ring_border_color"]),
+        slice_border_color=str(border["wheel_slice_border_color"]),
+    )
+    seen_wheels = set()
+    for wheel in [
+        getattr(owner, "color_wheel", None),
+        *(getattr(p, "wheel", None) for p in getattr(owner, "wheel_panels", {}).values()),
+    ]:
+        if wheel is not None and id(wheel) not in seen_wheels:
+            seen_wheels.add(id(wheel))
+            if hasattr(wheel, "set_visual_theme"):
+                wheel.set_visual_theme(**wheel_theme_kw)
+
+    lab_sl = getattr(owner, "lab_slider", None)
+    if lab_sl is not None and hasattr(lab_sl, "set_border_theme"):
+        lab_sl.set_border_theme(
+            border_w=int(border["groove_border_width"]),
+            border_color=str(border["groove_border_color"]),
+            inner_w=int(border["groove_inner_border_width"]),
+            inner_color=str(border["groove_inner_border_color"]),
+        )
+
+    is_sharp_ps = str(border["tab_style"]) == "ps"
+    for ro_attr in ("readout_wheel", "readout_lab"):
+        ro = getattr(owner, ro_attr, None)
+        if ro is not None:
+            ro.set_theme(
+                bg=bg, bar_bg=mode_btn_bg, text=text, border=border_color, scale=scale,
+                corner_radius=0.0 if is_sharp_ps else 3.5,
+                chip_radius=0.5 if is_sharp_ps else 1.5,
+            )
+
+    swatch_bar = getattr(owner, "swatch_bar", None)
+    if swatch_bar is not None and hasattr(swatch_bar, "apply_scale_and_theme"):
+        swatch_bar.apply_scale_and_theme(
+            scale=scale,
+            bg=bg,
+            bar_bg=mode_btn_bg,
+            text=text,
+            border=border_color,
+            active_border=RINGLESS_ACTIVE_BORDER,
+            inactive_border=palette["swatch_inactive_border"],
+            swatch_shape=str(border["swatch_shape"]),
+            corner_radius=0.0 if is_sharp_ps else 3.5,
+        )
+
+    harmony_menu = getattr(owner, "_lab_harmony_menu", None)
+    if harmony_menu is not None:
+        _set_css(harmony_menu, f"""
+            QMenu {{
+                background-color: {mode_btn_bg};
+                border: 1px solid {palette["mode_btn_border"]};
+                color: {palette["mode_btn_fg"]};
+            }}
+            QMenu::item {{
+                padding: 4px 12px;
+            }}
+            QMenu::item:selected {{
+                background-color: #5a94e2;
+                color: #ffffff;
+            }}
+        """)
+
+    if hasattr(owner, "color_history"):
+        owner.color_history.configure(
+            owner.cfg.get("historyColumns", 8),
+            owner.cfg.get("historyRows", 2),
+        )
+        history_bg = QColor(bg)
+        if chrome_opacity < CHROME_OPACITY_MAX:
+            history_bg.setAlpha(0)
+        owner.color_history.apply_theme(history_bg, border["history_border_color"], text)
+
+    if hasattr(owner, "color_mixer"):
+        size_changed = owner.color_mixer.configure(
+            rows=owner.cfg.get("mixerRows", 4),
+            row_height=owner.cfg.get("mixerRowHeight", 16),
+            row_spacing=owner.cfg.get("mixerRowSpacing", 2),
+            color_space=owner.cfg.get("mixerColorSpace", "srgb"),
+            steps=(owner.cfg.get("mixerSteps", 5) if owner.cfg.get("mixerStepped", False) else 0),
+            pairs=owner.cfg.get("mixerColors", []),
+        )
+        mixer_bg = QColor(bg)
+        if chrome_opacity < CHROME_OPACITY_MAX:
+            mixer_bg.setAlpha(0)
+        owner.color_mixer.apply_theme(mixer_bg, border["history_border_color"], text, scale=scale)
+        if size_changed:
+            cont = getattr(owner, "slider_containers", {}).get("Mixer")
+            if cont is not None:
+                cont.updateGeometry()
+
+    if hasattr(owner, "shading_ramp"):
+        ramp_resized = owner.shading_ramp.configure(
+            steps=owner.cfg.get("shadingRampSteps", 7),
+            preset=owner.cfg.get("shadingRampPreset", "warm_light"),
+            hue_shift_deg=owner.cfg.get("shadingRampHueShift", 28),
+            lightness_span=owner.cfg.get("shadingRampLightnessSpan", 0.36),
+            chroma_curve=owner.cfg.get("shadingRampChromaCurve", 0.15),
+        )
+        ramp_bg = QColor(bg)
+        if chrome_opacity < CHROME_OPACITY_MAX:
+            ramp_bg.setAlpha(0)
+        owner.shading_ramp.apply_theme(ramp_bg, border["history_border_color"], text, scale=scale)
+        if ramp_resized:
+            cont = getattr(owner, "slider_containers", {}).get("ShadingRamp")
+            if cont is not None:
+                cont.updateGeometry()
+
+    if hasattr(owner, "mixing_pad"):
+        pad_changed = owner.mixing_pad.configure(
+            color_space=owner.cfg.get("mixingPadColorSpace", "pigment"),
+            stepped=bool(owner.cfg.get("mixingPadStepped", False)),
+            grid_size=owner.cfg.get("mixingPadGridSize", 5),
+            corners=owner.cfg.get("mixingPadCorners"),
+        )
+        pad_bg = QColor(bg)
+        if chrome_opacity < CHROME_OPACITY_MAX:
+            pad_bg.setAlpha(0)
+        owner.mixing_pad.apply_theme(pad_bg, border["history_border_color"], text, scale=scale)
+        if pad_changed:
+            cont = getattr(owner, "slider_containers", {}).get("MixingPad")
+            if cont is not None:
+                cont.updateGeometry()
+
+    cg_panels = getattr(owner, "color_group_panels", None)
+    if cg_panels is not None:
+        groups_bg = QColor(bg)
+        chrome_style = str(border.get("tab_style", "default"))
+        if chrome_style == "ps":
+            groups_hdr = QColor(palette["ps_box_bg"])
+            groups_hdr.setAlpha(56 if chrome_opacity < CHROME_OPACITY_MAX else 255)
+        elif chrome_style == "sai":
+            groups_hdr = QColor(bg)
+            groups_hdr.setAlpha(36 if chrome_opacity < CHROME_OPACITY_MAX else 255)
+        elif chrome_style == "csp":
+            groups_hdr = QColor(palette["mode_btn_bg"])
+            groups_hdr.setAlpha(28 if chrome_opacity < CHROME_OPACITY_MAX else 60)
+        else:
+            groups_hdr = QColor(palette["mode_btn_bg"])
+            groups_hdr.setAlpha(42 if chrome_opacity < CHROME_OPACITY_MAX else 90)
+        if chrome_opacity < CHROME_OPACITY_MAX:
+            groups_bg.setAlpha(0)
+        theme_kw = dict(
+            bg=groups_bg,
+            border_color=border["history_border_color"],
+            text=text,
+            scale=scale,
+            accent=palette["tab_accent_border"],
+            header_bg=groups_hdr,
+            radius=int(border.get("button_radius", 0) or 0),
+            chrome_style=chrome_style,
+            group_frame=str(border.get("group_frame", "none")),
+            group_frame_color=border.get("group_frame_color"),
+            inner_bevel=(
+                border.get("groove_inner_border_color")
+                if int(border.get("groove_inner_border_width", 0) or 0) > 0
+                else None
+            ),
+        )
+        owner._last_cg_theme_kw = theme_kw
+        for cg_panel in cg_panels.values():
+            cg_panel.configure_defaults(
+                cols=owner.cfg.get("colorGroupsCols", 8),
+                rows=min(2, int(owner.cfg.get("colorGroupsRows", 2))),
+                allow_duplicates=bool(owner.cfg.get("colorGroupsAllowDuplicates", False)),
+            )
+            cg_panel.apply_theme(**theme_kw)
 
 
 class ThemeMixin:
@@ -473,7 +1070,7 @@ class ThemeMixin:
         
         # Update spacing within each color space block (including VHSV)
         for group in [g for g in config.SLIDER_GROUPS
-                      if g not in ("SwatchBar", "History", "Mixer")]:
+                      if g not in config.TOOL_GROUPS]:
             if hasattr(self, "slider_containers") and group in self.slider_containers:
                 container = self.slider_containers[group]
                 lay = container.layout()
@@ -530,514 +1127,13 @@ class ThemeMixin:
         None of this depends on the window size, which is why the resize path
         can skip it entirely.
         """
-        if scale is None:
-            scale = self.cfg.get("uiScale", 100) / 100.0
-        slider_theme, border_theme = self._theme_presets()
-        ratio = self._device_ratio()
-        title_visible = _title_bar_visible_in_window(self, self.title_bar)
-        win_bw, title_inset, needs_top_frame = resolve_window_frame_metrics(
-            self.cfg, border_theme, title_visible, ratio
-        )
-
-        eff = self.effective_appearance()
-        bg = eff.bg
-        text = eff.text
-        border_color = eff.border
-        barBg = eff.bar_bg
-        # Remember what was painted so a 100 ms foreground poll can skip a
-        # theme pass when nothing appearance-related actually changed.
+        tokens = resolve_style_tokens(self, scale=scale)
+        eff = tokens["eff"]
         self._last_applied_style_fp = eff.style_fingerprint
         self._last_applied_layout_fp = eff.layout_fingerprint
-
-        # Derive surface-aware chrome colours so both `bg` and `barBg` stay
-        # sharp across white, gray, black, auto, and arbitrary eyedropper pairs.
-        palette = derive_chrome_palette(bg, barBg, border_color)
-        channel_text_color = palette["channel_text"]
-        inputBg = palette["input_bg"]
-        borderColor = palette["input_border"]
-        handle_border_global = "#999999" if QColor(text).lightness() < 128 else "#b0b0b0"
-
-        # Border and slider themes with every "auto" / adaptive colour resolved.
-        border = resolve_border_theme(
-            border_theme,
-            chrome_border=border_color,
-            input_bg=inputBg,
-            input_border=borderColor,
-            text=text,
-            bg=bg,
-            bar_bg=barBg,
-        )
-        resolved_slider = resolve_slider_theme(slider_theme, bg=bg)
-        win_radius = border["window_border_radius"]
-        win_border_color = border["window_border_color"]
-
-        # Chrome alpha (see ui/chrome_opacity.py): the window background, the
-        # frame drawn around it and the title band that continues that frame
-        # all fade together, so the panel stays one object at any opacity.
-        # Everything that carries *colour information* — sliders, value boxes,
-        # swatches, wheel, LAB plane — is left opaque on purpose.
-        chrome_opacity = resolve_chrome_opacity(self.cfg)
-        chrome_bg = with_opacity(bg, chrome_opacity)
-        chrome_bar_bg = with_opacity(barBg, chrome_opacity)
-        chrome_win_border = with_opacity(win_border_color, chrome_opacity)
-        chrome_divider = with_opacity(border["title_bar_divider_color"], chrome_opacity)
-        value_border_css = (
-            f"{border['value_box_border_width']}px solid {border['value_box_border']}"
-            if border["value_box"] and border["value_box_border_width"] > 0
-            else "none"
-        )
-        value_bg_css = border["value_box_bg"] if border["value_box"] else "transparent"
-        value_text_css = border["value_box_text"]
-
-        if hasattr(self, "preview_box"):
-            self.preview_box.set_theme_colors(
-                RINGLESS_ACTIVE_BORDER,
-                palette["swatch_inactive_border"],
-                swatch_shape=str(border["swatch_shape"]),
-            )
-
-        # Determine title bar text color and button hover backgrounds from barBg
-        title_text_color = palette["bar_text"]
-        hover_bg = palette["bar_hover_bg"]
-
-        font_factor = (self.cfg.get("fontSize", 100) / 100.0) * scale
-        lbl_font_size = int(11 * font_factor)
-        val_font_size = int(cast(int, slider_theme["value_font_size"]) * font_factor)
-        slider_font = '"Segoe UI", "PingFang SC", "Microsoft YaHei"'
-        if eff.slider_style == "csp":
-            slider_font = '"SimSun", "Times New Roman", ' + slider_font
-            if not border["value_box"]:
-                value_text_css = channel_text_color
-        elif eff.slider_style == "sai":
-            slider_font = '"Arial", ' + slider_font
-        # On boxless rows align the text with the colour band above the pointer.
-        label_bottom = round(cast(int, slider_theme["label_bottom_padding"]) * scale)
-        
-        # Calculate scaled font sizes using device pixel ratio
-        fs_settings = max(6, int(14 * font_factor / ratio))
-        fs_title = max(6, int(11 * font_factor / ratio))
-        fs_min = max(5, int(10 * font_factor / ratio))
-        fs_close = max(6, int(14 * font_factor / ratio))
-
-        _set_css(self.title_bar.btn_settings, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_settings}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
-        grips_btn = getattr(self.title_bar, "btn_panels", None)
-        if grips_btn is not None:
-            grips_btn.set_workspace_style(title_text_color, palette["bar_accent"],
-                                          palette["bar_accent_bg"], hover_bg)
-        if hasattr(self.title_bar, "face_buttons"):
-            self.title_bar.face_buttons.ink = QColor(title_text_color)
-            self.title_bar.position_face_buttons()
-        _set_css(self.title_bar.title_label, f"font-weight: bold; color: {title_text_color}; font-size: {fs_title}px;")
-        _set_css(self.title_bar.btn_min, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_min}px; }} QPushButton:hover {{ background-color: {hover_bg}; border-radius: 2px; }}")
-        _set_css(self.title_bar.btn_close, f"QPushButton {{ background: transparent; border: none; color: {title_text_color}; font-size: {fs_close}px; }} QPushButton:hover {{ background-color: #ff5050; color: white; border-radius: 2px; }}")
-
-        win_border_css = (
-            f"{win_bw}px solid {chrome_win_border}" if win_bw > 0 else "none"
-        )
-        top_border = win_border_css if needs_top_frame else "none"
-        tb_divider_w = int(border["title_bar_divider_width"])
-        title_divider_css = (
-            f"{tb_divider_w}px solid {chrome_divider}"
-            if tb_divider_w > 0
-            else "none"
-        )
-        # Panels wear the window's looks whether they sit in the column or
-        # in a window of their own — same band, same border, same scale.
-        # Remembered as well, so a panel torn off later is themed on arrival
-        # instead of waiting for the next full pass.
-        from ui.panels.floating import PanelChrome
-
-        self._floating_chrome = PanelChrome(
-            background=chrome_bg, border_color=chrome_win_border,
-            border_width=win_bw, radius=int(win_radius), text=text,
-            bar_bg=barBg, bar_text=title_text_color,
-            divider_color=border["title_bar_divider_color"],
-            divider_width=tb_divider_w,
-            scale=scale, font_size=fs_title, opacity=chrome_opacity / 100.0,
-            title_inset=title_inset,
-            grip_gap=max(2, int(4 * scale)),
-            content_margins=(int(4 * scale), int(6 * scale),
-                             int(4 * scale), int(6 * scale)),
-            top_gap=max(0, int(self.cfg.get("panelTopGap", 6) * scale)),
-            diff_space=max(0, int(self.cfg.get("sliderDiffSpace", 8) * scale)),
-            tab_style=str(border["tab_style"]),
-            tab_border_color=str(palette["tab_border"]),
-            tab_accent_bg=str(palette["tab_accent_bg"]),
-            tab_accent_border=str(palette["tab_accent_border"]),
-            button_radius=int(border["button_radius"]),
-            mode_btn_bg=str(palette["mode_btn_bg"]),
-            mode_btn_fg=str(palette["mode_btn_fg"]),
-            mode_btn_border=str(palette["mode_btn_border"]),
-            swatch_shape=str(border["swatch_shape"]),
-            swatch_inactive_border=str(palette["swatch_inactive_border"]),
-            wheel_style=str(border["wheel_style"]),
-            wheel_ring_border=str(border["wheel_ring_border_color"]),
-            wheel_slice_border=str(border["wheel_slice_border_color"]),
-            groove_border_w=int(border["groove_border_width"]),
-            groove_border_color=str(border["groove_border_color"]),
-            groove_inner_border_w=int(border["groove_inner_border_width"]),
-            groove_inner_border_color=str(border["groove_inner_border_color"]),
-        )
-        host = getattr(self, "panel_host", None)
-        if host is not None:
-            host.apply_chrome(self._floating_chrome)
-        picker_drop = getattr(self, "picker_drop", None)
-        if picker_drop is not None:
-            picker_drop.apply_chrome(self._floating_chrome)
-        picker_tabs = getattr(self, "picker_tab_bar", None)
-        if picker_tabs is not None:
-            picker_tabs.apply_chrome(self._floating_chrome)
-        wheel_grip = getattr(self, "wheel_grip_bar", None)
-        if wheel_grip is not None:
-            wheel_grip.apply_chrome(self._floating_chrome)
-        picker_gap = getattr(self, "picker_top_gap", None)
-        if picker_gap is not None:
-            picker_gap.setFixedHeight(
-                max(0, int(self._floating_chrome.top_gap)))
-        _apply_floating_panel_chrome(self, self._floating_chrome)
-
-        _set_css(self, f"""
-            QWidget#CentralWidget {{
-                background-color: {chrome_bg};
-                border-left: {win_border_css};
-                border-right: {win_border_css};
-                border-bottom: {win_border_css};
-                border-top: {top_border};
-                border-radius: {win_radius}px;
-            }}
-            TitleBar {{
-                background-color: {chrome_bar_bg};
-                color: {title_text_color};
-                border-bottom: {title_divider_css};
-            }}
-            TitleBar QLabel {{
-                color: {title_text_color};
-                font-size: {fs_title}px;
-                font-weight: bold;
-                font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-            }}
-            TitleBar QPushButton {{
-                color: {title_text_color};
-                font-size: {fs_settings}px;
-            }}
-            TitleBar QPushButton:hover {{
-                background-color: {hover_bg};
-                border-radius: 2px;
-            }}
-            QLabel {{
-                color: {text};
-                font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
-                font-size: {lbl_font_size}px;
-            }}
-            QLabel#ChannelLabel {{
-                color: {channel_text_color};
-                font-family: {slider_font};
-                font-weight: {slider_theme["channel_label_weight"]};
-                font-size: {lbl_font_size}px;
-                padding-bottom: {label_bottom}px;
-            }}
-            QSlider::groove:horizontal {{
-                height: {int(6 * scale)}px;
-                background: transparent;
-            }}
-            QSlider::handle:horizontal {{
-                background: #ffffff;
-                border: 1px solid {handle_border_global};
-                width: {int(6 * scale)}px;
-                height: {int(14 * scale)}px;
-                margin-top: {-int(4 * scale)}px;
-                margin-bottom: {-int(4 * scale)}px;
-                border-radius: {int(3 * scale)}px;
-            }}
-            QSlider::handle:horizontal:hover {{
-                background: #eaeaea;
-                border-color: #5a94e2;
-            }}
-        """)
-        
-        # Style value labels directly for robust rendering (theme-aware)
-        val_radius = max(0, int(3 * scale * float(cast(float, slider_theme["value_label_radius_factor"]))))
-        pad_y, pad_x = cast(tuple[int, int], slider_theme["value_label_padding"])
-        pad_y = round(pad_y * scale)
-        pad_x = max(1, round(pad_x * scale))
-        val_align = {
-            "right": Qt.AlignmentFlag.AlignRight,
-            "center": Qt.AlignmentFlag.AlignHCenter,
-        }.get(str(slider_theme.get("value_label_align", "left")), Qt.AlignmentFlag.AlignLeft)
-        val_align |= Qt.AlignmentFlag.AlignVCenter
-        self._slider_readout_style = eff.slider_style
-        brightness_label = getattr(self, "slider_labels", {}).get("V_hsv")
-        if brightness_label is not None:
-            brightness_label.setText("B" if eff.slider_style == "ps" else "V")
-        for chan, (_, val_label) in self.slider_widgets.items():
-            val_label.setAlignment(val_align)
-            if hasattr(val_label, "set_stepper_style"):
-                val_label.set_stepper_style(
-                    value_text_css, value_bg_css if border["value_box"] else bg,
-                    border["value_box_border"] if border["value_box"] else borderColor,
-                    val_radius, eff.slider_style,
-                )
-            unit = getattr(val_label, "unit_label", None)
-            if unit is not None:
-                unit.setText(slider_unit(chan))
-                unit.setFixedWidth(ceil(10 * font_factor))
-                unit.setVisible(eff.slider_style == "ps")
-            _set_css(val_label, f"""
-                background-color: {value_bg_css};
-                border: {value_border_css};
-                border-radius: {val_radius}px;
-                color: {value_text_css};
-                font-family: {slider_font};
-                font-size: {val_font_size}px;
-                padding: {pad_y}px {pad_x}px {pad_y + label_bottom}px;
-            """)
-            
-        _fit_slider_columns(self, scale, slider_theme)
-
-        # Scale GradientSliders (slider + border theme aware)
-        for chan, (slider, val_label) in self.slider_widgets.items():
-            if isinstance(slider, GradientSlider):
-                slider.update_scale(scale, resolved_slider, border)
-
-        # Room for the cursor's overhang (see create_group_sliders): the
-        # cursor's centre is the value anchor, so at min / max the cursor
-        # itself reaches half its own width past the groove's end. Pulling
-        # the slider's slot out by that much on both sides leaves the groove
-        # — which paintEvent insets by the same amount — exactly where it
-        # has always been, while the cursor gets the room to overhang it.
-        spend = 0
-        caret_height = 0
-        for _chan, (slider, _val_label) in self.slider_widgets.items():
-            if isinstance(slider, GradientSlider):
-                spend = max(spend, int(round(slider._cursor_pad())))
-                if resolved_slider["handle_tri_style"] == "caret":
-                    caret_height = max(caret_height, slider._triangle_extent())
-        apply_slider_bleed(self, spend)
-
-        # Per-group frames from the border theme:
-        #   none → nothing (default / PS)
-        #   line → a divider under each color-space block (SAI)
-        #   box  → a full outline around each block (CSP)
-        # The layout margins are widened by hand because Qt does not reserve
-        # space for a stylesheet border on a plain QWidget.
-        frame_mode = str(border["group_frame"])
-        gf_w = int(border["group_frame_width"])
-        gf_color = border["group_frame_color"]
-        gf_radius = int(border["group_frame_radius"])
-        gf_pad = max(0, int(border["group_frame_padding"] * scale))
-        gf_pad_y = int(border["group_frame_padding_y"] * scale)
-        # A divider belongs *between* groups, so the last shown one is skipped
-        # (display order and module filtering come from the same config helper
-        # the layout uses, and isVisibleTo() answers correctly before the
-        # window itself has been shown).
-        last_line_group = None
-        if frame_mode == "line":
-            shown = []
-            for group in config.sorted_slider_groups(self.cfg):
-                if group in ("SwatchBar", "History", "Mixer"):
-                    continue
-                candidate = getattr(self, "slider_containers", {}).get(group)
-                if candidate is None:
-                    continue
-                parent = candidate.parentWidget()
-                visible = (
-                    candidate.isVisibleTo(parent) if parent is not None
-                    else candidate.isVisible()
-                )
-                if visible:
-                    shown.append(group)
-            last_line_group = shown[-1] if shown else None
-        for group in [g for g in config.SLIDER_GROUPS
-                      if g not in ("SwatchBar", "History", "Mixer")]:
-            container = getattr(self, "slider_containers", {}).get(group)
-            if container is None:
-                continue
-            container.setObjectName("SliderGroupFrame")
-            lay = container.layout()
-            if frame_mode == "box" and gf_w > 0:
-                container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-                _set_css(container,
-                    f"QWidget#SliderGroupFrame {{ background: transparent;"
-                    f" border: {gf_w}px solid {gf_color};"
-                    f" border-radius: {gf_radius}px; }}"
-                )
-                if lay is not None:
-                    inset_x, inset_y = gf_w + gf_pad, gf_w + gf_pad_y
-                    # The CSP caret sits below the band inside each row.
-                    # Balance that space above the first band only once.
-                    lay.setContentsMargins(inset_x, inset_y + caret_height, inset_x, inset_y)
-            elif frame_mode == "line" and gf_w > 0 and group != last_line_group:
-                container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-                _set_css(container,
-                    f"QWidget#SliderGroupFrame {{ background: transparent;"
-                    f" border: none; border-bottom: {gf_w}px solid {gf_color}; }}"
-                )
-                if lay is not None:
-                    lay.setContentsMargins(0, 0, 0, gf_w + gf_pad_y)
-            else:
-                container.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
-                _set_css(container, "")
-                if lay is not None:
-                    lay.setContentsMargins(0, 0, 0, 0)
-            if lay is not None:
-                lay.invalidate()
-            container.updateGeometry()
-            
-        # Style mode buttons dynamically (all floating picker toggle buttons,
-        # including the LAB shape/harmony toggles, share one chrome).
-        btn_w = int(28 * scale)
-        btn_h = int(28 * scale)
-        btn_radius = max(0, int(round(int(border["button_radius"]) * scale)))
-        mode_btn_bg = palette["mode_btn_bg"]
-        mode_btn_css = build_mode_button_css(
-            bg=bg,
-            bar_bg=mode_btn_bg,
-            fg=palette["mode_btn_fg"],
-            hover_fg=text,
-            border=palette["mode_btn_border"],
-            accent_border=palette["tab_accent_border"],
-            radius=btn_radius,
-            font_size=int(13 * scale),
-        )
-        mode_buttons = [
-            self.btn_mode_wheel,
-            self.btn_mode_lab,
-            getattr(self, 'btn_module', None),
-            getattr(self, 'btn_lab_shape', None),
-            getattr(self, 'btn_lab_harmony', None),
-        ]
-        for btn in mode_buttons:
-            if btn is not None:
-                btn.setFixedSize(btn_w, btn_h)
-                _set_css(btn, mode_btn_css)
-        btn_sv_lock = getattr(self, 'btn_sv_lock', None)
-        if btn_sv_lock is not None and hasattr(btn_sv_lock, "set_circle_theme"):
-            btn_sv_lock.set_circle_theme(
-                bg=bg,
-                bar_bg=mode_btn_bg,
-                fg=palette["mode_btn_fg"],
-                hover_fg=text,
-                border=palette["mode_btn_border"],
-                accent_border=palette["tab_accent_border"],
-            )
-
-        # Style color wheel indicators/outlines & LAB slider borders per theme.
-        wheel_theme_kw = dict(
-            wheel_style=str(border["wheel_style"]),
-            ring_border_color=str(border["wheel_ring_border_color"]),
-            slice_border_color=str(border["wheel_slice_border_color"]),
-        )
-        _seen_wheels = set()
-        for _w in [
-            getattr(self, "color_wheel", None),
-            *(
-                getattr(p, "wheel", None)
-                for p in getattr(self, "wheel_panels", {}).values()
-            ),
-        ]:
-            if _w is not None and id(_w) not in _seen_wheels:
-                _seen_wheels.add(id(_w))
-                if hasattr(_w, "set_visual_theme"):
-                    _w.set_visual_theme(**wheel_theme_kw)
-
-        _lab_sl = getattr(self, "lab_slider", None)
-        if _lab_sl is not None and hasattr(_lab_sl, "set_border_theme"):
-            _lab_sl.set_border_theme(
-                border_w=int(border["groove_border_width"]),
-                border_color=str(border["groove_border_color"]),
-                inner_w=int(border["groove_inner_border_width"]),
-                inner_color=str(border["groove_inner_border_color"]),
-            )
-
-        # Style compact inline color readouts (light/dark chips & text ink).
-        is_sharp_ps = str(border["tab_style"]) == "ps"
-        for _ro_attr in ("readout_wheel", "readout_lab"):
-            _ro = getattr(self, _ro_attr, None)
-            if _ro is not None:
-                _ro.set_theme(
-                    bg=bg, bar_bg=mode_btn_bg, text=text, border=borderColor, scale=scale,
-                    corner_radius=0.0 if is_sharp_ps else 3.5,
-                    chip_radius=0.5 if is_sharp_ps else 1.5,
-                )
-
-        # The standalone swatch bar wears the same chrome as the picker
-        # readouts/buttons, plus the preview swatch shape and border colours.
-        swatch_bar = getattr(self, "swatch_bar", None)
-        if swatch_bar is not None and hasattr(swatch_bar, "apply_scale_and_theme"):
-            swatch_bar.apply_scale_and_theme(
-                scale=scale,
-                bg=bg,
-                bar_bg=mode_btn_bg,
-                text=text,
-                border=borderColor,
-                active_border=RINGLESS_ACTIVE_BORDER,
-                inactive_border=palette["swatch_inactive_border"],
-                swatch_shape=str(border["swatch_shape"]),
-                corner_radius=0.0 if is_sharp_ps else 3.5,
-            )
-
-        # Keep the LAB harmony menu on the same chrome as the mode buttons.
-        harmony_menu = getattr(self, "_lab_harmony_menu", None)
-        if harmony_menu is not None:
-            _set_css(harmony_menu, f"""
-                QMenu {{
-                    background-color: {mode_btn_bg};
-                    border: 1px solid {palette["mode_btn_border"]};
-                    color: {palette["mode_btn_fg"]};
-                }}
-                QMenu::item {{
-                    padding: 4px 12px;
-                }}
-                QMenu::item:selected {{
-                    background-color: #5a94e2;
-                    color: #ffffff;
-                }}
-            """)
-
-        # Theme + geometry for the color history panel. It uses the same
-        # bg / border / text as the main chrome so it visually belongs to
-        # whichever theme is active (auto / gray / white / black). Cell
-        # size auto-fits the widget width (set in _relayout), so we only
-        # need to push cols/rows here.
-        if hasattr(self, "color_history"):
-            self.color_history.configure(
-                self.cfg.get("historyColumns", 8),
-                self.cfg.get("historyRows", 2),
-            )
-            # The panel fills its body with the same colour the window
-            # background already carries — a no-op while the chrome is
-            # opaque. Repainting it over a translucent background would
-            # stack a second layer of alpha and leave a denser rectangle
-            # in the middle of the panel, so the body is dropped entirely
-            # once the chrome goes translucent; its 1px outline still
-            # delimits the grid.
-            history_bg = QColor(bg)
-            if chrome_opacity < CHROME_OPACITY_MAX:
-                history_bg.setAlpha(0)
-            self.color_history.apply_theme(
-                history_bg, border["history_border_color"], text,
-            )
-
-        if hasattr(self, "color_mixer"):
-            size_changed = self.color_mixer.configure(
-                rows=self.cfg.get("mixerRows", 4),
-                row_height=self.cfg.get("mixerRowHeight", 16),
-                row_spacing=self.cfg.get("mixerRowSpacing", 2),
-                color_space=self.cfg.get("mixerColorSpace", "srgb"),
-                steps=(self.cfg.get("mixerSteps", 5)
-                       if self.cfg.get("mixerStepped", False) else 0),
-                pairs=self.cfg.get("mixerColors", []),
-            )
-            mixer_bg = QColor(bg)
-            if chrome_opacity < CHROME_OPACITY_MAX:
-                mixer_bg.setAlpha(0)
-            self.color_mixer.apply_theme(
-                mixer_bg, border["history_border_color"], text, scale=scale,
-            )
-            if size_changed:
-                cont = getattr(self, "slider_containers", {}).get("Mixer")
-                if cont is not None:
-                    cont.updateGeometry()
+        _apply_window_chrome_styles(self, tokens)
+        _apply_slider_and_label_styles(self, tokens)
+        _apply_title_bar_and_control_styles(self, tokens)
 
     def _place_floating_chrome(self, scale):
         """Place the floating swatch cluster and keep the sidebar on top."""

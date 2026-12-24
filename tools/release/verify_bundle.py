@@ -110,6 +110,19 @@ def check_inputs(resources: list[str]) -> None:
     else:
         _ok(f"安装程序输入全部存在（{len(INSTALLER_INPUTS)} 项）")
 
+    if "native_dcomp/dcomp_filter.dll" in resources:
+        from tools.release.build_native import verify_dcomp_dll  # noqa: PLC0415
+
+        dcomp_errors = verify_dcomp_dll(
+            PROJECT_ROOT / "native_dcomp" / "dcomp_filter.dll",
+            check_freshness=True,
+        )
+        if dcomp_errors:
+            for err in dcomp_errors:
+                _fail(f"dcomp_filter.dll 校验失败：{err}")
+        else:
+            _ok("dcomp_filter.dll 导出符号齐全、无 d3dcompiler_47.dll 依赖且与源码同步")
+
 
 def check_version_consistency() -> str:
     print("\n[2/4] 版本一致性")

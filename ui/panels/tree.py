@@ -207,6 +207,8 @@ def default_tree() -> Split:
         Leaf(registry.SWATCH_BAR),
         Leaf(registry.HISTORY),
         Leaf(registry.MIXER),
+        Leaf(registry.SHADING_RAMP),
+        Leaf(registry.MIXING_PAD),
     ]
     children.extend(Leaf(registry.slider_panel_id(group))
                     for group in registry.SLIDER_GROUPS)

@@ -76,7 +76,11 @@ def _parse_tree(raw, allowed, strict):
     def valid_id(pid):
         if not isinstance(pid, str):
             return False
-        return pid in allowed or (not strict and registry.panel(pid) is None)
+        if pid in allowed or registry.is_color_group_registered(pid):
+            return True
+        if registry.is_color_group_panel(pid):
+            return not strict
+        return not strict and registry.panel(pid) is None
 
     def valid(node, depth):
         if not isinstance(node, dict) or depth > 16:
@@ -313,7 +317,8 @@ def load_floating_from(config, *, strict=False) -> dict[str, FloatingState]:
         return {}
     floating = {}
     for pid, record in data.items():
-        state = _floating_state(record, strict) if pid in flip.FLOAT_MODULES else None
+        allowed_float = pid in flip.FLOAT_MODULES or registry.is_color_group_registered(pid)
+        state = _floating_state(record, strict) if allowed_float else None
         if state is None:
             if strict:
                 raise ValueError("Invalid floating panel")

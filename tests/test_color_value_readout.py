@@ -19,6 +19,7 @@ from ui.widgets.color_value_readout import (
     resolve_readout_mode,
 )
 
+from .test_docked_wheel_sync import app, w  # noqa: F401
 from .test_picker_decoupling import workspace_host  # noqa: F401
 from .test_settings_tooltips import qapp  # noqa: F401
 
@@ -56,6 +57,10 @@ def test_format_readout_spec_all_modes_and_sign():
     assert [(b.label, b.value) for b in hx.badges] == [("#", "#B384BD")]
     assert hx.copy_text == "#B384BD"
 
+    ct = format_readout_spec(Color.from_rgb(0, 0, 0), "contrast", bg_color=Color.from_rgb(255, 255, 255))
+    assert [(b.label, b.value) for b in ct.badges] == [("W", "21.0:1"), ("G", "AAA"), ("L", "+106")]
+    assert "WCAG 21.00:1 (AAA)" in ct.copy_text
+
     # Neutral black respects hsv_override and never emits "-0".
     black = Color.from_rgb(0, 0, 0)
     hsv_locked = format_readout_spec(black, "hsv", hsv_override=(210.0, 0.0, 0.0))
@@ -68,7 +73,8 @@ def test_format_readout_spec_all_modes_and_sign():
 
 def test_mode_resolution_and_config_sanitization():
     assert next_readout_mode("rgb") == "hsv"
-    assert next_readout_mode("hex") == "rgb"
+    assert next_readout_mode("hex") == "contrast"
+    assert next_readout_mode("contrast") == "rgb"
     assert resolve_readout_mode("OKLCH") == "oklch"
     assert resolve_readout_mode("invalid") == "rgb"
 
@@ -101,7 +107,7 @@ def test_widget_click_cycle_and_context_menu(qapp, monkeypatch):  # noqa: F811
     center = QPoint(widget.width() // 2, widget.height() // 2)
     for _ in READOUT_MODES:
         QTest.mouseClick(widget, Qt.MouseButton.LeftButton, pos=center)
-    assert seen == ["hsv", "hls", "lab", "oklab", "oklch", "hex", "rgb"]
+    assert seen == ["hsv", "hls", "lab", "oklab", "oklch", "hex", "contrast", "rgb"]
 
     # Right-click context menu: trigger direct switch and copy without blocking.
     triggered_text = []
@@ -343,3 +349,46 @@ def test_external_host_readout_stays_hidden_before_layout_and_when_pane_hidden(q
     qapp.processEvents()
     assert not ro_lab.isVisible()
     host.close()
+
+
+def test_readout_copy_flash_and_clipboard_paste_action(qapp, monkeypatch):  # noqa: F811
+    widget = ColorValueReadout()
+    widget.set_color(Color.from_rgb(10, 20, 30))
+    submitted = []
+    widget.colorInputSubmitted.connect(lambda sp, vals: submitted.append((sp, vals)))
+    widget.show()
+    qapp.processEvents()
+
+    widget._copy_and_flash("#0A141E")
+    assert widget._copied_flash is True
+    assert QApplication.clipboard().text() == "#0A141E"
+    assert not widget.grab().isNull()
+    widget._clear_copied_flash()
+    assert widget._copied_flash is False
+
+    QApplication.clipboard().setText("oklch(0.7 0.15 240)")
+
+    def _fake_exec(self_menu, _pos):
+        paste_acts = [a for a in self_menu.actions() if a.text().startswith(("粘贴色值", "Paste color"))]
+        assert len(paste_acts) == 1
+        paste_acts[0].trigger()
+        return paste_acts[0]
+
+    monkeypatch.setattr(QMenu, "exec", _fake_exec)
+    widget._open_context_menu(widget.mapToGlobal(QPoint(5, 5)))
+    assert submitted == [("oklch", (0.7, 0.15, 240.0))]
+
+    widget.close()
+    widget.deleteLater()
+    qapp.processEvents()
+
+
+def test_main_window_readout_input_updates_color_state(w):  # noqa: F811
+    import pytest
+
+    main = w
+    main._on_readout_color_input("rgb", (58.0, 155.0, 217.0))
+    assert main.current_rgb == (58, 155, 217)
+    main._on_readout_color_input("oklch", (0.7, 0.12, 210.0))
+    assert main.color_state.current.source_space == "oklch"
+    assert main.color_state.current.oklch[0] == pytest.approx(0.7, abs=0.01)

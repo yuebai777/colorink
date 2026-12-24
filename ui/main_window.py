@@ -35,6 +35,7 @@ from ui.window.workspace import WorkspaceMixin
 from ui.window.lab_pages import standalone_lab_pages
 from ui.color_model import ColorState
 from ui.color_compare import ColorCompareState
+from ui.color_history_stack import ColorHistoryStack
 from core.color_modules import picker_config
 from ui.panels import registry
 from ui.window.picker_elements import compare_in_use, lab_config, primary_config
@@ -150,6 +151,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self.cfg = config.load_hotkey_config()
         from ui.picker_renderer import renderer
         renderer.configure(self.cfg.get("pickerRenderer", "auto"))
+        from ui.panels import transitions as _transitions
+        _transitions.set_animation_mode(self.cfg.get("uiAnimationMode", "standard"))
         # Resolve the UI language before any widget is built so every tr()
         # lookup sees the configured language.
         from core import i18n
@@ -176,6 +179,9 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self.color_compare = ColorCompareState(
             enabled=compare_in_use(self.cfg),
         )
+        self.color_undo_stack = ColorHistoryStack(capacity=20)
+        self.color_undo_stack.seed("fg", getattr(self, "current_rgb", (0, 0, 0)))
+        self.color_undo_stack.seed("bg", (255, 255, 255))
         self.history_commit = HistoryCommitController(
             record_on_stroke=bool(self.cfg.get("historyRecordOnStroke", False)),
         )
@@ -253,10 +259,18 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         # Fullscreen grayscale:
         # dcomp: DirectComposition 硬件加速 (支持 OKLCh/Luma，延迟 <1ms)
         # mag: Windows 系统级别 Luma 灰度
+        from core.dcomp_grayscale import VALID_DCOMP_PRESENT_MODES, VALID_INSPECTION_MODES
+
         mode = self.cfg.get("grayscaleFilterMode", "oklch")
+        region_mode = self.cfg.get("regionGrayscaleFilterMode", "oklch")
         backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
-        if mode not in ("oklch", "luma"):
+        present_mode = self.cfg.get("grayscaleDcompPresentMode", "gdi")
+        if mode not in VALID_INSPECTION_MODES:
             mode = "oklch"
+        if region_mode not in VALID_INSPECTION_MODES:
+            region_mode = "oklch"
+        if present_mode not in VALID_DCOMP_PRESENT_MODES:
+            present_mode = "gdi"
 
         if backend == "mag":
             from core.mag_grayscale import MagFilterController
@@ -264,7 +278,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         else:  # dcomp (默认优先推荐)
             from core.dcomp_grayscale import DCompGrayscaleController
             self.grayscale_overlay = DCompGrayscaleController(mode=mode)
-            if not self.grayscale_overlay.is_available or not self.grayscale_overlay.is_healthy:
+            self.grayscale_overlay.set_present_mode(present_mode)
+            if (not self.grayscale_overlay.is_available or not self.grayscale_overlay.is_healthy) and mode in ("oklch", "luma"):
                 _logger.warning("DComp backend unavailable — falling back to Mag (Luma)")
                 from core.mag_grayscale import MagFilterController as _Mag
                 mag_fb = _Mag(mode="luma")
@@ -283,10 +298,11 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         region_backend = "mag" if backend == "mag" else "auto"
         region_entries = read_region_entries_from_config(self.cfg)
         self.region_grayscale_overlay = RegionGrayscaleController(
-            mode=mode,
+            mode="luma" if backend == "mag" else region_mode,
             backend=region_backend,
             regions=active_region_tuples(region_entries),
         )
+        self.region_grayscale_overlay.set_present_mode(present_mode)
         self.region_grayscale_overlay.set_target(screen_target)
         self._ensure_region_grayscale_selector()
 
@@ -510,6 +526,8 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self.lab_square.interactionStarted.connect(self.color_session.begin_interaction)
         self.lab_square.interactionFinished.connect(self.color_session.end_interaction)
         self.lab_square.interactionFinished.connect(self.on_interaction_finished)
+        self.lab_square.saveHarmonyToGroupRequested.connect(self.on_harmony_save_to_group)
+        self.lab_square.sendHarmonyToMixerRequested.connect(self.on_harmony_send_to_mixer)
         # Whenever the plane's box moves (resize, preview-box avoidance,
         # square ⇄ disc) the lightness bar must be re-aligned with it.
         self.lab_square.planeGeometryChanged.connect(self._sync_lab_lightness_bar)
@@ -673,6 +691,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         readout.hide()
         readout.set_mode(self.cfg.get("colorValueReadoutMode", "rgb"))
         readout.modeChanged.connect(self._on_readout_mode_changed)
+        readout.colorInputSubmitted.connect(self._on_readout_color_input)
         pane.set_readout_enabled(self.cfg.get("showColorValueReadout", True))
         pane.set_readout_widget(
             readout,
@@ -680,6 +699,27 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
             align_with_buttons=align_with_buttons,
         )
         return readout
+
+    def keyPressEvent(self, event):  # noqa: N802
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            from PyQt6.QtWidgets import QAbstractSpinBox, QLineEdit, QPlainTextEdit, QTextEdit
+
+            focus = QApplication.focusWidget()
+            if not isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+                key = event.key()
+                if key == Qt.Key.Key_Z:
+                    if mods & Qt.KeyboardModifier.ShiftModifier:
+                        if self.redo_color_edit():
+                            event.accept()
+                            return
+                    elif self.undo_color_edit():
+                        event.accept()
+                        return
+                elif key == Qt.Key.Key_Y and self.redo_color_edit():
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def changeEvent(self, event):
         super().changeEvent(event)

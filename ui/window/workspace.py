@@ -81,7 +81,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
 
     @property
     def face_modules(self):
-        return registry.library_ids()
+        return registry.all_library_ids()
 
     @property
     def face_locked(self):
@@ -101,8 +101,11 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         # (enabled tab or physical dock). Floating copies are independent.
         disabled.update(pid for pid in registry.LAB_PANELS if pid not in layout.main)
         for group in config.SLIDER_GROUPS:
-            if not cfg.get(f'showSliders{group}', group != 'SwatchBar'):
+            if not cfg.get(f'showSliders{group}', config.default_group_visible(group)):
                 disabled.add(registry.panel_id_for_group(group))
+        for pid in registry.dynamic_color_group_ids():
+            if not registry.is_color_group_visible(pid):
+                disabled.add(pid)
         # Floating LAB canvases are independent copies; never disable main's shared LAB view.
         disabled.update(p for p in (layout.local | layout.reserved.keys()) if not registry.is_lab_panel(p))
         return disabled
@@ -329,6 +332,12 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 if enable not in workspace_layout(self).docked_planes:
                     enable_lab_tab(self.cfg, registry.lab_panel_mode(enable))
                     self.cfg['showLabVisualizer'] = True
+            elif registry.is_color_group_panel(enable):
+                gid = registry.color_group_id(enable)
+                store = self.ensure_color_groups_store()
+                if gid and store.get_group(gid) is not None and not registry.is_color_group_visible(enable):
+                    store.set_group_option(gid, visible=True)
+                    registry.register_color_groups(store.groups)
             elif enable not in workspace_layout(self).docked_planes and (key := _key(enable)):
                 self.cfg[key] = True
         hosts, restore = self._switch_face_tabs(previous, groups)
@@ -592,6 +601,17 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self._reveal_workspace_face(pid)
             self._workspace_changed()
             return True
+        if registry.is_color_group_panel(pid):
+            gid = registry.color_group_id(pid)
+            store = self.ensure_color_groups_store()
+            if gid and store.get_group(gid) is not None:
+                store.set_group_option(gid, visible=True)
+                registry.register_color_groups(store.groups)
+                self._reveal_workspace_face(pid)
+                self._refresh_color_group_layout()
+                self._workspace_changed()
+                return True
+            return False
         key = _key(pid)
         if not key:
             return False
@@ -601,6 +621,25 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         return True
 
     def workspace_hide(self, pid):
+        if registry.is_color_group_panel(pid):
+            gid = registry.color_group_id(pid)
+            store = self.ensure_color_groups_store()
+            if gid and store.get_group(gid) is not None:
+                if pid in self.floating_windows():
+                    self.dock_panel(pid, refresh=False)
+                groups = flip.groups(self.cfg)
+                if pid in flip.members(groups):
+                    updated = flip.remove_module(groups, pid)
+                    if updated:
+                        self.cfg[flip.KEY] = updated
+                    else:
+                        self.cfg.pop(flip.KEY, None)
+                store.set_group_option(gid, visible=False)
+                registry.register_color_groups(store.groups)
+                self._refresh_color_group_layout()
+                self._workspace_changed()
+                return True
+            return False
         groups = flip.groups(self.cfg)
         if registry.is_lab_panel(pid):
             if not self.workspace_visible(pid):

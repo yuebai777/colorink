@@ -226,6 +226,15 @@ def _verify_version_consistency() -> str:
     return v
 
 
+def _verify_native_dcomp() -> None:
+    from tools.release.build_native import DCOMP_DLL, verify_dcomp_dll
+
+    errors = verify_dcomp_dll(DCOMP_DLL, check_freshness=True)
+    if errors:
+        raise SystemExit("dcomp_filter.dll check failed:\n  " + "\n  ".join(errors))
+    print("  Native dcomp_filter.dll OK (exports complete, no d3dcompiler_47.dll import)")
+
+
 def build(skip_installer: bool = False):
     try:
         import PyInstaller
@@ -234,6 +243,7 @@ def build(skip_installer: bool = False):
         subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller"], check=True)
 
     version = _verify_version_consistency()
+    _verify_native_dcomp()
     _build_watcher()
 
     # Clean

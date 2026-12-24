@@ -238,6 +238,76 @@ pub(crate) fn changed_gray_band<'a>(
     })
 }
 
+pub(crate) fn rotation_code(rotation: DXGI_MODE_ROTATION) -> u32 {
+    match rotation {
+        DXGI_MODE_ROTATION_ROTATE90 => 1,
+        DXGI_MODE_ROTATION_ROTATE180 => 2,
+        DXGI_MODE_ROTATION_ROTATE270 => 3,
+        _ => 0,
+    }
+}
+
+pub(crate) fn mirror_rect_in_bounds(r: RECT, bounds_left: i32, bounds_right: i32) -> RECT {
+    let sum_lr = bounds_left + bounds_right;
+    RECT {
+        left: sum_lr - r.right,
+        top: r.top,
+        right: sum_lr - r.left,
+        bottom: r.bottom,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mirror_desktop_pixel_to_surface(
+    transform: OutputTransform,
+    px: i32,
+    py: i32,
+    bounds_left: i32,
+    bounds_right: i32,
+) -> (i32, i32) {
+    let mx = (bounds_left + bounds_right) as f32 - (px as f32 + 0.5);
+    let my = py as f32 + 0.5;
+    let (su, sv) = match rotation_code(transform.rotation) {
+        1 => (my, transform.width as f32 - mx),
+        2 => (transform.width as f32 - mx, transform.height as f32 - my),
+        3 => (transform.height as f32 - my, mx),
+        _ => (mx, my),
+    };
+    let (surf_w, surf_h) = transform.surface_size();
+    let cx = (su.floor() as i32).clamp(0, surf_w as i32 - 1);
+    let cy = (sv.floor() as i32).clamp(0, surf_h as i32 - 1);
+    (cx, cy)
+}
+
+pub(crate) fn changed_bgra_band<'a>(
+    last_bgra: &mut [u32],
+    width: usize,
+    area: RECT,
+    mut read_row: impl FnMut(usize) -> &'a [u8],
+) -> Option<RECT> {
+    let mut top = area.bottom;
+    let mut bottom = area.top;
+    for y in area.top..area.bottom {
+        let offset = y as usize * width;
+        let old = &mut last_bgra[offset + area.left as usize..offset + area.right as usize];
+        let mut changed = 0u32;
+        for (prev, pixel) in old.iter_mut().zip(read_row(y as usize).chunks_exact(4)) {
+            let cur = u32::from_ne_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            changed |= *prev ^ cur;
+            *prev = cur;
+        }
+        if changed != 0 {
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    (bottom > top).then_some(RECT {
+        top,
+        bottom,
+        ..area
+    })
+}
+
 pub(crate) fn compute_screen_target_rects(
     screen_rect: &RECT,
     output_idx: usize,

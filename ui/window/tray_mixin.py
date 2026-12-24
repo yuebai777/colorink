@@ -103,6 +103,15 @@ class TrayMixin:
 
         tray_menu.addSeparator()
 
+        toggle_quick_picker = getattr(self, "toggle_inspection_quick_picker", None)
+        if callable(toggle_quick_picker):
+            quick_picker_action = QAction(i18n.tr("打开检视快选盘..."), self)
+            quick_picker_action.triggered.connect(
+                lambda _checked=False, fn=toggle_quick_picker: fn()
+            )
+            tray_menu.addAction(quick_picker_action)
+            self.tray_inspection_picker_action = quick_picker_action
+
         region_toggle_action = QAction(i18n.tr("切换区域灰度滤镜"), self)
         region_toggle_action.triggered.connect(self.toggle_region_grayscale)
         tray_menu.addAction(region_toggle_action)
@@ -117,6 +126,15 @@ class TrayMixin:
         region_reset_action.triggered.connect(self.reset_grayscale_region_to_maximized)
         tray_menu.addAction(region_reset_action)
         self.tray_reset_region_action = region_reset_action
+
+        open_extractor = getattr(self, "open_palette_extractor", None)
+        if callable(open_extractor):
+            extract_action = QAction(i18n.tr("从图片 / 剪贴板提取色板..."), self)
+            extract_action.triggered.connect(
+                lambda _checked=False, fn=open_extractor: fn()
+            )
+            tray_menu.addAction(extract_action)
+            self.tray_palette_extractor_action = extract_action
 
         tray_menu.addSeparator()
 

@@ -45,7 +45,7 @@ SAI2 uses a swap model: the brush always uses the physical main slot, and pressi
 
 ### SAI2 Panel Mode (`Settings → Sync → SAI2 Panel Mode`)
 
-When writing a color, Colorink syncs it into SAI's own color panel state. **What follows**: the color ring and inner square, ring marker, square picker dot, and all six slider track gradients. **What does not follow**: the slider thumb triangles and the numeric readouts at the right edge of each track (driven by SAI's internal widget state — Colorink deliberately injects no simulated clicks to avoid accidental input).
+When writing a color, Colorink syncs it into SAI's own color panel state **without injecting simulated clicks**. **What follows**: the color ring and inner square, ring marker, square picker dot, all six slider track gradients, numeric readouts, and the slider thumb triangles (synced directly on verified 64-bit `-iu-rabc` builds). Numeric readouts and thumbs begin following once SAI's panel mode is confirmed, so unresolved `auto` detection never overwrites the existing readouts.
 
 | Option | Behavior |
 | :--- | :--- |

@@ -10,8 +10,8 @@ def visibility(cfg, module):
     allowed = WHEEL_DEFS.get(module, WHEEL_DEFS["hsv"])["sliders"]
     hidden = flip.hidden(cfg)
     return {
-        group: (group in ("SwatchBar", "History", "Mixer") or group in allowed)
-        and bool(cfg.get(f"showSliders{group}", group != "SwatchBar"))
+        group: (group in config.TOOL_GROUPS or group in allowed)
+        and bool(cfg.get(f"showSliders{group}", config.default_group_visible(group)))
         and registry.panel_id_for_group(group) not in hidden
         for group in config.SLIDER_GROUPS
     }

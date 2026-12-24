@@ -182,19 +182,27 @@ class AppearancePanelMixin:
         setattr(self, f"_eye_btn_sync_{target}", btn_sync)
 
     def _update_grayscale_mode_options(self, backend):
-        """Mag only offers Luma; native supports both OKLCh and Luma."""
-        self.combo_grayscale_mode.blockSignals(True)
-        self.combo_grayscale_mode.clear()
-        if backend == "mag":
-            self.combo_grayscale_mode.addItem(i18n.tr("Luma (BT.709 标准)"), "luma")
-        else:
-            self.combo_grayscale_mode.addItem(i18n.tr("OKLCh (感知均匀)"), "oklch")
-            self.combo_grayscale_mode.addItem(i18n.tr("Luma (BT.709 标准)"), "luma")
-            saved_mode = self.cfg.get("grayscaleFilterMode", "oklch")
-            idx = self.combo_grayscale_mode.findData(saved_mode)
-            self.combo_grayscale_mode.setCurrentIndex(idx if idx >= 0 else 0)
-        self.combo_grayscale_mode.setEnabled(backend != "mag")
-        self.combo_grayscale_mode.blockSignals(False)
+        """Mag only offers Luma; DComp supports the full 10-mode inspection suite."""
+        from core.dcomp_grayscale import INSPECTION_MODES
+
+        combos = [
+            (self.combo_grayscale_mode, "grayscaleFilterMode"),
+        ]
+        if hasattr(self, "combo_region_grayscale_mode"):
+            combos.append((self.combo_region_grayscale_mode, "regionGrayscaleFilterMode"))
+        for combo, cfg_key in combos:
+            combo.blockSignals(True)
+            combo.clear()
+            if backend == "mag":
+                combo.addItem(i18n.tr("Luma (BT.709 标准)"), "luma")
+            else:
+                for key, _, label in INSPECTION_MODES:
+                    combo.addItem(i18n.tr(label), key)
+                saved_mode = self.cfg.get(cfg_key, "oklch")
+                idx = combo.findData(saved_mode)
+                combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.setEnabled(backend != "mag")
+            combo.blockSignals(False)
 
     def _update_grayscale_screen_options(self, backend):
         """Native can target one screen; Mag is always system-wide."""
@@ -245,12 +253,19 @@ class AppearancePanelMixin:
                 pass
         return items
 
+    def _update_grayscale_present_mode_options(self, backend):
+        combo = getattr(self, "combo_grayscale_present_mode", None)
+        if combo is None:
+            return
+        combo.setEnabled(backend != "mag")
+
     def _on_grayscale_backend_changed(self, text):
         backend = self.combo_grayscale_backend.currentData()
         if not backend:
             backend = "mag" if "Mag" in text else "dcomp"
         self._update_grayscale_mode_options(backend)
         self._update_grayscale_screen_options(backend)
+        self._update_grayscale_present_mode_options(backend)
         self._update_grayscale_backend_note()
         self.save_settings()
 
@@ -267,7 +282,7 @@ class AppearancePanelMixin:
             ))
         else:
             lbl.setText(i18n.tr(
-                "DComp 显存直通提供零拷贝低延迟的 OKLCh / Luma 渲染；配置局部区域后将按桌面坐标跨屏生效。"
+                "DComp 显存直通提供零拷贝低延迟的 OKLCh / Luma 灰度与明度分层、饱和度热力图、色盲模拟、实时水平镜像；配置局部区域后将按桌面坐标跨屏生效。"
             ))
 
     def _read_grayscale_region_entries(self) -> list[dict]:
@@ -314,9 +329,20 @@ class AppearancePanelMixin:
                 self.lbl_fullscreen_grayscale_status,
                 "success" if fs_active else "muted",
             )
+        from core.dcomp_grayscale import INSPECTION_MODE_SHORT_LABELS
+
+        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
+        fs_mode_key = "luma" if backend == "mag" else self.cfg.get("grayscaleFilterMode", "oklch")
+        rg_mode_key = "luma" if backend == "mag" else self.cfg.get("regionGrayscaleFilterMode", "oklch")
+        fs_mode_disp = i18n.tr(INSPECTION_MODE_SHORT_LABELS.get(fs_mode_key, "OKLCh 灰度"))
+        rg_mode_disp = i18n.tr(INSPECTION_MODE_SHORT_LABELS.get(rg_mode_key, "OKLCh 灰度"))
         if hasattr(self, "lbl_fullscreen_grayscale_sub"):
             self.lbl_fullscreen_grayscale_sub.setText(
-                i18n.tr("伪全屏覆盖所选屏幕（底部留极窄边缘防卡顿） · 快捷键：{key}", key=fs_key_disp)
+                i18n.tr(
+                    "模式：{mode} · 伪全屏覆盖所选屏幕 · 快捷键：{key}",
+                    mode=fs_mode_disp,
+                    key=fs_key_disp,
+                )
             )
         if hasattr(self, "btn_toggle_fullscreen_grayscale"):
             self.btn_toggle_fullscreen_grayscale.setText(
@@ -338,7 +364,12 @@ class AppearancePanelMixin:
         if hasattr(self, "lbl_region_grayscale_sub"):
             scope_text = self._format_grayscale_region_text()
             self.lbl_region_grayscale_sub.setText(
-                i18n.tr("无边框穿透窗口 ({scope}) · 快捷键：{key}", scope=scope_text, key=rg_key_disp)
+                i18n.tr(
+                    "模式：{mode} · 无边框穿透窗口 ({scope}) · 快捷键：{key}",
+                    mode=rg_mode_disp,
+                    scope=scope_text,
+                    key=rg_key_disp,
+                )
             )
         if hasattr(self, "btn_toggle_region_grayscale"):
             self.btn_toggle_region_grayscale.setText(
@@ -1461,6 +1492,15 @@ class AppearancePanelMixin:
         row_opacity.addWidget(self.lbl_opacity)
         grid_scale.addLayout(row_opacity, 1, 1)
 
+        grid_scale.addWidget(QLabel(i18n.tr("界面动效")), 2, 0)
+        self.combo_animation_mode = NonScrollComboBox()
+        self.combo_animation_mode.setAccessibleName(i18n.tr("界面动效"))
+        self.combo_animation_mode.addItem(i18n.tr("标准"), "standard")
+        self.combo_animation_mode.addItem(i18n.tr("极速"), "fast")
+        self.combo_animation_mode.addItem(i18n.tr("无动效"), "off")
+        self.combo_animation_mode.currentIndexChanged.connect(self.save_settings)
+        grid_scale.addWidget(self.combo_animation_mode, 2, 1)
+
         cl_scale.addLayout(grid_scale)
         page_interface.addWidget(card_scale)
 
@@ -1845,15 +1885,25 @@ class AppearancePanelMixin:
         self.combo_grayscale_screen.currentTextChanged.connect(self.save_settings)
         grid_gray.addWidget(self.combo_grayscale_screen, 0, 1)
 
-        grid_gray.addWidget(QLabel(i18n.tr("灰度模式")), 1, 0)
+        from core.dcomp_grayscale import INSPECTION_MODES
+
+        grid_gray.addWidget(QLabel(i18n.tr("全屏默认模式")), 1, 0)
         self.combo_grayscale_mode = NonScrollComboBox()
-        self.combo_grayscale_mode.addItem(i18n.tr("OKLCh (感知均匀)"), "oklch")
-        self.combo_grayscale_mode.addItem(i18n.tr("Luma (BT.709 标准)"), "luma")
-        self.combo_grayscale_mode.setToolTip(i18n.tr("OKLCh 更接近人眼感知；Luma 是标准亮度转换"))
+        for key, _, label in INSPECTION_MODES:
+            self.combo_grayscale_mode.addItem(i18n.tr(label), key)
+        self.combo_grayscale_mode.setToolTip(i18n.tr("OKLCh / Luma 为灰度模式；明度分层、饱和度热力图、色盲模拟与水平镜像仅 DComp 后端支持"))
         self.combo_grayscale_mode.currentTextChanged.connect(self.save_settings)
         grid_gray.addWidget(self.combo_grayscale_mode, 1, 1)
 
-        grid_gray.addWidget(QLabel(i18n.tr("渲染方式")), 2, 0)
+        grid_gray.addWidget(QLabel(i18n.tr("区域默认模式")), 2, 0)
+        self.combo_region_grayscale_mode = NonScrollComboBox()
+        for key, _, label in INSPECTION_MODES:
+            self.combo_region_grayscale_mode.addItem(i18n.tr(label), key)
+        self.combo_region_grayscale_mode.setToolTip(i18n.tr("设置开启区域检视滤镜时默认进入的模式，与全屏默认模式相互独立"))
+        self.combo_region_grayscale_mode.currentTextChanged.connect(self.save_settings)
+        grid_gray.addWidget(self.combo_region_grayscale_mode, 2, 1)
+
+        grid_gray.addWidget(QLabel(i18n.tr("渲染方式")), 3, 0)
         self.combo_grayscale_backend = NonScrollComboBox()
         self.combo_grayscale_backend.addItem(i18n.tr("OKLCh (DComp 显存直通)"), "dcomp")
         self.combo_grayscale_backend.addItem(i18n.tr("系统 Luma (Mag)"), "mag")
@@ -1861,7 +1911,22 @@ class AppearancePanelMixin:
             i18n.tr("OKLCh (DComp 显存直通)：DirectComposition 低延迟渲染，支持 OKLCh / Luma 与多区域（推荐）；\n"
             "系统 Luma (Mag)：Windows 硬件颜色矩阵，仅支持 BT.709 亮度。"))
         self.combo_grayscale_backend.currentTextChanged.connect(self._on_grayscale_backend_changed)
-        grid_gray.addWidget(self.combo_grayscale_backend, 2, 1)
+        grid_gray.addWidget(self.combo_grayscale_backend, 3, 1)
+
+        from core.dcomp_grayscale import DCOMP_PRESENT_MODES
+
+        grid_gray.addWidget(QLabel(i18n.tr("DComp 呈现方式")), 4, 0)
+        self.combo_grayscale_present_mode = NonScrollComboBox()
+        for key, _, label in DCOMP_PRESENT_MODES:
+            self.combo_grayscale_present_mode.addItem(i18n.tr(label), key)
+        self.combo_grayscale_present_mode.setToolTip(
+            i18n.tr(
+                "标准分层 (GDI 兼容，默认)：兼容性最稳；\n"
+                "显存直通 (DirectComposition SwapChain)：纯 GPU 合成呈现，当分层 GDI 在特定驱动或数位板下出现异常时可切换尝试。"
+            )
+        )
+        self.combo_grayscale_present_mode.currentTextChanged.connect(self.save_settings)
+        grid_gray.addWidget(self.combo_grayscale_present_mode, 4, 1)
 
         cl_gray.addLayout(grid_gray)
 

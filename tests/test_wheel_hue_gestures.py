@@ -621,3 +621,62 @@ def test_all_wheels_share_mapped_color_and_lock_on_alternating_hue_edits(w):
             for peer in wheels:
                 assert peer.get_color() == w.current_rgb, (space, wheel.wheel_mode, peer.wheel_mode)
             assert w.wheel_panels['lch'].wheel.native_color_values()[1] == w.color_state.current.oklch
+
+
+def test_wheel_shift_snap_slice_damping_and_ring_wheel_nudge(app):
+    from PyQt6.QtGui import QWheelEvent
+
+    wheel = ColorWheel()
+    wheel.cfg["flipColorWheelHorizontally"] = False
+    wheel.resize(400, 400)
+    wheel.set_wheel_mode("hsv-square")
+    wheel.set_hsv(20.0, 50.0, 80.0)
+    cx, cy, _, outer, inner, r = wheel.get_wheel_geometry()
+
+    # 1) Shift ring drag snaps hue to nearest 15 deg multiple.
+    angle = math.radians(30.0 + 37.0)  # raw hue ~37 deg -> snap 30 deg
+    radius = (outer + inner) / 2.0
+    px, py = cx + radius * math.cos(angle), cy - radius * math.sin(angle)
+    wheel.dragging = "hue"
+    wheel.handle_hue_drag(px, py, cx, cy, snap_deg=15.0)
+    assert wheel._drag_ring_hue == pytest.approx(30.0, abs=1e-6)
+    wheel.end_drag()
+
+    # 2) Inner slice Shift damping reduces pointer delta to 0.25x.
+    wheel.dragging = "hsv-square"
+    wheel._drag_at(cx, cy, cx, cy, r, shift=False)
+    s0, v0 = wheel.s, wheel.v
+    wheel._drag_at(cx, cy, cx, cy, r, shift=True)
+    wheel._drag_at(cx + 40.0, cy, cx, cy, r, shift=True)
+    s_damped = wheel.s
+    wheel._clear_drag_anchor()
+    wheel.dragging = "hsv-square"
+    wheel._drag_at(cx, cy, cx, cy, r, shift=False)
+    wheel._drag_at(cx + 40.0, cy, cx, cy, r, shift=False)
+    s_normal = wheel.s
+    assert abs(s_damped - s0) == pytest.approx(abs(s_normal - s0) * 0.25, abs=1.5)
+    wheel.end_drag()
+
+    # 3) Outer ring wheelEvent nudges ±5° (±1° with Shift), ignores Ctrl+Wheel.
+    wheel.set_hsv(100.0, 60.0, 80.0)
+    ring_pt = QPointF(_ring_point(wheel, 100.0))
+
+    def _send_wheel(delta_y: int, mods):
+        ev = QWheelEvent(
+            ring_pt, ring_pt, QPoint(0, 0), QPoint(0, delta_y),
+            Qt.MouseButton.NoButton, mods, Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        wheel.wheelEvent(ev)
+        return ev
+
+    ev_ctrl = _send_wheel(120, Qt.KeyboardModifier.ControlModifier)
+    assert not ev_ctrl.isAccepted()
+    assert wheel.h == pytest.approx(100.0, abs=0.5)
+
+    ev_norm = _send_wheel(120, Qt.KeyboardModifier.NoModifier)
+    assert ev_norm.isAccepted()
+    assert wheel.h == pytest.approx(105.0, abs=0.5)
+
+    ev_shift = _send_wheel(-120, Qt.KeyboardModifier.ShiftModifier)
+    assert ev_shift.isAccepted()
+    assert wheel.h == pytest.approx(104.0, abs=0.5)

@@ -349,3 +349,50 @@ def test_reset_clears_initialised_mapping():
     result = c.ingest_poll(PhysicalPaletteSnapshot(FG, BG))
     assert result.active_slot_changed is False
     assert result.colors[0]["index"] == 1
+
+
+def test_plan_write_inactive_slot_updates_sub_without_activating():
+    red = (255, 0, 0)
+    blue = (0, 0, 255)
+    green = (0, 255, 0)
+    c = SwapSlotCoordinator()
+    seed = c.seed_palette(red, blue, active_slot=0)
+    c.commit_write(seed)
+
+    plan = c.plan_write(1, green, activate=False)
+    assert plan.target_active_slot == 0
+    assert plan.write_main is False
+    assert plan.write_sub is True
+    assert plan.main_rgb is None
+    assert plan.sub_rgb == green
+    assert plan.swap_picker is False
+    assert plan.is_noop is False
+
+    c.commit_write(plan)
+    assert c.active_slot == 0
+    assert c._raw_main == red
+    assert c._raw_sub == green
+    assert c._slot_rgb == {0: red, 1: green}
+
+    # Transparent inactive write is a no-op and never flips active slot.
+    tplan = c.plan_write(1, green, transparent=True, activate=False)
+    assert tplan.is_noop is True
+    assert tplan.target_active_slot == 0
+
+
+def test_inactive_write_before_initialization_does_not_skip_first_poll():
+    green = (0, 255, 0)
+    red = (255, 0, 0)
+    blue = (0, 0, 255)
+    c = SwapSlotCoordinator()
+    plan = c.plan_write(1, green, activate=False)
+    c.commit_write(plan)
+    assert c._initialized is False
+
+    result = c.ingest_poll(PhysicalPaletteSnapshot(red, blue))
+    assert result.active_slot == 0
+    assert result.active_slot_changed is False
+    assert result.colors == [
+        {"r": red[0], "g": red[1], "b": red[2], "index": 0, "transparent": False},
+        {"r": blue[0], "g": blue[1], "b": blue[2], "index": 1},
+    ]

@@ -172,6 +172,45 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
         add(f"外观信息: <获取失败: {exc}>")
     add("")
 
+    # ── 检视滤镜 ─────────────────────────────────────────────────────────
+    add("[检视滤镜 Filter]")
+    try:
+        cfgd = cfg or {}
+        regions_cfg = cfgd.get("grayscaleFilterRegions")
+        region_count = len(regions_cfg) if isinstance(regions_cfg, list) else 0
+        add(
+            f"backend={cfgd.get('grayscaleFilterBackend', 'dcomp')}"
+            f" | presentMode={cfgd.get('grayscaleDcompPresentMode', 'gdi')}"
+            f" | fsMode={cfgd.get('grayscaleFilterMode', 'oklch')}"
+            f" | regionMode={cfgd.get('regionGrayscaleFilterMode', 'oklch')}"
+            f" | screen={cfgd.get('grayscaleFilterScreen', 'all')}"
+            f" | regions={region_count}"
+        )
+        for attr, label in (
+            ("grayscale_overlay", "fullscreen"),
+            ("region_grayscale_overlay", "region"),
+        ):
+            ctrl = getattr(mixin, attr, None) if mixin is not None else None
+            if ctrl is None:
+                continue
+            status_fn = getattr(ctrl, "status_lite", None)
+            if callable(status_fn):
+                _safe(lambda fn=status_fn: _fmt_dict(fn()), label, lines)
+            else:
+                parts = [
+                    f"class={type(ctrl).__name__}",
+                    f"available={getattr(ctrl, 'is_available', '?')}",
+                    f"active={getattr(ctrl, 'is_active', '?')}",
+                    f"healthy={getattr(ctrl, 'is_healthy', '?')}",
+                ]
+                err_txt = getattr(ctrl, "last_error", "")
+                if err_txt:
+                    parts.append(f"lastError={err_txt}")
+                add(f"{label}: {'; '.join(parts)}")
+    except Exception as exc:  # noqa: BLE001 — diagnostics must never raise
+        add(f"滤镜信息: <获取失败: {exc}>")
+    add("")
+
     # ── 同步 ─────────────────────────────────────────────────────────────
     add("[同步 Sync]")
     if sync_thread is None:

@@ -102,6 +102,54 @@ def show_color_context_menu(owner, color) -> None:
     build_color_menu(owner, color).exec(QCursor.pos())
 
 
+def _entry_with_source(color, parent, precise_color: Color | None) -> dict:
+    r, g, b = color.red(), color.green(), color.blue()
+    entry: dict = {"rgb": [r, g, b]}
+    if precise_color is not None:
+        space = getattr(precise_color, "source_space", None)
+        values = getattr(precise_color, "source_values", None)
+        if space and values is not None:
+            try:
+                entry["s"] = str(space)
+                entry["v"] = [float(x) for x in values]
+                return entry
+            except (TypeError, ValueError):
+                pass
+    store = getattr(parent, "_color_source_store", None) or {}
+    stored = store.get(f"#{r:02x}{g:02x}{b:02x}")
+    if stored and stored.get("s") and isinstance(stored.get("v"), (list, tuple)):
+        entry["s"] = stored["s"]
+        entry["v"] = list(stored["v"])
+    return entry
+
+
+def populate_add_to_group_menu(menu: QMenu, host, color, *, precise_color: Color | None = None) -> None:
+    """Append an 'Add to color group' submenu when *host* provides a store."""
+    if host is None:
+        return
+    store = getattr(host, "color_groups_store", None)
+    if store is None:
+        return
+    entry = _entry_with_source(color, host, precise_color)
+    allow_dup = bool((getattr(host, "cfg", None) or {}).get("colorGroupsAllowDuplicates", False))
+
+    menu.addSeparator()
+    sub = menu.addMenu(i18n.tr("添加到颜色组"))
+    groups = store.groups
+    for grp in groups:
+        gid = grp["id"]
+        sub.addAction(
+            grp["name"],
+            lambda gid=gid, e=dict(entry): store.add_color(gid, e, allow_duplicates=allow_dup),
+        )
+    if groups:
+        sub.addSeparator()
+    sub.addAction(
+        i18n.tr("新建颜色组并添加…"),
+        lambda e=dict(entry): store.create_group_with_colors(None, [e]),
+    )
+
+
 def build_color_menu(owner, color) -> QMenu:
     """Build the right-click copy menu for a swatch colour.
 
@@ -127,4 +175,5 @@ def build_color_menu(owner, color) -> QMenu:
                 f"{i18n.tr(f'复制 {label}')}: {value}",
                 _copy_text(value),
             )
+    populate_add_to_group_menu(menu, getattr(owner, "_parent", None), color, precise_color=color_obj)
     return menu

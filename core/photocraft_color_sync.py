@@ -1397,11 +1397,41 @@ class PhotoCraftSync:
         *,
         force_slot_sync: bool = False,
         transparent: bool = False,
+        activate: bool = True,
     ) -> bool:
-        """Write Colorink slot 0 (fg) or 1 (bg) and make it PhotoCraft's active
-        painting ``foreground`` (parking the other slot in ``background``)."""
+        """Write Colorink slot 0 (fg) or 1 (bg).
+
+        When *activate* is ``True`` (default), the slot becomes PhotoCraft's
+        active painting ``foreground`` (parking the other slot in
+        ``background``).  When *activate* is ``False`` for the non-active
+        slot, only ``background`` is updated.
+        """
         r8, g8, b8 = clamp8(r), clamp8(g), clamp8(b)
         idx = 0 if int(color_index) == 0 else 1
+        if not activate and idx != self.coordinator.active_slot:
+            if transparent:
+                return False
+            unit = rgb_to_unit_list(r, g, b, source_space, source_values)
+            plan = self.coordinator.plan_write(
+                idx, (r8, g8, b8), transparent=False, slot_change=False, activate=False,
+            )
+            if plan.is_noop:
+                return True
+            ok, _ = self._rpc(
+                "engine.execute",
+                {"command": "tools.setColors", "params": {"background": unit}},
+                allow_retry=False,
+            )
+            if ok:
+                self.coordinator.commit_write(plan)
+                rgb_dict = {"r": r8, "g": g8, "b": b8, "index": idx}
+                if idx == 0:
+                    self._cached_fg = rgb_dict
+                else:
+                    self._cached_bg = rgb_dict
+                self._cached_slot_units[idx] = list(unit)
+                self.note_color_applied()
+            return ok
         if transparent:
             if idx != self.active_slot and not self.set_active_slot(idx):
                 return False

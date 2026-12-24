@@ -35,13 +35,14 @@ _FLAGS = (
     "showSvLockButton", "showColorCompare", "showColorValueReadout", "swatchBarWideForeground",
     "showModuleSwitchButton", "flipColorWheelHorizontally", "hideHueRing",
     "floatingWheelShowSwatches", "floatingWheelShowButtons", "slidersTabs",
-    "mixerStepped", *(f"showSliders{g}" for g in config.SLIDER_GROUPS),
+    "mixerStepped", "mixingPadStepped", *(f"showSliders{g}" for g in config.SLIDER_GROUPS),
 )
 _RANGES = {
     "sliderSameSpace": (2, 20), "sliderDiffSpace": (2, 30), "panelTopGap": (0, 30),
-    "sliderScrollStep": (1, 10), "historyColumns": (3, 16), "historyRows": (1, 8),
+    "sliderScrollStep": (1, 10), "historyColumns": (3, 24), "historyRows": (1, 48),
     "mixerRows": (1, 20), "mixerRowHeight": (12, 28), "mixerRowSpacing": (0, 16),
-    "mixerSteps": (2, 32), **{config.slider_order_key(g): (0, 100) for g in config.SLIDER_GROUPS},
+    "mixerSteps": (2, 32), "shadingRampSteps": (5, 9), "shadingRampHueShift": (-90, 90),
+    "mixingPadGridSize": (3, 9), **{config.slider_order_key(g): (0, 100) for g in config.SLIDER_GROUPS},
 }
 _MODES = {
     "workspaceView": ("wheel", "lab"),
@@ -50,14 +51,34 @@ _MODES = {
     "visualizerMode": ("lab", "oklab"), "labViewShape": ("square", "disc"),
     "labHarmonyMode": HARMONY_MODE_OFFSETS, "colorSpaceModule": registry.WHEEL_MODULES,
     "previewBoxPosition": ("top-left", "bottom-left"), "ringlessControlsSide": ("left", "right"),
-    "ringlessControlBarPosition": ("top", "bottom"), "mixerColorSpace": ("srgb", "lab", "oklab", "oklch"),
-    "colorValueReadoutMode": ("rgb", "hsv", "hls", "lab", "oklab", "oklch", "hex"),
+    "ringlessControlBarPosition": ("top", "bottom"), "mixerColorSpace": ("srgb", "lab", "oklab", "oklch", "pigment"),
+    "colorValueReadoutMode": ("rgb", "hsv", "hls", "lab", "oklab", "oklch", "hex", "contrast"),
+    "shadingRampPreset": ("warm_light", "cool_light", "neutral", "custom"),
+    "mixingPadColorSpace": ("pigment", "oklab", "srgb"),
 }
 _ORDERS = {"wheelModuleOrder": registry.WHEEL_MODULES, "wheelModuleTabs": registry.WHEEL_MODULES,
            "labVisualizerOrder": _MODES["visualizerMode"],
            "labVisualizerTabs": _MODES["visualizerMode"]}
 _KEYS = (*_FLAGS, *_RANGES, *_MODES, *_ORDERS, store.FLOATING_KEY, "floatingWheelPageOptions", BAR_ELEMENTS)
 _OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS)
+# Keys added after v1 presets shipped stay optional on import so older presets keep loading.
+_COMPAT_OPTIONAL = frozenset({
+    "labVisualizerTabs",
+    "swatchBarWideForeground",
+    BAR_ELEMENTS,
+    "showSlidersColorGroups",
+    "orderSlidersColorGroups",
+    "showSlidersShadingRamp",
+    "orderSlidersShadingRamp",
+    "showSlidersMixingPad",
+    "orderSlidersMixingPad",
+    "shadingRampSteps",
+    "shadingRampPreset",
+    "shadingRampHueShift",
+    "mixingPadColorSpace",
+    "mixingPadStepped",
+    "mixingPadGridSize",
+})
 
 
 def capture(cfg: dict) -> dict:
@@ -177,7 +198,7 @@ def valid_snapshot(s):
     if not isinstance(s, dict):
         return False
     # Older snapshots can omit these settings. Validate them whenever present.
-    required = set(_KEYS) - {"labVisualizerTabs", "swatchBarWideForeground", BAR_ELEMENTS}
+    required = set(_KEYS) - _COMPAT_OPTIONAL
     if required - s.keys() or s.keys() - (set(_KEYS) | set(_OPTIONAL)):
         return False
     if not flip.valid_groups(s.get(flip.KEY, [])) or not _valid_wheel_options(s["floatingWheelPageOptions"]):
@@ -192,9 +213,9 @@ def valid_snapshot(s):
         return False
     if any(type(s[k]) is not bool for k in _FLAGS if k in s):
         return False
-    if any(type(s[k]) is not int or not lo <= s[k] <= hi for k, (lo, hi) in _RANGES.items()):
+    if any(type(s[k]) is not int or not lo <= s[k] <= hi for k, (lo, hi) in _RANGES.items() if k in s):
         return False
-    if any(not isinstance(s[k], str) or s[k] not in choices for k, choices in _MODES.items()):
+    if any(not isinstance(s[k], str) or s[k] not in choices for k, choices in _MODES.items() if k in s):
         return False
     for key, choices in _ORDERS.items():
         if key not in s:

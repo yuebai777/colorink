@@ -12,7 +12,12 @@ import ctypes.wintypes as wintypes
 import threading
 import time
 
-from core.dcomp_grayscale import DCompGrayscaleController, _parse_region_rect
+from core.dcomp_grayscale import (
+    VALID_DCOMP_PRESENT_MODES,
+    VALID_INSPECTION_MODES,
+    DCompGrayscaleController,
+    _parse_region_rect,
+)
 
 
 class _MAGCOLOREFFECT(ctypes.Structure):
@@ -203,8 +208,7 @@ def enumerate_physical_monitor_rects(user32=None) -> list[tuple[int, int, int, i
 
     try:
         from PyQt6.QtGui import QGuiApplication
-        from PyQt6.QtWidgets import QApplication
-        app = QApplication.instance()
+        app = QGuiApplication.instance()
         if isinstance(app, QGuiApplication):
             screens = list(app.screens())
             if screens:
@@ -496,7 +500,9 @@ class WindowedMagGrayscale:
         )
         if not host:
             return None
-        user32.SetLayeredWindowAttributes(host, 0, 255, _LWA_ALPHA)
+        if not user32.SetLayeredWindowAttributes(host, 0, 255, _LWA_ALPHA):
+            user32.DestroyWindow(host)
+            return None
         mag_hwnd = user32.CreateWindowExW(
             0,
             "Magnifier",
@@ -720,7 +726,7 @@ class RegionGrayscaleController:
         region: tuple[int, int, int, int] | list | dict | None = None,
         regions: list | tuple | None = None,
     ) -> None:
-        self._mode = mode if mode in ("oklch", "luma") else "oklch"
+        self._mode = mode if mode in VALID_INSPECTION_MODES else "oklch"
         self._preferred_backend = (
             backend if backend in ("auto", "dcomp", "mag") else "auto"
         )
@@ -850,11 +856,35 @@ class RegionGrayscaleController:
             self._dcomp.prepare()
 
     def set_mode(self, mode: str) -> None:
-        if mode not in ("oklch", "luma"):
+        if mode not in VALID_INSPECTION_MODES:
             mode = "oklch"
         self._mode = mode
         if self._dcomp.is_available:
             self._dcomp.set_mode(mode)
+
+    @property
+    def present_mode(self) -> str:
+        return self._dcomp.present_mode
+
+    def set_present_mode(self, mode: str) -> None:
+        norm = mode if mode in VALID_DCOMP_PRESENT_MODES else "gdi"
+        if self._dcomp.is_available:
+            self._dcomp.set_present_mode(norm)
+
+    def status_lite(self) -> dict:
+        return {
+            "available": self.is_available,
+            "active": self.is_active,
+            "healthy": self.is_healthy,
+            "preferredBackend": self._preferred_backend,
+            "activeBackend": self.active_backend_name,
+            "mode": self._mode,
+            "presentMode": self.present_mode,
+            "target": self._target,
+            "regionCount": len(self.regions),
+            "lastError": self.last_error,
+            "dcompStats": self._dcomp.get_stats() if self._dcomp.is_available else {},
+        }
 
     def set_target(self, target: str | int) -> None:
         self._target = str(target or "all")
@@ -881,9 +911,14 @@ class RegionGrayscaleController:
                 return ok
             return True
 
+        dcomp_only = self._mode not in ("oklch", "luma")
+        if dcomp_only and self._preferred_backend == "mag":
+            self.last_error = "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。"
+            return False
+
         if self._preferred_backend == "mag":
             engines = [self._mag]
-        elif self._preferred_backend == "dcomp":
+        elif self._preferred_backend == "dcomp" or dcomp_only:
             engines = [self._dcomp]
         else:
             engines = [self._dcomp, self._mag]
@@ -899,7 +934,10 @@ class RegionGrayscaleController:
                 return True
             self.last_error = engine.last_error
 
-        if not self.last_error:
+        if dcomp_only:
+            msg = "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。"
+            self.last_error = f"{msg} ({self.last_error})" if self.last_error else msg
+        elif not self.last_error:
             self.last_error = "所选区域灰度后端不可用"
         return False
 

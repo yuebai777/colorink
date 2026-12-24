@@ -34,6 +34,7 @@ from ui.color_session import (
     session_of,
 )
 from ui.ringless_mode import RINGLESS_ACTIVE_BORDER, RINGLESS_INACTIVE_BORDER
+from ui.panels.transitions import PulseAnimator
 from ui.transparent_swatch import TransparentTile
 from ui.widgets.color_value_readout import ColorValueReadout
 from ui.widgets.picker_icon_button import PickerIconButton
@@ -61,6 +62,7 @@ class _SwatchStrip(QWidget):
         self.active_border_color = QColor(RINGLESS_ACTIVE_BORDER)
         self.inactive_border_color = QColor(RINGLESS_INACTIVE_BORDER)
         self._compare = _cmp.CompareAnimator(self)
+        self._pulse = PulseAnimator(self)
         self._trans_tile = TransparentTile(self)
         self._trans_tile.clicked.connect(self._panel._dispatch_transparent)
         # TransparentTile reads these from its parent widget.
@@ -154,6 +156,17 @@ class _SwatchStrip(QWidget):
         self.active_slot = "bg" if active_slot == "bg" else "fg"
         self.update()
         self._trans_tile.update()
+
+    def trigger_pulse(
+        self,
+        slot: str | None = None,
+        color: QColor | str | None = None,
+        *,
+        duration_ms: int = 140,
+    ) -> bool:
+        target_slot = slot if slot in ("fg", "bg") else self.active_slot
+        pulse_color = color if color is not None else self.active_border_color
+        return self._pulse.trigger(pulse_color, duration_ms=duration_ms, slot=target_slot)
 
     def set_compare_state(
         self, color: QColor | None, active: bool, *, animate: bool = True,
@@ -279,6 +292,17 @@ class _SwatchStrip(QWidget):
             # Paint the background swatch first so the active one reads on top.
             self._paint_swatch(painter, bg_rect, self.bg_color, bg_active)
             self._paint_swatch(painter, fg_rect, self.fg_color, fg_active)
+            if self._pulse.active and self._pulse.strength > 0.01:
+                s = self._pulse.strength
+                slot = self._pulse.slot if self._pulse.slot in ("fg", "bg") else self.active_slot
+                target = fg_rect if slot == "fg" else bg_rect
+                if target.isValid() and target.width() > 0 and target.height() > 0:
+                    radius = 1.0 if self._swatch_shape == "square" else self._swatch_radius
+                    c = QColor(self._pulse.color or self.active_border_color)
+                    c.setAlpha(int(round(225 * s)))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(c, 1.5 + 1.5 * s))
+                    painter.drawRoundedRect(target.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         finally:
             painter.end()
 
@@ -409,6 +433,16 @@ class SwatchBarPanel(QWidget):
             swatch_shape)
         if swatch_shape in ("circle", "square"):
             self._swatch_shape = swatch_shape
+
+    def trigger_pulse(
+        self,
+        slot: str | None = None,
+        color: QColor | str | None = None,
+        *,
+        duration_ms: int = 140,
+    ) -> bool:
+        """Forward a decaying swatch pulse to the inner strip."""
+        return self._strip.trigger_pulse(slot=slot, color=color, duration_ms=duration_ms)
 
     def set_sv_lock_state(self, enabled: bool, tooltip: str = "") -> None:
         self.btn_sv_lock.blockSignals(True)

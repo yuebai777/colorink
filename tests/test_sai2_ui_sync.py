@@ -736,16 +736,20 @@ def test_sync_succeeds_when_only_wheel_is_visible(monkeypatch):
     ])
     written = {}
     monkeypatch.setattr(ui.sai2_brush_link, "_write_memory",
-                        lambda h, addr, data: written.setdefault(addr, data) is not None)
+                        lambda h, addr, data: written.setdefault(addr, bytes(data)) is not None)
     posted = []
     monkeypatch.setattr(ui._user32, "PostMessageW",
                         lambda hwnd, msg, wp, lp: posted.append((hwnd, msg, lp)) or 1)
-    monkeypatch.setattr(ui.time, "sleep", lambda _: None)
+    invalidated = []
+    monkeypatch.setattr(ui._user32, "InvalidateRect",
+                        lambda hwnd, rect, erase: invalidated.append((hwnd, erase)) or 1)
 
     assert s.sync(fake, (255, 0, 0)) is True
-    assert len(written) == 3
-    assert len(posted) == 2
+    assert list(written.keys()) == [fake._color_addr - 0x20]
+    assert len(written[fake._color_addr - 0x20]) == 12
+    assert len(posted) == 1
     assert posted[0][0] == 0x2000
+    assert invalidated == [(0x2000, False)]
 
 
 # ── verified dual-slot picker helpers ─────────────────────────────────────
@@ -865,5 +869,403 @@ def test_sync_sub_picker_writes_fields_and_opaque_alpha(monkeypatch):
     expected = b"".join(ui.pack_field(v) for v in ui.fields_for("hsv", rgb))
     expected += ui.pack_field(1.0)
     assert written == [(fake._layout.sub_picker_addr, expected)]
+
+
+# ── structural Color-panel discovery & atomic fast sync ──────────────────
+def _sai2_color_panel_children(*, rgb_visible=False, hsl_mode=False):
+    """Build a realistic SAI2 Color-panel direct-children list (hidden RGB/L)."""
+    v_vis = not hsl_mode
+    l_vis = hsl_mode
+    return [
+        (0x101, (1995, 344, 2235, 374), "", True),    # mode toolbar
+        (0x102, (2017, 379, 2267, 629), "", True),    # real Color Wheel (250x250)
+        (0x103, (1990, 634, 2294, 635), "", True),    # separator
+        (0x201, (1990, 344, 1990, 344), "R", rgb_visible),
+        (0x202, (2014, 600, 2253, 636), "", rgb_visible),
+        (0x203, (2256, 600, 2289, 623), "012", rgb_visible),
+        (0x204, (1990, 344, 1990, 344), "G", rgb_visible),
+        (0x205, (2014, 636, 2253, 672), "", rgb_visible),
+        (0x206, (2256, 636, 2289, 659), "201", rgb_visible),
+        (0x207, (1990, 344, 1990, 344), "B", rgb_visible),
+        (0x208, (2014, 672, 2253, 708), "", rgb_visible),
+        (0x209, (2256, 672, 2289, 695), "066", rgb_visible),
+        (0x301, (1995, 640, 2011, 663), "H", True),
+        (0x302, (2014, 640, 2253, 676), "", True),
+        (0x303, (2256, 640, 2289, 663), "137", True),
+        (0x304, (1995, 676, 2008, 699), "S", True),
+        (0x305, (2014, 676, 2253, 712), "", True),
+        (0x306, (2256, 676, 2289, 699), "081", True),
+        (0x307, (1995, 712, 2010, 735), "V", v_vis),
+        (0x308, (2014, 712, 2253, 748), "", v_vis),
+        (0x309, (2256, 712, 2289, 735), "079", v_vis),
+        (0x310, (1995, 712, 2010, 735), "L", l_vis),
+        (0x311, (2014, 712, 2253, 748), "", l_vis),
+        (0x312, (2256, 712, 2289, 735), "042", l_vis),
+    ]
+
+
+def test_parse_color_panel_children_finds_wheel_and_hidden_rgb_readouts():
+    panel = ui._parse_color_panel_children(_sai2_color_panel_children(rgb_visible=False), panel_hwnd=0x900)
+    assert panel is not None
+    assert panel["structural"] is True
+    assert panel["panel"] == 0x900
+    assert panel["wheel"] == 0x102
+    assert panel["tracks"]["r"] == 0x202
+    assert panel["tracks"]["h"] == 0x302
+    assert panel["readouts"]["r"] == 0x203
+    assert panel["readouts"]["g"] == 0x206
+    assert panel["readouts"]["b"] == 0x209
+    assert panel["readouts"]["v"] == 0x309
+
+
+def test_structural_discovery_ignores_navigator_and_layer_buttons(monkeypatch):
+    kids = _sai2_color_panel_children(rgb_visible=False, hsl_mode=False)
+    decoy_nav = [
+        (0x501, (3855, 27, 4192, 368), "", True),          # Navigator 337x341
+        (0x502, (3855, 373, 4093, 409), "", True),         # Zoom track 238x36
+        (0x503, (3855, 409, 4093, 445), "", True),         # Rotate track 238x36
+    ]
+    decoy_layer = [
+        (0x601, (3594, 102, 3830, 131), "【无质感】", True),
+        (0x602, (3594, 228, 3830, 257), "【无效果】", True),
+    ]
+    fake_pid = 777771
+    ui._PANEL_CACHE.pop(fake_pid, None)
+    parents = {}
+    rects = {}
+    texts = {}
+    vis_map = {}
+    for hwnd, rect, text, vis in decoy_nav:
+        parents[hwnd], rects[hwnd], texts[hwnd], vis_map[hwnd] = 0x500, rect, text, vis
+    for hwnd, rect, text, vis in decoy_layer:
+        parents[hwnd], rects[hwnd], texts[hwnd], vis_map[hwnd] = 0x600, rect, text, vis
+    for hwnd, rect, text, vis in kids:
+        parents[hwnd], rects[hwnd], texts[hwnd], vis_map[hwnd] = 0x900, rect, text, vis
+
+    monkeypatch.setattr(ui, "_all_child_windows", lambda _pid: list(parents.keys()))
+    monkeypatch.setattr(ui, "_class_of", lambda _h: "sflChildWindow")
+    monkeypatch.setattr(ui, "_rect_of", lambda h: rects[h])
+    monkeypatch.setattr(ui, "_text_of", lambda h: texts[h])
+    monkeypatch.setattr(ui._user32, "GetParent", lambda h: parents.get(h, 0))
+    monkeypatch.setattr(ui._user32, "IsWindowVisible", lambda h: vis_map.get(h, False))
+    monkeypatch.setattr(ui._user32, "IsWindow", lambda h: h == 0x900)
+
+    try:
+        controls = ui.discover_controls(fake_pid)
+        assert controls["wheel"] == 0x102
+        assert controls["tracks"]["h"] == 0x302
+        assert ui.detect_mode_by_labels(fake_pid) == "hsv_or_vhsv"
+        assert ui.read_panel_labels(fake_pid) == ("012", "201", "066", "137", "081", "079")
+
+        # Flip visibility from V -> L (user switches SAI2 to HSL).
+        vis_map[0x307] = False
+        vis_map[0x310] = True
+        assert ui.detect_mode_by_labels(fake_pid) == "hsl"
+        assert ui.read_panel_labels(fake_pid) == ("012", "201", "066", "137", "081", "042")
+    finally:
+        ui._PANEL_CACHE.pop(fake_pid, None)
+
+
+def test_fallback_discover_controls_rejects_labeled_buttons_and_keeps_three_tracks(monkeypatch):
+    fake_pid = 777772
+    ui._PANEL_CACHE.pop(fake_pid, None)
+    monkeypatch.setattr(ui, "_discover_color_panel", lambda _pid: None)
+    monkeypatch.setattr(ui, "_visible_sfl_windows", lambda _pid: [
+        (0x701, (3594, 102, 3830, 131), "【无质感】"),
+        (0x702, (3594, 228, 3830, 257), "【无效果】"),
+        (0x703, (2014, 640, 2253, 676), ""),
+        (0x704, (2014, 676, 2253, 712), ""),
+        (0x705, (2014, 712, 2253, 748), ""),
+        (0x706, (3855, 373, 4093, 409), ""),  # stray navigator zoom
+        (0x707, (2017, 379, 2267, 629), ""),  # wheel
+    ])
+    controls = ui.discover_controls(fake_pid)
+    assert controls["wheel"] == 0x707
+    assert list(controls["tracks"].values()) == [0x703, 0x704, 0x705]
+
+
+def test_write_fields_is_atomic_for_contiguous_addresses(monkeypatch):
+    from core import sai2_brush_link
+    fake = _LayoutSync()
+    fake._layout = _picker_layout()
+    writes = []
+    monkeypatch.setattr(
+        sai2_brush_link, "_write_memory",
+        lambda _h, addr, data: writes.append((addr, bytes(data))) or True,
+    )
+    assert ui.SAI2UiSync._write_fields(fake, (0.75, 0.5, 2.0), grey=False) is True
+    assert writes == [(fake._layout.main_picker_addr, struct.pack("<fff", 0.75, 0.5, 2.0))]
+
+    writes.clear()
+    assert ui.SAI2UiSync._write_fields(fake, (0.4, 0.0, 2.0), grey=True) is True
+    assert writes == [(fake._layout.main_picker_addr, struct.pack("<ff", 0.4, 0.0))]
+
+
+def test_trigger_repaint_alternates_coordinates_without_sleeping(monkeypatch):
+    posted = []
+    invalidated = []
+    sleeps = []
+    monkeypatch.setattr(ui._user32, "PostMessageW",
+                        lambda hwnd, msg, wp, lp: posted.append((hwnd, msg, lp)) or 1)
+    monkeypatch.setattr(ui._user32, "InvalidateRect",
+                        lambda hwnd, rect, erase: invalidated.append((hwnd, erase)) or 1)
+    monkeypatch.setattr(ui._user32, "IsWindowVisible", lambda h: h in (0x10, 0x20, 0x21))
+    monkeypatch.setattr(ui.time, "sleep", lambda s: sleeps.append(s))
+
+    controls = {
+        "wheel": 0x10,
+        "tracks": {"r": 0x30, "h": 0x20, "s": 0x21},  # r is hidden
+        "structural": True,
+    }
+    ui.SAI2UiSync._trigger_repaint(controls)
+    ui.SAI2UiSync._trigger_repaint(controls)
+
+    assert sleeps == []
+    assert len(posted) == 2
+    assert posted[0][0] == 0x10 and posted[1][0] == 0x10
+    assert posted[0][2] != posted[1][2]
+    assert (0x30, False) not in invalidated
+    assert (0x10, False) in invalidated
+    assert (0x20, False) in invalidated
+    assert (0x21, False) in invalidated
+
+
+# ── native picker coordinate read-back (clipped V-HSV dead zone) ─────────
+def test_fields_to_native_maps_vhsv_hsv_and_hsl():
+    sp, coords = ui.fields_to_native("vhsv", (0.16, 0.90, 339.0 / 60.0))
+    assert sp == "vhsv" and coords == pytest.approx((339.0, 90.0, 16.0))
+    sp, coords = ui.fields_to_native("hsv", (0.78, 0.60, 129.0 / 60.0))
+    assert sp == "hsv" and coords == pytest.approx((129.0, 60.0, 78.0))
+    assert ui.fields_to_native("hls", (0.5, 0.8, 240.0 / 60.0)) is None
+    sp, coords = ui.fields_to_native("hsl", (0.45, 0.80, 240.0 / 60.0))
+    assert sp == "hls" and coords == pytest.approx((240.0, 45.0, 80.0))
+    # Clamping and hue wrap-around
+    sp, coords = ui.fields_to_native("vhsv", (1.2, -0.1, 6.5))
+    assert sp == "vhsv"
+    assert coords == pytest.approx((30.0, 0.0, 100.0))
+    assert ui.fields_to_native("vhsv", (float("nan"), 0.5, 1.0)) is None
+    assert ui.fields_to_native("vhsv", (0.5, 0.5)) is None
+
+
+def test_poll_native_color_preserves_clipped_vhsv_dead_zone(monkeypatch):
+    s = ui.SAI2UiSync("vhsv")
+    fake = _FakeSync()
+    state = {"fields": (0.16, 0.90, 339.0 / 60.0)}
+    monkeypatch.setattr(ui.SAI2UiSync, "_read_fields",
+                        staticmethod(lambda _sync: state["fields"]))
+
+    # Video cases: clipped dark V-HSV corners all round-trip exactly.
+    cases = [
+        ((339.0, 90.0, 16.0), (41, 0, 0)),
+        ((236.0, 90.0, 14.0), (0, 0, 36)),
+        ((126.0, 90.0, 12.0), (0, 31, 0)),
+    ]
+    for (h, sat, val), rgb in cases:
+        s._last_fields = None
+        state["fields"] = (val / 100.0, sat / 100.0, h / 60.0)
+        native, changed = s.poll_native_color(fake, rgb)
+        assert native is not None
+        assert native[0] == "vhsv"
+        assert native[1] == pytest.approx((h, sat, val))
+        assert changed is False
+
+        # Identical re-poll stays unchanged.
+        native2, changed2 = s.poll_native_color(fake, rgb)
+        assert native2 == native
+        assert changed2 is False
+
+    # Move inside the exact same clipped RGB (41, 0, 0) dead zone -> changed=True.
+    s._last_fields = (0.16, 0.90, 339.0 / 60.0)
+    state["fields"] = (0.16, 0.60, 355.0 / 60.0)
+    native3, changed3 = s.poll_native_color(fake, (41, 0, 0))
+    assert native3[0] == "vhsv"
+    assert native3[1] == pytest.approx((355.0, 60.0, 16.0))
+    assert changed3 is True
+
+    # Stale/mismatched picker fields must never be trusted.
+    state["fields"] = (0.90, 0.90, 2.0)
+    assert s.poll_native_color(fake, (41, 0, 0)) == (None, False)
+
+
+def test_memory_sync_emits_picker_changed_for_same_clipped_rgb():
+    from core.memory_sync import MemorySyncThread
+    from core.sync_backends.base import BackendCapabilities, BaseSyncBackend
+
+    class _StubBackend(BaseSyncBackend):
+        capabilities = BackendCapabilities(mode="sai", dual_slot_write=True, transparent_write=True)
+
+    thread = MemorySyncThread()
+    thread.software_mode = "sai"
+    backend = _StubBackend(thread)
+    emitted = []
+    thread.signals.color_changed.connect(lambda r, g, b, idx: emitted.append((r, g, b, idx)))
+
+    # Initial poll seeds both RGB and native picker source.
+    thread._process_polled_colors(backend, [{
+        "r": 41, "g": 0, "b": 0, "index": 0,
+        "picker_source": ("vhsv", (339.0, 90.0, 16.0)),
+        "picker_changed": False,
+    }])
+    assert emitted == [(41, 0, 0, 0)]
+    assert thread.get_external_picker_source(0, (41, 0, 0)) == ("vhsv", (339.0, 90.0, 16.0))
+
+    # Identical re-poll is deduplicated.
+    thread._process_polled_colors(backend, [{
+        "r": 41, "g": 0, "b": 0, "index": 0,
+        "picker_source": ("vhsv", (339.0, 90.0, 16.0)),
+        "picker_changed": False,
+    }])
+    assert len(emitted) == 1
+
+    # Moving inside the dead zone with identical RGB still emits and updates source.
+    thread._process_polled_colors(backend, [{
+        "r": 41, "g": 0, "b": 0, "index": 0,
+        "picker_source": ("vhsv", (355.0, 60.0, 16.0)),
+        "picker_changed": True,
+    }])
+    assert emitted == [(41, 0, 0, 0), (41, 0, 0, 0)]
+    assert thread.get_external_picker_source(0, (41, 0, 0)) == ("vhsv", (355.0, 60.0, 16.0))
+
+    # Duplicate picker_changed=True poll with same coordinates is deduplicated.
+    thread._process_polled_colors(backend, [{
+        "r": 41, "g": 0, "b": 0, "index": 0,
+        "picker_source": ("vhsv", (355.0, 60.0, 16.0)),
+        "picker_changed": True,
+    }])
+    assert len(emitted) == 2
+
+
+# ── slider thumbs (-iu-rabc) and numeric readouts (-iu-lbal) ─────────────
+def test_slider_values_for_modes_and_keep_hue():
+    assert ui.slider_values_for("vhsv", (220, 40, 40), (0.86, 0.82, 0.0)) == {
+        "r": 220, "g": 40, "b": 40, "h": 0, "s": 82, "v": 86,
+    }
+    assert ui.slider_values_for("hsv", (300, -5, 128), (0.504, 0.496, 359.7 / 60.0)) == {
+        "r": 255, "g": 0, "b": 128, "h": 0, "s": 50, "v": 50,
+    }
+    assert ui.slider_values_for("hsl", (10, 20, 30), (0.42, 0.77, 4.0)) == {
+        "r": 10, "g": 20, "b": 30, "h": 240, "s": 77, "l": 42,
+    }
+    grey = ui.slider_values_for("vhsv", (128, 128, 128), (0.50, 0.0, 2.0), keep_hue=True)
+    assert "h" not in grey
+    assert grey == {"r": 128, "g": 128, "b": 128, "s": 0, "v": 50}
+
+
+def _make_slider_mem(hwnd, wi_addr, obj_addr, *, magic=b"-iu-rabc",
+                     back_hwnd=None, back_wi=None, vmin=0, vmax=100, cur_val=50):
+    wi_buf = bytearray(0x78)
+    struct.pack_into("<Q", wi_buf, 0x70, obj_addr)
+    obj_buf = bytearray(0x90)
+    obj_buf[0:8] = magic
+    struct.pack_into("<QQ", obj_buf, 0x08,
+                     hwnd if back_hwnd is None else back_hwnd,
+                     wi_addr if back_wi is None else back_wi)
+    struct.pack_into("<ii", obj_buf, 0x7C, vmin, vmax)
+    struct.pack_into("<i", obj_buf, 0x8C, cur_val)
+    return {wi_addr: bytes(wi_buf), obj_addr: bytes(obj_buf)}
+
+
+def test_resolve_slider_value_addr_verifies_all_four_invariants(monkeypatch):
+    from core import sai2_brush_link
+    hwnd, wi_addr, obj_addr = 0x2001, 0x2F30000, 0x2EA0000
+    state = {"mem": _make_slider_mem(hwnd, wi_addr, obj_addr, vmax=359, cur_val=223)}
+    monkeypatch.setattr(ui._user32, "GetPropW", lambda h, _name: wi_addr if h == hwnd else None)
+    monkeypatch.setattr(sai2_brush_link, "_read_memory",
+                        lambda _h, addr, size: state["mem"].get(addr, b"")[:size] or None)
+
+    assert ui._resolve_slider_value_addr(1, hwnd, 359) == obj_addr + 0x8C
+
+    for bad_kwargs in (
+        {"magic": b"-iu-xxxx"},
+        {"back_hwnd": 0x9999},
+        {"back_wi": 0x999999},
+        {"vmax": 100},
+        {"cur_val": 400},
+        {"cur_val": -1},
+    ):
+        state["mem"] = _make_slider_mem(hwnd, wi_addr, obj_addr,
+                                        vmax=bad_kwargs.get("vmax", 359),
+                                        cur_val=bad_kwargs.get("cur_val", 223),
+                                        magic=bad_kwargs.get("magic", b"-iu-rabc"),
+                                        back_hwnd=bad_kwargs.get("back_hwnd"),
+                                        back_wi=bad_kwargs.get("back_wi"))
+        assert ui._resolve_slider_value_addr(1, hwnd, 359) is None
+
+
+def test_sync_updates_slider_thumbs_and_numeric_readouts_when_mode_resolved(monkeypatch):
+    from core import sai2_brush_link
+
+    panel = ui._parse_color_panel_children(_sai2_color_panel_children(rgb_visible=False), panel_hwnd=0x900)
+    assert panel is not None
+    vis = {0x900, 0x102, 0x302, 0x303, 0x305, 0x306, 0x308, 0x309}
+    alive = {0x900, 0x102, *panel["tracks"].values(), *panel["readouts"].values()}
+
+    wi_map = {}
+    mem = {}
+    expected_max = {"r": 255, "g": 255, "b": 255, "h": 359, "s": 100, "v": 100, "l": 100}
+    for i, (ch, th) in enumerate(panel["tracks"].items()):
+        wi_addr = 0x3000000 + i * 0x1000
+        obj_addr = 0x4000000 + i * 0x1000
+        wi_map[th] = wi_addr
+        mem.update(_make_slider_mem(th, wi_addr, obj_addr, vmax=expected_max[ch], cur_val=10))
+
+    writes = []
+    texts = []
+    invalidated = []
+    monkeypatch.setattr(ui._user32, "GetPropW", lambda h, _name: wi_map.get(h))
+    monkeypatch.setattr(ui._user32, "IsWindow", lambda h: h in alive)
+    monkeypatch.setattr(ui._user32, "IsWindowVisible", lambda h: h in vis)
+    monkeypatch.setattr(ui._user32, "PostMessageW", lambda *a: 1)
+    monkeypatch.setattr(ui._user32, "InvalidateRect",
+                        lambda h, _r, erase: invalidated.append((h, erase)) or 1)
+    monkeypatch.setattr(ui._user32, "SendMessageTimeoutW",
+                        lambda h, msg, _wp, text, _f, _t, _r: texts.append((h, msg, text)) or 1)
+    monkeypatch.setattr(sai2_brush_link, "_read_memory",
+                        lambda _h, addr, size: mem.get(addr, b"")[:size] or None)
+    monkeypatch.setattr(sai2_brush_link, "_write_memory",
+                        lambda _h, addr, data: writes.append((addr, bytes(data))) or True)
+
+    fake = _FakeSync()
+    fake._handle = 0x1234
+    fake._pid = 42
+    fake._color_addr = 0x140321700
+    s = ui.SAI2UiSync("vhsv")
+    s._controls = panel
+    s._controls_pid = 42
+
+    # 1) Resolved chromatic colour -> updates all 6 thumbs and 6 zero-padded readouts.
+    assert s.sync(fake, (220, 40, 40)) is True
+    slider_writes = {addr: struct.unpack("<i", data)[0] for addr, data in writes if len(data) == 4}
+    assert len(slider_writes) == 6
+    text_by_channel = {
+        ch: txt for ch, rh in panel["readouts"].items()
+        for h, msg, txt in texts if h == rh and msg == ui.WM_SETTEXT
+    }
+    assert text_by_channel["r"] == "220"
+    assert text_by_channel["g"] == "040"
+    assert text_by_channel["b"] == "040"
+    assert set(text_by_channel) == {"r", "g", "b", "h", "s", "v"}
+    # Visible readouts and visible tracks are invalidated; hidden RGB readouts are not.
+    assert (panel["readouts"]["h"], True) in invalidated
+    assert (panel["readouts"]["r"], True) not in invalidated
+    assert (panel["tracks"]["h"], False) in invalidated
+
+    # 2) Grey without explicit hue -> skips H thumb and H readout.
+    writes.clear()
+    texts.clear()
+    assert s.sync(fake, (128, 128, 128)) is True
+    assert panel["readouts"]["h"] not in {h for h, _, _ in texts}
+    slider_writes = {addr: struct.unpack("<i", data)[0] for addr, data in writes if len(data) == 4}
+    assert len(slider_writes) == 5
+
+    # 3) Unresolved auto mode -> leaves slider thumbs and numeric readouts untouched.
+    writes.clear()
+    texts.clear()
+    s_auto = ui.SAI2UiSync("auto")
+    s_auto._controls = panel
+    s_auto._controls_pid = 42
+    assert s_auto.sync(fake, (128, 128, 128)) is True
+    assert texts == []
+    assert [data for _addr, data in writes if len(data) == 4] == []
 
 

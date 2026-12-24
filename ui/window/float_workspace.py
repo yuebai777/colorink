@@ -88,7 +88,7 @@ class FloatScope:
 
     @property
     def face_modules(self):
-        return registry.library_ids()
+        return registry.all_library_ids()
 
     @property
     def face_locked(self):
@@ -145,6 +145,11 @@ _SETTINGS = {
     registry.HISTORY: ('historyRecordOnStroke', 'historyColumns', 'historyRows'),
     registry.MIXER: ('mixerRows', 'mixerRowHeight', 'mixerRowSpacing', 'mixerSteps',
                      'mixerStepped', 'mixerColorSpace'),
+    registry.COLOR_GROUPS: ('colorGroupsCols', 'colorGroupsRows', 'colorGroupsStyle',
+                            'colorGroupsAllowDuplicates'),
+    registry.SHADING_RAMP: ('shadingRampSteps', 'shadingRampPreset', 'shadingRampHueShift',
+                            'shadingRampLightnessSpan', 'shadingRampChromaCurve'),
+    registry.MIXING_PAD: ('mixingPadColorSpace', 'mixingPadStepped', 'mixingPadGridSize'),
     **{pid: (key,) for pid, key in LAB_SWATCH_KEYS.items()},
 }
 

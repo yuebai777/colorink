@@ -122,3 +122,83 @@ def test_vhsv_slice_dynamic_hue_variation(qapp):
     assert space == "vhsv"
     assert vals[0] == pytest.approx(103.0)
 
+
+def test_vhsv_slider_gradients_follow_nonlinear_curve():
+    """S_vhsv and V_vhsv tracks must use multi-stop sampling to match VHSV's nonlinear curve."""
+    from ui.window.color_updates import ColorUpdatesMixin
+
+    class _StubSlider:
+        def __init__(self):
+            self.stops = None
+
+        def set_gradient(self, stops):
+            self.stops = list(stops)
+
+    class _DummyOwner:
+        def __init__(self):
+            self.slider_widgets = {
+                "H_vhsv": (_StubSlider(), None),
+                "S_vhsv": (_StubSlider(), None),
+                "V_vhsv": (_StubSlider(), None),
+            }
+            self.color_state = None
+            self._dirty = set()
+
+        def _dirty_slider_groups(self):
+            return self._dirty
+
+        def _is_slider_group_visible(self, _name):
+            return True
+
+    def _interp_stops(stops, t):
+        for i in range(len(stops) - 1):
+            t0, c0 = stops[i]
+            t1, c1 = stops[i + 1]
+            if t0 <= t <= t1:
+                u = (t - t0) / (t1 - t0) if t1 > t0 else 0.0
+                return (
+                    c0.red() + (c1.red() - c0.red()) * u,
+                    c0.green() + (c1.green() - c0.green()) * u,
+                    c0.blue() + (c1.blue() - c0.blue()) * u,
+                )
+        raise AssertionError(f"t={t} outside stop range")
+
+    cases = [
+        (80.0, 199.0, 97.0),
+        cc.vhsv_to_rgb(120.0, 60.0, 30.0),
+    ]
+    for r, g, b in cases:
+        owner = _DummyOwner()
+        h, s, v = cc.rgb_to_vhsv(r, g, b)
+        ColorUpdatesMixin.update_slider_gradients(owner, r, g, b, groups={"VHSV"}, force_hidden=True)
+
+        s_stops = owner.slider_widgets["S_vhsv"][0].stops
+        v_stops = owner.slider_widgets["V_vhsv"][0].stops
+        assert len(s_stops) == 17
+        assert len(v_stops) == 17
+
+        for stops, eval_rgb in (
+            (s_stops, lambda t: cc.vhsv_to_rgb(h, t * 100.0, v)),
+            (v_stops, lambda t: cc.vhsv_to_rgb(h, s, t * 100.0)),
+        ):
+            positions = [pos for pos, _ in stops]
+            assert positions[0] == pytest.approx(0.0)
+            assert positions[-1] == pytest.approx(1.0)
+            assert all(a < b for a, b in zip(positions, positions[1:]))
+            for pos, qcolor in stops:
+                er, eg, eb = eval_rgb(pos)
+                assert abs(qcolor.red() - er) <= 1.0
+                assert abs(qcolor.green() - eg) <= 1.0
+                assert abs(qcolor.blue() - eb) <= 1.0
+
+        # Check key nonlinear/clipping landmarks: S=75% and V=25%.
+        exp_s75 = cc.vhsv_to_rgb(h, 75.0, v)
+        got_s75 = _interp_stops(s_stops, 0.75)
+        for g_c, e_c in zip(got_s75, exp_s75):
+            assert abs(g_c - e_c) <= 4.0
+
+        exp_v25 = cc.vhsv_to_rgb(h, s, 25.0)
+        got_v25 = _interp_stops(v_stops, 0.25)
+        for g_c, e_c in zip(got_v25, exp_v25):
+            assert abs(g_c - e_c) <= 4.0
+

@@ -457,8 +457,6 @@ def test_popup_suspends_shield_before_picker_snapshot(qapp):
     assert any(s.isVisible() for s in shields)
     host.dismiss_active_popup()
     host.hide()
-
-
 def test_outside_click_hook_ignores_bound_mouse_hotkeys(monkeypatch):
     import mouse as _mouse
 
@@ -712,8 +710,6 @@ def test_picker_activation_hides_popup_shield_and_deactivation_restores_it(qapp)
     assert any(shield.isVisible() for shield in shields)
     host.dismiss_active_popup()
     host.hide()
-
-
 def test_popup_shield_disarm_handles_a_destroyed_target(qapp):
     from PyQt6 import sip
     from ui.window.popup_shield import PopupClickShield
@@ -763,3 +759,60 @@ def test_popup_shield_does_not_swallow_clicks_on_an_active_menu(qapp, monkeypatc
     menu.deleteLater()
     host.dismiss_active_popup()
     host.hide()
+
+
+def test_popup_rapid_toggle_with_animations_leaves_no_stale_state(qapp, monkeypatch):
+    from ui.panels import transitions
+
+    transitions.set_animations_enabled_for_test(True)
+    prev_mode = transitions.get_animation_mode()
+    transitions.set_animation_mode("standard")
+    host = _PopupHarness({"popupBlockOutsideClick": False})
+    home = QPoint(40, 60)
+    host.move(home)
+    host.show()
+    qapp.processEvents()
+    try:
+        screen = QApplication.primaryScreen()
+        geom = screen.availableGeometry()
+        pt1 = QPoint(geom.x() + geom.width() // 2, geom.y() + geom.height() // 2)
+        pt2 = QPoint(geom.x() + geom.width() // 3, geom.y() + geom.height() // 3)
+        monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: pt1))
+        assert host.toggle_popup_target(MAIN_POPUP_TARGET) is True
+        assert host.isVisible()
+        assert host.pos() == QPoint(pt1.x() - host.width() // 2, pt1.y() - host.height() // 2)
+
+        assert host.dismiss_active_popup(restore_pos=True) is True
+        assert host.pos() == home
+        assert host.isVisible()
+
+        monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: pt2))
+        assert host.toggle_popup_target(MAIN_POPUP_TARGET) is True
+        assert host.pos() == QPoint(pt2.x() - host.width() // 2, pt2.y() - host.height() // 2)
+
+        assert host.dismiss_active_popup(restore_pos=True) is True
+        assert host.pos() == home
+
+        # Drive active animations deterministically instead of relying on QUnifiedTimer wall time.
+        anim = getattr(host, "_reveal_opacity_anim", None)
+        assert anim is not None
+        anim.setCurrentTime(anim.duration())
+        for ghost in list(transitions._ACTIVE_GHOSTS):
+            ghost_anim = getattr(ghost, "_anim", None)
+            if ghost_anim is not None:
+                ghost_anim.setCurrentTime(ghost_anim.duration())
+        qapp.processEvents()
+        assert abs(host.windowOpacity() - 1.0) < 0.02
+        assert getattr(host, "_reveal_opacity_anim", None) is None
+        assert list(transitions._ACTIVE_GHOSTS) == []
+    finally:
+        for ghost in list(transitions._ACTIVE_GHOSTS):
+            try:
+                ghost.stop()
+            except Exception:
+                pass
+        transitions.cancel_window_animations(host, restore_opacity=1.0)
+        transitions.set_animations_enabled_for_test(None)
+        transitions.set_animation_mode(prev_mode)
+        host.hide()
+        host.deleteLater()

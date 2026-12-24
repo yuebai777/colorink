@@ -18,7 +18,13 @@ from ._workspace_hover import enter_at_center, show_workspace_page
 HSV = registry.wheel_panel_id("hsv")
 PICKERS = {*registry.WHEEL_PANELS, *registry.LAB_PANELS}
 SLIDERS = {registry.panel_id_for_group(g) for g in registry.SLIDER_GROUPS}
-TOOLS = {registry.HISTORY, registry.MIXER, registry.SWATCH_BAR}
+TOOLS = {
+    registry.HISTORY,
+    registry.MIXER,
+    registry.SWATCH_BAR,
+    registry.SHADING_RAMP,
+    registry.MIXING_PAD,
+}
 ALL = PICKERS | SLIDERS | TOOLS
 LEFT = Qt.MouseButton.LeftButton
 
@@ -96,7 +102,10 @@ def test_two_column_scrollable_accessible_library(library):
     assert card(page, registry.PICKER) is None
     for section in (PICKERS, SLIDERS, TOOLS):
         assert_two_columns(page, section)
-    assert len(page.findChildren(QAbstractButton)) == 2 * len(ALL) + 5
+    assert (
+        len(page.findChildren(QAbstractButton))
+        == 2 * len(ALL) + len(page._filters) + len(page._cg_actions)
+    )
     focusable = [(w.metaObject().className(), w.objectName(), w.focusPolicy())
                  for w in [page, *page.findChildren(QWidget)] if w.focusPolicy() != Qt.FocusPolicy.NoFocus]
     assert not focusable, f"Module library must not take keyboard focus: {focusable}"
@@ -147,17 +156,20 @@ def test_lab_face_icons_differ_without_labels_or_badges(app):
 
 def test_filters_reflow_and_refresh_uses_host_state(library):
     page, visible, floating, _ = library
-    assert headings(page) == ["取色", "滑块", "工具"]
+    assert headings(page) == ["颜色组", "取色", "滑块", "工具"]
     scroll = page._scroll.verticalScrollBar()
     scroll.setValue(scroll.maximum())
     page.refresh()
     assert scroll.value() == scroll.maximum() > 0
+    assert select(page, registry.COLOR_GROUP_CATEGORY) == set()
+    assert headings(page) == ["颜色组"]
+    assert all(btn.isVisible() for btn in page._cg_actions)
     assert select(page, "sliders") == SLIDERS
     assert headings(page) == ["滑块"]
     assert scroll.value() == 0 and scroll.maximum() > 0
     assert_two_columns(page, SLIDERS)
     assert select(page, "tools") == TOOLS
-    assert scroll.maximum() == 0
+    assert scroll.value() == 0
     assert_two_columns(page, TOOLS)
     assert select(page, "pickers") == PICKERS
     assert_two_columns(page, PICKERS)
@@ -181,7 +193,7 @@ def test_filters_reflow_and_refresh_uses_host_state(library):
     assert not page._empty.isVisible()
     assert "浮出" in card(page, registry.MIXER).accessibleDescription()
     assert select(page, "all") == ALL
-    assert headings(page) == ["取色", "滑块", "工具"]
+    assert headings(page) == ["颜色组", "取色", "滑块", "工具"]
     assert_two_columns(page, PICKERS)
 
 
@@ -330,7 +342,7 @@ def test_translation_theme_and_distinct_previews(library, monkeypatch):
     assert "wheel" in picker.accessibleName().lower()
     assert card(page, registry.LAB_FLOAT_ID).text() == "LAB view"
     assert card(page, registry.OKLAB_FLOAT_ID).edit.accessibleName() == "Customize OKLab view"
-    assert headings(page) == ["Pickers", "Sliders", "Tools"]
+    assert headings(page) == ["Groups", "Pickers", "Sliders", "Tools"]
     assert page._scroll.verticalScrollBar().maximum() > 0
     assert page._scroll.horizontalScrollBar().maximum() == 0
     assert_two_columns(page, PICKERS)

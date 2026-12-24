@@ -117,7 +117,7 @@ def test_workspace_tooltips_are_applied(sidebar):
     host = QWidget()
     pages = [sidebar.workspace_properties(pid, host) for pid in (
         registry.PICKER, registry.LAB_FLOAT_ID, registry.SWATCH_BAR,
-        registry.HISTORY, registry.MIXER, "sliders.hsv", "layout")]
+        registry.HISTORY, registry.COLOR_GROUPS, registry.MIXER, "sliders.hsv", "layout")]
     for name, tip in _WORKSPACE_TOOLTIPS.items():
         widgets = [getattr(page, name) for page in pages if hasattr(page, name)]
         assert widgets and all(widget.toolTip() == tip for widget in widgets), name

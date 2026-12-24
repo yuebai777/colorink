@@ -23,9 +23,10 @@ def test_automatic_launch_keeps_sync_status_without_modal(monkeypatch, mode):
     window._prompt_relaunch_as_admin = lambda mode: scheduled.append(mode)
     companion = SimpleNamespace(has_session=lambda: False)
     pc = SimpleNamespace(status_lite=lambda: {"running": True, "bridgeState": "bridge_disabled"})
-    window.sync_thread = SimpleNamespace(software_mode="companion", companion_sync=companion,
+    window.sync_thread = SimpleNamespace(software_mode=mode, companion_sync=companion,
                                          photocraft_sync=pc)
     window.on_sync_error_changed(mode, "Permission denied", True)
+    window.sync_thread.software_mode = "companion"
     window.maybe_prompt_photocraft_bridge()
     window.maybe_prompt_companion_connection()
     companion.has_session = lambda: True

@@ -28,6 +28,8 @@ def host(qapp):
         preview_box=QWidget(),
         color_history=QWidget(),
         color_mixer=QWidget(),
+        shading_ramp=QWidget(),
+        mixing_pad=QWidget(),
         swatch_bar=QWidget(),
         slider_containers=containers,
     )
@@ -47,6 +49,8 @@ def test_core_panels_map_to_the_expected_widgets(host):
     assert host.panel_widget(registry.SWATCH_BAR) is host.swatch_bar
     assert host.panel_widget(registry.HISTORY) is host.color_history
     assert host.panel_widget(registry.MIXER) is host.color_mixer
+    assert host.panel_widget(registry.SHADING_RAMP) is host.shading_ramp
+    assert host.panel_widget(registry.MIXING_PAD) is host.mixing_pad
 
 
 @pytest.mark.parametrize("group", registry.SLIDER_GROUPS)

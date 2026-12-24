@@ -531,7 +531,7 @@ class FlipEditor(QWidget):
         return flip.groups(self.main.cfg, floating=self.floating)
 
     def _modules(self, groups):
-        offered = getattr(self.main, 'face_modules', registry.face_ids(floating=self.floating))
+        offered = getattr(self.main, 'face_modules', registry.all_face_ids(floating=self.floating))
         assigned = (p for g in groups for s in flip.SIDES for p in g[s])
         return tuple(dict.fromkeys((*offered, *assigned)))
 
@@ -539,8 +539,21 @@ class FlipEditor(QWidget):
         locked = getattr(self.main, 'face_locked', ())
         return frozenset(filter(locked, modules) if callable(locked) else locked)
 
+    def _render_icon(self, pid, c):
+        preview = QPixmap(128, 72)
+        preview.fill(Qt.GlobalColor.transparent)
+        with QPainter(preview) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            _preview(p, pid, QColor(c['text']), QColor(c['border']))
+        return QIcon(preview)
+
     def icon(self, pid):
-        return self.icons[pid]
+        icon = self.icons.get(pid)
+        if icon is None:
+            c = self.colors or workspace_theme(self.main)
+            icon = self._render_icon(pid, c)
+            self.icons[pid] = icon
+        return icon
 
     def _groups(self, saved=None):
         if saved is None:
@@ -659,7 +672,7 @@ class FlipEditor(QWidget):
         added = getattr(state, 'workspace_visible', None)
         previous = None
         for pid in modules:
-            category = registry.WORKSPACE_MODULES[pid].category
+            category = registry.module_category(pid)
             if previous and previous != category:
                 menu.addSeparator()
             previous = category
@@ -718,13 +731,9 @@ class FlipEditor(QWidget):
             QPushButton:hover, #addGroup:hover, #addMember:hover {{background:{c['hover']};color:{c['hover_text']};}}
             {vertical_scrollbar_qss(c['muted'], c['muted'])}
         ''')
-        for pid in registry.face_ids():
-            preview = QPixmap(128, 72)
-            preview.fill(Qt.GlobalColor.transparent)
-            with QPainter(preview) as p:
-                p.setRenderHint(QPainter.RenderHint.Antialiasing)
-                _preview(p, pid, QColor(c['text']), QColor(c['border']))
-            self.icons[pid] = QIcon(preview)
+        self.icons.clear()
+        for pid in registry.all_face_ids():
+            self.icons[pid] = self._render_icon(pid, c)
 
     def refresh(self):
         if self.board.source is not None:
@@ -735,7 +744,10 @@ class FlipEditor(QWidget):
         groups = self._groups(saved)
         c = workspace_theme(self.main)
         self.locked = self._locked(p for g in groups for s in flip.SIDES for p in g[s])
-        signature = (groups, bool(saved), self.floating, self.locked, i18n.get_language(), c)
+        english = i18n.get_language() == i18n.LANG_EN
+        dynamic = tuple((pid, registry.module_title(pid, english=english))
+                        for pid in registry.dynamic_color_group_ids())
+        signature = (groups, bool(saved), self.floating, self.locked, i18n.get_language(), c, dynamic)
         if self._signature == signature:
             return
         self._signature = signature
@@ -744,5 +756,5 @@ class FlipEditor(QWidget):
         self.tip.setText(_tr('拖动组名或模块排序，点正反面预览。',
                              'Drag to sort. Click to preview.'))
         self.create.setText(_tr('＋ 新建组', '+ New group'))
-        self.create.setEnabled(len(groups) < len(registry.face_ids(floating=self.floating)))
+        self.create.setEnabled(len(groups) < len(registry.all_face_ids(floating=self.floating)))
         self.board.sync(groups, bool(saved))

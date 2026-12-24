@@ -12,15 +12,18 @@ mod picker;
 mod shader;
 
 use geometry::{
-    append_unique_rect, changed_gray_band, compute_screen_target_rects, intersect_rect,
-    OutputTransform, PendingDirty, Vertex, MAX_DIRTY_RECTS, MAX_REGIONS,
+    append_unique_rect, changed_bgra_band, changed_gray_band, compute_screen_target_rects,
+    intersect_rect, mirror_rect_in_bounds, rotation_code, OutputTransform, PendingDirty, Vertex,
+    MAX_DIRTY_RECTS, MAX_REGIONS,
 };
 pub use geometry::RegionRect;
-use shader::{compile_shader, SHADER_SRC};
+use shader::{
+    is_grayscale_mode, normalize_mode, MODE_COUNT, MODE_MIRROR_H, PS_DXBC, VS_DXBC,
+};
 
 use std::ffi::c_void;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -42,6 +45,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const WDA_EXCLUDEFROMCAPTURE: u32 = 0x00000011;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
+const ERR_NONE: u32 = 0;
+const ERR_WDA_UNSUPPORTED: u32 = 1;
+const ERR_DUPLICATE_OUTPUT: u32 = 2;
+const ERR_D3D_INIT: u32 = 3;
+const ERR_PRESENT: u32 = 4;
+
+const PRESENT_MODE_GDI: i32 = 0;
+const PRESENT_MODE_SWAPCHAIN: i32 = 1;
+
 extern "system" {
     fn OpenInputDesktop(dwflags: u32, finherit: i32, dwdesiredaccess: u32) -> isize;
     fn SetThreadDesktop(hdesktop: isize) -> i32;
@@ -56,29 +68,49 @@ pub struct ContextWrapper(ID3D11DeviceContext);
 unsafe impl Send for ContextWrapper {}
 unsafe impl Sync for ContextWrapper {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FilterParams {
+    rotation: u32,
+    sum_lr: f32,
+    desktop_w: f32,
+    desktop_h: f32,
+}
+
+const _: [(); 16] = [(); std::mem::size_of::<FilterParams>()];
+
 #[derive(Clone)]
 struct D3DResources {
     device: ID3D11Device,
     context: Arc<Mutex<ContextWrapper>>,
     vs: ID3D11VertexShader,
-    ps_oklch: ID3D11PixelShader,
-    ps_luma: ID3D11PixelShader,
+    pixel_shaders: [ID3D11PixelShader; MODE_COUNT],
+    filter_cb: ID3D11Buffer,
     input_layout: ID3D11InputLayout,
     raster_state: ID3D11RasterizerState,
-    _dcomp_device: IDCompositionDevice,
+    dcomp_device: IDCompositionDevice,
 }
 
 unsafe impl Send for D3DResources {}
 unsafe impl Sync for D3DResources {}
 
+struct SwapChainOutput {
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    swapchain: IDXGISwapChain1,
+}
+
 struct ScreenChannels {
     output_idx: usize,
     rect: RECT,
+    transform: OutputTransform,
     hwnds: Vec<HWND>,
+    swapchain_out: Option<SwapChainOutput>,
     vbo: ID3D11Buffer,
     rt_tex: ID3D11Texture2D,
     stg_tex: ID3D11Texture2D,
     last_gray: Vec<u8>,
+    last_bgra: Vec<u32>,
     rtv: ID3D11RenderTargetView,
     ping_pong_srv: ID3D11ShaderResourceView,
     has_new_frame: Arc<AtomicBool>,
@@ -98,6 +130,9 @@ struct ActiveSession {
 static RESOURCES: Mutex<Option<D3DResources>> = Mutex::new(None);
 static SESSION: Mutex<Option<ActiveSession>> = Mutex::new(None);
 static IS_HEALTHY: AtomicBool = AtomicBool::new(true);
+static LAST_ERROR_CODE: AtomicU32 = AtomicU32::new(ERR_NONE);
+static PRESENT_MODE: AtomicI32 = AtomicI32::new(PRESENT_MODE_GDI);
+static PRESENT_MODE_GEN: AtomicU64 = AtomicU64::new(0);
 static TARGET_SCREEN: AtomicI32 = AtomicI32::new(-1);
 static FILTER_MODE: AtomicI32 = AtomicI32::new(0);
 static REGION_GEN: AtomicU64 = AtomicU64::new(0);
@@ -119,6 +154,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT: completely click-through to underlying windows/apps
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => LRESULT(0),
         WM_PAINT => {
@@ -137,7 +173,25 @@ fn set_overlay_alpha(hwnd: HWND, alpha: u8) -> windows::core::Result<()> {
     }
 }
 
-pub fn create_screen_overlay_window(x: i32, y: i32, w: i32, h: i32) -> windows::core::Result<HWND> {
+fn ensure_capture_exclusion(hwnd: HWND) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDEFROMCAPTURE))?;
+        let mut actual = 0u32;
+        GetWindowDisplayAffinity(hwnd, &mut actual)?;
+        if actual != WDA_EXCLUDEFROMCAPTURE {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        Ok(())
+    }
+}
+
+fn create_overlay_window(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    use_swapchain: bool,
+) -> windows::core::Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class_name = windows::core::w!("ColorinkDCompOverlayClass");
@@ -152,17 +206,22 @@ pub fn create_screen_overlay_window(x: i32, y: i32, w: i32, h: i32) -> windows::
         };
         let _ = RegisterClassW(&wc);
 
-        let ex_style = WS_EX_TOPMOST
+        let mut ex_style = WS_EX_TOPMOST
             | WS_EX_TOOLWINDOW
             | WS_EX_TRANSPARENT
             | WS_EX_LAYERED
             | WS_EX_NOACTIVATE;
+        if use_swapchain {
+            // Keep WS_EX_LAYERED alongside WS_EX_NOREDIRECTIONBITMAP so
+            // cross-process WindowFromPoint honors input pass-through.
+            ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+        }
 
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
             windows::core::w!("ColorinkDCompOverlay"),
-            WS_POPUP,
+            WS_POPUP | WS_DISABLED,
             x,
             y,
             w,
@@ -173,11 +232,25 @@ pub fn create_screen_overlay_window(x: i32, y: i32, w: i32, h: i32) -> windows::
             None,
         )?;
 
-        let _ = SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(WDA_EXCLUDEFROMCAPTURE));
+        if !use_swapchain {
+            if let Err(e) = set_overlay_alpha(hwnd, 0) {
+                let _ = DestroyWindow(hwnd);
+                return Err(e);
+            }
+        }
+        if let Err(e) = ensure_capture_exclusion(hwnd) {
+            let _ = DestroyWindow(hwnd);
+            LAST_ERROR_CODE.store(ERR_WDA_UNSUPPORTED, Ordering::SeqCst);
+            return Err(e);
+        }
         let _ = ShowWindow(hwnd, SW_HIDE);
 
         Ok(hwnd)
     }
+}
+
+pub fn create_screen_overlay_window(x: i32, y: i32, w: i32, h: i32) -> windows::core::Result<HWND> {
+    create_overlay_window(x, y, w, h, false)
 }
 
 #[no_mangle]
@@ -194,10 +267,12 @@ pub extern "C" fn dcomp_filter_init() -> bool {
     match init_resources_internal() {
         Ok(res) => {
             *guard = Some(res);
+            LAST_ERROR_CODE.store(ERR_NONE, Ordering::SeqCst);
             IS_HEALTHY.store(true, Ordering::SeqCst);
             true
         }
         Err(_) => {
+            LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
             IS_HEALTHY.store(false, Ordering::SeqCst);
             false
         }
@@ -207,23 +282,40 @@ pub extern "C" fn dcomp_filter_init() -> bool {
 fn init_resources_internal() -> windows::core::Result<D3DResources> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut chosen_adapter = None;
+        let mut attached_adapter = None;
+        let mut any_output_adapter = None;
         let mut idx = 0;
         while let Ok(adapter) = factory.EnumAdapters1(idx) {
             if let Ok(desc) = adapter.GetDesc1() {
                 let name = String::from_utf16_lossy(&desc.Description);
                 let mut out_count = 0;
-                while adapter.EnumOutputs(out_count).is_ok() {
+                let mut has_attached = false;
+                while let Ok(output) = adapter.EnumOutputs(out_count) {
+                    if let Ok(out_desc) = output.GetDesc() {
+                        let r = out_desc.DesktopCoordinates;
+                        if out_desc.AttachedToDesktop.as_bool() && r.right > r.left && r.bottom > r.top {
+                            has_attached = true;
+                        }
+                    }
                     out_count += 1;
                 }
-                println!("[DComp] Found adapter {}: {} (outputs: {})", idx, name.trim_matches('\0'), out_count);
-                if out_count > 0 && chosen_adapter.is_none() {
-                    chosen_adapter = Some(adapter);
+                println!(
+                    "[DComp] Found adapter {}: {} (outputs: {}, attached: {})",
+                    idx,
+                    name.trim_matches('\0'),
+                    out_count,
+                    has_attached
+                );
+                if has_attached && attached_adapter.is_none() {
+                    attached_adapter = Some(adapter.clone());
+                }
+                if out_count > 0 && any_output_adapter.is_none() {
+                    any_output_adapter = Some(adapter);
                 }
             }
             idx += 1;
         }
-        let adapter = match chosen_adapter {
+        let adapter = match attached_adapter.or(any_output_adapter) {
             Some(a) => a,
             None => factory.EnumAdapters1(0)?,
         };
@@ -258,33 +350,30 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
 
         let context = Arc::new(Mutex::new(ContextWrapper(raw_context)));
 
-        // Compile shaders
-        let vs_blob = compile_shader(SHADER_SRC, "VS", "vs_5_0")?;
+        // Load precompiled DXBC shaders (zero runtime D3DCompile dependency).
         let mut vs = None;
-        device.CreateVertexShader(
-            std::slice::from_raw_parts(vs_blob.GetBufferPointer() as *const u8, vs_blob.GetBufferSize()),
-            None,
-            Some(&mut vs),
-        )?;
+        device.CreateVertexShader(VS_DXBC, None, Some(&mut vs))?;
         let vs = vs.unwrap();
 
-        let ps_oklch_blob = compile_shader(SHADER_SRC, "PS_OKLCh", "ps_5_0")?;
-        let mut ps_oklch = None;
-        device.CreatePixelShader(
-            std::slice::from_raw_parts(ps_oklch_blob.GetBufferPointer() as *const u8, ps_oklch_blob.GetBufferSize()),
-            None,
-            Some(&mut ps_oklch),
-        )?;
-        let ps_oklch = ps_oklch.unwrap();
+        let mut ps_vec = Vec::with_capacity(MODE_COUNT);
+        for bytecode in PS_DXBC {
+            let mut ps = None;
+            device.CreatePixelShader(bytecode, None, Some(&mut ps))?;
+            ps_vec.push(ps.unwrap());
+        }
+        let pixel_shaders: [ID3D11PixelShader; MODE_COUNT] = ps_vec
+            .try_into()
+            .unwrap_or_else(|_| panic!("Expected {} pixel shaders", MODE_COUNT));
 
-        let ps_luma_blob = compile_shader(SHADER_SRC, "PS_Luma", "ps_5_0")?;
-        let mut ps_luma = None;
-        device.CreatePixelShader(
-            std::slice::from_raw_parts(ps_luma_blob.GetBufferPointer() as *const u8, ps_luma_blob.GetBufferSize()),
-            None,
-            Some(&mut ps_luma),
-        )?;
-        let ps_luma = ps_luma.unwrap();
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<FilterParams>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut filter_cb = None;
+        device.CreateBuffer(&cb_desc, None, Some(&mut filter_cb))?;
+        let filter_cb = filter_cb.unwrap();
 
         // Input layout
         let layout_desc = [
@@ -308,11 +397,7 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
             },
         ];
         let mut input_layout = None;
-        device.CreateInputLayout(
-            &layout_desc,
-            std::slice::from_raw_parts(vs_blob.GetBufferPointer() as *const u8, vs_blob.GetBufferSize()),
-            Some(&mut input_layout),
-        )?;
+        device.CreateInputLayout(&layout_desc, VS_DXBC, Some(&mut input_layout))?;
         let input_layout = input_layout.unwrap();
 
         // Scissor-enabled rasterizer state so regional grayscale only shades the active region
@@ -335,11 +420,11 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
             device,
             context,
             vs,
-            ps_oklch,
-            ps_luma,
+            pixel_shaders,
+            filter_cb,
             input_layout,
             raster_state,
-            _dcomp_device: dcomp_device,
+            dcomp_device,
         })
     }
 }
@@ -370,6 +455,7 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
                 let _ = h.join();
             }
         }
+        LAST_ERROR_CODE.store(ERR_NONE, Ordering::SeqCst);
         IS_HEALTHY.store(true, Ordering::SeqCst);
 
         if !dcomp_filter_init() {
@@ -565,6 +651,7 @@ fn capture_worker_thread(
                             output_idx, dup_fail_count, max_attempts, e
                         );
                         if dup_fail_count >= max_attempts {
+                            LAST_ERROR_CODE.store(ERR_DUPLICATE_OUTPUT, Ordering::SeqCst);
                             IS_HEALTHY.store(false, Ordering::SeqCst);
                             running.store(false, Ordering::SeqCst);
                             shared_notify.1.notify_one();
@@ -618,6 +705,7 @@ fn capture_worker_thread(
                             if changed {
                                 topology_dirty.store(true, Ordering::Release);
                             } else {
+                                LAST_ERROR_CODE.store(ERR_DUPLICATE_OUTPUT, Ordering::SeqCst);
                                 IS_HEALTHY.store(false, Ordering::Release);
                             }
                             shared_notify.1.notify_one();
@@ -794,13 +882,16 @@ fn capture_worker_thread(
 
 struct TopologyState {
     factory: IDXGIFactory1,
+    use_swapchain: bool,
     screens: Vec<ScreenChannels>,
     capture_threads: Vec<JoinHandle<()>>,
     cap_running: Arc<AtomicBool>,
     screen_applied_rects: Vec<Vec<Option<(i32, i32, i32, i32)>>>,
+    screen_applied_regions: Vec<Vec<(i32, i32, i32, i32, i32, i32)>>,
     screen_applied_clipped: Vec<bool>,
     screen_applied_modes: Vec<i32>,
     screen_has_presented: Vec<bool>,
+    screen_present_err_streak: Vec<u32>,
 }
 
 fn find_matching_adapter(device: &ID3D11Device, factory: &IDXGIFactory1) -> windows::core::Result<IDXGIAdapter1> {
@@ -828,6 +919,8 @@ fn find_matching_adapter(device: &ID3D11Device, factory: &IDXGIFactory1) -> wind
 fn build_topology_state(
     device: &ID3D11Device,
     context: &Arc<Mutex<ContextWrapper>>,
+    dcomp_device: &IDCompositionDevice,
+    use_swapchain: bool,
     shared_notify: &Arc<(Mutex<()>, Condvar)>,
     active: &Arc<AtomicBool>,
     target_screen: &Arc<AtomicI32>,
@@ -839,6 +932,21 @@ fn build_topology_state(
         let cap_running = Arc::new(AtomicBool::new(true));
         let mut screens: Vec<ScreenChannels> = Vec::new();
         let mut capture_threads: Vec<JoinHandle<()>> = Vec::new();
+
+        let cleanup_partial = |cap_flag: &Arc<AtomicBool>,
+                               threads: Vec<JoinHandle<()>>,
+                               created: Vec<ScreenChannels>| {
+            cap_flag.store(false, Ordering::SeqCst);
+            for handle in threads {
+                let _ = handle.join();
+            }
+            for screen in created {
+                for hwnd in screen.hwnds {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        };
 
         let mut out_idx = 0;
         while let Ok(output) = adapter.EnumOutputs(out_idx) {
@@ -855,115 +963,168 @@ fn build_topology_state(
                 let h = transform.height as u32;
 
                 if let (Ok(output1), Ok(vbo)) = (output.cast::<IDXGIOutput1>(), transform.create_quad(device)) {
-                    if let Ok(hwnd) = create_screen_overlay_window(x, y, w as i32, h as i32) {
-                        let rt_desc = D3D11_TEXTURE2D_DESC {
-                            Width: w,
-                            Height: h,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_DEFAULT,
-                            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                            CPUAccessFlags: 0,
-                            MiscFlags: 0,
-                        };
-                        let stg_desc = D3D11_TEXTURE2D_DESC {
-                            Width: w,
-                            Height: h,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        };
+                    let hwnd = match create_overlay_window(x, y, w as i32, h as i32, use_swapchain) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            cleanup_partial(&cap_running, capture_threads, screens);
+                            return Err(e);
+                        }
+                    };
+                    let swapchain_out = if use_swapchain {
+                        let setup = (|| -> windows::core::Result<SwapChainOutput> {
+                            let factory2: IDXGIFactory2 = adapter.GetParent()?;
+                            let target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+                            let visual = dcomp_device.CreateVisual()?;
+                            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                                Width: w,
+                                Height: h,
+                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                                BufferCount: 2,
+                                Scaling: DXGI_SCALING_STRETCH,
+                                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                                Flags: 0,
+                                ..Default::default()
+                            };
+                            let swapchain =
+                                factory2.CreateSwapChainForComposition(device, &sc_desc, None)?;
+                            visual.SetContent(&swapchain)?;
+                            target.SetRoot(&visual)?;
+                            dcomp_device.Commit()?;
+                            Ok(SwapChainOutput {
+                                _target: target,
+                                _visual: visual,
+                                swapchain,
+                            })
+                        })();
+                        match setup {
+                            Ok(sc) => Some(sc),
+                            Err(e) => {
+                                let _ = DestroyWindow(hwnd);
+                                cleanup_partial(&cap_running, capture_threads, screens);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let mut created = false;
+                    let rt_desc = D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
+                    };
+                    let stg_desc = D3D11_TEXTURE2D_DESC {
+                        Width: w,
+                        Height: h,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_STAGING,
+                        BindFlags: 0,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        MiscFlags: 0,
+                    };
 
-                        let mut rt_tex_opt = None;
-                        let mut stg_tex_opt = None;
-                        if device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex_opt)).is_ok()
-                            && device.CreateTexture2D(&stg_desc, None, Some(&mut stg_tex_opt)).is_ok()
-                        {
-                            let rt_tex = rt_tex_opt.unwrap();
-                            let stg_tex = stg_tex_opt.unwrap();
-                            let mut rtv_opt = None;
-                            if device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv_opt)).is_ok() {
-                                if let Some(rtv) = rtv_opt {
-                                    let ping_pong_desc = D3D11_TEXTURE2D_DESC {
-                                        Width: surface_w,
-                                        Height: surface_h,
-                                        MipLevels: 1,
-                                        ArraySize: 1,
-                                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                        Usage: D3D11_USAGE_DEFAULT,
-                                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                        CPUAccessFlags: 0,
-                                        MiscFlags: 0,
-                                    };
+                    let mut rt_tex_opt = None;
+                    let mut stg_tex_opt = None;
+                    if device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex_opt)).is_ok()
+                        && device.CreateTexture2D(&stg_desc, None, Some(&mut stg_tex_opt)).is_ok()
+                    {
+                        let rt_tex = rt_tex_opt.unwrap();
+                        let stg_tex = stg_tex_opt.unwrap();
+                        let mut rtv_opt = None;
+                        if device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv_opt)).is_ok() {
+                            if let Some(rtv) = rtv_opt {
+                                let ping_pong_desc = D3D11_TEXTURE2D_DESC {
+                                    Width: surface_w,
+                                    Height: surface_h,
+                                    MipLevels: 1,
+                                    ArraySize: 1,
+                                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                    Usage: D3D11_USAGE_DEFAULT,
+                                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                                    CPUAccessFlags: 0,
+                                    MiscFlags: 0,
+                                };
 
-                                    let mut ping_pong_tex = None;
-                                    if device.CreateTexture2D(&ping_pong_desc, None, Some(&mut ping_pong_tex)).is_ok() {
-                                        let ping_pong_tex = ping_pong_tex.unwrap();
-                                        let mut ping_pong_srv = None;
-                                        if device.CreateShaderResourceView(&ping_pong_tex, None, Some(&mut ping_pong_srv)).is_ok() {
-                                            let ping_pong_srv = ping_pong_srv.unwrap();
-                                            let has_new_frame = Arc::new(AtomicBool::new(false));
-                                            let pending_dirty = Arc::new(Mutex::new(PendingDirty::default()));
+                                let mut ping_pong_tex = None;
+                                if device.CreateTexture2D(&ping_pong_desc, None, Some(&mut ping_pong_tex)).is_ok() {
+                                    let ping_pong_tex = ping_pong_tex.unwrap();
+                                    let mut ping_pong_srv = None;
+                                    if device.CreateShaderResourceView(&ping_pong_tex, None, Some(&mut ping_pong_srv)).is_ok() {
+                                        let ping_pong_srv = ping_pong_srv.unwrap();
+                                        let has_new_frame = Arc::new(AtomicBool::new(false));
+                                        let pending_dirty = Arc::new(Mutex::new(PendingDirty::default()));
 
-                                            let dev_c = device.clone();
-                                            let ctx_c = Arc::clone(context);
-                                            let out1_c = output1.clone();
-                                            let rect_c = desc.DesktopCoordinates;
-                                            let tex_c = ping_pong_tex.clone();
-                                            let has_frame_c = Arc::clone(&has_new_frame);
-                                            let dirty_c = Arc::clone(&pending_dirty);
-                                            let notify_c = Arc::clone(shared_notify);
-                                            let r_c = Arc::clone(&cap_running);
-                                            let a_c = Arc::clone(active);
-                                            let t_c = Arc::clone(target_screen);
-                                            let topo_c = Arc::clone(topology_dirty);
+                                        let dev_c = device.clone();
+                                        let ctx_c = Arc::clone(context);
+                                        let out1_c = output1.clone();
+                                        let rect_c = desc.DesktopCoordinates;
+                                        let tex_c = ping_pong_tex.clone();
+                                        let has_frame_c = Arc::clone(&has_new_frame);
+                                        let dirty_c = Arc::clone(&pending_dirty);
+                                        let notify_c = Arc::clone(shared_notify);
+                                        let r_c = Arc::clone(&cap_running);
+                                        let a_c = Arc::clone(active);
+                                        let t_c = Arc::clone(target_screen);
+                                        let topo_c = Arc::clone(topology_dirty);
 
-                                            let cap_handle = thread::spawn(move || {
-                                                capture_worker_thread(
-                                                    dev_c,
-                                                    ctx_c,
-                                                    out1_c,
-                                                    rect_c,
-                                                    transform,
-                                                    tex_c,
-                                                    has_frame_c,
-                                                    dirty_c,
-                                                    notify_c,
-                                                    r_c,
-                                                    a_c,
-                                                    t_c,
-                                                    topo_c,
-                                                    out_idx as usize,
-                                                );
-                                            });
-                                            capture_threads.push(cap_handle);
+                                        let cap_handle = thread::spawn(move || {
+                                            capture_worker_thread(
+                                                dev_c,
+                                                ctx_c,
+                                                out1_c,
+                                                rect_c,
+                                                transform,
+                                                tex_c,
+                                                has_frame_c,
+                                                dirty_c,
+                                                notify_c,
+                                                r_c,
+                                                a_c,
+                                                t_c,
+                                                topo_c,
+                                                out_idx as usize,
+                                            );
+                                        });
+                                        capture_threads.push(cap_handle);
 
-                                            screens.push(ScreenChannels {
-                                                output_idx: out_idx as usize,
-                                                rect: desc.DesktopCoordinates,
-                                                hwnds: vec![hwnd],
-                                                vbo,
-                                                rt_tex,
-                                                stg_tex,
-                                                last_gray: Vec::new(),
-                                                rtv,
-                                                ping_pong_srv,
-                                                has_new_frame,
-                                                pending_dirty,
-                                            });
-                                        }
+                                        screens.push(ScreenChannels {
+                                            output_idx: out_idx as usize,
+                                            rect: desc.DesktopCoordinates,
+                                            transform,
+                                            hwnds: vec![hwnd],
+                                            swapchain_out,
+                                            vbo,
+                                            rt_tex,
+                                            stg_tex,
+                                            last_gray: Vec::new(),
+                                            last_bgra: Vec::new(),
+                                            rtv,
+                                            ping_pong_srv,
+                                            has_new_frame,
+                                            pending_dirty,
+                                        });
+                                        created = true;
                                     }
                                 }
                             }
                         }
+                    }
+                    if !created {
+                        let _ = DestroyWindow(hwnd);
                     }
                 }
             }
@@ -974,13 +1135,16 @@ fn build_topology_state(
         let screen_applied_rects = screens.iter().map(|s| vec![None; s.hwnds.len()]).collect();
         Ok(TopologyState {
             factory,
+            use_swapchain,
             screens,
             capture_threads,
             cap_running,
             screen_applied_rects,
+            screen_applied_regions: vec![Vec::new(); n_screens],
             screen_applied_clipped: vec![false; n_screens],
             screen_applied_modes: vec![-1; n_screens],
             screen_has_presented: vec![false; n_screens],
+            screen_present_err_streak: vec![0; n_screens],
         })
     }
 }
@@ -1019,17 +1183,20 @@ fn render_worker_thread(
     let device = res.device;
     let context = res.context;
     let vs = res.vs;
-    let ps_oklch = res.ps_oklch;
-    let ps_luma = res.ps_luma;
+    let pixel_shaders = res.pixel_shaders;
+    let filter_cb = res.filter_cb;
     let input_layout = res.input_layout;
     let raster_state = res.raster_state;
-    let _dcomp_device = res._dcomp_device;
+    let dcomp_device = res.dcomp_device;
 
     let shared_notify = Arc::new((Mutex::new(()), Condvar::new()));
     let topology_dirty = Arc::new(AtomicBool::new(false));
+    let mut last_present_mode_gen = PRESENT_MODE_GEN.load(Ordering::Acquire);
     let mut topo = match build_topology_state(
         &device,
         &context,
+        &dcomp_device,
+        PRESENT_MODE.load(Ordering::Acquire) == PRESENT_MODE_SWAPCHAIN,
         &shared_notify,
         &active,
         &target_screen,
@@ -1037,6 +1204,9 @@ fn render_worker_thread(
     ) {
         Ok(t) => t,
         Err(_) => {
+            if LAST_ERROR_CODE.load(Ordering::SeqCst) == ERR_NONE {
+                LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+            }
             IS_HEALTHY.store(false, Ordering::SeqCst);
             running.store(false, Ordering::SeqCst);
             return;
@@ -1044,6 +1214,9 @@ fn render_worker_thread(
     };
 
     if topo.screens.is_empty() {
+        if LAST_ERROR_CODE.load(Ordering::SeqCst) == ERR_NONE {
+            LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+        }
         IS_HEALTHY.store(false, Ordering::SeqCst);
         running.store(false, Ordering::SeqCst);
         teardown_topology_state(topo);
@@ -1057,6 +1230,7 @@ fn render_worker_thread(
     let mut cached_regions: Vec<RegionRect> = Vec::new();
     let mut target_rects: Vec<(i32, i32, i32, i32, i32, i32)> = Vec::new();
     let mut draw_scissors: Vec<RECT> = Vec::with_capacity(MAX_DIRTY_RECTS);
+    let mut target_draws: Vec<(RECT, Vec<RECT>)> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
         unsafe {
@@ -1092,7 +1266,9 @@ fn render_worker_thread(
                         topo.screen_applied_rects[idx][j] = None;
                     }
                 }
+                topo.screen_applied_regions[idx].clear();
                 topo.screen_has_presented[idx] = false;
+                topo.screen_present_err_streak[idx] = 0;
             }
             if timer_period_active {
                 unsafe {
@@ -1124,16 +1300,23 @@ fn render_worker_thread(
             break;
         }
 
-        // Rebuild outputs when monitors were plugged/unplugged/resized (only poll IsCurrent on activation, not every active frame).
-        let need_rebuild = topology_dirty.swap(false, Ordering::AcqRel)
+        // Rebuild outputs when presentation mode changes or monitors were plugged/unplugged/resized
+        // (only poll IsCurrent on activation, not every active frame).
+        let cur_present_mode_gen = PRESENT_MODE_GEN.load(Ordering::Acquire);
+        let present_mode_changed = cur_present_mode_gen != last_present_mode_gen;
+        let need_rebuild = present_mode_changed
+            || topology_dirty.swap(false, Ordering::AcqRel)
             || (!was_active && !unsafe { topo.factory.IsCurrent().as_bool() });
         was_active = true;
 
         if need_rebuild {
+            last_present_mode_gen = cur_present_mode_gen;
             teardown_topology_state(topo);
             match build_topology_state(
                 &device,
                 &context,
+                &dcomp_device,
+                PRESENT_MODE.load(Ordering::Acquire) == PRESENT_MODE_SWAPCHAIN,
                 &shared_notify,
                 &active,
                 &target_screen,
@@ -1144,6 +1327,9 @@ fn render_worker_thread(
                     continue;
                 }
                 _ => {
+                    if LAST_ERROR_CODE.load(Ordering::SeqCst) == ERR_NONE {
+                        LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+                    }
                     IS_HEALTHY.store(false, Ordering::SeqCst);
                     running.store(false, Ordering::SeqCst);
                     return;
@@ -1169,6 +1355,8 @@ fn render_worker_thread(
             );
             if target_rects.is_empty() {
                 topo.screen_has_presented[idx] = false;
+                topo.screen_present_err_streak[idx] = 0;
+                topo.screen_applied_regions[idx].clear();
                 for (j, &hwnd) in screen.hwnds.iter().enumerate() {
                     if topo.screen_applied_rects[idx][j].is_some() {
                         unsafe {
@@ -1181,20 +1369,47 @@ fn render_worker_thread(
             }
             any_visible_target = true;
 
-            while screen.hwnds.len() < target_rects.len() {
-                if let Ok(extra_hwnd) = create_screen_overlay_window(
-                    screen.rect.left,
-                    screen.rect.top,
-                    1,
-                    1,
-                ) {
-                    screen.hwnds.push(extra_hwnd);
-                    topo.screen_applied_rects[idx].push(None);
-                } else {
-                    break;
+            if !topo.use_swapchain {
+                while screen.hwnds.len() < target_rects.len() {
+                    if let Ok(extra_hwnd) = create_overlay_window(
+                        screen.rect.left,
+                        screen.rect.top,
+                        1,
+                        1,
+                        false,
+                    ) {
+                        screen.hwnds.push(extra_hwnd);
+                        topo.screen_applied_rects[idx].push(None);
+                    } else {
+                        break;
+                    }
                 }
             }
-            let active_hwnd_count = target_rects.len().min(screen.hwnds.len());
+            let active_hwnd_count = if topo.use_swapchain {
+                1.min(screen.hwnds.len())
+            } else {
+                target_rects.len().min(screen.hwnds.len())
+            };
+            let sc_bounds = if topo.use_swapchain {
+                if reg_en {
+                    let raw_w_s = (screen.rect.right - screen.rect.left).max(1);
+                    let raw_h_s = (screen.rect.bottom - screen.rect.top).max(1);
+                    let reg_h = if target_rects
+                        .iter()
+                        .any(|&(_, _, _, wh, _, lt)| lt + wh > raw_h_s - 2)
+                    {
+                        raw_h_s
+                    } else {
+                        (raw_h_s - 2).max(1)
+                    };
+                    (screen.rect.left, screen.rect.top, raw_w_s, reg_h)
+                } else {
+                    let (wx, wy, ww, wh, _, _) = target_rects[0];
+                    (wx, wy, ww, wh)
+                }
+            } else {
+                (0, 0, 0, 0)
+            };
 
             // A restored topmost palette can cover the filter even on a static
             // desktop. Reorder existing overlays before the no-frame fast path.
@@ -1223,12 +1438,18 @@ fn render_worker_thread(
                 }
             }
 
-            let geom_changed = surplus_hidden
-                || topo.screen_applied_clipped[idx] != reg_en
-                || (0..active_hwnd_count).any(|j| {
-                    let (wx, wy, ww, wh, _, _) = target_rects[j];
-                    topo.screen_applied_rects[idx][j] != Some((wx, wy, ww, wh))
-                });
+            let geom_changed = if topo.use_swapchain {
+                topo.screen_applied_clipped[idx] != reg_en
+                    || topo.screen_applied_rects[idx][0] != Some(sc_bounds)
+                    || topo.screen_applied_regions[idx] != target_rects
+            } else {
+                surplus_hidden
+                    || topo.screen_applied_clipped[idx] != reg_en
+                    || (0..active_hwnd_count).any(|j| {
+                        let (wx, wy, ww, wh, _, _) = target_rects[j];
+                        topo.screen_applied_rects[idx][j] != Some((wx, wy, ww, wh))
+                    })
+            };
             let mode_changed = topo.screen_applied_modes[idx] != cur_mode;
 
             let (mut frame_full, frame_rects) = if screen.has_new_frame.load(Ordering::Acquire) {
@@ -1256,9 +1477,37 @@ fn render_worker_thread(
             let force_redraw = !topo.screen_has_presented[idx] || geom_changed || mode_changed;
             frame_full |= force_redraw;
 
+            let mode_idx = normalize_mode(cur_mode);
+            let is_mirror = mode_idx == MODE_MIRROR_H;
             draw_scissors.clear();
-            if frame_full {
-                for &( _, _, win_w, win_h, local_left, local_top) in &target_rects[..active_hwnd_count] {
+            target_draws.clear();
+            if is_mirror {
+                for &(_, _, win_w, win_h, local_left, local_top) in &target_rects {
+                    let target_box = RECT {
+                        left: local_left,
+                        top: local_top,
+                        right: local_left + win_w,
+                        bottom: local_top + win_h,
+                    };
+                    if frame_full {
+                        target_draws.push((target_box, vec![target_box]));
+                        draw_scissors.push(target_box);
+                    } else {
+                        let mut t_sc = Vec::new();
+                        for dr in &frame_rects {
+                            if let Some(ov) = intersect_rect(dr, &target_box) {
+                                let mr = mirror_rect_in_bounds(ov, target_box.left, target_box.right);
+                                append_unique_rect(&mut t_sc, mr);
+                                append_unique_rect(&mut draw_scissors, mr);
+                            }
+                        }
+                        if !t_sc.is_empty() {
+                            target_draws.push((target_box, t_sc));
+                        }
+                    }
+                }
+            } else if frame_full {
+                for &(_, _, win_w, win_h, local_left, local_top) in &target_rects {
                     draw_scissors.push(RECT {
                         left: local_left,
                         top: local_top,
@@ -1267,7 +1516,7 @@ fn render_worker_thread(
                     });
                 }
             } else {
-                for &( _, _, win_w, win_h, local_left, local_top) in &target_rects[..active_hwnd_count] {
+                for &(_, _, win_w, win_h, local_left, local_top) in &target_rects {
                     let target_box = RECT {
                         left: local_left,
                         top: local_top,
@@ -1313,24 +1562,44 @@ fn render_worker_thread(
                     let offset = 0u32;
                     ctx.0.IASetVertexBuffers(0, 1, Some(&Some(screen.vbo.clone())), Some(&stride), Some(&offset));
                     ctx.0.VSSetShader(&vs, None);
-
-                    if cur_mode == 1 {
-                        ctx.0.PSSetShader(&ps_luma, None);
-                    } else {
-                        ctx.0.PSSetShader(&ps_oklch, None);
-                    }
+                    ctx.0.PSSetShader(&pixel_shaders[mode_idx], None);
 
                     ctx.0.PSSetShaderResources(0, Some(&[Some(screen.ping_pong_srv.clone())]));
                     // A single viewport uses only scissor slot 0. Draw each dirty
                     // area separately, including regions beyond D3D11's 16 slots.
-                    for scissor in &draw_scissors {
-                        ctx.0.RSSetScissorRects(Some(std::slice::from_ref(scissor)));
-                        ctx.0.Draw(4, 0);
+                    if is_mirror {
+                        let rot = rotation_code(screen.transform.rotation);
+                        for (t_box, t_scissors) in &target_draws {
+                            let fp = FilterParams {
+                                rotation: rot,
+                                sum_lr: (t_box.left + t_box.right) as f32,
+                                desktop_w: w,
+                                desktop_h: h,
+                            };
+                            ctx.0.UpdateSubresource(
+                                &filter_cb,
+                                0,
+                                None,
+                                (&fp as *const FilterParams).cast(),
+                                0,
+                                0,
+                            );
+                            ctx.0.PSSetConstantBuffers(0, Some(&[Some(filter_cb.clone())]));
+                            for scissor in t_scissors {
+                                ctx.0.RSSetScissorRects(Some(std::slice::from_ref(scissor)));
+                                ctx.0.Draw(4, 0);
+                            }
+                        }
+                    } else {
+                        for scissor in &draw_scissors {
+                            ctx.0.RSSetScissorRects(Some(std::slice::from_ref(scissor)));
+                            ctx.0.Draw(4, 0);
+                        }
                     }
                     ctx.0.PSSetShaderResources(0, Some(&[None]));
 
                     if frame_full {
-                        for &(_, _, win_w, win_h, local_left, local_top) in &target_rects[..active_hwnd_count] {
+                        for &(_, _, win_w, win_h, local_left, local_top) in &target_rects {
                             let bx = D3D11_BOX {
                                 left: local_left as u32,
                                 top: local_top as u32,
@@ -1389,30 +1658,164 @@ fn render_worker_thread(
                 let mut all_ok = true;
 
                 unsafe {
-                    // Pseudo-fullscreen has one window per output. Independent
-                    // regional windows can overlap and must each get their blit.
-                    if !reg_en {
-                        screen.last_gray.resize(raw_w as usize * raw_h as usize, 0);
-                        draw_scissors.retain_mut(|area| {
-                            let left = area.left as usize * 4;
-                            let len = (area.right - area.left) as usize * 4;
-                            let band = changed_gray_band(
-                                &mut screen.last_gray, raw_w as usize, *area, |y| {
-                                    // Read only the clipped pixels copied into the mapped
-                                    // staging texture, respecting the driver's row padding.
-                                    std::slice::from_raw_parts(base_ptr.add(y * pitch_bytes + left), len)
-                                },
-                            );
-                            if force_redraw {
-                                return true;
+                    // Pseudo-fullscreen has one window per output; SwapChain mode also
+                    // always uses one window per output even for multi-region masks.
+                    if !reg_en || topo.use_swapchain {
+                        if is_grayscale_mode(cur_mode) {
+                            if !screen.last_bgra.is_empty() {
+                                screen.last_bgra.clear();
+                                screen.last_bgra.shrink_to_fit();
                             }
-                            if let Some(changed) = band {
-                                *area = changed;
-                                return true;
+                            screen.last_gray.resize(raw_w as usize * raw_h as usize, 0);
+                            draw_scissors.retain_mut(|area| {
+                                let left = area.left as usize * 4;
+                                let len = (area.right - area.left) as usize * 4;
+                                let band = changed_gray_band(
+                                    &mut screen.last_gray, raw_w as usize, *area, |y| {
+                                        // Read only the clipped pixels copied into the mapped
+                                        // staging texture, respecting the driver's row padding.
+                                        std::slice::from_raw_parts(base_ptr.add(y * pitch_bytes + left), len)
+                                    },
+                                );
+                                if force_redraw {
+                                    return true;
+                                }
+                                if let Some(changed) = band {
+                                    *area = changed;
+                                    return true;
+                                }
+                                false
+                            });
+                        } else {
+                            if !screen.last_gray.is_empty() {
+                                screen.last_gray.clear();
+                                screen.last_gray.shrink_to_fit();
                             }
-                            false
-                        });
+                            screen.last_bgra.resize(raw_w as usize * raw_h as usize, 0);
+                            draw_scissors.retain_mut(|area| {
+                                let left = area.left as usize * 4;
+                                let len = (area.right - area.left) as usize * 4;
+                                let band = changed_bgra_band(
+                                    &mut screen.last_bgra, raw_w as usize, *area, |y| {
+                                        std::slice::from_raw_parts(base_ptr.add(y * pitch_bytes + left), len)
+                                    },
+                                );
+                                if force_redraw {
+                                    return true;
+                                }
+                                if let Some(changed) = band {
+                                    *area = changed;
+                                    return true;
+                                }
+                                false
+                            });
+                        }
                     }
+                    if let Some(ref sc_out) = screen.swapchain_out {
+                        {
+                            let ctx = context.lock().unwrap();
+                            ctx.0.Unmap(&screen.stg_tex, 0);
+                        }
+                        if !draw_scissors.is_empty() {
+                            let (bx, by, bw, bh) = sc_bounds;
+                            let hwnd = screen.hwnds[0];
+                            let applied = &mut topo.screen_applied_rects[idx][0];
+                            let revealing = *applied != Some(sc_bounds);
+                            let copy_ok = {
+                                let ctx = context.lock().unwrap();
+                                match sc_out.swapchain.GetBuffer::<ID3D11Texture2D>(0) {
+                                    Ok(backbuf) => {
+                                        if reg_en {
+                                            let mut bb_rtv = None;
+                                            let rtv_ok = device
+                                                .CreateRenderTargetView(
+                                                    &backbuf,
+                                                    None,
+                                                    Some(&mut bb_rtv),
+                                                )
+                                                .is_ok();
+                                            if let Some(rtv) = bb_rtv {
+                                                ctx.0.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+                                                drop(rtv);
+                                                for &(_, _, win_w, win_h, local_left, local_top) in
+                                                    &target_rects
+                                                {
+                                                    let copy_box = D3D11_BOX {
+                                                        left: local_left as u32,
+                                                        top: local_top as u32,
+                                                        front: 0,
+                                                        right: (local_left + win_w).min(raw_w) as u32,
+                                                        bottom: (local_top + win_h).min(raw_h) as u32,
+                                                        back: 1,
+                                                    };
+                                                    ctx.0.CopySubresourceRegion(
+                                                        &backbuf,
+                                                        0,
+                                                        local_left as u32,
+                                                        local_top as u32,
+                                                        0,
+                                                        &screen.rt_tex,
+                                                        0,
+                                                        Some(&copy_box),
+                                                    );
+                                                }
+                                                drop(backbuf);
+                                                rtv_ok
+                                            } else {
+                                                drop(backbuf);
+                                                false
+                                            }
+                                        } else {
+                                            ctx.0.CopyResource(&backbuf, &screen.rt_tex);
+                                            drop(backbuf);
+                                            true
+                                        }
+                                    }
+                                    Err(_) => false,
+                                }
+                            };
+                            let present_ok = if copy_ok {
+                                let params = DXGI_PRESENT_PARAMETERS::default();
+                                let hr = sc_out.swapchain.Present1(0, DXGI_PRESENT(0), &params);
+                                hr.is_ok() && dcomp_device.Commit().is_ok()
+                            } else {
+                                false
+                            };
+                            if revealing {
+                                if present_ok
+                                    && active.load(Ordering::Acquire)
+                                    && cur_region_gen == REGION_GEN.load(Ordering::Acquire)
+                                    && SetWindowPos(
+                                        hwnd,
+                                        HWND_TOPMOST,
+                                        bx,
+                                        by,
+                                        bw,
+                                        bh,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    )
+                                    .is_ok()
+                                {
+                                    if ensure_capture_exclusion(hwnd).is_err() {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                        *applied = None;
+                                        LAST_ERROR_CODE.store(ERR_WDA_UNSUPPORTED, Ordering::SeqCst);
+                                        IS_HEALTHY.store(false, Ordering::SeqCst);
+                                        running.store(false, Ordering::SeqCst);
+                                        all_ok = false;
+                                    } else {
+                                        *applied = Some(sc_bounds);
+                                    }
+                                } else {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                    *applied = None;
+                                    all_ok = false;
+                                }
+                            } else {
+                                all_ok &= present_ok;
+                            }
+                        }
+                    } else {
                     for j in 0..active_hwnd_count {
                         if draw_scissors.is_empty() {
                             break;
@@ -1422,16 +1825,28 @@ fn render_worker_thread(
                         let bounds = (x, y, win_w, win_h);
                         let applied = &mut topo.screen_applied_rects[idx][j];
                         let revealing = *applied != Some(bounds);
-                        // Allocate the visible GDI surface at zero opacity so neither
-                        // a blank buffer nor a previous region reaches the desktop.
-                        if revealing && (set_overlay_alpha(hwnd, 0).is_err()
-                            || SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w, win_h,
-                                SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err())
-                        {
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                            *applied = None;
-                            all_ok = false;
-                            continue;
+                        // Use alpha=1 (visually imperceptible) during initial allocation so
+                        // Windows 10 Win32k/DWM allocates an active non-culled redirection
+                        // surface rather than rejecting SetDIBitsToDevice on an alpha=0 window.
+                        if revealing {
+                            if set_overlay_alpha(hwnd, 1).is_err()
+                                || SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w, win_h,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err()
+                            {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                *applied = None;
+                                all_ok = false;
+                                continue;
+                            }
+                            if ensure_capture_exclusion(hwnd).is_err() {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                *applied = None;
+                                LAST_ERROR_CODE.store(ERR_WDA_UNSUPPORTED, Ordering::SeqCst);
+                                IS_HEALTHY.store(false, Ordering::SeqCst);
+                                running.store(false, Ordering::SeqCst);
+                                all_ok = false;
+                                break;
+                            }
                         }
                         let win_hdc = GetDC(hwnd);
                         let blit_slice = |dl: i32, dt: i32, dr: i32, db: i32| {
@@ -1467,7 +1882,7 @@ fn render_worker_thread(
                                 &bmi,
                                 DIB_RGB_COLORS,
                             );
-                            if revealing { res == bh } else { res > 0 }
+                            res > 0
                         };
 
                         let mut painted = true;
@@ -1490,7 +1905,8 @@ fn render_worker_thread(
                         }
                         let _ = ReleaseDC(hwnd, win_hdc);
                         if revealing {
-                            if painted && GdiFlush().as_bool()
+                            let _ = GdiFlush();
+                            if painted
                                 && active.load(Ordering::Acquire)
                                 && cur_region_gen == REGION_GEN.load(Ordering::Acquire)
                                 && set_overlay_alpha(hwnd, 255).is_ok()
@@ -1508,8 +1924,12 @@ fn render_worker_thread(
                         let ctx = context.lock().unwrap();
                         ctx.0.Unmap(&screen.stg_tex, 0);
                     }
+                    }
                 }
 
+                if !IS_HEALTHY.load(Ordering::Relaxed) {
+                    break;
+                }
                 // A toggle during a blit cancels the frame, not a presentation error.
                 if !active.load(Ordering::Acquire) || cur_region_gen != REGION_GEN.load(Ordering::Acquire) {
                     continue;
@@ -1520,15 +1940,36 @@ fn render_worker_thread(
                         CNT_PRESENT_OK.fetch_add(1, Ordering::Relaxed);
                     }
                     topo.screen_has_presented[idx] = true;
+                    topo.screen_present_err_streak[idx] = 0;
                     topo.screen_applied_clipped[idx] = reg_en;
                     topo.screen_applied_modes[idx] = cur_mode;
+                    if topo.use_swapchain {
+                        topo.screen_applied_regions[idx].clear();
+                        topo.screen_applied_regions[idx].extend_from_slice(&target_rects);
+                    }
                 } else {
+                    LAST_ERROR_CODE.store(ERR_PRESENT, Ordering::SeqCst);
                     topo.screen_has_presented[idx] = false;
+                    topo.screen_present_err_streak[idx] =
+                        topo.screen_present_err_streak[idx].saturating_add(1);
                     CNT_PRESENT_ERR.fetch_add(1, Ordering::Relaxed);
+                    if topo.screen_present_err_streak[idx] >= 5 {
+                        IS_HEALTHY.store(false, Ordering::SeqCst);
+                        running.store(false, Ordering::SeqCst);
+                        break;
+                    }
                 }
             } else {
+                LAST_ERROR_CODE.store(ERR_PRESENT, Ordering::SeqCst);
                 topo.screen_has_presented[idx] = false;
+                topo.screen_present_err_streak[idx] =
+                    topo.screen_present_err_streak[idx].saturating_add(1);
                 CNT_PRESENT_ERR.fetch_add(1, Ordering::Relaxed);
+                if topo.screen_present_err_streak[idx] >= 5 {
+                    IS_HEALTHY.store(false, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
             }
         }
 
@@ -1574,7 +2015,13 @@ pub extern "C" fn dcomp_filter_set_mode(mode: i32) {
     let session_guard = SESSION.lock().unwrap();
     if let Some(session) = session_guard.as_ref() {
         session.mode.store(mode, Ordering::SeqCst);
+        session.cv.notify_all();
     }
+}
+
+#[no_mangle]
+pub extern "C" fn dcomp_filter_get_mode_count() -> i32 {
+    MODE_COUNT as i32
 }
 
 #[no_mangle]
@@ -1644,6 +2091,32 @@ pub extern "C" fn dcomp_filter_is_active() -> bool {
 #[no_mangle]
 pub extern "C" fn dcomp_filter_is_healthy() -> bool {
     IS_HEALTHY.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn dcomp_filter_get_last_error() -> u32 {
+    LAST_ERROR_CODE.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn dcomp_filter_set_present_mode(mode: i32) -> bool {
+    if mode != PRESENT_MODE_GDI && mode != PRESENT_MODE_SWAPCHAIN {
+        return false;
+    }
+    let prev = PRESENT_MODE.swap(mode, Ordering::SeqCst);
+    if prev != mode {
+        PRESENT_MODE_GEN.fetch_add(1, Ordering::Release);
+        let session_guard = SESSION.lock().unwrap();
+        if let Some(session) = session_guard.as_ref() {
+            session.cv.notify_all();
+        }
+    }
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn dcomp_filter_get_present_mode() -> i32 {
+    PRESENT_MODE.load(Ordering::SeqCst)
 }
 
 #[no_mangle]
@@ -1989,5 +2462,367 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         println!("=== Finished test_pipeline ===");
+    }
+
+    #[test]
+    fn all_embedded_shaders_have_dxbc_header() {
+        assert!(VS_DXBC.len() >= 4 && &VS_DXBC[..4] == b"DXBC");
+        assert!(
+            crate::shader::PICKER_CS_DXBC.len() >= 4
+                && &crate::shader::PICKER_CS_DXBC[..4] == b"DXBC"
+        );
+        assert_eq!(PS_DXBC.len(), MODE_COUNT);
+        for (idx, bytecode) in PS_DXBC.iter().enumerate() {
+            assert!(
+                bytecode.len() >= 4 && &bytecode[..4] == b"DXBC",
+                "PS_DXBC[{}] missing DXBC header",
+                idx
+            );
+        }
+    }
+
+    #[test]
+    fn mode_normalization_and_grayscale_classification() {
+        assert_eq!(normalize_mode(-1), 0);
+        assert_eq!(normalize_mode(10), 0);
+        assert_eq!(normalize_mode(0), 0);
+        assert_eq!(normalize_mode(9), 9);
+        for m in 0..=4 {
+            assert!(is_grayscale_mode(m), "mode {} should be grayscale", m);
+        }
+        for m in 5..=9 {
+            assert!(!is_grayscale_mode(m), "mode {} should be color/mirror", m);
+        }
+    }
+
+    #[test]
+    fn mirror_rect_in_bounds_and_rotations_round_trip() {
+        let r = RECT {
+            left: 110,
+            top: 20,
+            right: 160,
+            bottom: 80,
+        };
+        let mirrored = mirror_rect_in_bounds(r, 100, 300);
+        assert_eq!(
+            (mirrored.left, mirrored.top, mirrored.right, mirrored.bottom),
+            (240, 20, 290, 80)
+        );
+        let back = mirror_rect_in_bounds(mirrored, 100, 300);
+        assert_eq!((back.left, back.top, back.right, back.bottom), (110, 20, 160, 80));
+
+        let rotations = [
+            DXGI_MODE_ROTATION_IDENTITY,
+            DXGI_MODE_ROTATION_ROTATE90,
+            DXGI_MODE_ROTATION_ROTATE180,
+            DXGI_MODE_ROTATION_ROTATE270,
+        ];
+        for (code, rot) in rotations.iter().enumerate() {
+            assert_eq!(rotation_code(*rot), code as u32);
+            let t = OutputTransform {
+                width: 1920,
+                height: 1080,
+                rotation: *rot,
+            };
+            let px = 120;
+            let py = 340;
+            let left = 100;
+            let right = 500;
+            let mirrored_px = left + right - 1 - px;
+            let (sx, sy) = geometry::mirror_desktop_pixel_to_surface(t, px, py, left, right);
+            let (ex, ey) = t.surface_edge(mirrored_px, py);
+            let (ex2, ey2) = t.surface_edge(mirrored_px + 1, py + 1);
+            assert_eq!((sx, sy), (ex.min(ex2), ey.min(ey2)));
+        }
+    }
+
+    #[test]
+    fn changed_bgra_band_detects_red_and_green_only_changes() {
+        let width = 4;
+        let height = 3;
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        let mut last = vec![0u32; width * height];
+        let mut frame = vec![0u8; width * height * 4];
+        // Baseline matches zeros -> None
+        assert!(changed_bgra_band(&mut last, width, area, |y| {
+            &frame[y * width * 4..(y + 1) * width * 4]
+        })
+        .is_none());
+        // Change ONLY the red channel on row 1 (index +2 in BGRA)
+        frame[(1 * width + 2) * 4 + 2] = 200;
+        let b1 = changed_bgra_band(&mut last, width, area, |y| {
+            &frame[y * width * 4..(y + 1) * width * 4]
+        });
+        assert_eq!(b1.map(|r| (r.top, r.bottom)), Some((1, 2)));
+        // Unchanged second pass -> None
+        assert!(changed_bgra_band(&mut last, width, area, |y| {
+            &frame[y * width * 4..(y + 1) * width * 4]
+        })
+        .is_none());
+        // Change ONLY the green channel on row 2 (index +1 in BGRA)
+        frame[(2 * width + 0) * 4 + 1] = 150;
+        let b2 = changed_bgra_band(&mut last, width, area, |y| {
+            &frame[y * width * 4..(y + 1) * width * 4]
+        });
+        assert_eq!(b2.map(|r| (r.top, r.bottom)), Some((2, 3)));
+    }
+
+    unsafe extern "system" fn test_target_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe fn pump_test_messages() {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unsafe fn create_test_underlying_window(x: i32, y: i32, w: i32, h: i32) -> HWND {
+        let instance = GetModuleHandleW(None).unwrap();
+        let class_name = windows::core::w!("ColorinkOverlayTestTargetClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_target_wnd_proc),
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            class_name,
+            windows::core::w!("ColorinkOverlayTestTarget"),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            instance,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn overlay_window_styles_messages_and_click_through() {
+        use windows::Win32::Foundation::POINT;
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hdesk = OpenInputDesktop(0, 0, 0x01ff);
+            if hdesk != 0 {
+                let _ = SetThreadDesktop(hdesk);
+            }
+            let target = create_test_underlying_window(120, 120, 220, 160);
+            let hwnd = create_screen_overlay_window(120, 120, 220, 160).unwrap();
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let required = WS_EX_TOPMOST.0
+                | WS_EX_TOOLWINDOW.0
+                | WS_EX_TRANSPARENT.0
+                | WS_EX_LAYERED.0
+                | WS_EX_NOACTIVATE.0;
+            assert_eq!(
+                ex_style & required,
+                required,
+                "overlay missing required extended styles: got 0x{:08x}, expected bits 0x{:08x}",
+                ex_style,
+                required
+            );
+
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0)), LRESULT(-1));
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)),
+                LRESULT(MA_NOACTIVATE as isize)
+            );
+
+            let mut affinity = 0u32;
+            GetWindowDisplayAffinity(hwnd, &mut affinity).unwrap();
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+
+            set_overlay_alpha(hwnd, 255).unwrap();
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                120,
+                120,
+                220,
+                160,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            pump_test_messages();
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(WindowFromPoint(POINT { x: 230, y: 200 }), target);
+            assert_ne!(GetForegroundWindow(), hwnd);
+
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            )
+            .unwrap();
+            pump_test_messages();
+            assert_eq!(WindowFromPoint(POINT { x: 230, y: 200 }), target);
+            assert_ne!(GetForegroundWindow(), hwnd);
+
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(target);
+        }
+    }
+
+    #[test]
+    fn swapchain_overlay_window_styles_messages_and_click_through() {
+        use windows::Win32::Foundation::POINT;
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hdesk = OpenInputDesktop(0, 0, 0x01ff);
+            if hdesk != 0 {
+                let _ = SetThreadDesktop(hdesk);
+            }
+            let target = create_test_underlying_window(420, 120, 220, 160);
+            let hwnd = create_overlay_window(420, 120, 220, 160, true).unwrap();
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let required = WS_EX_TOPMOST.0
+                | WS_EX_TOOLWINDOW.0
+                | WS_EX_TRANSPARENT.0
+                | WS_EX_LAYERED.0
+                | WS_EX_NOACTIVATE.0
+                | WS_EX_NOREDIRECTIONBITMAP.0;
+            assert_eq!(
+                ex_style & required,
+                required,
+                "swapchain overlay missing required extended styles: got 0x{:08x}, expected bits 0x{:08x}",
+                ex_style,
+                required
+            );
+
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0)), LRESULT(-1));
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)),
+                LRESULT(MA_NOACTIVATE as isize)
+            );
+
+            let mut affinity = 0u32;
+            GetWindowDisplayAffinity(hwnd, &mut affinity).unwrap();
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE);
+
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                420,
+                120,
+                220,
+                160,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            pump_test_messages();
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(WindowFromPoint(POINT { x: 530, y: 200 }), target);
+            assert_ne!(GetForegroundWindow(), hwnd);
+
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(target);
+        }
+    }
+
+    #[test]
+    fn present_mode_setter_validates_bounds() {
+        let prev = dcomp_filter_get_present_mode();
+        assert!(dcomp_filter_set_present_mode(PRESENT_MODE_GDI));
+        assert_eq!(dcomp_filter_get_present_mode(), PRESENT_MODE_GDI);
+        assert!(dcomp_filter_set_present_mode(PRESENT_MODE_SWAPCHAIN));
+        assert_eq!(dcomp_filter_get_present_mode(), PRESENT_MODE_SWAPCHAIN);
+        assert!(!dcomp_filter_set_present_mode(-1));
+        assert!(!dcomp_filter_set_present_mode(2));
+        assert_eq!(dcomp_filter_get_present_mode(), PRESENT_MODE_SWAPCHAIN);
+        assert!(dcomp_filter_set_present_mode(prev));
+    }
+
+    #[test]
+    fn gdi_alpha_one_reveal_blit_succeeds_and_stays_click_through() {
+        use windows::Win32::Foundation::POINT;
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hdesk = OpenInputDesktop(0, 0, 0x01ff);
+            if hdesk != 0 {
+                let _ = SetThreadDesktop(hdesk);
+            }
+            let target = create_test_underlying_window(720, 120, 160, 120);
+            let hwnd = create_screen_overlay_window(720, 120, 160, 120).unwrap();
+
+            set_overlay_alpha(hwnd, 1).unwrap();
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                720,
+                120,
+                160,
+                120,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            ensure_capture_exclusion(hwnd).unwrap();
+
+            let pixels = vec![0xFF808080u32; 160 * 120];
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 160,
+                    biHeight: -120,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hdc = GetDC(hwnd);
+            let res = SetDIBitsToDevice(
+                hdc,
+                0,
+                0,
+                160,
+                120,
+                0,
+                0,
+                0,
+                120,
+                pixels.as_ptr().cast(),
+                &bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = ReleaseDC(hwnd, hdc);
+            assert!(res > 0, "SetDIBitsToDevice failed with alpha=1 reveal: res={}", res);
+
+            let _ = GdiFlush();
+            set_overlay_alpha(hwnd, 255).unwrap();
+            pump_test_messages();
+
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(WindowFromPoint(POINT { x: 800, y: 180 }), target);
+            assert_ne!(GetForegroundWindow(), hwnd);
+
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(target);
+        }
     }
 }

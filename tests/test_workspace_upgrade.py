@@ -80,6 +80,10 @@ def test_workspace_upgrade(release, case, tmp_path):
     # A saved v8 stack gains a hidden return slot, not a visible swatch bar.
     if case == 'detached' and old['schemaVersion'] == 8:
         expected['panelLayout']['root']['children'].append({'kind': 'leaf', 'panel': 'swatch_bar'})
+    # Saved v8/v9 stacks also gain hidden return slots for Phase 4 tool panels.
+    if case == 'detached':
+        for pid in ('shading_ramp', 'mixing_pad'):
+            expected['panelLayout']['root']['children'].append({'kind': 'leaf', 'panel': pid})
     saved = _on_disk(tmp_path)
     assert saved['schemaVersion'] == config.CONFIG_SCHEMA_VERSION and saved['workspaceView'] == 'wheel'
     reopened = config.load_hotkey_config()

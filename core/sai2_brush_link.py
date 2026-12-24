@@ -793,6 +793,18 @@ class SAI2Sync:
             except Exception:  # noqa: BLE001 - see note_colour
                 pass
 
+    def read_main_picker_native(
+        self, main_rgb: tuple[int, int, int],
+    ) -> tuple[tuple[str, tuple[float, float, float]] | None, bool]:
+        """Read SAI2's validated native picker coordinates for *main_rgb*."""
+        picker = self.ui_picker()
+        if picker is None or not self._handle or not self._color_addr:
+            return None, False
+        try:
+            return picker.poll_native_color(self, main_rgb)
+        except Exception:
+            return None, False
+
     def set_version(self, version: str) -> bool:
         """Switch SAI2 signature mode. Returns True if the version changed.
 
@@ -1115,7 +1127,7 @@ class SAI2Sync:
                 else:
                     buf = bytes((b0 & 0xFF, g0 & 0xFF, r0 & 0xFF))
                 ok = self._write_verified(handle, layout.main_addr, buf)
-            elif plan.main_transparent:
+            elif plan.main_transparent and not plan.write_sub:
                 if layout.main_alpha_addr is not None:
                     ok = self._write_verified(
                         handle, layout.main_alpha_addr, b"\x00")
@@ -1143,7 +1155,8 @@ class SAI2Sync:
 
         # Picker alpha is a float, not the slot's alpha byte: keep it in step
         # with the native transparent state on the active slot.
-        if layout.main_picker_alpha_addr is not None and picker is not None:
+        if (not (plan.write_sub and not plan.write_main and not plan.swap_picker)
+                and layout.main_picker_alpha_addr is not None and picker is not None):
             try:
                 picker.write_picker_alpha(self, plan.main_transparent)
             except Exception as exc:
@@ -1164,16 +1177,23 @@ class SAI2Sync:
                 log_throttled(_logger, "sai2_sub_sync", "sync_sub_picker failed: %s", exc)
 
         # UI refresh is best effort: the colour itself is already committed.
-        try:
-            if plan.refresh_scope == "full" and plan.main_rgb is not None and self._pid:
+        # Update SAI2's colour wheel/tracks before brush-preview refresh/clicks.
+        if plan.refresh_scope == "full" and plan.main_rgb is not None and self._pid:
+            if picker is not None:
+                try:
+                    picker.sync(self, plan.main_rgb, picker_source=main_source)
+                except Exception as exc:
+                    log_throttled(_logger, "sai2_picker_sync", "picker.sync failed: %s", exc)
+            try:
                 self.ui_refresher.refresh(
                     self._pid, plan.main_rgb, previous=previous)
-                if picker is not None:
-                    picker.sync(self, plan.main_rgb, picker_source=main_source)
-            elif plan.refresh_scope == "swatch_only" and self._pid:
+            except Exception as exc:
+                log_throttled(_logger, "sai2_ui_refresh", "ui_refresher failed: %s", exc)
+        elif plan.refresh_scope == "swatch_only" and self._pid:
+            try:
                 self.ui_refresher.refresh_swatch_only(self._pid)
-        except Exception as exc:
-            log_throttled(_logger, "sai2_ui_refresh", "ui_refresher failed: %s", exc)
+            except Exception as exc:
+                log_throttled(_logger, "sai2_ui_refresh", "ui_refresher failed: %s", exc)
         return ok
 
     def poll_slots(self) -> SwapPollResult | None:
@@ -1197,6 +1217,7 @@ class SAI2Sync:
         transparent: bool = False,
         slot_change: bool = False,
         picker_source=None,
+        activate: bool = True,
     ) -> bool:
         """Write one virtual slot's colour through the swap coordinator."""
         plan = self.coordinator.plan_write(
@@ -1204,8 +1225,13 @@ class SAI2Sync:
             (_clamp8(r), _clamp8(g), _clamp8(b)),
             transparent=bool(transparent),
             slot_change=bool(slot_change),
+            activate=bool(activate),
         )
-        return self.apply_write_plan(plan, main_source=picker_source)
+        return self.apply_write_plan(
+            plan,
+            main_source=picker_source if plan.write_main else None,
+            sub_source=picker_source if (plan.write_sub and not plan.write_main) else None,
+        )
 
     def set_both_colors(
         self,
@@ -1325,22 +1351,22 @@ class SAI2Sync:
                     ok = False
 
         if ok and self._pid:
+            # Picker-field mirror write runs before the stroke-preview refresher
+            # so SAI's colour panel (wheel picture, markers, track gradients)
+            # updates first. Failures are swallowed — the slot write is the
+            # authoritative brush colour either way.
+            try:
+                picker = self.ui_picker()
+                if picker is not None:
+                    picker.sync(self, (r, g, b))
+            except Exception:
+                pass
             # Best-effort UI sync: SAI's brush swatch and stroke preview keep
             # showing the previous colour until they are nudged. The refresher
             # already guards itself, but the colour write has *succeeded* by
             # now — nothing beyond this point may change that outcome.
             try:
                 self.ui_refresher.refresh(self._pid, (r, g, b), previous=previous)
-            except Exception:
-                pass
-            # Picker-field mirror write: SAI's colour panel (wheel picture,
-            # markers, track gradients) is driven by a separate picker state,
-            # so the slot write above leaves it stale. Failures are swallowed —
-            # the slot write is the authoritative brush colour either way.
-            try:
-                picker = self.ui_picker()
-                if picker is not None:
-                    picker.sync(self, (r, g, b))
             except Exception:
                 pass
         return ok

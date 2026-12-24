@@ -90,7 +90,7 @@ def library_state(owner, window=None):
     layout = workspace_layout(owner)
     if window is None:
         return LibraryState(layout)
-    missing = frozenset(p for p in flip.FLOAT_MODULES
+    missing = frozenset(p for p in registry.all_face_ids(floating=True)
                         if not registry.is_lab_panel(p) and p not in layout.floating
                         and owner.panel_widget(p) is None)
     return LibraryState(layout, window, missing)

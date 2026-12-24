@@ -14,6 +14,31 @@ def column_plan(owner, groups, visible):
     """
     cfg = owner.cfg
     derived = slider_layout.column(cfg, groups, visible, lambda pid: owner.panel_widget(pid) is not None)
+    # Append visible dynamic color-group modules so each group is a first-class panel.
+    cg_ids = [
+        pid for pid in registry.dynamic_color_group_ids()
+        if owner.panel_widget(pid) is not None
+    ]
+    if cg_ids:
+        hidden_cg = flip.hidden(cfg)
+        tabs = bool(cfg.get('slidersTabs', False))
+        active_cg = [
+            pid for pid in cg_ids
+            if not tabs or (registry.is_color_group_visible(pid) and pid not in hidden_cg)
+        ]
+        if active_cg:
+            if isinstance(derived, tree.Split) and not tabs:
+                derived = tree.Split(
+                    derived.orientation,
+                    (*derived.children, *(tree.Leaf(pid) for pid in active_cg)),
+                    derived.sizes,
+                    derived.resizable,
+                    derived.spacing,
+                    derived.margins,
+                )
+            else:
+                merged = (*derived.panels(), *active_cg)
+                derived = tree.tabbed_tree(merged, tab_size=2)
     docked = store.dock_claims(cfg)
     required = derived.panels()
     # Compare against the stored column *before* removing docked ids. Otherwise
@@ -21,8 +46,13 @@ def column_plan(owner, groups, visible):
     saved = store.parse_optional(cfg.get(store.CONFIG_KEY), owner.arrangement_seed())
     if saved is not None:
         placed = saved.panels()
-        valid = all(registry.is_wheel_panel(pid) or registry.is_lab_panel(pid) or (
-            registry.group_of(pid) is not None and owner.panel_widget(pid) is not None) for pid in placed)
+        valid = all(
+            registry.is_wheel_panel(pid)
+            or registry.is_lab_panel(pid)
+            or (registry.is_color_group_registered(pid) and owner.panel_widget(pid) is not None)
+            or (registry.group_of(pid) is not None and owner.panel_widget(pid) is not None)
+            for pid in placed
+        )
         if valid and (placed or not set(required).difference(docked)):
             return saved, rearrange.reconcile_panel_tree(
                 saved, required, dock_panels=docked, as_new_tab=cfg.get('slidersTabs', False))
@@ -86,6 +116,20 @@ class PanelProviderMixin:
             if containers and "Mixer" in containers:
                 return containers["Mixer"]
             return getattr(self, "color_mixer", None)
+        if panel_id == registry.SHADING_RAMP:
+            containers = getattr(self, "slider_containers", None)
+            if containers and "ShadingRamp" in containers:
+                return containers["ShadingRamp"]
+            return getattr(self, "shading_ramp", None)
+        if panel_id == registry.MIXING_PAD:
+            containers = getattr(self, "slider_containers", None)
+            if containers and "MixingPad" in containers:
+                return containers["MixingPad"]
+            return getattr(self, "mixing_pad", None)
+        if registry.is_color_group_panel(panel_id):
+            gid = registry.color_group_id(panel_id)
+            ensure = getattr(self, "ensure_color_group_panel", None)
+            return ensure(gid) if (gid and callable(ensure)) else None
         if panel_id.startswith(registry.SLIDER_PREFIX):
             containers = getattr(self, "slider_containers", None)
             if not containers:
@@ -167,6 +211,9 @@ class PanelProviderMixin:
         source, mask = flip.groups(cfg), flip.hidden(cfg)
         if mask:
             disabled.update(pid for pid in registry.LAB_PANELS if flip.member_for(source, pid) in mask)
+        for pid in registry.dynamic_color_group_ids():
+            if not registry.is_color_group_visible(pid) or pid in mask:
+                disabled.add(pid)
         return disabled
 
     def panel_layout_tree(self):

@@ -68,6 +68,12 @@ class FloatingLabPage(QWidget):
         box.addWidget(self.lab_slider)
         self.lab_square.planeGeometryChanged.connect(self._align_lab_slider)
         self.lab_square.colorChanged.connect(self._on_color_changed)
+        on_save_harmony = getattr(owner, "on_harmony_save_to_group", None)
+        if callable(on_save_harmony):
+            self.lab_square.saveHarmonyToGroupRequested.connect(on_save_harmony)
+        on_send_harmony = getattr(owner, "on_harmony_send_to_mixer", None)
+        if callable(on_send_harmony):
+            self.lab_square.sendHarmonyToMixerRequested.connect(on_send_harmony)
 
         self.preview = ColorPreviewBox(self)
         if session is not None:
@@ -83,6 +89,9 @@ class FloatingLabPage(QWidget):
         on_mode = getattr(owner, "_on_readout_mode_changed", None)
         if callable(on_mode):
             self.readout.modeChanged.connect(on_mode)
+        on_input = getattr(owner, "_on_readout_color_input", None)
+        if callable(on_input):
+            self.readout.colorInputSubmitted.connect(on_input)
         self.readout.layoutMetricsChanged.connect(self._place_overlays)
         self.sync_lab_settings()
         self._sync_lab_from_owner()

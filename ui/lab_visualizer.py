@@ -15,8 +15,9 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
 )
-from PyQt6.QtWidgets import QWidget
+from PyQt6.QtWidgets import QMenu, QWidget
 
+from core import i18n
 from ui import picker_renderer
 from ui.picker_prewarm import PrewarmPool
 from ui.color_conversions import (
@@ -46,6 +47,8 @@ class LabSquare(QWidget):
     # (resize, avoid_top, shape switch) so MainWindow can re-align the
     # vertical lightness bar with it.
     planeGeometryChanged = pyqtSignal()
+    saveHarmonyToGroupRequested = pyqtSignal(list)
+    sendHarmonyToMixerRequested = pyqtSignal(list)
 
     # Anti-jitter tolerance for presses that start ON a harmony point
     # (sub-point or main point): movements within this many pixels are
@@ -976,6 +979,40 @@ class LabSquare(QWidget):
             self.handle_mouse(pos)
         else:
             self.handle_mouse(pos)
+
+    def harmony_rgb_colors(self) -> list[tuple[int, int, int]]:
+        """Return RGB triples for all active harmony points on the disc."""
+        if self.shape != "disc":
+            return [self.get_current_rgb()]
+        pts = self._harmony_points_ab()
+        if not pts:
+            return [self.get_current_rgb()]
+        return [self._ab_to_rgb(a, b) for a, b in pts]
+
+    def _open_harmony_menu(self, global_pos) -> None:
+        colors = self.harmony_rgb_colors()
+        if len(colors) < 2:
+            return
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        menu.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+        menu.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        act_save = menu.addAction(i18n.tr("将当前和弦保存为颜色组"))
+        act_save.triggered.connect(
+            lambda _checked=False, cols=list(colors): self.saveHarmonyToGroupRequested.emit(cols)
+        )
+        act_mixer = menu.addAction(i18n.tr("发送到中间色混色器"))
+        act_mixer.triggered.connect(
+            lambda _checked=False, cols=list(colors): self.sendHarmonyToMixerRequested.emit(cols)
+        )
+        menu.exec(global_pos)
+
+    def contextMenuEvent(self, event):
+        if self.shape == "disc" and len(self._harmony_points_ab()) >= 2:
+            self._open_harmony_menu(event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def mouseReleaseEvent(self, event):
         self.end_drag()

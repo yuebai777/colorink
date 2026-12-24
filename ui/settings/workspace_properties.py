@@ -74,6 +74,11 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
             self.setStyleSheet(style)
         if self.pid == registry.SWATCH_BAR:
             self.bar_preview.apply_theme()
+        elif self.pid == registry.COLOR_GROUPS:
+            self.color_groups_manager.apply_theme()
+            self.color_groups_preview.apply_theme()
+        elif registry.is_color_group_panel(self.pid) and hasattr(self, "cg_prop_widget"):
+            self.cg_prop_widget.apply_theme()
 
     def rebuild(self):
         """Replace the translated content, preserving the editor's page handle."""
@@ -86,15 +91,21 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         self._combos = {}
         self._checks = {}
         self._steps = {}
+        self._spins = {}
         self._mixer_pairs = {}
         builders = {
             registry.HISTORY: self._history,
             registry.MIXER: self._mixer,
+            registry.SHADING_RAMP: self._shading_ramp,
+            registry.MIXING_PAD: self._mixing_pad,
+            registry.COLOR_GROUPS: self._color_groups,
             registry.SWATCH_BAR: self._swatch_bar,
             "layout": self._layout_properties,
         }
         if self.pid == registry.PICKER or registry.is_wheel_panel(self.pid) or registry.is_lab_panel(self.pid):
             self._picker()
+        elif registry.is_color_group_panel(self.pid):
+            self._single_color_group(registry.color_group_id(self.pid))
         elif self.pid.startswith(registry.SLIDER_PREFIX):
             self._step(self._card("色彩滑块"), "滑块滚轮步长", "scroll", "scroll_step",
                        "sliderScrollStep", 1, 10)
@@ -205,6 +216,46 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         self.combo_history_rows = self._combo(
             history, "历史行数", "historyRows", [(str(n), n) for n in range(1, MAX_ROWS + 1)])
 
+    def _single_color_group(self, gid: str):
+        from ui.workspace_color_groups import ColorGroupPropertiesWidget
+
+        card = self._card("颜色组")
+        self.cg_prop_widget = ColorGroupPropertiesWidget(self.sidebar, gid, self)
+        self.cg_prop_widget.deleted.connect(self._on_single_color_group_deleted)
+        card.addWidget(self.cg_prop_widget)
+
+    def _on_single_color_group_deleted(self):
+        parent = self.window()
+        if hasattr(parent, "detail") and hasattr(parent, "select"):
+            parent.detail.hide()
+            parent.select(0)
+
+    def _color_groups(self):
+        from core.color_groups import MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS
+        from ui.workspace_color_groups import ColorGroupsLayoutPreview, ColorGroupsManagerWidget
+
+        manage = self._card("颜色组管理")
+        self.color_groups_manager = ColorGroupsManagerWidget(self.sidebar, self)
+        manage.addWidget(self.color_groups_manager)
+
+        groups = self._card("显示与排列")
+        self.color_groups_preview = ColorGroupsLayoutPreview(
+            self.sidebar, self.color_groups_manager.store, self
+        )
+        groups.addWidget(self.color_groups_preview)
+        self.combo_color_groups_cols = self._combo(
+            groups, "每行列数", "colorGroupsCols", [(str(n), n) for n in range(MIN_COLS, MAX_COLS + 1)])
+        spin_rows = NonScrollSpinBox()
+        spin_rows.setRange(MIN_ROWS, MAX_ROWS)
+        spin_rows.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        spin_rows.valueChanged.connect(lambda v: self._save(colorGroupsRows=int(v)))
+        self._spins["colorGroupsRows"] = spin_rows
+        self.spin_color_groups_rows = spin_rows
+        groups.addWidget(self._make_setting_row(i18n.tr("可见行数"), "", spin_rows))
+        self.cb_color_groups_allow_duplicates = self._check(
+            groups, "允许重复颜色", "关闭时重复添加会自动高亮已有色块；组内固定高度滚动避免面板跳动",
+            "colorGroupsAllowDuplicates")
+
     def _mixer_pair(self, section, title, key, low, high):
         row = QHBoxLayout()
         label = QLabel(i18n.tr(title))
@@ -233,11 +284,53 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
             mix, "混色条间距", "mixerRowSpacing", 0, 16)
         self.combo_mixer_space = self._combo(
             mix, "混色色彩空间", "mixerColorSpace",
-            [("sRGB", "srgb"), ("OKLab", "oklab"), ("LAB", "lab"), ("OKLCh", "oklch")])
+            [
+                ("sRGB", "srgb"),
+                ("OKLab", "oklab"),
+                ("LAB", "lab"),
+                ("OKLCh", "oklch"),
+                ("颜料混色 (Pigment)", "pigment"),
+            ])
         self.cb_mixer_stepped = self._check(
             mix, "阶梯分段", "关闭时为连续平滑渐变；开启后按下方阶梯数等距分段", "mixerStepped")
         self.slider_mixer_steps, self.spin_mixer_steps = self._mixer_pair(
             mix, "渐变阶梯数", "mixerSteps", 2, 32)
+
+    def _shading_ramp(self):
+        ramp = self._card("明暗色阶")
+        self.combo_shading_preset = self._combo(
+            ramp, "色相偏移预设", "shadingRampPreset",
+            [
+                ("暖光冷影", "warm_light"),
+                ("冷光暖影", "cool_light"),
+                ("纯明暗（无色相偏移）", "neutral"),
+                ("自定义角度", "custom"),
+            ])
+        self.combo_shading_steps = self._combo(
+            ramp, "色阶数量", "shadingRampSteps",
+            [("5", 5), ("7", 7), ("9", 9)])
+        self.spin_shading_hue_shift = NonScrollSpinBox()
+        self.spin_shading_hue_shift.setRange(-90, 90)
+        self.spin_shading_hue_shift.valueChanged.connect(
+            lambda v: self._save(shadingRampHueShift=int(v)))
+        self._spins["shadingRampHueShift"] = self.spin_shading_hue_shift
+        ramp.addWidget(self._make_setting_row(
+            i18n.tr("色相偏移角度"), "", self.spin_shading_hue_shift))
+
+    def _mixing_pad(self):
+        pad = self._card("调色盘")
+        self.combo_pad_space = self._combo(
+            pad, "混色色彩空间", "mixingPadColorSpace",
+            [
+                ("颜料混色 (Pigment)", "pigment"),
+                ("OKLab", "oklab"),
+                ("sRGB", "srgb"),
+            ])
+        self.cb_pad_stepped = self._check(
+            pad, "阶梯网格模式", "关闭时为连续平滑混色；开启后按网格阶梯分段", "mixingPadStepped")
+        self.combo_pad_grid = self._combo(
+            pad, "网格阶梯数", "mixingPadGridSize",
+            [("3×3", 3), ("5×5", 5), ("7×7", 7), ("9×9", 9)])
 
     def _step(self, section, title, name, value_name, key, low, high):
         row = QHBoxLayout()
@@ -302,12 +395,23 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         cfg = picker_config(cfg, self.pid)
         if self.pid == registry.SWATCH_BAR:
             self.bar_preview.refresh(cfg)
+        elif self.pid == registry.COLOR_GROUPS:
+            self.color_groups_preview.set_grid(
+                cfg.get("colorGroupsCols", 8), cfg.get("colorGroupsRows", 4)
+            )
+            self.color_groups_preview.apply_theme()
+            self.color_groups_manager.apply_theme()
+        elif registry.is_color_group_panel(self.pid) and hasattr(self, "cg_prop_widget"):
+            self.cg_prop_widget.refresh()
         for key, combo in self._combos.items():
             with QSignalBlocker(combo):
                 combo.setCurrentIndex(max(0, combo.findData(cfg.get(key))))
         for key, check in self._checks.items():
             with QSignalBlocker(check):
                 check.setChecked(bool(cfg.get(key)))
+        for key, spin in self._spins.items():
+            with QSignalBlocker(spin):
+                spin.setValue(max(spin.minimum(), min(spin.maximum(), int(cfg.get(key, spin.value())))))
         for key, (label, low, high) in self._steps.items():
             label.setText(str(max(low, min(high, cfg[key]))))
         for key, pair in self._mixer_pairs.items():

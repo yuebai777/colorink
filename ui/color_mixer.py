@@ -26,8 +26,9 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
 )
-from PyQt6.QtWidgets import QSizePolicy, QWidget
+from PyQt6.QtWidgets import QMenu, QSizePolicy, QWidget
 
+from core import i18n
 from ui.color_conversions import (
     clamp_rgb,
     lab_to_rgb,
@@ -46,7 +47,7 @@ MIN_MIXER_ROW_HEIGHT = 12
 MAX_MIXER_ROW_HEIGHT = 28
 MAX_MIXER_ROW_SPACING = 16
 MAX_MIXER_STEPS = 32
-VALID_MIXER_SPACES = ("srgb", "oklab", "lab", "oklch")
+VALID_MIXER_SPACES = ("srgb", "oklab", "lab", "oklch", "pigment")
 
 _DEFAULT_PAIRS: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...] = (
     ((230, 65, 65), (25, 165, 25)),
@@ -101,6 +102,11 @@ def mix_colors_rgb_float(
         return (float(r2), float(g2), float(b2))
 
     mode = str(space or "srgb").lower()
+    if mode == "pigment":
+        from core.pigment_mix import mix_pigment_rgb_float
+
+        return mix_pigment_rgb_float((r1, g1, b1), (r2, g2, b2), t_val)
+
     if mode == "oklab":
         l1, a1, bk1 = rgb_to_oklab(r1, g1, b1)
         l2, a2, bk2 = rgb_to_oklab(r2, g2, b2)
@@ -320,6 +326,9 @@ class ColorMixerWidget(QWidget):
 
     color_picked = pyqtSignal(float, float, float)
     endpoint_fill_requested = pyqtSignal(int, str)
+    endpoints_changed = pyqtSignal(list)
+    fill_row_fg_bg_requested = pyqtSignal(int)
+    save_ramp_requested = pyqtSignal(list)
     interactionStarted = pyqtSignal()
     interactionFinished = pyqtSignal()
 
@@ -469,6 +478,117 @@ class ColorMixerWidget(QWidget):
                 self._clear_marker()
             self.update()
         return self.export_pairs()
+
+    def set_row_endpoints(
+        self, row_idx: int, left: QColor, right: QColor
+    ) -> list[list[list[int]]]:
+        """Set both endpoints of *row_idx* and return serializable pairs."""
+        if not (0 <= row_idx < self._rows):
+            return self.export_pairs()
+        pair = [
+            (left.red(), left.green(), left.blue()),
+            (right.red(), right.green(), right.blue()),
+        ]
+        if self._pairs[row_idx] != pair:
+            self._pairs[row_idx] = pair
+            self._bar_cache.pop(row_idx, None)
+            if row_idx == self._active_row:
+                self._clear_marker()
+            self.update()
+        return self.export_pairs()
+
+    def swap_row_endpoints(self, row_idx: int) -> list[list[list[int]]]:
+        """Swap the left and right endpoints of *row_idx*."""
+        if not (0 <= row_idx < self._rows):
+            return self.export_pairs()
+        left, right = self._pairs[row_idx]
+        if left != right:
+            self._pairs[row_idx] = [right, left]
+            self._bar_cache.pop(row_idx, None)
+            if row_idx == self._active_row:
+                self._clear_marker()
+            self.update()
+        return self.export_pairs()
+
+    def reset_row(self, row_idx: int) -> list[list[list[int]]]:
+        """Reset *row_idx* back to its built-in default endpoint pair."""
+        if not (0 <= row_idx < self._rows):
+            return self.export_pairs()
+        left, right = default_pair_for_row(row_idx)
+        if self._pairs[row_idx] != [left, right]:
+            self._pairs[row_idx] = [left, right]
+            self._bar_cache.pop(row_idx, None)
+            if row_idx == self._active_row:
+                self._clear_marker()
+            self.update()
+        return self.export_pairs()
+
+    def sample_row_colors(self, row_idx: int, count: int | None = None) -> list[tuple[int, int, int]]:
+        """Sample RGB triples across *row_idx* (step count when stepped, else 7)."""
+        if not (0 <= row_idx < self._rows):
+            return []
+        if count is None:
+            n = self._steps if self._steps >= 2 else 7
+        else:
+            n = max(2, int(count))
+        left_rgb, right_rgb = self._pairs[row_idx]
+        out: list[tuple[int, int, int]] = []
+        for idx in range(n):
+            t = idx / (n - 1)
+            rf, gf, bf = mix_colors_rgb_float(left_rgb, right_rgb, t, self._color_space)
+            out.append((_clamp_byte(rf), _clamp_byte(gf), _clamp_byte(bf)))
+        return out
+
+    def _row_at_pos(self, pos) -> int:
+        row_h, row_gap = self._metrics()
+        stride = max(1, row_h + row_gap)
+        py = pos.y() if hasattr(pos, "y") else float(pos[1])
+        idx = int(py // stride)
+        if 0 <= idx < self._rows and (py - idx * stride) <= row_h:
+            return idx
+        return -1
+
+    def _open_row_menu(self, row_idx: int, global_pos: QPoint) -> None:
+        from ui.theme_contrast import readable_ink
+
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        menu.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+        menu.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bg_hex = self._bg.name()
+        bd_hex = self._border.name()
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {bg_hex}; border: 1px solid {bd_hex};"
+            f" color: {readable_ink(bg_hex)}; }}"
+            "QMenu::item { padding: 4px 12px; }"
+            "QMenu::item:selected { background-color: #5a94e2; color: #ffffff; }"
+        )
+        act_swap = menu.addAction(i18n.tr("交换左右端点"))
+        act_swap.triggered.connect(
+            lambda _checked=False, idx=row_idx: self.endpoints_changed.emit(self.swap_row_endpoints(idx))
+        )
+        act_fill = menu.addAction(i18n.tr("用前景 / 背景色填充"))
+        act_fill.triggered.connect(
+            lambda _checked=False, idx=row_idx: self.fill_row_fg_bg_requested.emit(idx)
+        )
+        act_save = menu.addAction(i18n.tr("将此行色阶保存到颜色组"))
+        act_save.triggered.connect(
+            lambda _checked=False, idx=row_idx: self.save_ramp_requested.emit(self.sample_row_colors(idx))
+        )
+        menu.addSeparator()
+        act_reset = menu.addAction(i18n.tr("重置此行"))
+        act_reset.triggered.connect(
+            lambda _checked=False, idx=row_idx: self.endpoints_changed.emit(self.reset_row(idx))
+        )
+        menu.exec(global_pos)
+
+    def contextMenuEvent(self, event) -> None:
+        row_idx = self._row_at_pos(event.pos())
+        if row_idx < 0:
+            super().contextMenuEvent(event)
+            return
+        self._open_row_menu(row_idx, event.globalPos())
+        event.accept()
 
     def export_pairs(self) -> list[list[list[int]]]:
         """Return endpoint colors in JSON-serializable ``[[[r,g,b],[r,g,b]], ...]`` form."""

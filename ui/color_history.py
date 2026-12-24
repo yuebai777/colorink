@@ -45,10 +45,10 @@ from PyQt6.QtGui import QBrush, QColor, QCursor, QPainter, QPen
 from PyQt6.QtWidgets import QApplication, QMenu, QWidget
 
 # Maximum grid extent. The settings sidebar caps the configuration at these
-# values (cols ≤ 16, rows ≤ 8), so we pre-allocate a cell pool of this size
-# and never need to grow it.
-MAX_COLS = 16
-MAX_ROWS = 8
+# values (cols ≤ 24, rows ≤ 48). The cell pool grows lazily by row so default
+# startup stays lightweight while supporting tall history grids.
+MAX_COLS = 24
+MAX_ROWS = 48
 _HALF = 0.5  # sub-pixel offset for crisp 1px borders
 _SEAM = QColor(127, 127, 127)  # the 1px grey line between swatches
 
@@ -130,7 +130,9 @@ class _SwatchCell(QWidget):
         event.accept()
 
     def _show_color_context_menu(self):
-        """Show a right-click context menu to copy RGB or HEX color values."""
+        """Show a right-click context menu to copy RGB/HEX or add to a color group."""
+        from ui.color_context_menu import populate_add_to_group_menu
+
         menu = QMenu()
         color = self._color
         r, g, b = color.red(), color.green(), color.blue()
@@ -139,6 +141,12 @@ class _SwatchCell(QWidget):
                        lambda r=r, g=g, b=b: (cb := QApplication.clipboard()) is not None and cb.setText(f"rgb({r}, {g}, {b})"))
         menu.addAction(f"Copy HEX: #{r:02X}{g:02X}{b:02X}",
                        lambda r=r, g=g, b=b: (cb := QApplication.clipboard()) is not None and cb.setText(f"#{r:02X}{g:02X}{b:02X}"))
+
+        owner = self.parentWidget()
+        host = getattr(owner, "menu_host", None)
+        if host is None and owner is not None:
+            host = owner.window()
+        populate_add_to_group_menu(menu, host, color)
 
         menu.exec(QCursor.pos())
 
@@ -425,16 +433,20 @@ class ColorHistoryWidget(QWidget):
     # ────────────────────────────── pool setup ──────────────────────────────
 
     def _init_pool(self):
-        """Create the cell pool once with maximum extent. We never grow or
-        shrink the pool afterwards — `configure` only repositions cells
-        and toggles their visibility."""
-        for r in range(MAX_ROWS):
-            for c in range(MAX_COLS):
+        """Allocate initial rows lazily; further rows grow on demand."""
+        self._allocated_rows = 0
+        self._ensure_rows(self._rows)
+
+    def _ensure_rows(self, needed_rows: int) -> None:
+        target = min(MAX_ROWS, max(self._allocated_rows, int(needed_rows)))
+        while self._allocated_rows < target:
+            for _c in range(MAX_COLS):
                 cell = _SwatchCell(self)
                 cell.setFixedSize(self._swatch_size, self._swatch_size)
                 cell.clicked.connect(self.color_picked)
                 cell.hover_changed.connect(self._on_cell_hovered)
                 self._cells.append(cell)
+            self._allocated_rows += 1
 
     def _on_cell_hovered(self, cell):
         """Track the hovered cell and repaint the overlay frame."""
@@ -554,7 +566,8 @@ class ColorHistoryWidget(QWidget):
         left_pad = max(pad, (self.width() - 1 - total_used_w) // 2)
         self._left_pad = left_pad
 
-        for r in range(MAX_ROWS):
+        self._ensure_rows(rows)
+        for r in range(self._allocated_rows):
             for c in range(MAX_COLS):
                 idx = r * MAX_COLS + c
                 if idx >= len(self._cells):

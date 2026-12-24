@@ -21,6 +21,7 @@ _SETTINGS_TOOLTIPS: dict[str, str] = {
                       "不会触发，让系统原生右键菜单正常弹出；键盘热键不受影响",
     "btn_grayscale": "设置开关全屏灰度滤镜的快捷键",
     "btn_region_grayscale": "设置开关窗口/区域灰度滤镜的快捷键（默认最大化无边框窗口，支持框选局部灰度区域）",
+    "btn_inspection_picker": "在光标/笔尖处弹出无焦点检视滤镜快选盘，按分组一点直达任意检视模式并自动收起",
     "btn_lab_toggle": "鼠标悬停在有标签页的色轮/LAB区域或滑条分组上时，按此键/鼠标键切换到下一个标签页（循环切换）；"
                       "支持键盘、鼠标按键或数位板笔按键；无需激活 Colorink 窗口",
     "btn_lab_local": "翻转指针所在的整组模块。指向主窗口中未分组的取色区时，切换色轮和 LAB 视图。无需聚焦窗口。",
@@ -41,6 +42,7 @@ _SETTINGS_TOOLTIPS: dict[str, str] = {
     "btn_font_dec": "减小界面字体大小",
     "btn_font_inc": "增大界面字体大小",
     "zoom_slider": "拖动调整整个窗口的缩放比例（松开后生效）",
+    "combo_animation_mode": "控制面板切换、弹出、自动显隐和状态反馈脉冲的动画速度；选「无动效」可禁用所有界面动效",
     "opacity_slider": "拖动调整窗口背景与边框的不透明度（0% = 完全透明，"
                       "100% = 完全不透明），拖动时实时预览；0% 时窗口仍可拖动、"
                       "点击不会穿透到画布；滑块、色轮与色块始终保持不透明",
@@ -78,13 +80,16 @@ _WORKSPACE_TOOLTIPS: dict[str, str] = {
     "cb_history_record_on_stroke": "开启后像 SAI2 一样，调色、吸色或浏览历史色块不会立即写入历史，直到在画布上真正画下一笔才记录该颜色",
     "combo_history_cols": "颜色历史网格的列数",
     "combo_history_rows": "颜色历史网格的行数",
+    "combo_color_groups_cols": "颜色组网格每行显示的色块列数（3 ~ 24）",
+    "spin_color_groups_rows": "颜色组固定可见行数（1 ~ 48），超出时在面板内滚动以避免布局跳动",
+    "cb_color_groups_allow_duplicates": "开启后允许同一颜色组内重复存入相同颜色",
     "slider_mixer_rows": "拖动或使用右侧数字框调整中间色混色条行数（1 ~ 20 行）",
     "spin_mixer_rows": "输入或调整中间色混色条行数（1 ~ 20 行）",
     "slider_mixer_height": "拖动或使用右侧数字框调整单条混色条的高度/粗细（12 ~ 28 px）",
     "spin_mixer_height": "输入或调整单条混色条的高度/粗细（12 ~ 28 px）",
     "slider_mixer_spacing": "拖动或使用右侧数字框调整相邻混色条之间的间距（0 ~ 16 px）",
     "spin_mixer_spacing": "输入或调整相邻混色条之间的间距（0 ~ 16 px）",
-    "combo_mixer_space": "选择两端颜色的插值混色空间（sRGB / OKLab / LAB / OKLCh）",
+    "combo_mixer_space": "选择两端颜色的插值混色空间（sRGB / OKLab / LAB / OKLCh / 颜料混色）",
     "cb_mixer_stepped": "关闭时为连续平滑渐变；开启后按设定阶梯数分段显示",
     "slider_mixer_steps": "拖动或使用右侧数字框调整渐变阶梯数（2 ~ 32 阶）",
     "spin_mixer_steps": "输入或调整渐变阶梯数（2 ~ 32 阶）",

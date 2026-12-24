@@ -10,6 +10,7 @@ import math
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import QPushButton, QStyle, QStyleOptionButton
+from ui.panels.transitions import PulseAnimator
 
 
 def _parse_css_color(val: object, fallback: str = "#808080") -> QColor:
@@ -56,6 +57,7 @@ class PickerIconButton(QPushButton):
         self._icon_kind = icon_kind
         self._circular = bool(circular)
         self._circle_theme: dict[str, QColor] | None = None
+        self._pulse = PulseAnimator(self)
         if self._circular:
             self.setStyleSheet("QPushButton { background: transparent; border: none; }")
 
@@ -67,6 +69,33 @@ class PickerIconButton(QPushButton):
         if self._icon_kind != kind:
             self._icon_kind = kind
             self.update()
+
+    def trigger_pulse(
+        self,
+        color: QColor | str | None = None,
+        *,
+        duration_ms: int = 140,
+    ) -> bool:
+        """Flash a brief fading ring/outline around this button."""
+        return self._pulse.trigger(color or "#f0ad4e", duration_ms=duration_ms)
+
+    def _paint_pulse_overlay(self, painter: QPainter) -> None:
+        if not self._pulse.active or self._pulse.strength <= 0.01:
+            return
+        s = self._pulse.strength
+        c = QColor(self._pulse.color or "#f0ad4e")
+        c.setAlpha(int(round(230 * s)))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(c, 1.5 + 1.5 * s))
+        rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        if self._circular:
+            side = min(rect.width(), rect.height())
+            painter.drawEllipse(rect.center(), side / 2.0, side / 2.0)
+        else:
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+        painter.restore()
 
     def set_circle_theme(
         self,
@@ -102,6 +131,7 @@ class PickerIconButton(QPushButton):
                 painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                 fg = self._paint_circular_chrome(painter, opt)
                 self._draw_vector_icon(painter, QRectF(self.rect()), fg)
+                self._paint_pulse_overlay(painter)
                 return
 
             fg = QColor(opt.palette.buttonText().color())
@@ -119,6 +149,7 @@ class PickerIconButton(QPushButton):
 
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             self._draw_vector_icon(painter, QRectF(self.rect()), fg)
+            self._paint_pulse_overlay(painter)
         finally:
             painter.end()
 

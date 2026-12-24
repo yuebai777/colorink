@@ -749,3 +749,23 @@ def test_shared_float_preset_sync_tolerates_corrupt_library_shape():
     host.cfg["workspaceFloatPresets"] = []
     WorkspaceMixin._sync_float_presets(host, object())
     assert initial[1]["presets"] == live[1]["presets"] == {}
+
+
+def test_legacy_preset_missing_phase4_mode_keys_validates_and_restores():
+    from ui.panels.layout_codec import _COMPAT_OPTIONAL, valid_snapshot
+
+    legacy = capture(_layout())
+    for key in _COMPAT_OPTIONAL:
+        legacy.pop(key, None)
+    assert "shadingRampPreset" not in legacy
+    assert "mixingPadColorSpace" not in legacy
+    assert valid_snapshot(legacy) is True
+
+    cfg = config.default_hotkey_config()
+    cfg["workspacePresets"] = {"Legacy": legacy}
+    assert "Legacy" in available_presets(cfg)
+
+    dst = {}
+    restore(dst, legacy)
+    assert dst["shadingRampPreset"] == "warm_light"
+    assert dst["mixingPadColorSpace"] == "pigment"

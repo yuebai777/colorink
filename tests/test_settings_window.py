@@ -341,9 +341,9 @@ class TestCleanupAndHistoryOptions:
         assert "8" in rows_items
 
     def test_max_cols_rows_updated(self):
-        """MAX_COLS == 16, MAX_ROWS == 8."""
+        """MAX_COLS == 24, MAX_ROWS == 48."""
         from ui.color_history import MAX_COLS, MAX_ROWS
-        assert (MAX_COLS, MAX_ROWS) == (16, 8)
+        assert (MAX_COLS, MAX_ROWS) == (24, 48)
 
     def test_auto_focus_removed_from_main_window_source(self):
         """MainWindow source must not contain autoFocusDrawingSoftware or focus_drawing_software."""
@@ -511,6 +511,7 @@ class TestGrayscaleFilterSettings:
             "grayscaleFilterScreen": expected_screen,
             "grayscaleFilterMode": "luma",
             "grayscaleFilterBackend": "dcomp",
+            "grayscaleDcompPresentMode": "gdi",
         }
 
     def test_mag_config_forces_all_screens(self, sidebar):
@@ -530,7 +531,61 @@ class TestGrayscaleFilterSettings:
             "grayscaleFilterScreen": "all",
             "grayscaleFilterMode": "luma",
             "grayscaleFilterBackend": "mag",
+            "grayscaleDcompPresentMode": "gdi",
         }
+
+    def test_dcomp_present_mode_combo_persists_and_disables_for_mag(self, sidebar):
+        sidebar.combo_grayscale_backend.blockSignals(True)
+        sidebar.combo_grayscale_present_mode.blockSignals(True)
+        sidebar.combo_grayscale_backend.setCurrentIndex(
+            sidebar.combo_grayscale_backend.findData("dcomp")
+        )
+        sidebar.combo_grayscale_present_mode.setCurrentIndex(
+            sidebar.combo_grayscale_present_mode.findData("swapchain")
+        )
+        sidebar.combo_grayscale_backend.blockSignals(False)
+        sidebar.combo_grayscale_present_mode.blockSignals(False)
+        sidebar._update_grayscale_present_mode_options("dcomp")
+        assert sidebar.combo_grayscale_present_mode.isEnabled() is True
+        assert sidebar._grayscale_filter_config()["grayscaleDcompPresentMode"] == "swapchain"
+
+        sidebar._update_grayscale_present_mode_options("mag")
+        assert sidebar.combo_grayscale_present_mode.isEnabled() is False
+        # Restore default so sibling tests see "gdi"
+        sidebar.combo_grayscale_present_mode.blockSignals(True)
+        sidebar.combo_grayscale_present_mode.setCurrentIndex(
+            sidebar.combo_grayscale_present_mode.findData("gdi")
+        )
+        sidebar.combo_grayscale_present_mode.blockSignals(False)
+        sidebar._update_grayscale_present_mode_options("dcomp")
+
+    def test_dcomp_lists_all_inspection_modes_and_preserves_selection(self, sidebar):
+        from core.dcomp_grayscale import INSPECTION_MODES
+
+        sidebar._update_grayscale_mode_options("dcomp")
+        keys = [
+            sidebar.combo_grayscale_mode.itemData(i)
+            for i in range(sidebar.combo_grayscale_mode.count())
+        ]
+        assert keys == [k for k, _, _ in INSPECTION_MODES]
+
+        for mode_key in ("posterize_5", "chroma_heatmap", "mirror_h"):
+            sidebar.combo_grayscale_backend.blockSignals(True)
+            sidebar.combo_grayscale_mode.blockSignals(True)
+            sidebar.combo_grayscale_backend.setCurrentIndex(
+                sidebar.combo_grayscale_backend.findData("dcomp")
+            )
+            sidebar.combo_grayscale_mode.setCurrentIndex(
+                sidebar.combo_grayscale_mode.findData(mode_key)
+            )
+            sidebar.combo_grayscale_backend.blockSignals(False)
+            sidebar.combo_grayscale_mode.blockSignals(False)
+            assert sidebar._grayscale_filter_config()["grayscaleFilterMode"] == mode_key
+
+        assert sidebar.combo_region_grayscale_mode.count() == len(INSPECTION_MODES)
+        sidebar._update_grayscale_mode_options("mag")
+        assert sidebar.combo_region_grayscale_mode.count() == 1
+        assert not sidebar.combo_region_grayscale_mode.isEnabled()
 
 
 def test_lab_checkerboard_is_owned_by_workspace(sidebar):

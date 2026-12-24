@@ -10,11 +10,13 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QApplication, QMenu, QWidget
+from PyQt6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLineEdit, QMenu, QWidget
 
 from core import i18n
+from core.color_text_parser import format_parsed_preview, parse_color_text
+from core.contrast_metrics import evaluate_contrast
 from ui.color_model import Color
 from ui.theme_contrast import blend_colors, is_light_color, readable_ink
 
@@ -26,6 +28,7 @@ READOUT_MODES: tuple[str, ...] = (
     "oklab",
     "oklch",
     "hex",
+    "contrast",
 )
 
 READOUT_MODE_LABELS: dict[str, str] = {
@@ -36,6 +39,7 @@ READOUT_MODE_LABELS: dict[str, str] = {
     "oklab": "OKLab",
     "oklch": "OKLCh",
     "hex": "HEX",
+    "contrast": "Contrast (WCAG / APCA)",
 }
 
 _RGB_CHIPS_LIGHT = ("#C01818", "#009800", "#0A20D8")
@@ -92,6 +96,8 @@ def format_readout_spec(
     color: Color,
     mode: str,
     hsv_override: tuple[float, float, float] | None = None,
+    *,
+    bg_color: Color | None = None,
 ) -> ReadoutSpec:
     """Build badge items and copy string for *color* in *mode*.
 
@@ -180,6 +186,22 @@ def format_readout_spec(
             ),
             copy_text=f"oklch({li}, {c_val:.3f}, {hi})",
         )
+    if m == "contrast":
+        bg_rgb = bg_color.rgb if bg_color is not None else (255, 255, 255)
+        report = evaluate_contrast(color.rgb, bg_rgb)
+        lc_int = _round_int(report.apca_lc)
+        lc_str = "0" if lc_int == 0 else f"{lc_int:+d}"
+        ratio_str = f"{report.wcag_ratio:.1f}:1"
+        return ReadoutSpec(
+            mode="contrast",
+            prefix="",
+            badges=(
+                ReadoutBadge("W", -1, ratio_str, "21.0:1"),
+                ReadoutBadge("G", -1, report.wcag_grade, "AA-L"),
+                ReadoutBadge("L", -1, lc_str, "-108"),
+            ),
+            copy_text=f"WCAG {report.wcag_ratio:.2f}:1 ({report.wcag_grade}) | APCA Lc {lc_str}",
+        )
     hex_val = f"#{int(color.r):02X}{int(color.g):02X}{int(color.b):02X}"
     return ReadoutSpec(
         mode="hex",
@@ -194,10 +216,12 @@ class ColorValueReadout(QWidget):
 
     modeChanged = pyqtSignal(str)
     layoutMetricsChanged = pyqtSignal()
+    colorInputSubmitted = pyqtSignal(str, tuple)
 
     def __init__(self, parent=None, *, pill_backdrop: bool = False, reserve_digits: bool = False):
         super().__init__(parent)
         self._color: Color = Color.from_rgb(0, 0, 0)
+        self._compare_bg_color: Color = Color.from_rgb(255, 255, 255)
         self._hsv_override: tuple[float, float, float] | None = None
         self._mode: str = "rgb"
         self._scale: float = 1.0
@@ -206,6 +230,13 @@ class ColorValueReadout(QWidget):
         self._compact: bool = False
         self._hovered: bool = False
         self._pressed_left: bool = False
+        self._suppress_next_release: bool = False
+        self._copied_flash: bool = False
+        self._copied_timer = QTimer(self)
+        self._copied_timer.setSingleShot(True)
+        self._copied_timer.setInterval(750)
+        self._copied_timer.timeout.connect(self._clear_copied_flash)
+        self._input_popup: QFrame | None = None
 
         # Theme palette (updated by ThemeMixin.apply_theme)
         self._bg_color = QColor("#f0f0f0")
@@ -226,7 +257,28 @@ class ColorValueReadout(QWidget):
 
     @property
     def spec(self) -> ReadoutSpec:
-        return format_readout_spec(self._color, self._mode, self._hsv_override)
+        return format_readout_spec(
+            self._color,
+            self._mode,
+            self._hsv_override,
+            bg_color=self._compare_bg_color,
+        )
+
+    def set_compare_bg(self, color: Color | QColor | tuple[int, int, int]) -> None:
+        """Update the comparison background color used in ``contrast`` mode."""
+        if isinstance(color, Color):
+            target = color
+        elif isinstance(color, QColor):
+            target = Color.from_rgb(color.red(), color.green(), color.blue())
+        else:
+            target = Color.from_rgb(int(color[0]), int(color[1]), int(color[2]))
+        if target.rgb == self._compare_bg_color.rgb:
+            return
+        self._compare_bg_color = target
+        if self._mode == "contrast":
+            self.updateGeometry()
+            self.layoutMetricsChanged.emit()
+            self.update()
 
     def retranslate(self) -> None:
         self.setToolTip(i18n.tr("左键点击切换格式 · 右键选择或复制"))
@@ -430,6 +482,11 @@ class ColorValueReadout(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._suppress_next_release:
+                self._suppress_next_release = False
+                self._pressed_left = False
+                event.accept()
+                return
             was_pressed = self._pressed_left
             self._pressed_left = False
             if was_pressed and self.rect().contains(event.position().toPoint()):
@@ -438,9 +495,109 @@ class ColorValueReadout(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._suppress_next_release = True
+            self._pressed_left = False
+            self._open_color_input_popup()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def contextMenuEvent(self, event) -> None:
         self._open_context_menu(event.globalPos())
         event.accept()
+
+    def _clear_copied_flash(self) -> None:
+        if self._copied_flash:
+            self._copied_flash = False
+            self.update()
+
+    def _copy_and_flash(self, text: str) -> None:
+        self._copy_value(text)
+        self._copied_flash = True
+        self._copied_timer.start(750)
+        self.update()
+
+    def _open_color_input_popup(self) -> None:
+        if self._input_popup is not None:
+            try:
+                self._input_popup.close()
+            except RuntimeError:
+                pass
+            self._input_popup = None
+
+        popup = QFrame(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        popup.setObjectName("ReadoutColorInputPopup")
+        bg_hex = self._bar_bg_color.name()
+        bd_hex = self._border_color.name()
+        fg_hex = readable_ink(bg_hex)
+        popup.setStyleSheet(
+            f"QFrame#ReadoutColorInputPopup {{ background-color: {bg_hex}; border: 1px solid {bd_hex}; border-radius: 4px; }}"
+            f"QLineEdit {{ background: transparent; border: 1px solid {bd_hex}; border-radius: 3px;"
+            f" color: {fg_hex}; padding: 2px 6px; font-size: 11px; }}"
+        )
+        lay = QHBoxLayout(popup)
+        lay.setContentsMargins(6, 5, 6, 5)
+        lay.setSpacing(6)
+
+        swatch = QWidget(popup)
+        swatch.setFixedSize(14, 14)
+        edit = QLineEdit(popup)
+        edit.setMinimumWidth(190)
+        edit.setPlaceholderText(i18n.tr("输入 HEX / RGB / HSV / HSL / LAB / OKLab / OKLCh"))
+        edit.setText(self.spec.copy_text)
+        edit.selectAll()
+        lay.addWidget(swatch)
+        lay.addWidget(edit)
+
+        def _refresh_preview(raw_text: str) -> tuple[str, tuple[float, ...]] | None:
+            parsed = parse_color_text(raw_text)
+            if parsed is not None:
+                c = Color.from_space(parsed[0], parsed[1])
+                swatch.setStyleSheet(
+                    f"background-color: rgb({c.r}, {c.g}, {c.b}); border: 1px solid {bd_hex}; border-radius: 7px;"
+                )
+                edit.setStyleSheet(
+                    f"background: transparent; border: 1px solid #3eaf7c; border-radius: 3px;"
+                    f" color: {fg_hex}; padding: 2px 6px; font-size: 11px;"
+                )
+            else:
+                swatch.setStyleSheet(
+                    "background-color: transparent; border: 1px solid #d9534f; border-radius: 7px;"
+                )
+                edit.setStyleSheet(
+                    f"background: transparent; border: 1px solid #d9534f; border-radius: 3px;"
+                    f" color: {fg_hex}; padding: 2px 6px; font-size: 11px;"
+                )
+            return parsed
+
+        _refresh_preview(edit.text())
+        edit.textChanged.connect(_refresh_preview)
+
+        def _commit() -> None:
+            parsed = _refresh_preview(edit.text())
+            if parsed is None:
+                return
+            popup.close()
+            self.colorInputSubmitted.emit(parsed[0], parsed[1])
+
+        edit.returnPressed.connect(_commit)
+        popup.adjustSize()
+
+        anchor = self.mapToGlobal(QPoint(0, self.height() + 4))
+        sc = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        if sc is not None:
+            avail = sc.availableGeometry()
+            px = max(avail.left(), min(avail.right() - popup.width() + 1, anchor.x()))
+            py = anchor.y()
+            if py + popup.height() > avail.bottom() + 1:
+                py = max(avail.top(), self.mapToGlobal(QPoint(0, 0)).y() - popup.height() - 4)
+            anchor = QPoint(px, py)
+        popup.move(anchor)
+        self._input_popup = popup
+        popup.show()
+        edit.setFocus()
 
     def _open_context_menu(self, global_pos) -> None:
         menu = QMenu(self)
@@ -460,9 +617,21 @@ class ColorValueReadout(QWidget):
             act.setChecked(m == self._mode)
             act.triggered.connect(lambda _checked=False, target=m: self.set_mode(target, emit=True))
         menu.addSeparator()
+        cb = QApplication.clipboard()
+        clip_text = cb.text() if cb is not None else ""
+        parsed = parse_color_text(clip_text)
+        if parsed is not None:
+            preview = format_parsed_preview(parsed[0], parsed[1])
+            paste_act = menu.addAction(i18n.tr("粘贴色值: {value}", value=preview))
+            paste_act.triggered.connect(
+                lambda _checked=False, sp=parsed[0], vals=parsed[1]: self.colorInputSubmitted.emit(sp, vals)
+            )
+        enter_act = menu.addAction(i18n.tr("输入色值…"))
+        enter_act.triggered.connect(lambda _checked=False: self._open_color_input_popup())
+        menu.addSeparator()
         copy_str = self.spec.copy_text
         copy_act = menu.addAction(i18n.tr("复制 {value}", value=copy_str))
-        copy_act.triggered.connect(lambda _checked=False, text=copy_str: self._copy_value(text))
+        copy_act.triggered.connect(lambda _checked=False, text=copy_str: self._copy_and_flash(text))
         menu.exec(global_pos)
 
     @staticmethod
@@ -495,6 +664,19 @@ class ColorValueReadout(QWidget):
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         try:
             rect = QRectF(self.rect())
+            if self._copied_flash:
+                fill = QColor(self._bar_bg_color)
+                fill.setAlpha(235)
+                pill_r = self._corner_radius * s
+                path = QPainterPath()
+                path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), pill_r, pill_r)
+                p.fillPath(path, fill)
+                p.setPen(QPen(QColor("#3eaf7c"), 1.0))
+                p.drawPath(path)
+                p.setFont(val_font)
+                p.setPen(QColor(readable_ink(self._bar_bg_color.name())))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, i18n.tr("已复制 ✓"))
+                return
             if use_pill:
                 fill = QColor(self._bar_bg_color)
                 fill.setAlpha(220 if self._pill_backdrop else 190)

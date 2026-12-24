@@ -407,3 +407,13 @@ def test_inno_setup_installer_inputs_and_contract():
         ".colorink-install.json",
     ):
         assert directive in iss, f"installer/Colorink.iss 缺少关键配置：{directive}"
+
+
+def test_dcomp_filter_dll_exports_imports_and_freshness():
+    """Bundled dcomp_filter.dll must export all ABI symbols, omit d3dcompiler_47.dll,
+    and be freshly built against native_dcomp sources."""
+    from tools.release.build_native import verify_dcomp_dll
+
+    dll_path = PROJECT_ROOT / "native_dcomp" / "dcomp_filter.dll"
+    errors = verify_dcomp_dll(dll_path, check_freshness=True)
+    assert errors == [], "\n".join(errors)

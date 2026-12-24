@@ -347,7 +347,19 @@ class PhotoshopSync:
         )
         write_main = plan.write_main and not restore_only
         write_sub = plan.write_sub
-        if plan.main_transparent or restore_only:
+        sub_only = (
+            not plan.write_main
+            and plan.write_sub
+            and plan.sub_rgb is not None
+            and not plan.swap_picker
+            and plan.main_transparent == self._brush_clear
+        )
+        if sub_only:
+            ok = self._bridge.send_color(
+                token, self._pid, 1,
+                plan.sub_rgb[0], plan.sub_rgb[1], plan.sub_rgb[2],
+            )
+        elif plan.main_transparent or restore_only:
             # A fast colour pick followed by Clear can overtake the previous
             # command in cmd.txt. Carry its RGB values forward in that case.
             if pending:
@@ -403,16 +415,35 @@ class PhotoshopSync:
         color_index: int = 0,
         slot_change: bool = False,
         transparent: bool = False,
+        activate: bool = True,
     ) -> bool:
-        """Write Colorink virtual slot 0 (FG) or 1 (BG) and make it Photoshop's
-        active painting foreground (parking the other slot in background)."""
+        """Write Colorink virtual slot 0 (FG) or 1 (BG).
+
+        When *activate* is ``True`` (default), the slot becomes Photoshop's
+        active painting foreground (parking the other slot in background).
+        When *activate* is ``False`` for the non-active slot, only PS's
+        background slot is updated and the active painting colour stays put.
+        """
         plan = self.coordinator.plan_write(
             0 if int(color_index) == 0 else 1,
             (clamp8(r), clamp8(g), clamp8(b)),
             transparent=transparent,
             slot_change=bool(slot_change) and transparent == self._brush_clear,
+            activate=bool(activate),
         )
         return self._apply_write_plan(plan)
+
+    def set_inactive_slot_color(
+        self, r: int, g: int, b: int, *, color_index: int = 1
+    ) -> bool:
+        """Update the non-active virtual slot in PS background without changing active painting color."""
+        return self.set_slot_color(
+            r, g, b,
+            color_index=color_index,
+            slot_change=False,
+            transparent=False,
+            activate=False,
+        )
 
     def sync_active_slot(self, color_index: int) -> bool:
         """Ensure virtual slot *color_index* is active in Photoshop's foreground."""

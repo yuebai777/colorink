@@ -92,3 +92,14 @@ def test_theme_presets_pairs_border_with_slider(host):
         slider_theme, border_theme = host._theme_presets()
         assert slider_theme is preset
         assert border_theme  # 解析出的配套边框主题
+
+
+def test_resolve_style_tokens_is_pure_and_complete(host, monkeypatch):
+    calls = _count_css(monkeypatch)
+    tokens = theme_module.resolve_style_tokens(host, 1.0)
+    assert calls == []
+    for key in (
+        "scale", "ratio", "eff", "bg", "text", "palette", "border",
+        "resolved_slider", "chrome_bg", "chrome_bar_bg", "win_bw", "win_radius",
+    ):
+        assert key in tokens

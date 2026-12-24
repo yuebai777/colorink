@@ -495,3 +495,113 @@ def test_picker_and_hint_hud_paint_render_smoke(qapp):
         assert not hud_pix.isNull()
     finally:
         overlay.close()
+
+
+def test_compute_panel_pos_edge_flip_and_clamp():
+    """Panel flips left/up near screen edges and clamps strictly inside screen bounds."""
+    from PyQt6.QtCore import QRect, QSize
+    from ui.color_picker_overlay import _compute_panel_pos
+
+    screen = QRect(0, 0, 1000, 800)
+    size = QSize(100, 160)
+
+    # Normal top-left interior -> below-right of cursor
+    assert _compute_panel_pos(QPoint(100, 100), size, screen, 8) == QPoint(108, 108)
+    # Near right edge -> flips left
+    assert _compute_panel_pos(QPoint(980, 100), size, screen, 8) == QPoint(872, 108)
+    # Near bottom edge -> flips up
+    assert _compute_panel_pos(QPoint(100, 790), size, screen, 8) == QPoint(108, 622)
+    # Bottom-right corner -> flips left and up
+    assert _compute_panel_pos(QPoint(995, 795), size, screen, 8) == QPoint(887, 627)
+
+
+def test_extract_magnifier_image_and_idle_tick_skip(qapp, monkeypatch):
+    """QImage crop handles interior & border pixels, and idle _tick skips redundant updates."""
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QColor, QCursor, QImage
+    import ui.color_picker_overlay as cpo
+    from ui.color_picker_overlay import _extract_magnifier_image
+
+    img = QImage(20, 20, QImage.Format.Format_RGB32)
+    img.fill(QColor(10, 20, 30))
+    img.setPixelColor(0, 0, QColor(200, 50, 25))
+    img.setPixelColor(10, 10, QColor(12, 34, 56))
+
+    # Interior crop
+    sub = _extract_magnifier_image(img, 10, 10, 2)
+    assert sub.width() == 5 and sub.height() == 5
+    assert sub.pixelColor(2, 2).getRgb()[:3] == (12, 34, 56)
+
+    # Edge crop pads outside region with black
+    edge = _extract_magnifier_image(img, 0, 0, 2)
+    assert edge.width() == 5 and edge.height() == 5
+    assert edge.pixelColor(0, 0).getRgb()[:3] == (0, 0, 0)
+    assert edge.pixelColor(2, 2).getRgb()[:3] == (200, 50, 25)
+
+    # Idle _tick skips update() when cursor & state are unchanged
+    overlay = ColorPickerOverlay(None)
+    updates = []
+    monkeypatch.setattr(overlay, "update", lambda: updates.append(1))
+    monkeypatch.setattr(QCursor, "pos", lambda: QPoint(10, 10))
+    monkeypatch.setattr(cpo, "_hook_dll", None)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0)
+    monkeypatch.setattr(overlay, "_resolve_shot_at", lambda pos: (img, 10, 10))
+    try:
+        overlay._active = True
+        overlay._tick()
+        assert len(updates) == 1
+        assert overlay._magnifier_img is not None
+        assert overlay._center_color == (12, 34, 56)
+        overlay._tick()
+        assert len(updates) == 1  # skipped!
+    finally:
+        overlay.close()
+
+
+def test_picker_nudge_copy_slot_toggle_and_english_hud(qapp, monkeypatch):
+    """Arrow nudge moves frozen pos, C copies HEX, X toggles FG/BG, English HUD has no Chinese."""
+    import re
+    from core import i18n
+    import ui.color_picker_overlay as cpo
+
+    overlay = ColorPickerOverlay(None)
+    slot_picks = []
+    overlay.colorPickedForSlot.connect(lambda r, g, b, s: slot_picks.append((r, g, b, s)))
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0)
+
+    old_lang = i18n.get_language()
+    try:
+        overlay._active = True
+        overlay._frozen = True
+        overlay._freeze_pos = QPoint(100, 200)
+        overlay.nudge_sample(1, -1)
+        assert overlay._freeze_pos == QPoint(101, 199)
+
+        overlay._center_color = (58, 155, 217)
+        copied = overlay.copy_current_hex()
+        assert copied == "#3A9BD9"
+        assert QApplication.clipboard().text() == "#3A9BD9"
+
+        overlay.set_reference_color(10, 20, 30)
+        assert overlay.toggle_target_slot() == "bg"
+        overlay._handle_left_pick(QPoint(0, 0), ctrl_down=False)
+        assert slot_picks == [(58, 155, 217, "bg")]
+
+        overlay._magnifier_img = None
+        overlay._pixel_grid = [[(58, 155, 217) for _ in range(15)] for _ in range(15)]
+        assert not overlay.grab().isNull()
+
+        i18n.set_language("en")
+        overlay._hint_hud.retranslate()
+        has_cjk = re.compile(r"[\u4e00-\u9fff]")
+        for tokens, desc in overlay._hint_hud._rows:
+            assert not has_cjk.search(desc), f"Chinese left in EN HUD desc: {desc}"
+            for text, _ in tokens:
+                assert not has_cjk.search(text), f"Chinese left in EN HUD key: {text}"
+        assert not overlay._hint_hud.grab().isNull()
+    finally:
+        i18n.set_language(old_lang)
+        overlay.close()

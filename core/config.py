@@ -6,6 +6,15 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Callable
 
+from core.color_groups import (
+    DEFAULT_COLS as COLOR_GROUPS_DEFAULT_COLS,
+    DEFAULT_ROWS as COLOR_GROUPS_DEFAULT_ROWS,
+    DEFAULT_STYLE as COLOR_GROUPS_DEFAULT_STYLE,
+    COLOR_GROUPS_FILENAME,
+    sanitize_cols as sanitize_color_groups_cols,
+    sanitize_rows as sanitize_color_groups_rows,
+    sanitize_style as sanitize_color_groups_style,
+)
 from core.color_modules import (
     BAR_ELEMENTS,
     DEFAULT_SV_LOCK_SPACE,
@@ -49,7 +58,20 @@ SETTINGS_EXPORT_FORMAT = "colorink-settings"
 # reasons about slider order (main window layout, settings sidebar moves,
 # config normalization) must go through this list and the helpers below so
 # the default values and tie-breaks can never drift apart.
-SLIDER_GROUPS = ["SwatchBar", *SLIDER_SPACES, "History", "Mixer"]
+SLIDER_GROUPS = ["SwatchBar", *SLIDER_SPACES, "History", "Mixer", "ShadingRamp", "MixingPad"]
+# Single source of truth for non-slider tool panels and opt-in defaults so
+# layout, ownership, theme and workspace code never drift apart.
+TOOL_GROUPS = ("SwatchBar", "History", "Mixer", "ShadingRamp", "MixingPad")
+DEFAULT_HIDDEN_GROUPS = ("SwatchBar", "ShadingRamp", "MixingPad")
+
+
+def default_group_visible(group: str) -> bool:
+    return group not in DEFAULT_HIDDEN_GROUPS
+
+
+def get_color_groups_path() -> str:
+    """Path to the standalone palette library JSON file."""
+    return os.path.join(get_user_data_dir(), COLOR_GROUPS_FILENAME)
 
 
 def slider_order_key(group: str) -> str:
@@ -135,12 +157,15 @@ DEFAULT_HOTKEYS = {
     "toggleTitleBarKey": "Ctrl+Shift+4",
     "grayscaleFilterKey": "Ctrl+Shift+5",
     "regionGrayscaleKey": "Ctrl+Shift+6",
+    "inspectionQuickPickerKey": "",
     "toggleLabGlobalKey": "Ctrl+Shift+7",
     "toggleLabKey": "Space",          # 悬停时切换标签页
     "toggleLabLocalKey": "",          # 翻转悬停分组
     "popupMainWindowKey": "",         # 主窗口笔尖弹出
     "toggleWheelTabGlobalKey": "",
     "toggleSliderTabGlobalKey": "",
+    "colorUndoKey": "",
+    "colorRedoKey": "",
 }
 
 _PREVIOUS_GLOBAL_HOTKEYS = {
@@ -185,9 +210,11 @@ def default_hotkey_config():
         "showWindowBorder": True,         # 显示/隐藏窗口外边框（主窗口与浮出面板外框）
         "grayscaleFilterScreen": "all",
         "grayscaleFilterMode": "oklch",
+        "regionGrayscaleFilterMode": "oklch",
         # dcomp = DirectComposition 硬件加速（支持 OKLCh / Luma 及多区域，推荐）；
         # mag = Windows 系统颜色矩阵（仅 Luma，作用于全部屏幕）
         "grayscaleFilterBackend": "dcomp",
+        "grayscaleDcompPresentMode": "gdi",
         "grayscaleFilterRegion": None,    # 兼容旧版：主自定义区域 {"x", "y", "width", "height"}，None 表示默认最大化无边框窗口
         "grayscaleFilterRegions": [],     # 区域灰度滤镜多区域列表 [{"x", "y", "width", "height", "enabled", ...}]
         "showTaskbarIcon": False,
@@ -267,6 +294,30 @@ def default_hotkey_config():
             [[80, 95, 75], [255, 255, 255]],
             [[85, 105, 105], [85, 235, 210]],
         ],
+        "showSlidersColorGroups": False,
+        "orderSlidersColorGroups": 10,
+        "showSlidersShadingRamp": False,
+        "orderSlidersShadingRamp": 10,
+        "shadingRampSteps": 7,
+        "shadingRampPreset": "warm_light",
+        "shadingRampHueShift": 28,
+        "shadingRampLightnessSpan": 0.36,
+        "shadingRampChromaCurve": 0.15,
+        "showSlidersMixingPad": False,
+        "orderSlidersMixingPad": 11,
+        "mixingPadColorSpace": "pigment",
+        "mixingPadStepped": False,
+        "mixingPadGridSize": 5,
+        "mixingPadCorners": [
+            [255, 224, 60],
+            [35, 95, 225],
+            [235, 70, 85],
+            [248, 245, 238],
+        ],
+        "colorGroupsCols": COLOR_GROUPS_DEFAULT_COLS,
+        "colorGroupsRows": COLOR_GROUPS_DEFAULT_ROWS,
+        "colorGroupsStyle": COLOR_GROUPS_DEFAULT_STYLE,
+        "colorGroupsAllowDuplicates": False,
         "sliderStyle": "default",
         # 边框主题（窗口外框 / 分组框 / 数值框）。"auto" = 跟随滑块样式配对，
         # 其余取值见 ui/border_themes.py 的 BORDER_THEMES。
@@ -292,6 +343,7 @@ def default_hotkey_config():
         "backgroundOpacity": 100,
         "flipColorWheelHorizontally": True,
         "pickerRenderer": "auto",
+        "uiAnimationMode": "standard",
         "pickerZoom": 6,
         "pickerSampleSize": 1,
         "pickerShowShortcutsHint": True,
@@ -674,6 +726,7 @@ def _merge_with_defaults(loaded: dict) -> dict:
 _BOOL_KEYS = frozenset({
     "showSlidersRGB", "showSlidersHSV", "showSlidersVHSV", "showSlidersHSL", "showSlidersLAB",
     "showSlidersOKLab", "showSlidersOKLCh", "showSlidersHistory", "showSlidersMixer",
+    "showSlidersColorGroups", "colorGroupsAllowDuplicates",
     "historyRecordOnStroke", "mixerStepped",
     "showTitleBar", "showWindowBorder", "showTaskbarIcon", "lockWindowSize", "lockWindowPosition",
     "onlyShowInCsp", "hideOnPopupMenu", "openAtLogin", "checkUpdatesOnStartup",
@@ -688,18 +741,21 @@ _BOOL_KEYS = frozenset({
     "perAppAppearanceEnabled",
     "showColorWheel", "showLabVisualizer", "hideWheelAffectsFloating",
     "showPickerSwatches", "showSlidersSwatchBar", "swatchBarWideForeground",
+    "showSlidersShadingRamp", "showSlidersMixingPad", "mixingPadStepped",
 })
 _INT_KEYS = frozenset({
     "uiScale", "fontSize", "pickerZoom", "pickerSampleSize", "historyColumns", "historyRows",
     "mixerRows", "mixerRowHeight", "mixerRowSpacing", "mixerSteps",
+    "shadingRampSteps", "shadingRampHueShift", "mixingPadGridSize",
+    "colorGroupsCols", "colorGroupsRows",
     "sliderScrollStep", "sliderSameSpace",
     "sliderDiffSpace", "panelTopGap", "backgroundOpacity",
 })
 _VALID_READOUT_MODES = frozenset({
-    "rgb", "hsv", "hls", "lab", "oklab", "oklch", "hex",
+    "rgb", "hsv", "hls", "lab", "oklab", "oklch", "hex", "contrast",
 })
 _VALID_MIXER_SPACES = frozenset({
-    "srgb", "oklab", "lab", "oklch",
+    "srgb", "oklab", "lab", "oklch", "pigment",
 })
 
 
@@ -766,11 +822,87 @@ def _sanitize_types(cfg: dict) -> dict:
         cfg["mixerSteps"] = 5 if raw_steps <= 1 else min(32, raw_steps)
     if "mixerColors" in cfg and not isinstance(cfg.get("mixerColors"), list):
         cfg.pop("mixerColors", None)
+    if "shadingRampSteps" in cfg:
+        if cfg["shadingRampSteps"] not in (5, 7, 9):
+            cfg["shadingRampSteps"] = 7
+    if "shadingRampPreset" in cfg:
+        preset = cfg.get("shadingRampPreset")
+        if isinstance(preset, str) and preset.lower() in ("warm_light", "cool_light", "neutral", "custom"):
+            cfg["shadingRampPreset"] = preset.lower()
+        else:
+            cfg["shadingRampPreset"] = "warm_light"
+    if "shadingRampHueShift" in cfg:
+        cfg["shadingRampHueShift"] = max(-90, min(90, int(cfg["shadingRampHueShift"])))
+    if "shadingRampLightnessSpan" in cfg:
+        try:
+            span = float(cfg["shadingRampLightnessSpan"])
+            if isinstance(cfg["shadingRampLightnessSpan"], bool):
+                raise ValueError
+            cfg["shadingRampLightnessSpan"] = max(0.12, min(0.55, span))
+        except (TypeError, ValueError):
+            cfg.pop("shadingRampLightnessSpan", None)
+    if "shadingRampChromaCurve" in cfg:
+        try:
+            curve = float(cfg["shadingRampChromaCurve"])
+            if isinstance(cfg["shadingRampChromaCurve"], bool):
+                raise ValueError
+            cfg["shadingRampChromaCurve"] = max(0.0, min(0.4, curve))
+        except (TypeError, ValueError):
+            cfg.pop("shadingRampChromaCurve", None)
+    if "mixingPadColorSpace" in cfg:
+        pspace = cfg.get("mixingPadColorSpace")
+        if isinstance(pspace, str) and pspace.lower() in ("pigment", "oklab", "srgb"):
+            cfg["mixingPadColorSpace"] = pspace.lower()
+        else:
+            cfg["mixingPadColorSpace"] = "pigment"
+    if "mixingPadGridSize" in cfg:
+        cfg["mixingPadGridSize"] = max(3, min(9, int(cfg["mixingPadGridSize"])))
+    if "mixingPadCorners" in cfg:
+        raw_corners = cfg.get("mixingPadCorners")
+        valid_corners: list[list[int]] = []
+        if isinstance(raw_corners, list) and len(raw_corners) == 4:
+            for item in raw_corners:
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    try:
+                        if any(isinstance(v, bool) for v in item[:3]):
+                            raise ValueError
+                        valid_corners.append([max(0, min(255, int(round(float(v))))) for v in item[:3]])
+                    except (TypeError, ValueError):
+                        break
+        if len(valid_corners) == 4:
+            cfg["mixingPadCorners"] = valid_corners
+        else:
+            cfg.pop("mixingPadCorners", None)
+    if "colorGroupsCols" in cfg:
+        cfg["colorGroupsCols"] = sanitize_color_groups_cols(cfg["colorGroupsCols"])
+    if "colorGroupsRows" in cfg:
+        cfg["colorGroupsRows"] = sanitize_color_groups_rows(cfg["colorGroupsRows"])
+    if "colorGroupsStyle" in cfg:
+        cfg["colorGroupsStyle"] = sanitize_color_groups_style(cfg["colorGroupsStyle"])
     if "pickerRenderer" in cfg and cfg["pickerRenderer"] not in ("auto", "gpu", "cpu"):
         cfg["pickerRenderer"] = "auto"
+    if "uiAnimationMode" in cfg and cfg["uiAnimationMode"] not in ("standard", "fast", "off"):
+        cfg["uiAnimationMode"] = "standard"
     if "grayscaleFilterBackend" in cfg:
         if cfg.get("grayscaleFilterBackend") not in ("dcomp", "mag"):
             cfg["grayscaleFilterBackend"] = "dcomp"
+    if "grayscaleDcompPresentMode" in cfg:
+        if cfg.get("grayscaleDcompPresentMode") not in ("gdi", "swapchain"):
+            cfg["grayscaleDcompPresentMode"] = "gdi"
+    if "cycleInspectionModeKey" in cfg:
+        legacy_cycle = cfg.pop("cycleInspectionModeKey", "")
+        if legacy_cycle and not cfg.get("inspectionQuickPickerKey"):
+            cfg["inspectionQuickPickerKey"] = legacy_cycle
+    if "grayscaleFilterMode" in cfg:
+        from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+        if cfg.get("grayscaleFilterMode") not in VALID_INSPECTION_MODES:
+            cfg["grayscaleFilterMode"] = "oklch"
+    if "regionGrayscaleFilterMode" in cfg:
+        from core.dcomp_grayscale import VALID_INSPECTION_MODES
+
+        if cfg.get("regionGrayscaleFilterMode") not in VALID_INSPECTION_MODES:
+            cfg["regionGrayscaleFilterMode"] = "oklch"
     if "pickerSampleSize" in cfg:
         if cfg.get("pickerSampleSize") not in (1, 3, 5):
             cfg["pickerSampleSize"] = 1

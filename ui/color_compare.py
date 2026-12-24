@@ -242,14 +242,25 @@ class CompareAnimator:
                 pass
 
     def _animate_to(self, target: float) -> None:
+        from ui.panels.transitions import scaled_duration_ms
+
+        dur_ms = scaled_duration_ms(self.DURATION_MS)
+        if dur_ms <= 0:
+            self._stop_anim()
+            self.progress = max(0.0, min(1.0, float(target)))
+            if not self.active and self.progress <= 0.005:
+                self.progress = 0.0
+                self.hovered = False
+            self._widget.update()
+            return
         if self._anim is None:
             anim = QVariantAnimation(self._widget)
-            anim.setDuration(self.DURATION_MS)
             anim.setEasingCurve(QEasingCurve.Type.OutCubic)
             anim.valueChanged.connect(self._on_tick)
             anim.finished.connect(self._on_finished)
             self._anim = anim
         self._anim.stop()
+        self._anim.setDuration(dur_ms)
         self._anim.setStartValue(float(self.progress))
         self._anim.setEndValue(float(target))
         self._anim.start()

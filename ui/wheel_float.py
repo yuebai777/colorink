@@ -71,6 +71,9 @@ class FloatingWheelPage(QWidget):
         on_mode = getattr(owner, "_on_readout_mode_changed", None)
         if callable(on_mode):
             self.readout.modeChanged.connect(on_mode)
+        on_input = getattr(owner, "_on_readout_color_input", None)
+        if callable(on_input):
+            self.readout.colorInputSubmitted.connect(on_input)
         self.readout.layoutMetricsChanged.connect(self._place_overlays)
 
         self.apply_visibility_defaults()

@@ -9,8 +9,10 @@ destroyed so DWM never sees stale geometry or alpha state on Windows.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass, field
 import os
+import sys
 import time
 import weakref
 
@@ -43,6 +45,10 @@ from core import i18n
 
 _ANIMATIONS_OVERRIDE: bool | None = None
 _ACTIVE_GHOSTS: list[QWidget] = []
+VALID_ANIMATION_MODES: tuple[str, ...] = ("standard", "fast", "off")
+_SPI_GETCLIENTAREAANIMATION = 0x1042
+_ANIMATION_MODE: str = "standard"
+_SYSTEM_ANIMATIONS_CACHE: bool | None = None
 
 ZONE_LABELS: dict[str, str] = {
     "center": "堆叠",
@@ -63,11 +69,64 @@ _ZONE_LABELS_EN: dict[str, str] = {
 }
 
 
+def system_animations_enabled(*, refresh: bool = False) -> bool:
+    """Return whether OS-level client area animations are enabled."""
+    global _SYSTEM_ANIMATIONS_CACHE
+    if _SYSTEM_ANIMATIONS_CACHE is not None and not refresh:
+        return _SYSTEM_ANIMATIONS_CACHE
+    if sys.platform != "win32":
+        _SYSTEM_ANIMATIONS_CACHE = True
+        return True
+    try:
+        flag = ctypes.c_int(1)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            _SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(flag), 0
+        )
+        _SYSTEM_ANIMATIONS_CACHE = bool(flag.value) if ok else True
+    except Exception:
+        _SYSTEM_ANIMATIONS_CACHE = True
+    return _SYSTEM_ANIMATIONS_CACHE
+
+
+def get_animation_mode() -> str:
+    """Return the active UI animation speed mode ('standard' | 'fast' | 'off')."""
+    return _ANIMATION_MODE
+
+
+def set_animation_mode(mode: str) -> str:
+    """Set the active UI animation speed mode, falling back to 'standard'."""
+    global _ANIMATION_MODE
+    candidate = str(mode or "").strip().lower()
+    _ANIMATION_MODE = candidate if candidate in VALID_ANIMATION_MODES else "standard"
+    return _ANIMATION_MODE
+
+
 def animations_enabled() -> bool:
     """Return True when desktop visual transitions should animate."""
     if _ANIMATIONS_OVERRIDE is not None:
         return bool(_ANIMATIONS_OVERRIDE)
-    return os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+    env_platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    if env_platform == "offscreen":
+        return False
+    if not env_platform:
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None and app.platformName().lower() == "offscreen":
+            return False
+    if _ANIMATION_MODE == "off":
+        return False
+    return system_animations_enabled()
+
+
+def scaled_duration_ms(base_ms: int) -> int:
+    """Scale *base_ms* by the configured animation mode and OS preference."""
+    base = max(0, int(base_ms))
+    if base <= 0 or not animations_enabled() or _ANIMATION_MODE == "off":
+        return 0
+    if _ANIMATION_MODE == "fast":
+        return max(40, int(round(base * 0.55)))
+    return base
 
 
 def set_animations_enabled_for_test(enabled: bool | None) -> None:
@@ -109,7 +168,7 @@ def cancel_window_animations(widget: QWidget | None, *, restore_opacity: float |
         return
     _stop_attr_anim(widget, "_reveal_opacity_anim")
     _stop_attr_anim(widget, "_geom_transition_anim")
-    if restore_opacity is not None:
+    if restore_opacity is not None and callable(getattr(widget, "setWindowOpacity", None)):
         try:
             widget.setWindowOpacity(float(restore_opacity))
         except RuntimeError:
@@ -126,8 +185,14 @@ def animate_window_opacity(
     """Ease ``widget.windowOpacity()`` toward ``target_opacity``."""
     _stop_attr_anim(widget, attr)
     target = max(0.0, min(1.0, float(target_opacity)))
-    if not animations_enabled() or duration_ms <= 0:
-        widget.setWindowOpacity(target)
+    eff_ms = scaled_duration_ms(duration_ms)
+    if eff_ms <= 0:
+        if callable(getattr(widget, "setWindowOpacity", None)):
+            widget.setWindowOpacity(target)
+        return
+    if not callable(getattr(widget, "windowOpacity", None)) or not callable(
+        getattr(widget, "setWindowOpacity", None)
+    ):
         return
     start = float(widget.windowOpacity())
     if abs(start - target) < 0.01:
@@ -135,7 +200,7 @@ def animate_window_opacity(
         return
 
     anim = QVariantAnimation(widget)
-    anim.setDuration(int(duration_ms))
+    anim.setDuration(eff_ms)
     anim.setStartValue(start)
     anim.setEndValue(target)
     anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -177,8 +242,10 @@ def reveal_floating_window(
     """
     _stop_attr_anim(window, "_reveal_opacity_anim")
     target = max(0.0, min(1.0, float(target_opacity)))
-    if not animations_enabled() or duration_ms <= 0:
-        window.setWindowOpacity(target)
+    has_opacity = callable(getattr(window, "setWindowOpacity", None))
+    if scaled_duration_ms(duration_ms) <= 0 or not has_opacity:
+        if has_opacity:
+            window.setWindowOpacity(target)
         show_fn()
         return
 
@@ -222,6 +289,10 @@ class _DockTransitionGhost(QWidget):
         painter.drawPixmap(self.rect(), self._pixmap)
 
     def play(self, duration_ms: int = 165) -> None:
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            self.stop()
+            return
         _ACTIVE_GHOSTS.append(self)
         self.setWindowOpacity(self._start_opacity)
         self.show()
@@ -233,7 +304,7 @@ class _DockTransitionGhost(QWidget):
                 pass
 
         anim = QVariantAnimation(self)
-        anim.setDuration(int(duration_ms))
+        anim.setDuration(eff_ms)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -340,7 +411,7 @@ def spawn_tear_ghost(
     duration_ms: int = 185,
 ) -> None:
     """Play an outward glide+fade ghost when tearing a docked panel into floating."""
-    if snapshot is None or not animations_enabled():
+    if snapshot is None or scaled_duration_ms(duration_ms) <= 0:
         return
     pixmap, start_rect = snapshot
     if pixmap.isNull() or not start_rect.isValid() or not target_global_rect.isValid():
@@ -354,6 +425,256 @@ def spawn_tear_ghost(
         start_opacity=0.78,
     )
     ghost.play(duration_ms=duration_ms)
+
+
+class _FadeOutGhost(QWidget):
+    """Click-through, non-activating fade-out snapshot for popup/auto-hide."""
+
+    def __init__(self, pixmap: QPixmap, rect: QRect, *, start_opacity: float = 1.0):
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pixmap = pixmap
+        self._start_opacity = max(0.0, min(1.0, float(start_opacity)))
+        self._anim: QVariantAnimation | None = None
+        self.setGeometry(QRect(rect))
+
+    def paintEvent(self, _event) -> None:
+        if self._pixmap.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawPixmap(self.rect(), self._pixmap)
+
+    def play(self, duration_ms: int = 65) -> None:
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            self.stop()
+            return
+        _ACTIVE_GHOSTS.append(self)
+        self.setWindowOpacity(self._start_opacity)
+        self.show()
+        try:
+            from ui.panels.floating import apply_no_activate
+            apply_no_activate(self, True)
+        except Exception:
+            pass
+        anim = QVariantAnimation(self)
+        anim.setDuration(eff_ms)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        ref = weakref.ref(self)
+
+        def _on_val(val) -> None:
+            w = ref()
+            if w is None:
+                return
+            try:
+                w.setWindowOpacity(max(0.0, w._start_opacity * (1.0 - float(val))))
+            except RuntimeError:
+                pass
+
+        def _cleanup() -> None:
+            w = ref()
+            if w is not None:
+                w.stop()
+
+        anim.valueChanged.connect(_on_val)
+        anim.finished.connect(_cleanup)
+        self._anim = anim
+        anim.start()
+
+    def stop(self) -> None:
+        anim = self._anim
+        self._anim = None
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+        try:
+            _ACTIVE_GHOSTS.remove(self)
+        except ValueError:
+            pass
+        try:
+            self.hide()
+            self.deleteLater()
+        except RuntimeError:
+            pass
+
+
+def spawn_fade_out_ghost(
+    window: QWidget | None,
+    *,
+    duration_ms: int = 65,
+) -> _FadeOutGhost | None:
+    """Leave a brief click-through fading snapshot while *window* moves/hides now."""
+    if window is None or scaled_duration_ms(duration_ms) <= 0:
+        return None
+    snapshot = capture_window_snapshot(window)
+    if snapshot is None:
+        return None
+    pixmap, rect = snapshot
+    if pixmap.isNull() or not rect.isValid():
+        return None
+    try:
+        start_op = float(window.windowOpacity())
+    except RuntimeError:
+        return None
+    if start_op <= 0.02:
+        return None
+    ghost = _FadeOutGhost(pixmap, rect, start_opacity=start_op)
+    ghost.play(duration_ms=duration_ms)
+    return ghost
+
+
+class PulseAnimator:
+    """Lightweight 0..1 decaying feedback pulse bound to a widget."""
+
+    def __init__(self, widget: QWidget) -> None:
+        self._widget_ref = weakref.ref(widget)
+        self._anim: QVariantAnimation | None = None
+        self.active: bool = False
+        self.strength: float = 0.0
+        self.color: QColor | None = None
+        self.slot: str | None = None
+
+    def trigger(
+        self,
+        color: QColor | str | None = None,
+        *,
+        duration_ms: int = 140,
+        slot: str | None = None,
+    ) -> bool:
+        widget = self._widget_ref()
+        if widget is None:
+            return False
+        self.stop()
+        self.color = QColor(color) if color is not None else None
+        self.slot = slot
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            try:
+                widget.update()
+            except RuntimeError:
+                pass
+            return False
+        self.active = True
+        self.strength = 1.0
+        anim = QVariantAnimation(widget)
+        anim.setDuration(eff_ms)
+        anim.setStartValue(1.0)
+        anim.setEndValue(0.0)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        ref = weakref.ref(self)
+
+        def _on_val(val) -> None:
+            p = ref()
+            if p is None:
+                return
+            p.strength = max(0.0, min(1.0, float(val)))
+            w = p._widget_ref()
+            if w is not None:
+                try:
+                    w.update()
+                except RuntimeError:
+                    pass
+
+        def _on_done() -> None:
+            p = ref()
+            if p is None:
+                return
+            p.active = False
+            p.strength = 0.0
+            if p._anim is anim:
+                p._anim = None
+            anim.deleteLater()
+            w = p._widget_ref()
+            if w is not None:
+                try:
+                    w.update()
+                except RuntimeError:
+                    pass
+
+        anim.valueChanged.connect(_on_val)
+        anim.finished.connect(_on_done)
+        self._anim = anim
+        anim.start()
+        try:
+            widget.update()
+        except RuntimeError:
+            pass
+        return True
+
+    def stop(self) -> None:
+        anim = self._anim
+        self._anim = None
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except RuntimeError:
+                pass
+        self.active = False
+        self.strength = 0.0
+
+
+def trigger_preview_pulse(
+    box: QWidget,
+    slot: str | None = None,
+    color: QColor | str | None = None,
+    *,
+    duration_ms: int = 140,
+) -> bool:
+    """Trigger a decaying swatch pulse on a ColorPreviewBox-compatible widget."""
+    target_slot = slot if slot in ("fg", "bg") else box.active_slot
+    pulse_color = color if color is not None else box.active_border_color
+    return box._pulse.trigger(pulse_color, duration_ms=duration_ms, slot=target_slot)
+
+
+def paint_preview_pulse(box: QWidget, painter: QPainter) -> None:
+    """Paint a fading pulse ring around the active/target swatch slot."""
+    pulse = getattr(box, "_pulse", None)
+    if pulse is None or not pulse.active or pulse.strength <= 0.01:
+        return
+    s = pulse.strength
+    slot = pulse.slot if pulse.slot in ("fg", "bg") else box.active_slot
+    c = QColor(pulse.color or box.active_border_color)
+    c.setAlpha(int(round(225 * s)))
+    painter.save()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(c, 1.5 + 1.5 * s))
+    grow = (1.0 - s) * 2.0
+    rects = box._ringless_swatch_rects()
+    if rects is not None and box._ringless_layout is not None:
+        rect = rects[0] if slot == "fg" else rects[1]
+        radius = 1.0 if box._swatch_shape == "square" else float(box._ringless_layout.corner_radius)
+        painter.drawRoundedRect(
+            rect.adjusted(-grow, -grow, grow, grow),
+            radius + grow * 0.5,
+            radius + grow * 0.5,
+        )
+    else:
+        fg_cx, fg_cy, fg_r, bg_cx, bg_cy, bg_r = box.legacy_circle_geometry()
+        cx, cy, r = (fg_cx, fg_cy, fg_r) if slot == "fg" else (bg_cx, bg_cy, bg_r)
+        if box._swatch_shape == "square":
+            half = max(4.0, r * 0.84) + grow
+            painter.drawRect(QRectF(cx - half, cy - half, half * 2.0, half * 2.0))
+        else:
+            painter.drawEllipse(QPointF(cx, cy), r + grow, r + grow)
+    painter.restore()
 
 
 def zone_label(zone: str) -> str:
@@ -426,10 +747,14 @@ class _InWindowGlideOverlay(QWidget):
         self.deleteLater()
 
     def play(self, duration_ms: int = 160) -> None:
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            self.stop()
+            return
         self.show()
         self.raise_()
         anim = QVariantAnimation(self)
-        anim.setDuration(max(60, int(duration_ms)))
+        anim.setDuration(max(40, eff_ms))
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -546,10 +871,14 @@ class _PanelLandingOverlay(QWidget):
         self.deleteLater()
 
     def play(self, duration_ms: int = 220) -> None:
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            self.stop()
+            return
         self.show()
         self.raise_()
         anim = QVariantAnimation(self)
-        anim.setDuration(max(80, int(duration_ms)))
+        anim.setDuration(max(40, eff_ms))
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -1035,9 +1364,13 @@ class _DragTearPreview:
             except RuntimeError:
                 pass
 
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            self.dismiss_immediate()
+            return
         start_opacity = max(0.05, float(win.windowOpacity()))
         anim = QVariantAnimation(win)
-        anim.setDuration(max(50, int(duration_ms)))
+        anim.setDuration(max(40, eff_ms))
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -1108,9 +1441,18 @@ class _DragTearPreview:
         hide_on_done: bool,
     ) -> None:
         win = self.window
+        eff_ms = scaled_duration_ms(duration_ms)
+        if eff_ms <= 0:
+            try:
+                win.setWindowOpacity(max(0.0, min(1.0, float(target))))
+                if hide_on_done and not self._active:
+                    win.hide()
+            except RuntimeError:
+                pass
+            return
         start_op = max(0.0, min(1.0, float(win.windowOpacity())))
         anim = QVariantAnimation(win)
-        anim.setDuration(max(45, int(duration_ms)))
+        anim.setDuration(max(40, eff_ms))
         anim.setStartValue(start_op)
         anim.setEndValue(float(target))
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)

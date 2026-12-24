@@ -6,6 +6,7 @@ from PyQt6.QtWidgets import QMenu, QSizePolicy, QToolButton, QWidget
 from core import i18n
 from ui.panels import flip
 from ui.panels.edit_controls import on_language_change
+from ui.panels.transitions import PulseAnimator
 
 
 class _Button(QToolButton):
@@ -14,6 +15,7 @@ class _Button(QToolButton):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.flipped = False
+        self._pulse = PulseAnimator(self)
 
     def paintEvent(self, event):
         ink = self.parentWidget().ink
@@ -39,6 +41,13 @@ class _Button(QToolButton):
                 p.drawLine(-5, -2, 5, -2)
                 p.drawLine(5, -2, 2, -5)
                 p.rotate(180)
+            if self._pulse.active and self._pulse.strength > 0.01:
+                p.resetTransform()
+                pulse_color = QColor(self._pulse.color or "#5a94e2")
+                pulse_color.setAlpha(int(round(220 * self._pulse.strength)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(pulse_color, 1.5 + self._pulse.strength))
+                p.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 3, 3)
 
 
 class FaceButtons(QWidget):
@@ -61,6 +70,7 @@ class FaceButtons(QWidget):
                 for i, g in enumerate(groups, 1) if flip.button_available(g, disabled)]
         if rows == self._rows:
             return
+        prev_flipped = {r[0]: r[3] for r in self._rows}
         self._rows = rows
         while len(self.buttons) > len(rows):
             old = self.buttons.pop()
@@ -71,6 +81,9 @@ class FaceButtons(QWidget):
             button.clicked.connect(self._clicked)
             self.buttons.append(button)
         self._retranslate()
+        for button, row in zip(self.buttons, rows):
+            if row[0] in prev_flipped and prev_flipped[row[0]] != row[3]:
+                button._pulse.trigger("#5a94e2", duration_ms=140)
         self.setVisible(bool(rows))
         self.updateGeometry()
         self.parentWidget().position_face_buttons()

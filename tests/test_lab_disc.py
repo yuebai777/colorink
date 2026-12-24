@@ -717,3 +717,35 @@ def test_disc_no_transparent_notches_inside_circle(
     assert holes == 0, (
         f"{mode} L={lightness_internal}: {holes} transparent pixel(s) "
         "inside the circle (edge notches)")
+
+
+def test_disc_harmony_rgb_colors_and_context_signals(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QMenu
+
+    sq = LabSquare()
+    sq.resize(200, 200)
+    sq.set_shape("disc")
+    sq.set_harmony_mode("triadic")
+    sq.set_color(200, 80, 60, block_signals=True)
+
+    colors = sq.harmony_rgb_colors()
+    assert len(colors) == 3
+    for rgb in colors:
+        assert all(0 <= c <= 255 for c in rgb)
+
+    saved = []
+    sent = []
+    sq.saveHarmonyToGroupRequested.connect(saved.append)
+    sq.sendHarmonyToMixerRequested.connect(sent.append)
+
+    def _fake_exec(self_menu, _pos):
+        acts = self_menu.actions()
+        assert len(acts) == 2
+        acts[0].trigger()
+        acts[1].trigger()
+        return acts[0]
+
+    monkeypatch.setattr(QMenu, "exec", _fake_exec)
+    sq._open_harmony_menu(sq.mapToGlobal(sq.rect().center()))
+    assert saved == [colors]
+    assert sent == [colors]

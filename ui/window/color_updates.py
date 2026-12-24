@@ -6,6 +6,7 @@ in sync.
 """
 
 import colorsys
+import weakref
 from functools import lru_cache
 
 from PyQt6.QtCore import QSignalBlocker, Qt
@@ -33,10 +34,15 @@ from ui.color_conversions import (
     rgb_to_vhsv,
     vhsv_to_rgb,
 )
+from core import config
+from core.color_groups import ColorGroupsStore
 from ui.color_history import ColorHistoryWidget
+from ui.panels import registry as _panel_registry
 from ui.color_mixer import ColorMixerWidget
+from ui.color_mixing_pad import ColorMixingPadWidget
 from ui.color_model import Color
 from ui.color_wheel import ColorWheel, hsv_to_rgb, rgb_to_hsv
+from ui.shading_ramp import ShadingRampWidget
 from ui.swatch_bar import SwatchBarPanel
 from ui.widgets import GradientSlider, SliderValueLabel
 from ui.window.lab_pages import standalone_lab_pages, sync_lab_color
@@ -48,6 +54,61 @@ _HUE_CHANNELS = {
     "VHSV": ("H_vhsv", "S_vhsv", "V_vhsv"),
     "HSL": ("H_hsl", "L_hsl", "S_hsl"),
 }
+
+_HUE_RAINBOW_STOPS_RAW = (
+    (0.0, (255, 0, 0)),
+    (0.17, (255, 255, 0)),
+    (0.33, (0, 255, 0)),
+    (0.5, (0, 255, 255)),
+    (0.67, (0, 0, 255)),
+    (0.83, (255, 0, 255)),
+    (1.0, (255, 0, 0)),
+)
+_HUE_RAINBOW_CACHE: list[tuple[float, QColor]] | None = None
+
+
+def _hue_rainbow_stops() -> list[tuple[float, QColor]]:
+    """Return cached static 7-stop HSV/HSL rainbow stops (zero per-frame alloc)."""
+    global _HUE_RAINBOW_CACHE
+    if _HUE_RAINBOW_CACHE is None:
+        _HUE_RAINBOW_CACHE = [(pos, QColor(r, g, b)) for pos, (r, g, b) in _HUE_RAINBOW_STOPS_RAW]
+    return _HUE_RAINBOW_CACHE
+
+
+def _sample_channel_stops(color_fn, start: float, end: float, count: int) -> list[tuple[float, QColor]]:
+    """Sample *count* evenly spaced perceptual stops along ``[start, end]``."""
+    steps = max(2, int(count))
+    stops: list[tuple[float, QColor]] = []
+    for idx in range(steps):
+        t = idx / (steps - 1)
+        val = start + (end - start) * t
+        rr, gg, bb = color_fn(val)
+        stops.append((
+            t,
+            QColor(
+                max(0, min(255, int(round(rr)))),
+                max(0, min(255, int(round(gg)))),
+                max(0, min(255, int(round(bb)))),
+            ),
+        ))
+    return stops
+
+
+class _SliderGroupContainer(QWidget):
+    """Lightweight slider group container that flushes deferred gradients on show."""
+
+    def __init__(self, owner, group_name: str, parent=None):
+        super().__init__(parent)
+        self._owner_ref = weakref.ref(owner)
+        self._group_name = group_name
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        owner = self._owner_ref()
+        if owner is not None:
+            on_shown = getattr(owner, "_on_slider_group_shown", None)
+            if callable(on_shown):
+                on_shown(self._group_name)
 
 
 def apply_slider_bleed(owner, bleed) -> int:
@@ -168,7 +229,7 @@ class ColorUpdatesMixin:
         same_space_base = self.cfg.get("sliderSameSpace", 6)
         
         # 1. RGB
-        self.slider_containers["RGB"] = QWidget()
+        self.slider_containers["RGB"] = _SliderGroupContainer(self, "RGB")
         rgb_lay = QVBoxLayout(self.slider_containers["RGB"])
         rgb_lay.setContentsMargins(0, 0, 0, 0)
         rgb_lay.setSpacing(same_space_base)
@@ -176,7 +237,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["RGB"])
         
         # 2. HSV
-        self.slider_containers["HSV"] = QWidget()
+        self.slider_containers["HSV"] = _SliderGroupContainer(self, "HSV")
         hsv_lay = QVBoxLayout(self.slider_containers["HSV"])
         hsv_lay.setContentsMargins(0, 0, 0, 0)
         hsv_lay.setSpacing(same_space_base)
@@ -184,7 +245,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["HSV"])
         
         # VHSV
-        self.slider_containers["VHSV"] = QWidget()
+        self.slider_containers["VHSV"] = _SliderGroupContainer(self, "VHSV")
         vhsv_lay = QVBoxLayout(self.slider_containers["VHSV"])
         vhsv_lay.setContentsMargins(0, 0, 0, 0)
         vhsv_lay.setSpacing(same_space_base)
@@ -192,7 +253,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["VHSV"])
         
         # 3. HSL
-        self.slider_containers["HSL"] = QWidget()
+        self.slider_containers["HSL"] = _SliderGroupContainer(self, "HSL")
         hsl_lay = QVBoxLayout(self.slider_containers["HSL"])
         hsl_lay.setContentsMargins(0, 0, 0, 0)
         hsl_lay.setSpacing(same_space_base)
@@ -200,7 +261,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["HSL"])
         
         # 4. LAB
-        self.slider_containers["LAB"] = QWidget()
+        self.slider_containers["LAB"] = _SliderGroupContainer(self, "LAB")
         lab_lay = QVBoxLayout(self.slider_containers["LAB"])
         lab_lay.setContentsMargins(0, 0, 0, 0)
         lab_lay.setSpacing(same_space_base)
@@ -208,7 +269,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["LAB"])
         
         # 5. OKLab
-        self.slider_containers["OKLab"] = QWidget()
+        self.slider_containers["OKLab"] = _SliderGroupContainer(self, "OKLab")
         oklab_lay = QVBoxLayout(self.slider_containers["OKLab"])
         oklab_lay.setContentsMargins(0, 0, 0, 0)
         oklab_lay.setSpacing(same_space_base)
@@ -216,7 +277,7 @@ class ColorUpdatesMixin:
         self.sliders_layout.addWidget(self.slider_containers["OKLab"])
         
         # 6. OKLCh
-        self.slider_containers["OKLCh"] = QWidget()
+        self.slider_containers["OKLCh"] = _SliderGroupContainer(self, "OKLCh")
         oklch_lay = QVBoxLayout(self.slider_containers["OKLCh"])
         oklch_lay.setContentsMargins(0, 0, 0, 0)
         oklch_lay.setSpacing(same_space_base)
@@ -231,6 +292,7 @@ class ColorUpdatesMixin:
         history_lay.setSpacing(0)
         history_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.color_history = ColorHistoryWidget(self.slider_containers["History"])
+        self.color_history.menu_host = self
         self.color_history.color_picked.connect(self.on_history_color_picked)
         # Initial grid geometry from config
         self.color_history.configure(
@@ -294,6 +356,9 @@ class ColorUpdatesMixin:
         )
         self.color_mixer.color_picked.connect(self.on_mixer_color_picked)
         self.color_mixer.endpoint_fill_requested.connect(self.on_mixer_endpoint_fill)
+        self.color_mixer.endpoints_changed.connect(self.on_mixer_endpoints_changed)
+        self.color_mixer.fill_row_fg_bg_requested.connect(self.on_mixer_fill_fg_bg)
+        self.color_mixer.save_ramp_requested.connect(self.on_mixer_save_ramp)
         self.color_mixer.interactionFinished.connect(self.on_interaction_finished)
         session = getattr(self, "color_session", None)
         if session is not None:
@@ -318,9 +383,71 @@ class ColorUpdatesMixin:
             self.cfg.get("colorValueReadoutMode", "rgb"))
         self.swatch_bar.readout.modeChanged.connect(
             self._on_readout_mode_changed)
+        self.swatch_bar.readout.colorInputSubmitted.connect(
+            self._on_readout_color_input)
         self.swatch_bar.btn_sv_lock.clicked.connect(self.toggle_sv_lock)
         bar_lay.addWidget(self.swatch_bar)
         self.sliders_layout.addWidget(self.slider_containers["SwatchBar"])
+
+        # 9b. OKLCh Shading / Hue-Shift Ramp
+        self.slider_containers["ShadingRamp"] = QWidget()
+        ramp_lay = QVBoxLayout(self.slider_containers["ShadingRamp"])
+        ramp_lay.setContentsMargins(0, 0, 0, 0)
+        ramp_lay.setSpacing(0)
+        ramp_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.shading_ramp = ShadingRampWidget(self.slider_containers["ShadingRamp"])
+        self.shading_ramp.configure(
+            steps=self.cfg.get("shadingRampSteps", 7),
+            preset=self.cfg.get("shadingRampPreset", "warm_light"),
+            hue_shift_deg=self.cfg.get("shadingRampHueShift", 28),
+            lightness_span=self.cfg.get("shadingRampLightnessSpan", 0.36),
+            chroma_curve=self.cfg.get("shadingRampChromaCurve", 0.15),
+        )
+        self.shading_ramp.set_base_color(*self.current_rgb, force=True)
+        self.shading_ramp.color_picked.connect(self.on_shading_ramp_color_picked)
+        self.shading_ramp.config_changed.connect(self.on_shading_ramp_config_changed)
+        self.shading_ramp.save_ramp_requested.connect(self.on_shading_ramp_save_group)
+        self.shading_ramp.send_endpoints_to_mixer_requested.connect(self.on_shading_ramp_send_to_mixer)
+        self.shading_ramp.interactionFinished.connect(self.on_interaction_finished)
+        if session is not None:
+            self.shading_ramp.interactionStarted.connect(session.begin_interaction)
+            self.shading_ramp.interactionFinished.connect(session.end_interaction)
+        ramp_lay.addWidget(self.shading_ramp)
+        self.sliders_layout.addWidget(self.slider_containers["ShadingRamp"])
+
+        # 9c. 2D 4-corner Color Mixing Pad
+        self.slider_containers["MixingPad"] = QWidget()
+        pad_lay = QVBoxLayout(self.slider_containers["MixingPad"])
+        pad_lay.setContentsMargins(0, 0, 0, 0)
+        pad_lay.setSpacing(0)
+        pad_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        self.mixing_pad = ColorMixingPadWidget(self.slider_containers["MixingPad"])
+        self.mixing_pad.configure(
+            color_space=self.cfg.get("mixingPadColorSpace", "pigment"),
+            stepped=bool(self.cfg.get("mixingPadStepped", False)),
+            grid_size=self.cfg.get("mixingPadGridSize", 5),
+            corners=self.cfg.get("mixingPadCorners"),
+        )
+        self.mixing_pad.color_picked.connect(self.on_mixing_pad_color_picked)
+        self.mixing_pad.corner_fill_requested.connect(self.on_mixing_pad_corner_fill)
+        self.mixing_pad.corners_changed.connect(self.on_mixing_pad_corners_changed)
+        self.mixing_pad.config_changed.connect(self.on_mixing_pad_config_changed)
+        self.mixing_pad.save_palette_requested.connect(self.on_mixing_pad_save_palette)
+        self.mixing_pad.interactionFinished.connect(self.on_interaction_finished)
+        if session is not None:
+            self.mixing_pad.interactionStarted.connect(session.begin_interaction)
+            self.mixing_pad.interactionFinished.connect(session.end_interaction)
+        pad_lay.addWidget(self.mixing_pad)
+        self.sliders_layout.addWidget(self.slider_containers["MixingPad"])
+
+        # 10. Independent named color-group panels — one real workspace module
+        # per user-created group, backed by standalone color_groups.json.
+        self.color_groups_store = ColorGroupsStore(path=config.get_color_groups_path())
+        self.color_group_panels = {}
+        self._cg_layout_signature = None
+        _panel_registry.register_color_groups(self.color_groups_store.groups)
+        self.color_groups_store.subscribe(self._on_color_groups_store_changed)
+        self._sync_color_group_panels(refresh_layout=False)
 
     def create_group_sliders(self, group, channels, layout):
         for chan in channels:
@@ -828,7 +955,8 @@ class ColorUpdatesMixin:
         """
         if "a_oklab" not in self.slider_widgets or "b_oklab" not in self.slider_widgets:
             return
-        if not self.slider_containers.get("OKLab", QWidget()).isVisible():
+        if not self._is_slider_group_visible("OKLab"):
+            self._dirty_slider_groups().add("OKLab")
             return
 
         # Use the OKLab slider positions directly (matching _update_oklch_slider_gradients)
@@ -840,20 +968,16 @@ class ColorUpdatesMixin:
         self._set_oklab_gradients(L_cur, a_val, b_val)
 
     def _set_oklab_gradients(self, lightness, a, b):
-        """Use the same colour conversion for slider edits and projected picks."""
-        def swatch(level, a_val, b_val):
-            rgb = oklab_to_rgb(level, a_val, b_val, snap_gray=False)
-            return QColor(*(int(max(0, min(255, c))) for c in rgb))
-
-        self.slider_widgets["L_oklab"][0].set_gradient([
-            (level, swatch(level, a, b)) for level in (0., .5, 1.)
-        ])
-        self.slider_widgets["a_oklab"][0].set_gradient([
-            (0., swatch(lightness, -.4, b)), (1., swatch(lightness, .4, b))
-        ])
-        self.slider_widgets["b_oklab"][0].set_gradient([
-            (0., swatch(lightness, a, -.4)), (1., swatch(lightness, a, .4))
-        ])
+        """Sample multi-stop perceptual gradients for OKLab sliders."""
+        self.slider_widgets["L_oklab"][0].set_gradient(
+            _sample_channel_stops(lambda level: oklab_to_rgb(level, a, b, snap_gray=False), 0.0, 1.0, 5)
+        )
+        self.slider_widgets["a_oklab"][0].set_gradient(
+            _sample_channel_stops(lambda val: oklab_to_rgb(lightness, val, b, snap_gray=False), -0.4, 0.4, 9)
+        )
+        self.slider_widgets["b_oklab"][0].set_gradient(
+            _sample_channel_stops(lambda val: oklab_to_rgb(lightness, a, val, snap_gray=False), -0.4, 0.4, 9)
+        )
 
     def _on_lab_lightness_changed(self, lightness):
         """Update LAB state and keep the existing low-quality drag path."""
@@ -922,6 +1046,26 @@ class ColorUpdatesMixin:
             except (RuntimeError, AttributeError):
                 continue
         r, g, b = self.current_rgb
+        undo_stack = getattr(self, "color_undo_stack", None)
+        if undo_stack is not None:
+            undo_stack.push(self.active_slot, (r, g, b))
+        # Dispatch the background sync write immediately so SAI2/CSP/PS update
+        # in parallel with the synchronous Qt release rendering below.
+        if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
+            color_index = 0 if self.active_slot == "fg" else 1
+            hsv_override = None
+            if self.sync_thread.software_mode == 'companion':
+                hsv_override = self._get_hsv_u32_for_sync(color_index)
+            # Source-space sync for CSP memory mode (source is already
+            # recorded by _project_color from the unified Color).
+            src_sp, src_v = self._resolve_sync_source()
+            is_transparent = (
+                self._fg_transparent if color_index == 0 else self._bg_transparent
+            )
+            self.sync_thread.write_color(r, g, b, hsv_u32=hsv_override,
+                                         source_space=src_sp, source_values=src_v,
+                                         transparent=is_transparent,
+                                         color_index=color_index)
         # On drag release, cancel any pending deferred render and run the
         # heavy visual work synchronously so the settled color's groove
         # gradients + gamut masks are immediately consistent (rather than
@@ -930,7 +1074,11 @@ class ColorUpdatesMixin:
         # to the cursor.
         self._deferred_color_timer.stop()
         rf, gf, bf = getattr(self, "_current_rgb_float", (float(r), float(g), float(b)))
-        self.update_slider_gradients(rf, gf, bf)
+        self._force_slider_gradients = True
+        try:
+            self.update_slider_gradients(rf, gf, bf)
+        finally:
+            self._force_slider_gradients = False
         if self._deferred_dynamic_gradients_pending:
             self._update_oklab_slider_gradients()
             self._update_oklch_slider_gradients()
@@ -965,21 +1113,6 @@ class ColorUpdatesMixin:
             on_settled("interaction")
         else:
             self._record_color_history()
-        if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
-            color_index = 0 if self.active_slot == "fg" else 1
-            hsv_override = None
-            if self.sync_thread.software_mode == 'companion':
-                hsv_override = self._get_hsv_u32_for_sync(color_index)
-            # Source-space sync for CSP memory mode (source is already
-            # recorded by _project_color from the unified Color).
-            src_sp, src_v = self._resolve_sync_source()
-            is_transparent = (
-                self._fg_transparent if color_index == 0 else self._bg_transparent
-            )
-            self.sync_thread.write_color(r, g, b, hsv_u32=hsv_override,
-                                         source_space=src_sp, source_values=src_v,
-                                         transparent=is_transparent,
-                                         color_index=color_index)
 
     def _schedule_lab_gamut_range(self, delay_ms: int = 50):
         """Coalesce the expensive LAB gamut-range refresh during fast toggles."""
@@ -1041,7 +1174,55 @@ class ColorUpdatesMixin:
             self._deferred_dynamic_gradients_pending = False
         self._update_all_L_gamut_ranges()
 
-    def update_slider_gradients(self, r, g, b):
+    def _dirty_slider_groups(self) -> set[str]:
+        dirty = getattr(self, "_dirty_slider_gradient_groups", None)
+        if dirty is None:
+            dirty = set()
+            self._dirty_slider_gradient_groups = dirty
+        return dirty
+
+    def _is_slider_group_visible(self, group: str) -> bool:
+        container = getattr(self, "slider_containers", {}).get(group)
+        if container is None:
+            return True
+        if isinstance(self, QWidget) and self.isVisible():
+            return bool(container.isVisible())
+        return not container.isHidden()
+
+    def _on_slider_group_shown(self, group: str) -> None:
+        dirty = self._dirty_slider_groups()
+        if group not in dirty:
+            return
+        dirty.discard(group)
+        rgb = getattr(self, "current_rgb", (0, 0, 0))
+        rf, gf, bf = getattr(self, "_current_rgb_float", (float(rgb[0]), float(rgb[1]), float(rgb[2])))
+        self.update_slider_gradients(rf, gf, bf, groups={group})
+
+    def _on_readout_color_input(self, space: str, values: tuple) -> None:
+        """Apply a color pasted or typed into any inline ColorValueReadout."""
+        try:
+            color = self.color_state.set_from(space, values)
+        except (ValueError, TypeError):
+            return
+        self._project_color(color, source="readout")
+        self.on_interaction_finished()
+
+    def update_slider_gradients(
+        self, r, g, b, *, groups: set[str] | None = None, force_hidden: bool = False,
+    ):
+        dirty = self._dirty_slider_groups()
+        force = force_hidden or bool(getattr(self, "_force_slider_gradients", False))
+        wanted = set(groups) if groups is not None else {"RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh"}
+
+        def should_update(name: str) -> bool:
+            if name not in wanted:
+                return False
+            if not force and not self._is_slider_group_visible(name):
+                dirty.add(name)
+                return False
+            dirty.discard(name)
+            return True
+
         current = getattr(getattr(self, "color_state", None), "current", None)
         if current is not None and current.rgb_float == (r, g, b):
             h_hsv, s_hsv, v_hsv = display_hsv(self, current)
@@ -1051,140 +1232,104 @@ class ColorUpdatesMixin:
             h_hsv, s_hsv, v_hsv = rgb_to_hsv(r, g, b)
             h_vhsv, s_vhsv, v_vhsv = rgb_to_vhsv(r, g, b)
             h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
-        if "L_lab" in self.slider_widgets and "a_lab" in self.slider_widgets and "b_lab" in self.slider_widgets:
-            l_lab = float(self.slider_widgets["L_lab"][0].value())
-            a_lab = float(self.slider_widgets["a_lab"][0].value())
-            b_lab = float(self.slider_widgets["b_lab"][0].value())
-        else:
-            l_lab, a_lab, b_lab = rgb_to_lab(r, g, b)
-        if "L_oklab" in self.slider_widgets and "a_oklab" in self.slider_widgets and "b_oklab" in self.slider_widgets:
-            L_oklab = self.slider_widgets["L_oklab"][0].value() / 100.0
-            a_oklab = self.slider_widgets["a_oklab"][0].value() / 100.0
-            b_oklab = self.slider_widgets["b_oklab"][0].value() / 100.0
-        else:
-            L_oklab, a_oklab, b_oklab = rgb_to_oklab(r, g, b)
-        L_oklch, C_oklch, h_oklch = rgb_to_oklch(r, g, b)
-        
+
         ri = int(round(max(0.0, min(255.0, r))))
         gi = int(round(max(0.0, min(255.0, g))))
         bi = int(round(max(0.0, min(255.0, b))))
+        hue_stops = _hue_rainbow_stops()
 
-        # 1) R Slider
-        self.slider_widgets["R"][0].set_gradient([
-            (0.0, QColor(0, gi, bi)),
-            (1.0, QColor(255, gi, bi))
-        ])
-        
-        # 2) G Slider
-        self.slider_widgets["G"][0].set_gradient([
-            (0.0, QColor(ri, 0, bi)),
-            (1.0, QColor(ri, 255, bi))
-        ])
-        
-        # 3) B Slider
-        self.slider_widgets["B"][0].set_gradient([
-            (0.0, QColor(ri, gi, 0)),
-            (1.0, QColor(ri, gi, 255))
-        ])
-        
-        # 4) H_hsv Slider
-        hue_stops = [
-            (0.0, QColor(255, 0, 0)),
-            (0.17, QColor(255, 255, 0)),
-            (0.33, QColor(0, 255, 0)),
-            (0.5, QColor(0, 255, 255)),
-            (0.67, QColor(0, 0, 255)),
-            (0.83, QColor(255, 0, 255)),
-            (1.0, QColor(255, 0, 0))
-        ]
-        self.slider_widgets["H_hsv"][0].set_gradient(hue_stops)
-        
-        # 5) S_hsv Slider
-        r0, g0, b0 = hsv_to_rgb(h_hsv, 0.0, v_hsv)
-        r1, g1, b1 = hsv_to_rgb(h_hsv, 100.0, v_hsv)
-        self.slider_widgets["S_hsv"][0].set_gradient([
-            (0.0, QColor(int(r0), int(g0), int(b0))),
-            (1.0, QColor(int(r1), int(g1), int(b1)))
-        ])
-        
-        # 6) V_hsv Slider
-        rv0, gv0, bv0 = hsv_to_rgb(h_hsv, s_hsv, 0.0)
-        rv1, gv1, bv1 = hsv_to_rgb(h_hsv, s_hsv, 100.0)
-        self.slider_widgets["V_hsv"][0].set_gradient([
-            (0.0, QColor(int(rv0), int(gv0), int(bv0))),
-            (1.0, QColor(int(rv1), int(gv1), int(bv1)))
-        ])
-        
-        # 6b) VHSV Sliders
-        if "H_vhsv" in self.slider_widgets:
-            self.slider_widgets["H_vhsv"][0].set_gradient(hue_stops)
-        if "S_vhsv" in self.slider_widgets or "V_vhsv" in self.slider_widgets:
+        # 1) RGB Sliders
+        if should_update("RGB"):
+            self.slider_widgets["R"][0].set_gradient([
+                (0.0, QColor(0, gi, bi)),
+                (1.0, QColor(255, gi, bi)),
+            ])
+            self.slider_widgets["G"][0].set_gradient([
+                (0.0, QColor(ri, 0, bi)),
+                (1.0, QColor(ri, 255, bi)),
+            ])
+            self.slider_widgets["B"][0].set_gradient([
+                (0.0, QColor(ri, gi, 0)),
+                (1.0, QColor(ri, gi, 255)),
+            ])
+
+        # 2) HSV Sliders
+        if should_update("HSV"):
+            self.slider_widgets["H_hsv"][0].set_gradient(hue_stops)
+            r0, g0, b0 = hsv_to_rgb(h_hsv, 0.0, v_hsv)
+            r1, g1, b1 = hsv_to_rgb(h_hsv, 100.0, v_hsv)
+            self.slider_widgets["S_hsv"][0].set_gradient([
+                (0.0, QColor(int(r0), int(g0), int(b0))),
+                (1.0, QColor(int(r1), int(g1), int(b1))),
+            ])
+            rv0, gv0, bv0 = hsv_to_rgb(h_hsv, s_hsv, 0.0)
+            rv1, gv1, bv1 = hsv_to_rgb(h_hsv, s_hsv, 100.0)
+            self.slider_widgets["V_hsv"][0].set_gradient([
+                (0.0, QColor(int(rv0), int(gv0), int(bv0))),
+                (1.0, QColor(int(rv1), int(gv1), int(bv1))),
+            ])
+
+        # 3) VHSV Sliders
+        if should_update("VHSV"):
+            if "H_vhsv" in self.slider_widgets:
+                self.slider_widgets["H_vhsv"][0].set_gradient(hue_stops)
             if "S_vhsv" in self.slider_widgets:
-                rs0, gs0, bs0 = vhsv_to_rgb(h_vhsv, 0.0, v_vhsv)
-                rs1, gs1, bs1 = vhsv_to_rgb(h_vhsv, 100.0, v_vhsv)
-                self.slider_widgets["S_vhsv"][0].set_gradient([
-                    (0.0, QColor(int(max(0, min(255, round(rs0)))), int(max(0, min(255, round(gs0)))), int(max(0, min(255, round(bs0)))))),
-                    (1.0, QColor(int(max(0, min(255, round(rs1)))), int(max(0, min(255, round(gs1)))), int(max(0, min(255, round(bs1)))))),
-                ])
+                self.slider_widgets["S_vhsv"][0].set_gradient(
+                    _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, val, v_vhsv), 0.0, 100.0, 17)
+                )
             if "V_vhsv" in self.slider_widgets:
-                rv0, gv0, bv0 = vhsv_to_rgb(h_vhsv, s_vhsv, 0.0)
-                rv05, gv05, bv05 = vhsv_to_rgb(h_vhsv, s_vhsv, 50.0)
-                rv1, gv1, bv1 = vhsv_to_rgb(h_vhsv, s_vhsv, 100.0)
-                self.slider_widgets["V_vhsv"][0].set_gradient([
-                    (0.0, QColor(int(max(0, min(255, round(rv0)))), int(max(0, min(255, round(gv0)))), int(max(0, min(255, round(bv0)))))),
-                    (0.5, QColor(int(max(0, min(255, round(rv05)))), int(max(0, min(255, round(gv05)))), int(max(0, min(255, round(bv05)))))),
-                    (1.0, QColor(int(max(0, min(255, round(rv1)))), int(max(0, min(255, round(gv1)))), int(max(0, min(255, round(bv1)))))),
-                ])
-        
-        # 7) H_hsl Slider
-        self.slider_widgets["H_hsl"][0].set_gradient(hue_stops)
-        
-        # 8) L_hsl Slider
-        rl0, gl0, bl0 = colorsys.hls_to_rgb(h_hsl, 0.0, s_hsl)
-        rl05, gl05, bl05 = colorsys.hls_to_rgb(h_hsl, 0.5, s_hsl)
-        rl1, gl1, bl1 = colorsys.hls_to_rgb(h_hsl, 1.0, s_hsl)
-        self.slider_widgets["L_hsl"][0].set_gradient([
-            (0.0, QColor(int(rl0 * 255), int(gl0 * 255), int(bl0 * 255))),
-            (0.5, QColor(int(rl05 * 255), int(gl05 * 255), int(bl05 * 255))),
-            (1.0, QColor(int(rl1 * 255), int(gl1 * 255), int(bl1 * 255)))
-        ])
-        
-        # 9) S_hsl Slider
-        rs0, gs0, bs0 = colorsys.hls_to_rgb(h_hsl, l_hsl, 0.0)
-        rs1, gs1, bs1 = colorsys.hls_to_rgb(h_hsl, l_hsl, 1.0)
-        self.slider_widgets["S_hsl"][0].set_gradient([
-            (0.0, QColor(int(rs0 * 255), int(gs0 * 255), int(bs0 * 255))),
-            (1.0, QColor(int(rs1 * 255), int(gs1 * 255), int(bs1 * 255)))
-        ])
-        
-        # 10) L_lab Slider
-        rlab0_r, rlab0_g, rlab0_b = lab_to_rgb(0, a_lab, b_lab)
-        rlab1_r, rlab1_g, rlab1_b = lab_to_rgb(100, a_lab, b_lab)
-        self.slider_widgets["L_lab"][0].set_gradient([
-            (0.0, QColor(max(0, min(255, int(rlab0_r))), max(0, min(255, int(rlab0_g))), max(0, min(255, int(rlab0_b))))),
-            (1.0, QColor(max(0, min(255, int(rlab1_r))), max(0, min(255, int(rlab1_g))), max(0, min(255, int(rlab1_b)))))
-        ])
-        
-        # 11) a_lab Slider
-        alab0_r, alab0_g, alab0_b = lab_to_rgb(l_lab, -128, b_lab)
-        alab1_r, alab1_g, alab1_b = lab_to_rgb(l_lab, 127, b_lab)
-        self.slider_widgets["a_lab"][0].set_gradient([
-            (0.0, QColor(max(0, min(255, int(alab0_r))), max(0, min(255, int(alab0_g))), max(0, min(255, int(alab0_b))))),
-            (1.0, QColor(max(0, min(255, int(alab1_r))), max(0, min(255, int(alab1_g))), max(0, min(255, int(alab1_b)))))
-        ])
-        
-        # 12) b_lab Slider
-        blab0_r, blab0_g, blab0_b = lab_to_rgb(l_lab, a_lab, -128)
-        blab1_r, blab1_g, blab1_b = lab_to_rgb(l_lab, a_lab, 127)
-        self.slider_widgets["b_lab"][0].set_gradient([
-            (0.0, QColor(max(0, min(255, int(blab0_r))), max(0, min(255, int(blab0_g))), max(0, min(255, int(blab0_b))))),
-            (1.0, QColor(max(0, min(255, int(blab1_r))), max(0, min(255, int(blab1_g))), max(0, min(255, int(blab1_b)))))
-        ])
+                self.slider_widgets["V_vhsv"][0].set_gradient(
+                    _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, s_vhsv, val), 0.0, 100.0, 17)
+                )
 
-        if self.slider_containers.get("OKLab", QWidget()).isVisible():
+        # 4) HSL Sliders
+        if should_update("HSL"):
+            self.slider_widgets["H_hsl"][0].set_gradient(hue_stops)
+            rl0, gl0, bl0 = colorsys.hls_to_rgb(h_hsl, 0.0, s_hsl)
+            rl05, gl05, bl05 = colorsys.hls_to_rgb(h_hsl, 0.5, s_hsl)
+            rl1, gl1, bl1 = colorsys.hls_to_rgb(h_hsl, 1.0, s_hsl)
+            self.slider_widgets["L_hsl"][0].set_gradient([
+                (0.0, QColor(int(rl0 * 255), int(gl0 * 255), int(bl0 * 255))),
+                (0.5, QColor(int(rl05 * 255), int(gl05 * 255), int(bl05 * 255))),
+                (1.0, QColor(int(rl1 * 255), int(gl1 * 255), int(bl1 * 255))),
+            ])
+            rs0, gs0, bs0 = colorsys.hls_to_rgb(h_hsl, l_hsl, 0.0)
+            rs1, gs1, bs1 = colorsys.hls_to_rgb(h_hsl, l_hsl, 1.0)
+            self.slider_widgets["S_hsl"][0].set_gradient([
+                (0.0, QColor(int(rs0 * 255), int(gs0 * 255), int(bs0 * 255))),
+                (1.0, QColor(int(rs1 * 255), int(gs1 * 255), int(bs1 * 255))),
+            ])
+
+        # 5) LAB Sliders (multi-stop perceptual sampling avoids muddy mid-gray ramps)
+        if should_update("LAB"):
+            if "L_lab" in self.slider_widgets and "a_lab" in self.slider_widgets and "b_lab" in self.slider_widgets:
+                l_lab = float(self.slider_widgets["L_lab"][0].value())
+                a_lab = float(self.slider_widgets["a_lab"][0].value())
+                b_lab = float(self.slider_widgets["b_lab"][0].value())
+            else:
+                l_lab, a_lab, b_lab = rgb_to_lab(r, g, b)
+            self.slider_widgets["L_lab"][0].set_gradient(
+                _sample_channel_stops(lambda val: lab_to_rgb(val, a_lab, b_lab), 0.0, 100.0, 5)
+            )
+            self.slider_widgets["a_lab"][0].set_gradient(
+                _sample_channel_stops(lambda val: lab_to_rgb(l_lab, val, b_lab), -128.0, 127.0, 9)
+            )
+            self.slider_widgets["b_lab"][0].set_gradient(
+                _sample_channel_stops(lambda val: lab_to_rgb(l_lab, a_lab, val), -128.0, 127.0, 9)
+            )
+
+        # 6) OKLab Sliders
+        if should_update("OKLab"):
+            if "L_oklab" in self.slider_widgets and "a_oklab" in self.slider_widgets and "b_oklab" in self.slider_widgets:
+                L_oklab = self.slider_widgets["L_oklab"][0].value() / 100.0
+                a_oklab = self.slider_widgets["a_oklab"][0].value() / 100.0
+                b_oklab = self.slider_widgets["b_oklab"][0].value() / 100.0
+            else:
+                L_oklab, a_oklab, b_oklab = rgb_to_oklab(r, g, b)
             self._set_oklab_gradients(L_oklab, a_oklab, b_oklab)
 
-        if self.slider_containers.get("OKLCh", QWidget()).isVisible():
+        # 7) OKLCh Sliders
+        if should_update("OKLCh"):
             self._update_oklch_slider_gradients()
 
     def _compute_lab_L_gamut_range(self, include_current=False):
@@ -1410,7 +1555,13 @@ class ColorUpdatesMixin:
         resolved_hsv = display_hsv(self, color)
         iter_ro = getattr(self, "_iter_readouts", None)
         if callable(iter_ro):
+            pbox = getattr(self, "preview_box", None)
+            other_qcolor = None
+            if pbox is not None:
+                other_qcolor = pbox.bg_color if getattr(self, "active_slot", "fg") == "fg" else pbox.fg_color
             for _ro in iter_ro():
+                if other_qcolor is not None and hasattr(_ro, "set_compare_bg"):
+                    _ro.set_compare_bg(other_qcolor)
                 _ro.set_color(color, resolved_hsv)
         try:
             self.update_ui_colors(color.r, color.g, color.b, source=source,
@@ -1533,6 +1684,15 @@ class ColorUpdatesMixin:
         # sets a color that no longer matches it.
         if source != "mixer" and hasattr(self, "color_mixer"):
             self.color_mixer.sync_external_color(r_i, g_i, b_i)
+        if hasattr(self, "shading_ramp"):
+            if source == "init":
+                self.shading_ramp.set_base_color(r_i, g_i, b_i, force=True)
+            elif source != "shading_ramp":
+                self.shading_ramp.sync_external_color(r_i, g_i, b_i)
+        if source != "mixing_pad" and hasattr(self, "mixing_pad"):
+            self.mixing_pad.sync_external_color(r_i, g_i, b_i)
+        for cg_panel in getattr(self, "color_group_panels", {}).values():
+            cg_panel.sync_external_color(r_i, g_i, b_i)
 
         # 2) Seed the picker before first show. _project_color already syncs
         # every visible wheel, including color_wheel if it has been docked.
