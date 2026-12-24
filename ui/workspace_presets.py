@@ -86,6 +86,14 @@ _encode = partial(layout_codec.encode_preset, reserved=_RESERVED)
 _decode = partial(layout_codec.decode_preset, reserved=_RESERVED)
 
 
+def _snapshot_matches(current: dict, card_snap: dict) -> bool:
+    if layout_codec.WINDOW_RECT_KEY in card_snap:
+        return current == card_snap
+    if layout_codec.WINDOW_RECT_KEY in current:
+        return {k: v for k, v in current.items() if k != layout_codec.WINDOW_RECT_KEY} == card_snap
+    return current == card_snap
+
+
 def _custom(cfg):
     entries = cfg.get(PRESETS_KEY)
     return entries if isinstance(entries, dict) else {}
@@ -406,7 +414,7 @@ class PresetsPage(QWidget):
                 card.setAccessibleName(name)
                 card.setToolTip(_summary(name, preview))
                 self._cards[card] = layout_codec.normalized_snapshot(snapshot)
-                card.setProperty("active", current == self._cards[card])
+                card.setProperty("active", _snapshot_matches(current, self._cards[card]))
                 card.clicked.connect(partial(self._apply, key, snapshot))
                 box = QVBoxLayout()
                 box.setSpacing(1)
@@ -439,7 +447,7 @@ class PresetsPage(QWidget):
         """Follow edits on the canvas without rebuilding thumbnails or losing scroll position."""
         current = self._current_snapshot()
         for card, snapshot in self._cards.items():
-            active = current == snapshot
+            active = _snapshot_matches(current, snapshot)
             if active != card.property("active"):
                 card.setProperty("active", active)
                 card.style().unpolish(card)
@@ -475,6 +483,11 @@ class PresetsPage(QWidget):
         stack = getattr(self._main, "stack", None)
         if stack is not None:
             snapshot["workspaceView"] = "lab" if stack.currentIndex() == 1 else "wheel"
+        rect_fn = getattr(self._main, "main_window_rect", None)
+        if callable(rect_fn):
+            rect = rect_fn()
+            if layout_codec.valid_window_rect(rect):
+                snapshot[layout_codec.WINDOW_RECT_KEY] = list(rect)
         return snapshot
 
     def _save(self):

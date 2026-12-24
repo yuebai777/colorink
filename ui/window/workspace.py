@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from PyQt6 import sip
-from PyQt6.QtCore import QMimeData, QPoint, Qt, QTimer
+from PyQt6.QtCore import QMimeData, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QDrag
 from PyQt6.QtWidgets import QApplication, QFrame
 
@@ -31,14 +31,50 @@ from ui.window.float_workspace import (
 from ui.window.lab_pages import sync_lab_color
 from ui.window.panels_mixin import set_slider_tabs
 from ui.window.placements import (
+    docked_width,
     float_reservations,
     library_state,
     off_main_panels,
+    undocked_width,
     workspace_layout,
 )
 from ui.workspace_float_pages import PRESETS_KEY
 from ui.workspace_presets import PRESET_SETTINGS_KEYS, presets_by_id, sync_preset_settings
 from ui.workspace_theme import workspace_theme
+
+
+def _clamp_main_window_rect(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
+    """Keep the main window's title strip reachable across display topologies."""
+    screens = QApplication.screens()
+    if not screens:
+        return int(x), int(y), int(width), int(height)
+    x, y, width, height = int(x), int(y), int(width), int(height)
+    strip_h = min(40, height)
+    min_w = min(80, width)
+    min_h = min(20, strip_h)
+    top_strip = QRect(x, y, width, strip_h)
+
+    for screen in screens:
+        ag = screen.availableGeometry()
+        hit = ag.intersected(top_strip)
+        if hit.width() >= min_w and hit.height() >= min_h:
+            return x, y, width, height
+
+    best = None
+    best_area = 0
+    for screen in screens:
+        hit = screen.availableGeometry().intersected(top_strip)
+        area = max(0, hit.width()) * max(0, hit.height())
+        if area > best_area:
+            best_area = area
+            best = screen
+    if best is None:
+        center = QPoint(x + width // 2, y + height // 2)
+        best = QApplication.screenAt(center) or QApplication.primaryScreen() or screens[0]
+    ag = best.availableGeometry()
+    clamped_x = max(ag.left(), min(x, max(ag.left(), ag.right() - width + 1)))
+    clamped_y = max(ag.top(), min(y, max(ag.top(), ag.bottom() - height + 1)))
+    return clamped_x, clamped_y, width, height
 
 
 @dataclass
@@ -222,11 +258,129 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 _VIEW_KEYS, layout.floating, layout.reserved))
             self._main_edit.claimed.update(layout.docked_planes)
 
+    def _edit_grip_height_overhead(self) -> int:
+        if not self.cfg.get('panelDrag', False):
+            return 0
+        overhead = 0
+        wheel_grip = getattr(self, 'wheel_grip_bar', None)
+        pdrop = getattr(self, 'picker_drop', None)
+        for attr in ('wheel_grip_bar', 'picker_top_gap'):
+            widget = getattr(self, attr, None)
+            if widget is not None and not widget.isHidden():
+                overhead += max(int(widget.height()), int(widget.sizeHint().height()))
+        tab_bar = getattr(self, 'picker_tab_bar', None)
+        if (wheel_grip is not None and not wheel_grip.isHidden()
+                and tab_bar is not None and not tab_bar.isHidden()
+                and not (pdrop is not None and pdrop.has_any_docks())
+                and callable(getattr(self, '_band_spacing', None))):
+            overhead += max(0, int(self._band_spacing()))
+        host = getattr(self, 'panel_host', None)
+        if host is not None and hasattr(host, 'column_hint'):
+            overhead += max(0, host.column_hint() - host.column_hint(include_grips=False))
+        if pdrop is not None:
+            top_cont = getattr(pdrop, 'top_container', None)
+            top_host = getattr(pdrop, 'top_host', None)
+            if top_cont is not None and top_cont.isVisible() and top_host is not None:
+                overhead += max(0, top_host.column_hint() - top_host.column_hint(include_grips=False))
+            center_host = getattr(pdrop, 'center_host', None)
+            if center_host is not None and not pdrop.center_shows_picker():
+                overhead += max(0, center_host.column_hint() - center_host.column_hint(include_grips=False))
+        return overhead
+
+    def main_window_rect(self) -> list[int]:
+        home_pos_fn = getattr(self, '_popup_home_pos_for', None)
+        home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
+        x = home_pos.x() if home_pos is not None else self.x()
+        y = home_pos.y() if home_pos is not None else self.y()
+        saved_w = getattr(self, '_user_logical_width', None) or self.width()
+        centre_w = max(200, int(undocked_width(self, saved_w)))
+        if getattr(self, '_manual_height_override', False) and getattr(self, '_user_manual_height', None):
+            h = max(240, int(self._user_manual_height))
+        else:
+            h = max(240, int(self.height()) - self._edit_grip_height_overhead())
+        return [int(x), int(y), centre_w, h]
+
+    def _editable_window_geometry(self) -> tuple[int, int, int, int | None]:
+        home_pos_fn = getattr(self, '_popup_home_pos_for', None)
+        home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
+        x = home_pos.x() if home_pos is not None else self.x()
+        y = home_pos.y() if home_pos is not None else self.y()
+        saved_w = getattr(self, '_user_logical_width', None) or self.width()
+        centre_w = max(200, int(undocked_width(self, saved_w)))
+        manual_h = (int(self._user_manual_height)
+                    if getattr(self, '_manual_height_override', False)
+                    and getattr(self, '_user_manual_height', None)
+                    else None)
+        return (int(x), int(y), centre_w, manual_h)
+
+    def _apply_workspace_window_rect(self, rect, *, force_auto_height: bool = False) -> None:
+        if rect is None or not layout_codec.valid_window_rect(rect):
+            return
+        x, y, centre_w, target_h = rect
+        pos_locked = bool(self.cfg.get('lockWindowPosition', False))
+        size_locked = bool(self.cfg.get('lockWindowSize', False))
+        if size_locked:
+            total_w = self.width()
+            desired_h = self.height()
+        else:
+            total_w = max(200, int(docked_width(self, max(200, centre_w))))
+            desired_h = max(240, int(target_h))
+        clamped_x, clamped_y, clamped_w, clamped_h = _clamp_main_window_rect(
+            x, y, total_w, desired_h)
+        moved = False
+        width_changed = False
+        if not size_locked:
+            width_changed = clamped_w != self.width()
+            self._user_logical_width = clamped_w
+            self._manual_height_override = False
+            self._user_manual_height = None
+            self._last_auto_height = None
+            if width_changed:
+                self.resize(clamped_w, self.height())
+            self.update_geometries()
+            self._sync_ringless_mode()
+            self._adjust_content_height()
+            required = getattr(self, '_last_required_height', self.height())
+            if not force_auto_height and clamped_h > required + 4:
+                self._manual_height_override = True
+                self._user_manual_height = clamped_h
+                self._last_auto_height = required
+                self.resize(clamped_w, clamped_h)
+                self._adjust_content_height()
+        if not pos_locked:
+            final_x, final_y, _, _ = _clamp_main_window_rect(
+                x, y, self.width(), self.height())
+            active = getattr(self, '_active_popup', None)
+            if active is not None and active.window is self:
+                active.orig_pos = QPoint(final_x, final_y)
+            elif (self.x(), self.y()) != (final_x, final_y):
+                self.move(final_x, final_y)
+                moved = True
+        save_geom = getattr(self, 'save_window_geometry', None)
+        if callable(save_geom):
+            save_geom()
+        if moved or width_changed:
+            settle_fn = getattr(self, '_schedule_settle', None)
+            if callable(settle_fn):
+                settle_fn(width_changed=width_changed)
+        if (self._main_workspace_open and self.workspace_editor is not None
+                and self.workspace_editor.isVisible()):
+            self.workspace_editor._position()
+
+    def _apply_editable_window_geometry(self, geom: tuple[int, int, int, int | None]) -> None:
+        if geom == self._editable_window_geometry():
+            return
+        x, y, centre_w, manual_h = geom
+        self._apply_workspace_window_rect(
+            [x, y, centre_w, manual_h if manual_h is not None else 240],
+            force_auto_height=(manual_h is None))
+
     def _workspace_state(self):
         self._claim_main_layout()
         self._sync_independent_edits()
         # Session-only extras never travel in a shared preset.
         extras = {k: deepcopy(self.cfg.get(k)) for k in ('historyRecordOnStroke', *PRESET_SETTINGS_KEYS)}
+        extras[layout_codec.WINDOW_RECT_KEY] = self._editable_window_geometry()
         return layout_codec.capture(self.cfg), extras, self.stack.currentIndex()
 
     def set_workspace_flip_hotkey(self, window, index, value) -> bool:
@@ -377,23 +531,47 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             groups[index]['flipped'] = not groups[index]['flipped']
             self.workspace_set_faces(groups)
 
-    def _restore_workspace_view(self):
-        if (flip.picker_pair(self.cfg) is None and
-                self.stack.currentIndex() != int(self.cfg.get('workspaceView') == 'lab')):
+    def _restore_workspace_view(self, target=None):
+        want_lab = (self.cfg.get('workspaceView') == 'lab') if target is None else bool(target)
+        desired = int(want_lab)
+        if self.stack.currentIndex() == desired:
+            return
+        if flip.picker_pair(self.cfg) is None:
             self.toggle_picker_mode()
+            return
+        enabled = self._is_lab_enabled() if want_lab else self._is_wheel_enabled()
+        if not enabled:
+            return
+        self.stack.setCurrentIndex(desired)
+        if want_lab:
+            sync_lab_color(self)
+        else:
+            wheel = getattr(self, 'color_wheel', None)
+            if wheel is not None:
+                sync_page = getattr(self, '_sync_wheel_page', None)
+                if callable(sync_page):
+                    sync_page(wheel)
+        self.update_mode_buttons_visibility()
+        self._sync_ringless_mode()
+        self._update_lab_avoid()
+        self._adjust_content_height()
 
     def _restore_workspace_state(self, state):
         self._sync_independent_edits()
         snapshot, extras, view = state
+        saved_geom = extras.get(layout_codec.WINDOW_RECT_KEY)
         for k, v in extras.items():
+            if k == layout_codec.WINDOW_RECT_KEY:
+                continue
             if v is None:
                 self.cfg.pop(k, None)
             else:
                 self.cfg[k] = deepcopy(v)
         sync_preset_settings(self)
         self.workspace_apply(snapshot)
-        if flip.picker_pair(self.cfg) is None and self.stack.currentIndex() != view:
-            self.toggle_picker_mode()
+        self._restore_workspace_view(target=view)
+        if saved_geom is not None:
+            self._apply_editable_window_geometry(saved_geom)
 
     def can_reset_workspace_edits(self, window=None) -> bool:
         """Whether the active edit session differs from its pre-edit snapshot."""
@@ -494,9 +672,27 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             return
         if cancel:
             self._restore_workspace_state(self._main_edit.initial)
+        saved_manual_h = (
+            int(self._user_manual_height)
+            if (getattr(self, '_manual_height_override', False)
+                and getattr(self, '_user_manual_height', None))
+            else None
+        )
         self.cfg['panelDrag'] = False
         self.cfg['workspaceView'] = 'lab' if self.stack.currentIndex() == 1 else 'wheel'
         self.refresh_slider_visibility_and_order()
+        if saved_manual_h is not None:
+            required = getattr(self, '_last_required_height', 0)
+            if saved_manual_h > required + 4:
+                self._manual_height_override = True
+                self._user_manual_height = saved_manual_h
+                self._last_auto_height = required
+                if self.height() != saved_manual_h:
+                    self.resize(self.width(), saved_manual_h)
+                self._adjust_content_height()
+            save_geom = getattr(self, 'save_window_geometry', None)
+            if callable(save_geom):
+                save_geom()
         self._main_edit = None
         self._refresh_editor_libraries()
         config.save_hotkey_config(self.cfg)
@@ -812,6 +1008,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         replace_floats = any(self.cfg.get(k, {}) != snapshot.get(k, {}) for k in (
             'floatingPanels', 'floatingWheelPageOptions', flip.FLOATS))
         rebuild = replace_floats or any(self.cfg.get(k) != snapshot.get(k) for k in ('pickerDocks', 'panelLayout'))
+        target_rect = snapshot.get(layout_codec.WINDOW_RECT_KEY)
         self._workspace_restoring = True
         self.workspace_highlight('')
         try:
@@ -827,6 +1024,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 self.panel_host.set_tree(tree.Split(tree.VERTICAL, ()))
             self._face_tabs = {}
             layout_codec.restore(self.cfg, snapshot)
+            self.cfg.pop(layout_codec.WINDOW_RECT_KEY, None)
             # Wheels consult the config file when refreshing their rendering.
             config.save_hotkey_config(self.cfg)
             self._apply_workspace_settings(*before)
@@ -839,6 +1037,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self.sync_floating_picker_visibility()
             self._restore_workspace_view()
             self.update_mode_buttons_visibility()
+            self._apply_workspace_window_rect(target_rect)
         finally:
             self._workspace_restoring = False
         if not self._workspace_active:
@@ -975,9 +1174,15 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self._workspace_switch_timer.start(250)
             return
         bindings = self.cfg.get('workspaceByApp')
-        key = bindings.get(self._workspace_pending_app) if isinstance(bindings, dict) else None
+        app_id = self._workspace_pending_app
+        key = bindings.get(app_id) if isinstance(bindings, dict) else None
         if isinstance(key, str):
             snapshot = presets_by_id(self.cfg).get(key)
             if snapshot:
+                if (getattr(self, '_workspace_loaded_app', None) is None
+                        and layout_codec.layout_signature(layout_codec.capture(self.cfg))
+                        == layout_codec.layout_signature(snapshot)):
+                    self._workspace_loaded_app = app_id
+                    return
                 self.workspace_apply(snapshot)
-                self._workspace_loaded_app = self._workspace_pending_app
+                self._workspace_loaded_app = app_id

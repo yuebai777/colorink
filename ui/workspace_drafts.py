@@ -46,7 +46,7 @@ class WorkspaceDrafts:
         self.app = config.normalize_app_appearance_id(app)
         catalog = presets_by_id(self.main.cfg)
         self.key = self.binding(self.app, catalog)
-        if self.key and self.initial != layout_codec.normalized_snapshot(catalog[self.key]):
+        if self.key and layout_codec.layout_signature(self.initial) != layout_codec.layout_signature(catalog[self.key]):
             self.app = self.key = None
         self.start_app = self.app
         self._start(self.initial, editor._edit_history)
@@ -108,7 +108,7 @@ class WorkspaceDrafts:
                 # Undoing a layout must never rewind another app's saves.
                 for _, extras, _ in target.history.states():
                     for field, value in state[1].items():
-                        if extras.get(field) != value:
+                        if field != layout_codec.WINDOW_RECT_KEY and extras.get(field) != value:
                             extras[field] = deepcopy(value)
                 target.history.current = state
                 if not target.dirty:
@@ -165,7 +165,7 @@ class WorkspaceDrafts:
                                    self.key[7:]: deepcopy(self.current.snapshot)}
             if self.app:
                 extras['workspaceByApp'] = {**_mapping(extras, 'workspaceByApp'), self.app: self.key}
-        self._persist()
+        self._persist(changed_apps=(self.app,) if self.app else ())
         if self.app == self.start_app:
             edit = self.main._main_edit
             edit.initial = deepcopy(self.current.snapshot), edit.initial[1], self.main.stack.currentIndex()
@@ -174,18 +174,24 @@ class WorkspaceDrafts:
         self.editor.changed()
         self.editor.switcher.refresh()
 
-    def _persist(self):
+    def _persist(self, *, changed_apps=()):
         sync_preset_settings(self.main)
         timer = getattr(self.main, '_workspace_switch_timer', None)
         if not timer or not timer.isActive():
-            self.main._workspace_pending_app = None
+            fg = config.normalize_app_appearance_id(
+                getattr(self.main, '_workspace_foreground_app', None))
+            if fg and (self.app == fg or (self.app is None and fg not in changed_apps)):
+                self.main._workspace_pending_app = fg
+            else:
+                self.main._workspace_pending_app = None
         config.save_hotkey_config(self.main.cfg)
 
     def finish(self):
         self.capture()
         cfg = self.main.cfg
         catalog = presets_by_id(cfg)
-        bindings = dict(_mapping(cfg, 'workspaceByApp'))
+        old_bindings = dict(_mapping(cfg, 'workspaceByApp'))
+        bindings = dict(old_bindings)
         # Validate all drafts before writing any of them. Deleted presets
         # must stay deleted even when a previous edit is still in memory.
         live = {slot: draft for slot, draft in self.drafts.items()
@@ -195,10 +201,12 @@ class WorkspaceDrafts:
         if any(not layout_codec.valid_snapshot(live[slot].snapshot) for slot in dirty):
             self.editor.presets._error()
             return False
+        written_keys = set()
         for (app, key), draft in live.items():
             selected = self.choices.get(app, self.binding(app, catalog)) == key
             if (app, key) in dirty:
                 key = self._write(app, key, draft.snapshot)
+                written_keys.add(key)
                 self._remember(app, key)
             if app and selected and key:
                 bindings[app] = key
@@ -208,5 +216,9 @@ class WorkspaceDrafts:
             cfg['workspaceByApp'] = bindings
         self.main._workspace_loaded_app = self.app
         if self.choices or dirty:
-            self._persist()
+            changed_apps = {app for app in set(bindings) | set(old_bindings)
+                            if bindings.get(app) != old_bindings.get(app)}
+            changed_apps.update(app for app, _ in dirty if app)
+            changed_apps.update(app for app, key in bindings.items() if key in written_keys)
+            self._persist(changed_apps=changed_apps)
         return True

@@ -25,6 +25,13 @@ MAX_BYTES = 128 * 1024
 _FORMAT = "colorink-workspace"
 _FLOAT_FORMAT = "colorink-float-workspace"
 _FLOAT_OPTIONS = {"tabs", "spacing", "groups"}
+WINDOW_RECT_KEY = "windowRect"
+_VOLATILE_VIEW_KEYS = frozenset({
+    "workspaceView", "colorSpaceModule", "visualizerMode",
+    "colorValueReadoutMode", "labViewShape", "labHarmonyMode",
+    WINDOW_RECT_KEY,
+})
+_VOLATILE_PICKER_OPTIONS = frozenset({"labViewShape", "labHarmonyMode"})
 
 # Positive list, not a prefix match: new global preferences, panelDrag, global hotkeys,
 # history/mixer contents and even the preset library itself must never travel.
@@ -60,7 +67,7 @@ _ORDERS = {"wheelModuleOrder": registry.WHEEL_MODULES, "wheelModuleTabs": regist
            "labVisualizerOrder": _MODES["visualizerMode"],
            "labVisualizerTabs": _MODES["visualizerMode"]}
 _KEYS = (*_FLAGS, *_RANGES, *_MODES, *_ORDERS, store.FLOATING_KEY, "floatingWheelPageOptions", BAR_ELEMENTS)
-_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS)
+_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS, WINDOW_RECT_KEY)
 # Keys added after v1 presets shipped stay optional on import so older presets keep loading.
 _COMPAT_OPTIONAL = frozenset({
     "labVisualizerTabs",
@@ -100,6 +107,67 @@ def capture(cfg: dict) -> dict:
             if isinstance(options, dict):
                 flip.clean_group_options(options.get('groups'))
     return snapshot
+
+
+def _strip_tree_tabs(node):
+    if isinstance(node, list):
+        return [_strip_tree_tabs(item) for item in node]
+    if isinstance(node, dict):
+        is_tabs = node.get("kind") == "tabs"
+        return {k: _strip_tree_tabs(v) for k, v in node.items()
+                if not (is_tabs and k == "current")}
+    return node
+
+
+def _strip_flip_state(groups):
+    if not isinstance(groups, list):
+        return groups
+    return [{k: v for k, v in g.items() if k != "flipped"} if isinstance(g, dict) else g
+            for g in groups]
+
+
+def layout_signature(snapshot: dict) -> dict:
+    """Compare workspace structure without volatile runtime viewing state."""
+    sig = deepcopy(normalized_snapshot(snapshot))
+    for key in _VOLATILE_VIEW_KEYS:
+        sig.pop(key, None)
+    if flip.KEY in sig:
+        sig[flip.KEY] = _strip_flip_state(sig[flip.KEY])
+    floats = sig.get(flip.FLOATS)
+    if isinstance(floats, dict):
+        for opts in floats.values():
+            if isinstance(opts, dict) and "groups" in opts:
+                opts["groups"] = _strip_flip_state(opts["groups"])
+    if store.CONFIG_KEY in sig:
+        sig[store.CONFIG_KEY] = _strip_tree_tabs(sig[store.CONFIG_KEY])
+    docks = sig.get("pickerDocks")
+    if isinstance(docks, dict):
+        sig["pickerDocks"] = {k: _strip_tree_tabs(v) for k, v in docks.items()}
+    floating = sig.get(store.FLOATING_KEY)
+    if isinstance(floating, dict):
+        cleaned = {}
+        for pid, record in floating.items():
+            if isinstance(record, dict):
+                entry = {k: v for k, v in record.items() if k not in ("rect", "userResized")}
+                if "tree" in entry:
+                    entry["tree"] = _strip_tree_tabs(entry["tree"])
+                cleaned[pid] = entry
+            else:
+                cleaned[pid] = {}
+        sig[store.FLOATING_KEY] = cleaned
+    picker_opts = sig.get(PICKER_OPTIONS)
+    if isinstance(picker_opts, dict):
+        cleaned_opts = {}
+        for pid, opts in picker_opts.items():
+            if isinstance(opts, dict):
+                trimmed = {k: v for k, v in opts.items() if k not in _VOLATILE_PICKER_OPTIONS}
+                if trimmed:
+                    cleaned_opts[pid] = trimmed
+        if cleaned_opts:
+            sig[PICKER_OPTIONS] = cleaned_opts
+        else:
+            sig.pop(PICKER_OPTIONS, None)
+    return sig
 
 
 def normalized_snapshot(snapshot: dict) -> dict:
@@ -193,6 +261,17 @@ def _valid_wheel_options(options):
     return True
 
 
+def valid_window_rect(rect) -> bool:
+    if not isinstance(rect, list) or len(rect) != 4:
+        return False
+    if any(type(v) is not int for v in rect):
+        return False
+    x, y, w, h = rect
+    return (-10000 <= x <= 50000 and -10000 <= y <= 50000
+            and 0 < w <= 16384 and 0 < h <= 16384
+            and w * h <= 8192 * 8192)
+
+
 def valid_snapshot(s):
     """Check imported files and library entries from settings backups alike."""
     if not isinstance(s, dict):
@@ -200,6 +279,8 @@ def valid_snapshot(s):
     # Older snapshots can omit these settings. Validate them whenever present.
     required = set(_KEYS) - _COMPAT_OPTIONAL
     if required - s.keys() or s.keys() - (set(_KEYS) | set(_OPTIONAL)):
+        return False
+    if WINDOW_RECT_KEY in s and not valid_window_rect(s[WINDOW_RECT_KEY]):
         return False
     if not flip.valid_groups(s.get(flip.KEY, [])) or not _valid_wheel_options(s["floatingWheelPageOptions"]):
         return False

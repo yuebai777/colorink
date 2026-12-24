@@ -285,3 +285,39 @@ def test_main_preset_does_not_allow_a_second_copy_in_floating_workspaces():
     snap = codec.capture({'floatingPanels': {'wheel.rgb': RECT},
                           'floatingWorkspaces': {'wheel.rgb': options}})
     assert not codec.valid_snapshot(snap)
+
+
+def test_window_rect_round_trip_and_optional_clear():
+    rect = [120, 80, 360, 740]
+    snap = codec.capture({codec.WINDOW_RECT_KEY: rect})
+    assert snap[codec.WINDOW_RECT_KEY] == rect
+    assert codec.decode_preset(codec.encode_preset('Desk', snap)) == ('Desk', snap)
+    cfg = {}
+    codec.restore(cfg, snap)
+    assert cfg[codec.WINDOW_RECT_KEY] == rect
+    snap[codec.WINDOW_RECT_KEY][0] = 999
+    assert cfg[codec.WINDOW_RECT_KEY] == rect
+    legacy = codec.capture({})
+    assert codec.WINDOW_RECT_KEY not in legacy
+    assert codec.decode_preset(codec.encode_preset('Legacy', legacy)) == ('Legacy', legacy)
+    codec.restore(cfg, legacy)
+    assert codec.WINDOW_RECT_KEY not in cfg
+
+
+@pytest.mark.parametrize('bad', [
+    [0, 0, 300],
+    [0, 0, 0, 300],
+    [0, 0, True, 300],
+    [0, 0, 300.5, 400],
+    [99999, 0, 300, 400],
+    [0, 0, 20000, 400],
+    'bad',
+])
+def test_window_rect_strictly_validated(bad):
+    snap = codec.capture({})
+    snap[codec.WINDOW_RECT_KEY] = bad
+    assert not codec.valid_snapshot(snap)
+    data = json.loads(codec.encode_preset('Desk', codec.capture({})))
+    data['snapshot'][codec.WINDOW_RECT_KEY] = bad
+    with pytest.raises(ValueError):
+        codec.decode_preset(json.dumps(data).encode())

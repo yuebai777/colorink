@@ -940,7 +940,6 @@ class _SingleGroupPreview(QWidget):
             metrics = _style_metrics(pal)
             chrome = metrics["chrome"]
             card_r = float(metrics["card_r"])
-            swatch_r = float(metrics["swatch_r"])
             bg = QColor(pal["card"])
             border = QColor(pal["subtle_border"])
             accent = QColor(pal["accent"])

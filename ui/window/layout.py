@@ -1530,6 +1530,9 @@ class LayoutMixin:
             self._user_logical_width = new_w
             self._user_manual_height = new_h
             self.resize(new_w, new_h)
+            if (getattr(self, "_main_workspace_open", False)
+                    and getattr(self, "workspace_editor", None) is not None):
+                self.workspace_editor.changed()
             event.accept()
         else:
             super().wheelEvent(event)
@@ -1663,6 +1666,9 @@ class LayoutMixin:
             else:
                 self._manual_height_override = False
                 self._user_manual_height = None
+            if (getattr(self, "_main_workspace_open", False)
+                    and getattr(self, "workspace_editor", None) is not None):
+                self.workspace_editor.changed()
         
         super().mouseReleaseEvent(event)
 

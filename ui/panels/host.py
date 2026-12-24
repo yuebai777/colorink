@@ -852,7 +852,18 @@ class PanelHost(QWidget):
         self._stacks.append((container, node))
         return container
 
-    def column_hint(self, spacing: float | None = None, margins=None) -> int:
+    @staticmethod
+    def _box_height(box: QWidget, include_grips: bool) -> int:
+        target = box
+        if not include_grips and isinstance(box, PanelFrame):
+            inner = box.panel()
+            if inner is not None:
+                target = inner
+        return max(int(target.sizeHint().height()),
+                   int(target.minimumSizeHint().height()))
+
+    def column_hint(self, spacing: float | None = None, margins=None, *,
+                    include_grips: bool = True) -> int:
         """Deterministic height of the mounted arrangement, without a layout pass.
 
         QLayout.sizeHint is unreliable before the first polish (it reads ~16px
@@ -862,7 +873,7 @@ class PanelHost(QWidget):
         row is as tall as its tallest column — two columns side by side must
         not bill the window for both.
         """
-        return self._node_hint(self._tree)
+        return self._node_hint(self._tree, include_grips=include_grips)
 
     def sizeHint(self) -> QSize:
         """An empty column asks for no height at all.
@@ -922,7 +933,7 @@ class PanelHost(QWidget):
         return tuple(pid for pid in self._mounted
                      if not self._panel_hidden(pid))
 
-    def _node_hint(self, node) -> int:
+    def _node_hint(self, node, *, include_grips: bool = True) -> int:
         if isinstance(node, Leaf):
             box = self._panel_box(node.panel)
             # A group the user switched off must not bill the window for its
@@ -932,14 +943,14 @@ class PanelHost(QWidget):
             # dragging the visible groups out into their own window.
             if box is None or self._panel_hidden(node.panel):
                 return 0
-            return max(int(box.sizeHint().height()),
-                       int(box.minimumSizeHint().height()))
+            return self._box_height(box, include_grips)
         if isinstance(node, Tabs):
-            return self._tabs_hint(node)
+            return self._tabs_hint(node, include_grips=include_grips)
         if not isinstance(node, Split):
             return 0
         heights = [height for height in
-                   (self._node_hint(child) for child in node.children)
+                   (self._node_hint(child, include_grips=include_grips)
+                    for child in node.children)
                    if height > 0]
         if not heights:
             return 0
@@ -971,7 +982,7 @@ class PanelHost(QWidget):
                 return tabs
         return None
 
-    def _tabs_hint(self, node: Tabs) -> int:
+    def _tabs_hint(self, node: Tabs, *, include_grips: bool = True) -> int:
         """Only one page shows at a time: the tallest one, plus the tab bar."""
         pages = []
         for page in node.pages:
@@ -981,9 +992,7 @@ class PanelHost(QWidget):
                 # Hidden groups do not bill the window here either (same rule
                 # as _node_hint).
                 if box is not None and not self._panel_hidden(pid):
-                    h = max(int(box.sizeHint().height()),
-                            int(box.minimumSizeHint().height()))
-                    panel_heights.append(h)
+                    panel_heights.append(self._box_height(box, include_grips))
             if not panel_heights:
                 continue
             page_h = sum(panel_heights)

@@ -412,6 +412,9 @@ class TitleBar(QWidget):
             cfg["x"] = self._parent.x()
             cfg["y"] = self._parent.y()
             config.save_window_config(cfg)
+            if (getattr(self._parent, "_main_workspace_open", False)
+                    and getattr(self._parent, "workspace_editor", None) is not None):
+                self._parent.workspace_editor.changed()
             schedule_settle = getattr(self._parent, "_schedule_settle", None)
             if callable(schedule_settle):
                 schedule_settle(width_changed=False)
@@ -434,6 +437,14 @@ class TitleBar(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event):
+        if self.drag_position is not None:
+            cfg = config.load_window_config()
+            cfg["x"] = self._parent.x()
+            cfg["y"] = self._parent.y()
+            config.save_window_config(cfg)
+            if (getattr(self._parent, "_main_workspace_open", False)
+                    and getattr(self._parent, "workspace_editor", None) is not None):
+                self._parent.workspace_editor.changed()
         self.drag_position = None
         event.accept()
 
