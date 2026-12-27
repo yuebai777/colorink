@@ -12,6 +12,7 @@ Mag 后端在 DWM 合成级应用 5x5 颜色矩阵（与 Windows 自带颜色滤
 """
 import os
 import subprocess
+import time
 from typing import Optional
 
 _CTRL_FILE = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "Temp", "mag_filter_mode.txt")
@@ -100,12 +101,18 @@ class MagFilterController:
         # 启动后最多 ~200ms 内读到 set_active 写入的最新状态。
 
     def stop(self):
+        was_active = self._active
         self._write_mode(MODE_DISABLED)
         self._active = False
         if self._proc:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
+                if was_active and self._proc.poll() is None:
+                    # Give mag_filter.exe (200ms poll) one cycle to reset the
+                    # fullscreen color matrix back to identity before terminating.
+                    time.sleep(0.25)
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=3)
                 self._proc = None
             except Exception:
                 # 终止失败：保留引用。下次 start() 会先检查 poll()——

@@ -96,7 +96,9 @@ _DCOMP_ERROR_MESSAGES: dict[int, str] = {
     2: "DComp 屏幕捕获失败（可能是 HDR 屏幕、远程桌面或图形驱动限制）",
     3: "DComp 渲染设备初始化失败",
     4: "DComp 画面呈现失败（可尝试切换 DComp 呈现方式或使用 Mag 后端）",
+    5: "DComp 后端响应超时（可能是多显示器驱动阻塞或全屏独占冲突），已自动停止以避免界面卡死，可切换「系统 Luma (Mag)」或在设置中指定单个目标屏幕",
 }
+_NON_RETRYABLE_DCOMP_ERRORS: frozenset[int] = frozenset({1, 5})
 
 
 class DCompGrayscaleController:
@@ -516,9 +518,9 @@ class DCompGrayscaleController:
 
                     ok = bool(self._dll.dcomp_filter_set_active(True))
                     if not ok:
-                        if attempt == 0 and can_recover:
-                            continue
                         err_code = self.get_last_error_code()
+                        if attempt == 0 and can_recover and err_code not in _NON_RETRYABLE_DCOMP_ERRORS:
+                            continue
                         self._release_ownership()
                         self.last_error = _DCOMP_ERROR_MESSAGES.get(
                             err_code, "激活 DComp 灰度滤镜失败"
@@ -558,13 +560,13 @@ class DCompGrayscaleController:
                     )
 
                     if unhealthy_early or not self.is_healthy or present_failed or dll_inactive:
-                        if attempt == 0 and can_recover:
+                        err_code = self.get_last_error_code()
+                        if attempt == 0 and can_recover and err_code not in _NON_RETRYABLE_DCOMP_ERRORS:
                             try:
                                 self._dll.dcomp_filter_set_active(False)
                             except Exception:
                                 pass
                             continue
-                        err_code = self.get_last_error_code()
                         if err_code in _DCOMP_ERROR_MESSAGES:
                             self.last_error = _DCOMP_ERROR_MESSAGES[err_code]
                         elif present_failed:

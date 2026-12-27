@@ -706,3 +706,189 @@ class TestMainWindowQrTemporaryHiding:
         assert "连接智能手机" in panel.lbl_companion_status.text()
         assert panel.btn_companion_reconnect.text() == "重新连接"
         assert panel.btn_companion_reconnect.isVisible() is True
+
+    def test_decode_qr_url_prioritizes_lan_over_vpn_and_supports_amp_s(self):
+        from core.csp_companion_sync import _REMOTE_KEY, _decode_qr_url, _xor_hex
+
+        token = _xor_hex("198.18.0.1, 169.254.1.2, 192.168.1.50\t32035\tpw99\tG#1:2022.12", _REMOTE_KEY)
+        url = f'  "https://companion.clip-studio.com/rc/zh-tw?foo=1&s={token}&bar=2" \n'
+        info = _decode_qr_url(url)
+        assert info is not None
+        assert info["host"] == "192.168.1.50"
+        assert info["hosts"][0] == "192.168.1.50"
+        assert "198.18.0.1" in info["hosts"]
+        assert info["hosts"][-1] == "127.0.0.1"
+        assert info["port"] == 32035
+        assert info["password"] == "pw99"
+
+    def test_connect_tries_candidate_hosts_until_one_succeeds(self, monkeypatch):
+        attempted: list[tuple[str, int]] = []
+
+        class _FakeSock:
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, addr):
+                attempted.append(addr)
+                if addr[0] != "127.0.0.1":
+                    raise OSError("unreachable virtual adapter")
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("core.csp_companion_sync.socket.socket", lambda *_a: _FakeSock())
+        sync = CSPCompanionSync()
+        sync._candidate_hosts = ["198.18.0.1", "127.0.0.1"]
+        monkeypatch.setattr(sync, "_try_reconnect", lambda: True)
+        monkeypatch.setattr(sync, "_activate", lambda: None)
+        monkeypatch.setattr(sync, "_save_session", lambda: None)
+
+        ok = sync.connect(host="198.18.0.1", port=32035, password="pw")
+        assert ok is True
+        assert sync._host == "127.0.0.1"
+        assert attempted == [("198.18.0.1", 32035), ("127.0.0.1", 32035)]
+
+    def test_dialog_uses_printwindow_fast_path_without_hiding_windows(self, qapp, monkeypatch):
+        events: list[str] = []
+        screen_scans = []
+        connected_cbs = []
+
+        monkeypatch.setattr(
+            CSPCompanionSync,
+            "scan_qr_from_hwnd",
+            staticmethod(lambda hwnd: {
+                "host": "127.0.0.1",
+                "hosts": ["127.0.0.1"],
+                "port": 32035,
+                "password": "pw",
+                "generation": "G#1:2022.12",
+            } if hwnd == 4242 else None),
+        )
+        monkeypatch.setattr(
+            CSPCompanionSync,
+            "scan_qr_code",
+            staticmethod(lambda target_rect=None: screen_scans.append(target_rect) or None),
+        )
+        monkeypatch.setattr(
+            CSPCompanionSync,
+            "connect",
+            lambda self, host="", port=0, password="", generation="": host == "127.0.0.1",
+        )
+        monkeypatch.setattr(CSPCompanionSync, "_disconnect", lambda self: None)
+
+        dlg = CSPCompanionSync.create_companion_dialog(
+            None,
+            reconnect_mode=True,
+            hide_for_scan_cb=lambda d: events.append("hide") or True,
+            restore_after_scan_cb=lambda s, d: events.append("restore"),
+            find_qr_window_cb=lambda: (4242, (500, 200, 900, 600)),
+            on_connected_cb=lambda: connected_cbs.append(True),
+        )
+        try:
+            dlg.show()
+            t0 = time.time()
+            while time.time() - t0 < 1.5 and not connected_cbs:
+                qapp.processEvents()
+                time.sleep(0.02)
+            assert connected_cbs == [True]
+            assert events == []  # zero hide/restore flicker!
+            assert screen_scans == []
+        finally:
+            dlg.close()
+
+    def test_dialog_diagnoses_flashing_vanished_qr_window(self, qapp, monkeypatch):
+        i18n.set_language(i18n.LANG_ZH)
+        qr_state = {"hit": (7777, (500, 200, 900, 600))}
+        monkeypatch.setattr(CSPCompanionSync, "scan_qr_from_hwnd", staticmethod(lambda _h: None))
+
+        dlg = CSPCompanionSync.create_companion_dialog(
+            None,
+            reconnect_mode=False,
+            find_qr_window_cb=lambda: qr_state["hit"],
+        )
+        try:
+            dlg.watch_tick()  # type: ignore[attr-defined]
+            assert "准备自动扫描" in dlg._status_label.text()  # type: ignore[attr-defined]
+            # Simulate CSP's QR dialog closing immediately
+            qr_state["hit"] = None
+            dlg.watch_tick()  # type: ignore[attr-defined]
+            text = dlg._status_label.text()  # type: ignore[attr-defined]
+            assert "一闪而过" in text
+            assert "CSP 自身异常" in text
+        finally:
+            dlg.close()
+
+    def test_dialog_clipboard_import_reads_image_and_explains_closed_qr_failure(self, qapp, monkeypatch):
+        from PyQt6.QtGui import QColor, QImage
+
+        i18n.set_language(i18n.LANG_ZH)
+        img = QImage(32, 32, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(255, 255, 255))
+        qapp.clipboard().setImage(img)
+
+        monkeypatch.setattr(
+            CSPCompanionSync,
+            "scan_qr_from_image",
+            staticmethod(lambda pil_img: {
+                "host": "127.0.0.1",
+                "hosts": ["127.0.0.1"],
+                "port": 32035,
+                "password": "pw",
+                "generation": "G#1:2022.12",
+            } if pil_img is not None else None),
+        )
+        monkeypatch.setattr(
+            CSPCompanionSync,
+            "connect",
+            lambda self, host="", port=0, password="", generation="": False,
+        )
+
+        dlg = CSPCompanionSync.create_companion_dialog(
+            None,
+            reconnect_mode=False,
+            find_qr_window_cb=lambda: None,
+        )
+        try:
+            dlg.trigger_clipboard_import()  # type: ignore[attr-defined]
+            t0 = time.time()
+            while time.time() - t0 < 1.5 and "停止配对监听" not in dlg._status_label.text():  # type: ignore[attr-defined]
+                qapp.processEvents()
+                time.sleep(0.02)
+            assert "停止配对监听" in dlg._status_label.text()  # type: ignore[attr-defined]
+        finally:
+            dlg.close()
+
+    def test_maybe_prompt_companion_connection_passes_auto_prompt_true(self, qapp, monkeypatch):
+        from ui.window.sync_mixin import SyncMixin
+
+        scheduled_calls = []
+        setup_calls = []
+
+        class FakeHost(SyncMixin):
+            def __init__(self):
+                self._csp_companion_prompted = False
+                self.sync_thread = SimpleNamespace(
+                    companion_sync=SimpleNamespace(
+                        has_session=lambda: False,
+                        _connected=False,
+                    )
+                )
+
+            def _setup_companion_connection(self, reconnect_mode=False, auto_prompt=False):
+                setup_calls.append((reconnect_mode, auto_prompt))
+
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        monkeypatch.setattr("ui.window.sync_mixin._defer_setup_prompt", lambda _self: False)
+        monkeypatch.setattr(
+            "ui.window.sync_mixin.QTimer.singleShot",
+            staticmethod(lambda _ms, fn: scheduled_calls.append(fn)),
+        )
+
+        host = FakeHost()
+        host.maybe_prompt_companion_connection()
+        assert len(scheduled_calls) == 1
+        scheduled_calls[0]()
+        assert setup_calls == [(False, True)]

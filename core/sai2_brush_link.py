@@ -274,10 +274,11 @@ class SAI2MemoryLayout:
     sub_picker_addr: int | None = None
     main_picker_alpha_addr: int | None = None
     sub_picker_alpha_addr: int | None = None
+    panel_mode_addr: int | None = None
     verified_by: str = "main-only"
 
     def capabilities(self) -> list[str]:
-        """Subset of ``sub, transparent, picker, sub_picker, picker_alpha``."""
+        """Subset of ``sub, transparent, picker, sub_picker, picker_alpha, panel_mode``."""
         out: list[str] = []
         if self.sub_addr is not None:
             out.append("sub")
@@ -289,6 +290,8 @@ class SAI2MemoryLayout:
             out.append("sub_picker")
         if self.main_picker_alpha_addr is not None:
             out.append("picker_alpha")
+        if self.panel_mode_addr is not None:
+            out.append("panel_mode")
         return out
 
 
@@ -421,6 +424,108 @@ def _layout_from_x86_site(
     )
 
 
+def _probe_panel_mode_addr(
+    handle, base: int, size: int, main_picker_addr: int,
+) -> int | None:
+    """Locate SAI2's global colour-wheel mode byte (0=vhsv, 1=hsl, 2=hsv).
+
+    Derived purely from x64 code references to *main_picker_addr* with zero
+    hardcoded offsets:
+      1. Find ``LEA reg, [rip+disp32]`` loading *main_picker_addr* followed
+         within 32 bytes by an indirect ``CALL [rip+disp32]``; pick the
+         most-referenced converter slot ``fn_ptr``.
+      2. Find ``MOV byte ptr [rip+disp32], imm8`` (``C6 05`` with ``imm8`` in
+         ``{0, 1, 2}``) followed within 24 bytes by ``MOV [rip+disp32], reg``
+         writing to ``fn_ptr``.
+      3. Accept an address only when all three mode values ``{0, 1, 2}`` are
+         written to it beside stores to ``fn_ptr`` and its live byte is in
+         ``(0, 1, 2)``.
+    """
+    if not handle or not main_picker_addr or size < 32:
+        return None
+    scan_limit = min(size, 0x800000)
+    CHUNK_SIZE = 0x100000
+    OVERLAP = 0x40
+    step = max(1, CHUNK_SIZE - OVERLAP)
+
+    chunks: list[tuple[int, bytes]] = []
+    fn_ptr_counts: dict[int, int] = {}
+
+    for offset in range(0, scan_limit, step):
+        read_size = min(CHUNK_SIZE, scan_limit - offset)
+        if read_size < 16:
+            continue
+        res = _read_chunk_resilient(handle, base, offset, read_size)
+        if not res:
+            continue
+        eff_offset, data = res
+        if len(data) < 16:
+            continue
+        chunk_base = base + eff_offset
+        chunks.append((chunk_base, data))
+
+        # Pass 1: 48 8D <modrm(rip)> <disp32 -> main_picker_addr> ... FF 15 <disp32 -> fn_ptr>
+        start = 0
+        limit = len(data) - 7
+        while start < limit:
+            pos = data.find(b"\x48\x8D", start)
+            if pos == -1 or pos + 7 > len(data):
+                break
+            start = pos + 2
+            if (data[pos + 2] & 0xC7) != 0x05:
+                continue
+            if chunk_base + pos + 7 + _i32(data, pos + 3) != main_picker_addr:
+                continue
+            call_end = min(len(data) - 6, pos + 32)
+            call_pos = data.find(b"\xFF\x15", pos + 7, call_end + 6)
+            if call_pos != -1 and call_pos + 6 <= len(data):
+                fn_ptr = chunk_base + call_pos + 6 + _i32(data, call_pos + 2)
+                fn_ptr_counts[fn_ptr] = fn_ptr_counts.get(fn_ptr, 0) + 1
+
+    if not fn_ptr_counts:
+        return None
+
+    fn_ptr = max(fn_ptr_counts, key=fn_ptr_counts.__getitem__)
+    mode_writes: dict[int, set[int]] = {}
+
+    # Pass 2: C6 05 <disp32 -> mode_addr> <0|1|2> followed within 24B by 48/4C 89 <modrm(rip)> <disp32 -> fn_ptr>
+    for chunk_base, data in chunks:
+        start = 0
+        limit = len(data) - 14
+        while start < limit:
+            pos = data.find(b"\xC6\x05", start)
+            if pos == -1 or pos + 14 > len(data):
+                break
+            start = pos + 2
+            imm = data[pos + 6]
+            if imm not in (0, 1, 2):
+                continue
+            store_end = min(len(data) - 7, pos + 24)
+            matched_fn_store = False
+            for j in range(pos + 7, store_end + 1):
+                if (data[j] in (0x48, 0x4C)
+                        and data[j + 1] == 0x89
+                        and (data[j + 2] & 0xC7) == 0x05):
+                    if chunk_base + j + 7 + _i32(data, j + 3) == fn_ptr:
+                        matched_fn_store = True
+                        break
+            if matched_fn_store:
+                mode_addr = chunk_base + pos + 7 + _i32(data, pos + 2)
+                mode_writes.setdefault(mode_addr, set()).add(imm)
+
+    candidates = [addr for addr, vals in mode_writes.items() if vals == {0, 1, 2}]
+    if len(candidates) != 1:
+        return None
+    mode_addr = candidates[0]
+    try:
+        live = _read_memory(handle, mode_addr, 1)
+    except Exception:
+        return None
+    if not live or len(live) < 1 or live[0] not in (0, 1, 2):
+        return None
+    return mode_addr
+
+
 def _probe_layout_from_binary(
     handle, base: int, size: int, main_addr: int,
 ) -> SAI2MemoryLayout:
@@ -462,8 +567,13 @@ def _probe_layout_from_binary(
                 if (m_addr == main_addr and s_addr == sub_addr
                         and _x64_has_slot_writeback(
                             data, chunk_base, pos, m_addr, s_addr)):
-                    return _layout_from_x64_site(
+                    layout = _layout_from_x64_site(
                         data, chunk_base, pos, main_addr)
+                    if layout.main_picker_addr is not None:
+                        layout.panel_mode_addr = _probe_panel_mode_addr(
+                            handle, base, size, layout.main_picker_addr,
+                        )
+                    return layout
             start = pos + 1
 
         # x86: A1 [abs main] 8B 0D [abs main+4]

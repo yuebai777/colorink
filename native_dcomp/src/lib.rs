@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{s, Interface};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -50,18 +50,143 @@ const ERR_WDA_UNSUPPORTED: u32 = 1;
 const ERR_DUPLICATE_OUTPUT: u32 = 2;
 const ERR_D3D_INIT: u32 = 3;
 const ERR_PRESENT: u32 = 4;
+const ERR_TIMEOUT: u32 = 5;
 
 const PRESENT_MODE_GDI: i32 = 0;
 const PRESENT_MODE_SWAPCHAIN: i32 = 1;
 
+const SESSION_JOIN_TIMEOUT: Duration = Duration::from_millis(800);
+const CAPTURE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_CONSECUTIVE_TOPOLOGY_REBUILDS: u32 = 5;
+const TOPOLOGY_STABLE_RESET_SECS: u64 = 2;
+
 extern "system" {
     fn OpenInputDesktop(dwflags: u32, finherit: i32, dwdesiredaccess: u32) -> isize;
     fn SetThreadDesktop(hdesktop: isize) -> i32;
+    fn CloseDesktop(hdesktop: isize) -> i32;
     fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
-    fn GetCurrentThread() -> isize;
-    fn SetThreadPriority(hthread: isize, npriority: i32) -> i32;
     fn timeBeginPeriod(uperiod: u32) -> u32;
     fn timeEndPeriod(uperiod: u32) -> u32;
+}
+
+struct TimerPeriodGuard(bool);
+
+impl TimerPeriodGuard {
+    fn new() -> Self {
+        Self(false)
+    }
+
+    fn set(&mut self, active: bool) {
+        if active == self.0 {
+            return;
+        }
+        unsafe {
+            if active {
+                let _ = timeBeginPeriod(1);
+            } else {
+                let _ = timeEndPeriod(1);
+            }
+        }
+        self.0 = active;
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+struct ExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl ExitSignal {
+    fn new_pair() -> (Self, Arc<(Mutex<bool>, Condvar)>) {
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        (Self(Arc::clone(&pair)), pair)
+    }
+}
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cv.notify_all();
+        }
+    }
+}
+
+struct TopologyRebuildLimiter {
+    consecutive: u32,
+    stable_since: Option<Instant>,
+}
+
+impl TopologyRebuildLimiter {
+    fn new() -> Self {
+        Self {
+            consecutive: 0,
+            stable_since: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.consecutive = 0;
+        self.stable_since = None;
+    }
+
+    fn note_healthy_present(&mut self, now: Instant) {
+        match self.stable_since {
+            None => self.stable_since = Some(now),
+            Some(since)
+                if now.duration_since(since) >= Duration::from_secs(TOPOLOGY_STABLE_RESET_SECS) =>
+            {
+                self.consecutive = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn try_begin_rebuild(&mut self, is_user_mode_switch: bool) -> Option<Duration> {
+        self.stable_since = None;
+        if is_user_mode_switch {
+            self.consecutive = 0;
+            return Some(Duration::ZERO);
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive > MAX_CONSECUTIVE_TOPOLOGY_REBUILDS {
+            return None;
+        }
+        let ms = match self.consecutive {
+            1 => 50,
+            2 => 150,
+            _ => 300,
+        };
+        Some(Duration::from_millis(ms))
+    }
+}
+
+fn pack_bgra_subrect(
+    src_base: *const u8,
+    src_pitch: usize,
+    area: RECT,
+    dst: &mut Vec<u8>,
+) -> (usize, usize, usize) {
+    let copy_w = (area.right - area.left).max(0) as usize;
+    let copy_h = (area.bottom - area.top).max(0) as usize;
+    let copy_stride = copy_w * 4;
+    dst.resize(copy_stride * copy_h, 0);
+    if copy_w == 0 || copy_h == 0 {
+        return (0, 0, 0);
+    }
+    let src_x_off = area.left as usize * 4;
+    unsafe {
+        for row in 0..copy_h {
+            let src_ptr = src_base.add((area.top as usize + row) * src_pitch + src_x_off);
+            let dst_ptr = dst.as_mut_ptr().add(row * copy_stride);
+            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_stride);
+        }
+    }
+    (copy_w, copy_h, copy_stride)
 }
 
 pub struct ContextWrapper(ID3D11DeviceContext);
@@ -123,7 +248,9 @@ struct ActiveSession {
     mode: Arc<AtomicI32>,
     target_screen: Arc<AtomicI32>,
     cv: Arc<Condvar>,
-    _lock: Arc<Mutex<()>>,
+    lock: Arc<Mutex<()>>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    active_hwnds: Arc<Mutex<Vec<isize>>>,
     render_handle: Option<JoinHandle<()>>,
 }
 
@@ -136,7 +263,9 @@ static PRESENT_MODE_GEN: AtomicU64 = AtomicU64::new(0);
 static TARGET_SCREEN: AtomicI32 = AtomicI32::new(-1);
 static FILTER_MODE: AtomicI32 = AtomicI32::new(0);
 static REGION_GEN: AtomicU64 = AtomicU64::new(0);
+static HIDE_GEN: AtomicU64 = AtomicU64::new(0);
 static OVERLAY_RAISE_GEN: AtomicU64 = AtomicU64::new(0);
+static TEARDOWN_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 static REGIONS: Mutex<Vec<RegionRect>> = Mutex::new(Vec::new());
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static CNT_ACQ_OK: AtomicU64 = AtomicU64::new(0);
@@ -145,6 +274,75 @@ static CNT_RES_SOME: AtomicU64 = AtomicU64::new(0);
 static CNT_RES_NONE: AtomicU64 = AtomicU64::new(0);
 static CNT_PRESENT_OK: AtomicU64 = AtomicU64::new(0);
 static CNT_PRESENT_ERR: AtomicU64 = AtomicU64::new(0);
+
+fn notify_session(session: &ActiveSession) {
+    let _lk = session.lock.lock().unwrap();
+    session.cv.notify_all();
+}
+
+fn hide_hwnds_async(hwnds: &Arc<Mutex<Vec<isize>>>) {
+    let list: Vec<isize> = match hwnds.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return,
+    };
+    unsafe {
+        for raw in list {
+            if raw != 0 {
+                let _ = ShowWindowAsync(HWND(raw as *mut c_void), SW_HIDE);
+            }
+        }
+    }
+}
+
+fn wait_exit_signal(exited: &Arc<(Mutex<bool>, Condvar)>, deadline: Instant) -> bool {
+    let (lock, cv) = &**exited;
+    let mut done = lock.lock().unwrap();
+    while !*done {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, wait_res) = cv.wait_timeout(done, deadline - now).unwrap();
+        done = guard;
+        if wait_res.timed_out() && !*done {
+            break;
+        }
+    }
+    *done
+}
+
+fn join_session_bounded(mut session: ActiveSession, timeout: Duration) -> bool {
+    session.running.store(false, Ordering::SeqCst);
+    session.active.store(false, Ordering::SeqCst);
+    HIDE_GEN.fetch_add(1, Ordering::Release);
+    hide_hwnds_async(&session.active_hwnds);
+    notify_session(&session);
+
+    let handle = match session.render_handle.take() {
+        Some(h) => h,
+        None => return true,
+    };
+
+    if wait_exit_signal(&session.exited, Instant::now() + timeout) {
+        let _ = handle.join();
+        true
+    } else {
+        println!(
+            "[Cleanup] Render thread did not exit within {:?}; detaching reaper.",
+            timeout
+        );
+        TEARDOWN_TIMED_OUT.store(true, Ordering::SeqCst);
+        LAST_ERROR_CODE.store(ERR_TIMEOUT, Ordering::SeqCst);
+        IS_HEALTHY.store(false, Ordering::SeqCst);
+        let _ = thread::Builder::new()
+            .name("dcomp-session-reaper".into())
+            .spawn(move || {
+                let _ = handle.join();
+                TEARDOWN_TIMED_OUT.store(false, Ordering::SeqCst);
+            });
+        false
+    }
+}
 
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
@@ -432,27 +630,32 @@ fn init_resources_internal() -> windows::core::Result<D3DResources> {
 #[no_mangle]
 pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
     if active {
-        let mut session_guard = SESSION.lock().unwrap();
-        if let Some(session) = session_guard.as_ref() {
-            if session.running.load(Ordering::SeqCst) && IS_HEALTHY.load(Ordering::SeqCst) {
-                // A quick off/on can happen between two capture polls. Require
-                // fresh pixels even when the region coordinates did not change.
-                if !session.active.load(Ordering::SeqCst) {
-                    REGION_GEN.fetch_add(1, Ordering::Release);
-                }
-                session.active.store(true, Ordering::SeqCst);
-                session.cv.notify_all();
-                return true;
-            }
+        if TEARDOWN_TIMED_OUT.load(Ordering::SeqCst) {
+            LAST_ERROR_CODE.store(ERR_TIMEOUT, Ordering::SeqCst);
+            IS_HEALTHY.store(false, Ordering::SeqCst);
+            return false;
         }
-        // Clean up any stopped/failed session before a fresh activation attempt so
-        // transient failures (UAC, monitor sleep, mode change) recover cleanly.
-        if let Some(mut dead_session) = session_guard.take() {
-            dead_session.running.store(false, Ordering::SeqCst);
-            dead_session.active.store(false, Ordering::SeqCst);
-            dead_session.cv.notify_all();
-            if let Some(h) = dead_session.render_handle.take() {
-                let _ = h.join();
+        // Release SESSION lock before joining any stale session so UI threads
+        // and status polls can never deadlock behind a stalled worker.
+        let dead_session = {
+            let mut session_guard = SESSION.lock().unwrap();
+            if let Some(session) = session_guard.as_ref() {
+                if session.running.load(Ordering::SeqCst) && IS_HEALTHY.load(Ordering::SeqCst) {
+                    // A quick off/on can happen between two capture polls. Require
+                    // fresh pixels even when the region coordinates did not change.
+                    if !session.active.load(Ordering::SeqCst) {
+                        REGION_GEN.fetch_add(1, Ordering::Release);
+                    }
+                    session.active.store(true, Ordering::SeqCst);
+                    notify_session(session);
+                    return true;
+                }
+            }
+            session_guard.take()
+        };
+        if let Some(dead) = dead_session {
+            if !join_session_bounded(dead, SESSION_JOIN_TIMEOUT) {
+                return false;
             }
         }
         LAST_ERROR_CODE.store(ERR_NONE, Ordering::SeqCst);
@@ -472,6 +675,8 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
         let target_screen = Arc::new(AtomicI32::new(TARGET_SCREEN.load(Ordering::SeqCst)));
         let cv = Arc::new(Condvar::new());
         let lock = Arc::new(Mutex::new(()));
+        let (exit_guard, exited) = ExitSignal::new_pair();
+        let active_hwnds = Arc::new(Mutex::new(Vec::<isize>::new()));
 
         let r_clone = Arc::clone(&running);
         let a_clone = Arc::clone(&is_active);
@@ -479,8 +684,10 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
         let t_clone = Arc::clone(&target_screen);
         let c_clone = Arc::clone(&cv);
         let l_clone = Arc::clone(&lock);
+        let hwnds_clone = Arc::clone(&active_hwnds);
 
         let render_handle = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             render_worker_thread(
                 res,
                 r_clone,
@@ -489,16 +696,20 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
                 t_clone,
                 c_clone,
                 l_clone,
+                hwnds_clone,
             );
         });
 
+        let mut session_guard = SESSION.lock().unwrap();
         *session_guard = Some(ActiveSession {
             running,
             active: is_active,
             mode,
             target_screen,
             cv,
-            _lock: lock,
+            lock,
+            exited,
+            active_hwnds,
             render_handle: Some(render_handle),
         });
         true
@@ -506,7 +717,9 @@ pub extern "C" fn dcomp_filter_set_active(active: bool) -> bool {
         let session_guard = SESSION.lock().unwrap();
         if let Some(session) = session_guard.as_ref() {
             session.active.store(false, Ordering::SeqCst);
-            session.cv.notify_all();
+            HIDE_GEN.fetch_add(1, Ordering::Release);
+            hide_hwnds_async(&session.active_hwnds);
+            notify_session(session);
         }
         true
     }
@@ -521,8 +734,14 @@ fn attach_input_desktop() {
         let hdesk = OpenInputDesktop(0, 0, 0x01ff);
         if hdesk != 0 {
             let _ = SetThreadDesktop(hdesk);
+            let _ = CloseDesktop(hdesk);
         }
     }
+}
+
+fn notify_shared(shared_notify: &Arc<(Mutex<()>, Condvar)>) {
+    let _lk = shared_notify.0.lock().unwrap();
+    shared_notify.1.notify_one();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -545,7 +764,6 @@ fn capture_worker_thread(
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         attach_input_desktop();
-        let _ = SetThreadPriority(GetCurrentThread(), 2); // THREAD_PRIORITY_HIGHEST
     }
 
     let screen_w = (screen_rect.right - screen_rect.left).max(1);
@@ -641,9 +859,19 @@ fn capture_worker_thread(
                     Err(e) => {
                         dup_fail_count += 1;
                         attach_input_desktop();
-                        if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                        if device.GetDeviceRemovedReason().is_err() {
+                            LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+                            IS_HEALTHY.store(false, Ordering::SeqCst);
+                            running.store(false, Ordering::SeqCst);
+                            notify_shared(&shared_notify);
+                            break;
+                        }
+                        // Only rebuild topology on ACCESS_LOST; NOT_CURRENTLY_AVAILABLE
+                        // indicates OS desktop-duplication client saturation or driver
+                        // rejection where rebuilding resets dup_fail_count and thrashes.
+                        if e.code() == DXGI_ERROR_ACCESS_LOST {
                             topology_dirty.store(true, Ordering::Release);
-                            shared_notify.1.notify_one();
+                            notify_shared(&shared_notify);
                         }
                         let max_attempts = if ever_succeeded { 25 } else { 3 };
                         println!(
@@ -654,7 +882,7 @@ fn capture_worker_thread(
                             LAST_ERROR_CODE.store(ERR_DUPLICATE_OUTPUT, Ordering::SeqCst);
                             IS_HEALTHY.store(false, Ordering::SeqCst);
                             running.store(false, Ordering::SeqCst);
-                            shared_notify.1.notify_one();
+                            notify_shared(&shared_notify);
                             println!("[Capture {}] DuplicateOutput failed repeatedly, marked DComp as unhealthy.", output_idx);
                             break;
                         }
@@ -708,7 +936,7 @@ fn capture_worker_thread(
                                 LAST_ERROR_CODE.store(ERR_DUPLICATE_OUTPUT, Ordering::SeqCst);
                                 IS_HEALTHY.store(false, Ordering::Release);
                             }
-                            shared_notify.1.notify_one();
+                            notify_shared(&shared_notify);
                             break;
                         }
                         let mut frame_full_dirty =
@@ -848,8 +1076,7 @@ fn capture_worker_thread(
                             }
                             has_new_frame.store(true, Ordering::Release);
                         }
-                        let _lk = shared_notify.0.lock().unwrap();
-                        shared_notify.1.notify_one();
+                        notify_shared(&shared_notify);
                     } else {
                         drop(res);
                         let _ = unsafe { duplication.ReleaseFrame() };
@@ -868,9 +1095,16 @@ fn capture_worker_thread(
                     println!("[Capture {}] Acquire error: {:?}", output_idx, e);
                     dup = None;
                     dup_has_initial_frame = false;
+                    if unsafe { device.GetDeviceRemovedReason().is_err() } {
+                        LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+                        IS_HEALTHY.store(false, Ordering::SeqCst);
+                        running.store(false, Ordering::SeqCst);
+                        notify_shared(&shared_notify);
+                        break;
+                    }
                     if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
                         topology_dirty.store(true, Ordering::Release);
-                        shared_notify.1.notify_one();
+                        notify_shared(&shared_notify);
                     }
                     thread::sleep(Duration::from_millis(30));
                 }
@@ -884,7 +1118,7 @@ struct TopologyState {
     factory: IDXGIFactory1,
     use_swapchain: bool,
     screens: Vec<ScreenChannels>,
-    capture_threads: Vec<JoinHandle<()>>,
+    capture_threads: Vec<(JoinHandle<()>, Arc<(Mutex<bool>, Condvar)>)>,
     cap_running: Arc<AtomicBool>,
     screen_applied_rects: Vec<Vec<Option<(i32, i32, i32, i32)>>>,
     screen_applied_regions: Vec<Vec<(i32, i32, i32, i32, i32, i32)>>,
@@ -925,21 +1159,24 @@ fn build_topology_state(
     active: &Arc<AtomicBool>,
     target_screen: &Arc<AtomicI32>,
     topology_dirty: &Arc<AtomicBool>,
+    active_hwnds: &Arc<Mutex<Vec<isize>>>,
 ) -> windows::core::Result<TopologyState> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let adapter = find_matching_adapter(device, &factory)?;
         let cap_running = Arc::new(AtomicBool::new(true));
         let mut screens: Vec<ScreenChannels> = Vec::new();
-        let mut capture_threads: Vec<JoinHandle<()>> = Vec::new();
+        let mut pending_captures: Vec<(
+            IDXGIOutput1,
+            RECT,
+            OutputTransform,
+            ID3D11Texture2D,
+            Arc<AtomicBool>,
+            Arc<Mutex<PendingDirty>>,
+            usize,
+        )> = Vec::new();
 
-        let cleanup_partial = |cap_flag: &Arc<AtomicBool>,
-                               threads: Vec<JoinHandle<()>>,
-                               created: Vec<ScreenChannels>| {
-            cap_flag.store(false, Ordering::SeqCst);
-            for handle in threads {
-                let _ = handle.join();
-            }
+        let cleanup_partial = |created: Vec<ScreenChannels>| {
             for screen in created {
                 for hwnd in screen.hwnds {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -966,7 +1203,7 @@ fn build_topology_state(
                     let hwnd = match create_overlay_window(x, y, w as i32, h as i32, use_swapchain) {
                         Ok(h) => h,
                         Err(e) => {
-                            cleanup_partial(&cap_running, capture_threads, screens);
+                            cleanup_partial(screens);
                             return Err(e);
                         }
                     };
@@ -1003,7 +1240,7 @@ fn build_topology_state(
                             Ok(sc) => Some(sc),
                             Err(e) => {
                                 let _ = DestroyWindow(hwnd);
-                                cleanup_partial(&cap_running, capture_threads, screens);
+                                cleanup_partial(screens);
                                 return Err(e);
                             }
                         }
@@ -1068,38 +1305,15 @@ fn build_topology_state(
                                         let has_new_frame = Arc::new(AtomicBool::new(false));
                                         let pending_dirty = Arc::new(Mutex::new(PendingDirty::default()));
 
-                                        let dev_c = device.clone();
-                                        let ctx_c = Arc::clone(context);
-                                        let out1_c = output1.clone();
-                                        let rect_c = desc.DesktopCoordinates;
-                                        let tex_c = ping_pong_tex.clone();
-                                        let has_frame_c = Arc::clone(&has_new_frame);
-                                        let dirty_c = Arc::clone(&pending_dirty);
-                                        let notify_c = Arc::clone(shared_notify);
-                                        let r_c = Arc::clone(&cap_running);
-                                        let a_c = Arc::clone(active);
-                                        let t_c = Arc::clone(target_screen);
-                                        let topo_c = Arc::clone(topology_dirty);
-
-                                        let cap_handle = thread::spawn(move || {
-                                            capture_worker_thread(
-                                                dev_c,
-                                                ctx_c,
-                                                out1_c,
-                                                rect_c,
-                                                transform,
-                                                tex_c,
-                                                has_frame_c,
-                                                dirty_c,
-                                                notify_c,
-                                                r_c,
-                                                a_c,
-                                                t_c,
-                                                topo_c,
-                                                out_idx as usize,
-                                            );
-                                        });
-                                        capture_threads.push(cap_handle);
+                                        pending_captures.push((
+                                            output1,
+                                            desc.DesktopCoordinates,
+                                            transform,
+                                            ping_pong_tex,
+                                            Arc::clone(&has_new_frame),
+                                            Arc::clone(&pending_dirty),
+                                            out_idx as usize,
+                                        ));
 
                                         screens.push(ScreenChannels {
                                             output_idx: out_idx as usize,
@@ -1131,6 +1345,53 @@ fn build_topology_state(
             out_idx += 1;
         }
 
+        // Register all overlay HWNDs before spawning capture workers so
+        // async hide on deactivation always covers every live monitor.
+        if let Ok(mut guard) = active_hwnds.lock() {
+            guard.clear();
+            for s in &screens {
+                for &h in &s.hwnds {
+                    guard.push(h.0 as isize);
+                }
+            }
+        }
+
+        // Spawn capture threads only after all outputs finish initializing
+        // so early errors on monitor 0 never race monitor 1 window setup.
+        let mut capture_threads: Vec<(JoinHandle<()>, Arc<(Mutex<bool>, Condvar)>)> =
+            Vec::with_capacity(pending_captures.len());
+        for (out1_c, rect_c, transform, tex_c, has_frame_c, dirty_c, cap_idx) in pending_captures {
+            let dev_c = device.clone();
+            let ctx_c = Arc::clone(context);
+            let notify_c = Arc::clone(shared_notify);
+            let r_c = Arc::clone(&cap_running);
+            let a_c = Arc::clone(active);
+            let t_c = Arc::clone(target_screen);
+            let topo_c = Arc::clone(topology_dirty);
+            let (cap_exit_guard, cap_exited) = ExitSignal::new_pair();
+
+            let cap_handle = thread::spawn(move || {
+                let _cap_exit_guard = cap_exit_guard;
+                capture_worker_thread(
+                    dev_c,
+                    ctx_c,
+                    out1_c,
+                    rect_c,
+                    transform,
+                    tex_c,
+                    has_frame_c,
+                    dirty_c,
+                    notify_c,
+                    r_c,
+                    a_c,
+                    t_c,
+                    topo_c,
+                    cap_idx,
+                );
+            });
+            capture_threads.push((cap_handle, cap_exited));
+        }
+
         let n_screens = screens.len();
         let screen_applied_rects = screens.iter().map(|s| vec![None; s.hwnds.len()]).collect();
         Ok(TopologyState {
@@ -1149,11 +1410,41 @@ fn build_topology_state(
     }
 }
 
-fn teardown_topology_state(state: TopologyState) {
+fn teardown_topology_state(
+    state: TopologyState,
+    active_hwnds: &Arc<Mutex<Vec<isize>>>,
+) -> bool {
+    if let Ok(mut guard) = active_hwnds.lock() {
+        guard.clear();
+    }
+    // Hide overlays immediately before joining capture workers so color
+    // recovers even if a GPU duplication call is slow to return.
+    unsafe {
+        for screen in &state.screens {
+            for &hwnd in &screen.hwnds {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
     state.cap_running.store(false, Ordering::SeqCst);
-    for (i, handle) in state.capture_threads.into_iter().enumerate() {
+    let deadline = Instant::now() + CAPTURE_JOIN_TIMEOUT;
+    let mut all_joined = true;
+    for (i, (handle, exited)) in state.capture_threads.into_iter().enumerate() {
         println!("[Render] Joining capture thread {}...", i);
-        let _ = handle.join();
+        if wait_exit_signal(&exited, deadline) {
+            let _ = handle.join();
+        } else {
+            println!(
+                "[Render] Capture thread {} join timed out; detaching reaper.",
+                i
+            );
+            all_joined = false;
+            let _ = thread::Builder::new()
+                .name(format!("dcomp-cap-reaper-{}", i))
+                .spawn(move || {
+                    let _ = handle.join();
+                });
+        }
     }
     unsafe {
         for screen in state.screens {
@@ -1163,8 +1454,10 @@ fn teardown_topology_state(state: TopologyState) {
             }
         }
     }
+    all_joined
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_worker_thread(
     res: D3DResources,
     running: Arc<AtomicBool>,
@@ -1173,11 +1466,11 @@ fn render_worker_thread(
     target_screen: Arc<AtomicI32>,
     main_cv: Arc<Condvar>,
     main_lock: Arc<Mutex<()>>,
+    active_hwnds: Arc<Mutex<Vec<isize>>>,
 ) {
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         attach_input_desktop();
-        let _ = SetThreadPriority(GetCurrentThread(), 2);
     }
 
     let device = res.device;
@@ -1201,6 +1494,7 @@ fn render_worker_thread(
         &active,
         &target_screen,
         &topology_dirty,
+        &active_hwnds,
     ) {
         Ok(t) => t,
         Err(_) => {
@@ -1219,18 +1513,21 @@ fn render_worker_thread(
         }
         IS_HEALTHY.store(false, Ordering::SeqCst);
         running.store(false, Ordering::SeqCst);
-        teardown_topology_state(topo);
+        let _ = teardown_topology_state(topo, &active_hwnds);
         return;
     }
 
-    let mut timer_period_active = false;
+    let mut timer_period = TimerPeriodGuard::new();
+    let mut rebuild_limiter = TopologyRebuildLimiter::new();
     let mut was_active = false;
     let mut last_raise = OVERLAY_RAISE_GEN.load(Ordering::Relaxed);
+    let mut last_hide_gen = HIDE_GEN.load(Ordering::Acquire);
     let mut cached_region_gen = u64::MAX;
     let mut cached_regions: Vec<RegionRect> = Vec::new();
     let mut target_rects: Vec<(i32, i32, i32, i32, i32, i32)> = Vec::new();
     let mut draw_scissors: Vec<RECT> = Vec::with_capacity(MAX_DIRTY_RECTS);
     let mut target_draws: Vec<(RECT, Vec<RECT>)> = Vec::new();
+    let mut gdi_copy_buf: Vec<u8> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
         unsafe {
@@ -1243,6 +1540,16 @@ fn render_worker_thread(
 
         let is_act = active.load(Ordering::Relaxed);
         let req_target = target_screen.load(Ordering::Relaxed);
+        let cur_hide_gen = HIDE_GEN.load(Ordering::Acquire);
+        if cur_hide_gen != last_hide_gen {
+            // An async hide happened on deactivation; clear applied rects so a
+            // rapid off->on toggle always re-reveals the overlay windows.
+            for rects in &mut topo.screen_applied_rects {
+                rects.fill(None);
+            }
+            topo.screen_has_presented.fill(false);
+            last_hide_gen = cur_hide_gen;
+        }
         let cur_region_gen = REGION_GEN.load(Ordering::Acquire);
         if cur_region_gen != cached_region_gen {
             // A clipped capture may have no valid pixels outside the old regions.
@@ -1257,6 +1564,7 @@ fn render_worker_thread(
 
         if !is_act {
             was_active = false;
+            rebuild_limiter.reset();
             for (idx, screen) in topo.screens.iter().enumerate() {
                 for (j, &hwnd) in screen.hwnds.iter().enumerate() {
                     if topo.screen_applied_rects[idx][j].is_some() {
@@ -1270,29 +1578,22 @@ fn render_worker_thread(
                 topo.screen_has_presented[idx] = false;
                 topo.screen_present_err_streak[idx] = 0;
             }
-            if timer_period_active {
-                unsafe {
-                    let _ = timeEndPeriod(1);
-                }
-                timer_period_active = false;
+            if !gdi_copy_buf.is_empty() {
+                gdi_copy_buf.clear();
+                gdi_copy_buf.shrink_to_fit();
             }
+            timer_period.set(false);
 
-            let mut lk = main_lock.lock().unwrap();
-            while !active.load(Ordering::Relaxed) && running.load(Ordering::Relaxed) {
-                lk = main_cv.wait_timeout(lk, Duration::from_millis(50)).unwrap().0;
-            }
-            if !running.load(Ordering::Relaxed) {
-                break;
+            // Wait one bounded slice and return to the top of the loop so
+            // hidden overlay HWNDs keep pumping Win32 messages while inactive.
+            let lk = main_lock.lock().unwrap();
+            if !active.load(Ordering::Relaxed) && running.load(Ordering::Relaxed) {
+                let _ = main_cv.wait_timeout(lk, Duration::from_millis(50));
             }
             continue;
         }
 
-        if !timer_period_active {
-            unsafe {
-                let _ = timeBeginPeriod(1);
-            }
-            timer_period_active = true;
-        }
+        timer_period.set(true);
 
         if !IS_HEALTHY.load(Ordering::Relaxed) {
             println!("[Render] Backend became unhealthy, exiting render loop.");
@@ -1311,7 +1612,44 @@ fn render_worker_thread(
 
         if need_rebuild {
             last_present_mode_gen = cur_present_mode_gen;
-            teardown_topology_state(topo);
+            let backoff = match rebuild_limiter.try_begin_rebuild(present_mode_changed) {
+                Some(d) => d,
+                None => {
+                    println!(
+                        "[Render] Exceeded max consecutive topology rebuilds ({}); stopping cleanly.",
+                        MAX_CONSECUTIVE_TOPOLOGY_REBUILDS
+                    );
+                    if LAST_ERROR_CODE.load(Ordering::SeqCst) == ERR_NONE {
+                        LAST_ERROR_CODE.store(ERR_DUPLICATE_OUTPUT, Ordering::SeqCst);
+                    }
+                    IS_HEALTHY.store(false, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
+            };
+            let clean_teardown = teardown_topology_state(topo, &active_hwnds);
+            if !clean_teardown {
+                LAST_ERROR_CODE.store(ERR_TIMEOUT, Ordering::SeqCst);
+                IS_HEALTHY.store(false, Ordering::SeqCst);
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
+            if !backoff.is_zero() {
+                let wait_end = Instant::now() + backoff;
+                while Instant::now() < wait_end
+                    && running.load(Ordering::Relaxed)
+                    && active.load(Ordering::Relaxed)
+                {
+                    unsafe {
+                        let mut msg = MSG::default();
+                        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
             match build_topology_state(
                 &device,
                 &context,
@@ -1321,6 +1659,7 @@ fn render_worker_thread(
                 &active,
                 &target_screen,
                 &topology_dirty,
+                &active_hwnds,
             ) {
                 Ok(new_topo) if !new_topo.screens.is_empty() => {
                     topo = new_topo;
@@ -1380,6 +1719,9 @@ fn render_worker_thread(
                     ) {
                         screen.hwnds.push(extra_hwnd);
                         topo.screen_applied_rects[idx].push(None);
+                        if let Ok(mut guard) = active_hwnds.lock() {
+                            guard.push(extra_hwnd.0 as isize);
+                        }
                     } else {
                         break;
                     }
@@ -1653,7 +1995,6 @@ fn render_worker_thread(
 
             if map_ok && !mapped.pData.is_null() {
                 let pitch_bytes = mapped.RowPitch as usize;
-                let pitch_px = (pitch_bytes / 4) as i32;
                 let base_ptr = mapped.pData as *const u8;
                 let mut all_ok = true;
 
@@ -1816,114 +2157,170 @@ fn render_worker_thread(
                             }
                         }
                     } else {
-                    for j in 0..active_hwnd_count {
-                        if draw_scissors.is_empty() {
-                            break;
-                        }
-                        let (x, y, win_w, win_h, local_left, local_top) = target_rects[j];
-                        let hwnd = screen.hwnds[j];
-                        let bounds = (x, y, win_w, win_h);
-                        let applied = &mut topo.screen_applied_rects[idx][j];
-                        let revealing = *applied != Some(bounds);
-                        // Use alpha=1 (visually imperceptible) during initial allocation so
-                        // Windows 10 Win32k/DWM allocates an active non-culled redirection
-                        // surface rather than rejecting SetDIBitsToDevice on an alpha=0 window.
-                        if revealing {
-                            if set_overlay_alpha(hwnd, 1).is_err()
-                                || SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w, win_h,
-                                    SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err()
-                            {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                *applied = None;
-                                all_ok = false;
-                                continue;
-                            }
-                            if ensure_capture_exclusion(hwnd).is_err() {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                *applied = None;
-                                LAST_ERROR_CODE.store(ERR_WDA_UNSUPPORTED, Ordering::SeqCst);
-                                IS_HEALTHY.store(false, Ordering::SeqCst);
-                                running.store(false, Ordering::SeqCst);
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        let win_hdc = GetDC(hwnd);
-                        let blit_slice = |dl: i32, dt: i32, dr: i32, db: i32| {
-                            let bw = dr - dl;
-                            let bh = db - dt;
-                            if bw <= 0 || bh <= 0 {
-                                return true;
-                            }
-                            let bmi = BITMAPINFO {
-                                bmiHeader: BITMAPINFOHEADER {
-                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                    biWidth: pitch_px,
-                                    biHeight: -bh,
-                                    biPlanes: 1,
-                                    biBitCount: 32,
-                                    biCompression: BI_RGB.0,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            };
-                            let row_ptr = base_ptr.add((dt.max(0) as usize) * pitch_bytes) as *const c_void;
-                            let res = SetDIBitsToDevice(
-                                win_hdc,
-                                dl - local_left,
-                                dt - local_top,
-                                bw as u32,
-                                bh as u32,
-                                dl,
-                                0,
-                                0,
-                                bh as u32,
-                                row_ptr,
-                                &bmi,
-                                DIB_RGB_COLORS,
-                            );
-                            res > 0
-                        };
-
-                        let mut painted = true;
-                        if frame_full && (reg_en || revealing) {
-                            painted = blit_slice(local_left, local_top, local_left + win_w, local_top + win_h);
-                        } else {
-                            let target_box = RECT {
-                                left: local_left,
-                                top: local_top,
-                                right: local_left + win_w,
-                                bottom: local_top + win_h,
-                            };
-                            for sc_r in &draw_scissors {
-                                if let Some(ov) = intersect_rect(sc_r, &target_box) {
-                                    if !blit_slice(ov.left, ov.top, ov.right, ov.bottom) {
-                                        painted = false;
+                        // Copy only the dirty bounding box to user RAM and Unmap stg_tex
+                        // BEFORE issuing any Win32k/GDI/DWM syscalls (SetWindowPos, GetDC,
+                        // SetDIBitsToDevice, GdiFlush) to avoid WDDM/Win32k lock contention.
+                        let mut copy_bounds: Option<RECT> = None;
+                        if !draw_scissors.is_empty() {
+                            for j in 0..active_hwnd_count {
+                                let (x, y, win_w, win_h, local_left, local_top) = target_rects[j];
+                                let bounds = (x, y, win_w, win_h);
+                                let revealing = topo.screen_applied_rects[idx][j] != Some(bounds);
+                                let target_box = RECT {
+                                    left: local_left.clamp(0, raw_w),
+                                    top: local_top.clamp(0, raw_h),
+                                    right: (local_left + win_w).clamp(0, raw_w),
+                                    bottom: (local_top + win_h).clamp(0, raw_h),
+                                };
+                                let mut extend = |r: RECT| {
+                                    if r.right <= r.left || r.bottom <= r.top {
+                                        return;
+                                    }
+                                    copy_bounds = Some(match copy_bounds {
+                                        None => r,
+                                        Some(cur) => RECT {
+                                            left: cur.left.min(r.left),
+                                            top: cur.top.min(r.top),
+                                            right: cur.right.max(r.right),
+                                            bottom: cur.bottom.max(r.bottom),
+                                        },
+                                    });
+                                };
+                                if frame_full && (reg_en || revealing) {
+                                    extend(target_box);
+                                } else {
+                                    for sc_r in &draw_scissors {
+                                        if let Some(ov) = intersect_rect(sc_r, &target_box) {
+                                            extend(ov);
+                                        }
                                     }
                                 }
                             }
                         }
-                        let _ = ReleaseDC(hwnd, win_hdc);
-                        if revealing {
-                            let _ = GdiFlush();
-                            if painted
-                                && active.load(Ordering::Acquire)
-                                && cur_region_gen == REGION_GEN.load(Ordering::Acquire)
-                                && set_overlay_alpha(hwnd, 255).is_ok()
-                            {
-                                *applied = Some(bounds);
-                            } else {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                                *applied = None;
-                                painted = false;
+
+                        let packed_meta = copy_bounds.map(|area| {
+                            let (cw, _ch, cstride) =
+                                pack_bgra_subrect(base_ptr, pitch_bytes, area, &mut gdi_copy_buf);
+                            (area, cw as i32, cstride)
+                        });
+                        {
+                            let ctx = context.lock().unwrap();
+                            ctx.0.Unmap(&screen.stg_tex, 0);
+                        }
+
+                        if let Some((copy_area, copy_w_px, copy_stride)) = packed_meta {
+                            for j in 0..active_hwnd_count {
+                                if draw_scissors.is_empty() {
+                                    break;
+                                }
+                                let (x, y, win_w, win_h, local_left, local_top) = target_rects[j];
+                                let hwnd = screen.hwnds[j];
+                                let bounds = (x, y, win_w, win_h);
+                                let applied = &mut topo.screen_applied_rects[idx][j];
+                                let revealing = *applied != Some(bounds);
+                                // Use alpha=1 (visually imperceptible) during initial allocation so
+                                // Windows 10 Win32k/DWM allocates an active non-culled redirection
+                                // surface rather than rejecting SetDIBitsToDevice on an alpha=0 window.
+                                if revealing {
+                                    if set_overlay_alpha(hwnd, 1).is_err()
+                                        || SetWindowPos(hwnd, HWND_TOPMOST, x, y, win_w, win_h,
+                                            SWP_NOACTIVATE | SWP_SHOWWINDOW).is_err()
+                                    {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                        *applied = None;
+                                        all_ok = false;
+                                        continue;
+                                    }
+                                    if ensure_capture_exclusion(hwnd).is_err() {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                        *applied = None;
+                                        LAST_ERROR_CODE.store(ERR_WDA_UNSUPPORTED, Ordering::SeqCst);
+                                        IS_HEALTHY.store(false, Ordering::SeqCst);
+                                        running.store(false, Ordering::SeqCst);
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                let win_hdc = GetDC(hwnd);
+                                let blit_slice = |dl: i32, dt: i32, dr: i32, db: i32| {
+                                    let dl_c = dl.max(copy_area.left);
+                                    let dt_c = dt.max(copy_area.top);
+                                    let dr_c = dr.min(copy_area.right);
+                                    let db_c = db.min(copy_area.bottom);
+                                    let bw = dr_c - dl_c;
+                                    let bh = db_c - dt_c;
+                                    if bw <= 0 || bh <= 0 || copy_w_px <= 0 {
+                                        return true;
+                                    }
+                                    let bmi = BITMAPINFO {
+                                        bmiHeader: BITMAPINFOHEADER {
+                                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                            biWidth: copy_w_px,
+                                            biHeight: -bh,
+                                            biPlanes: 1,
+                                            biBitCount: 32,
+                                            biCompression: BI_RGB.0,
+                                            ..Default::default()
+                                        },
+                                        ..Default::default()
+                                    };
+                                    let row_ptr = gdi_copy_buf
+                                        .as_ptr()
+                                        .add((dt_c - copy_area.top) as usize * copy_stride)
+                                        as *const c_void;
+                                    let res = SetDIBitsToDevice(
+                                        win_hdc,
+                                        dl_c - local_left,
+                                        dt_c - local_top,
+                                        bw as u32,
+                                        bh as u32,
+                                        dl_c - copy_area.left,
+                                        0,
+                                        0,
+                                        bh as u32,
+                                        row_ptr,
+                                        &bmi,
+                                        DIB_RGB_COLORS,
+                                    );
+                                    res > 0
+                                };
+
+                                let mut painted = true;
+                                if frame_full && (reg_en || revealing) {
+                                    painted = blit_slice(local_left, local_top, local_left + win_w, local_top + win_h);
+                                } else {
+                                    let target_box = RECT {
+                                        left: local_left,
+                                        top: local_top,
+                                        right: local_left + win_w,
+                                        bottom: local_top + win_h,
+                                    };
+                                    for sc_r in &draw_scissors {
+                                        if let Some(ov) = intersect_rect(sc_r, &target_box) {
+                                            if !blit_slice(ov.left, ov.top, ov.right, ov.bottom) {
+                                                painted = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = ReleaseDC(hwnd, win_hdc);
+                                if revealing {
+                                    let _ = GdiFlush();
+                                    if painted
+                                        && active.load(Ordering::Acquire)
+                                        && cur_region_gen == REGION_GEN.load(Ordering::Acquire)
+                                        && set_overlay_alpha(hwnd, 255).is_ok()
+                                    {
+                                        *applied = Some(bounds);
+                                    } else {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                        *applied = None;
+                                        painted = false;
+                                    }
+                                }
+                                all_ok &= painted;
                             }
                         }
-                        all_ok &= painted;
-                    }
-                    {
-                        let ctx = context.lock().unwrap();
-                        ctx.0.Unmap(&screen.stg_tex, 0);
-                    }
                     }
                 }
 
@@ -1938,6 +2335,7 @@ fn render_worker_thread(
                     if !draw_scissors.is_empty() {
                         FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
                         CNT_PRESENT_OK.fetch_add(1, Ordering::Relaxed);
+                        rebuild_limiter.note_healthy_present(Instant::now());
                     }
                     topo.screen_has_presented[idx] = true;
                     topo.screen_present_err_streak[idx] = 0;
@@ -1960,6 +2358,12 @@ fn render_worker_thread(
                     }
                 }
             } else {
+                if unsafe { device.GetDeviceRemovedReason().is_err() } {
+                    LAST_ERROR_CODE.store(ERR_D3D_INIT, Ordering::SeqCst);
+                    IS_HEALTHY.store(false, Ordering::SeqCst);
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
                 LAST_ERROR_CODE.store(ERR_PRESENT, Ordering::SeqCst);
                 topo.screen_has_presented[idx] = false;
                 topo.screen_present_err_streak[idx] =
@@ -1973,20 +2377,22 @@ fn render_worker_thread(
             }
         }
 
-        if !any_rendered {
-            if !any_visible_target {
+        if any_rendered {
+            // Yield between continuous dual-monitor frames so the Qt UI thread
+            // and drawing-app input loop are never starved on busy systems.
+            thread::yield_now();
+        } else if !any_visible_target {
+            let lk = shared_notify.0.lock().unwrap();
+            if running.load(Ordering::Relaxed) && active.load(Ordering::Relaxed) {
+                let _ = shared_notify.1.wait_timeout(lk, Duration::from_millis(8));
+            }
+        } else {
+            let any_pending_frame = topo.screens.iter().any(|s| s.has_new_frame.load(Ordering::Acquire));
+            if !any_pending_frame {
                 let lk = shared_notify.0.lock().unwrap();
-                if running.load(Ordering::Relaxed) && active.load(Ordering::Relaxed) {
-                    let _ = shared_notify.1.wait_timeout(lk, Duration::from_millis(8));
-                }
-            } else {
-                let any_pending_frame = topo.screens.iter().any(|s| s.has_new_frame.load(Ordering::Acquire));
-                if !any_pending_frame {
-                    let lk = shared_notify.0.lock().unwrap();
-                    let still_empty = !topo.screens.iter().any(|s| s.has_new_frame.load(Ordering::Acquire));
-                    if still_empty && running.load(Ordering::Relaxed) && active.load(Ordering::Relaxed) {
-                        let _ = shared_notify.1.wait_timeout(lk, Duration::from_millis(4));
-                    }
+                let still_empty = !topo.screens.iter().any(|s| s.has_new_frame.load(Ordering::Acquire));
+                if still_empty && running.load(Ordering::Relaxed) && active.load(Ordering::Relaxed) {
+                    let _ = shared_notify.1.wait_timeout(lk, Duration::from_millis(4));
                 }
             }
         }
@@ -1995,12 +2401,8 @@ fn render_worker_thread(
     running.store(false, Ordering::SeqCst);
     active.store(false, Ordering::SeqCst);
     println!("[Render] Loop exited. Waiting for capture threads...");
-    teardown_topology_state(topo);
-    if timer_period_active {
-        unsafe {
-            let _ = timeEndPeriod(1);
-        }
-    }
+    let _ = teardown_topology_state(topo, &active_hwnds);
+    timer_period.set(false);
     println!("[Render] Exited cleanly.");
 }
 
@@ -2015,7 +2417,7 @@ pub extern "C" fn dcomp_filter_set_mode(mode: i32) {
     let session_guard = SESSION.lock().unwrap();
     if let Some(session) = session_guard.as_ref() {
         session.mode.store(mode, Ordering::SeqCst);
-        session.cv.notify_all();
+        notify_session(session);
     }
 }
 
@@ -2030,7 +2432,7 @@ pub extern "C" fn dcomp_filter_set_target(screen_index: i32) -> bool {
     let session_guard = SESSION.lock().unwrap();
     if let Some(session) = session_guard.as_ref() {
         session.target_screen.store(screen_index, Ordering::SeqCst);
-        session.cv.notify_all();
+        notify_session(session);
     }
     true
 }
@@ -2045,7 +2447,7 @@ fn update_regions_vec(new_regions: Vec<RegionRect>) {
     }
     let session_guard = SESSION.lock().unwrap();
     if let Some(session) = session_guard.as_ref() {
-        session.cv.notify_all();
+        notify_session(session);
     }
 }
 
@@ -2108,7 +2510,7 @@ pub extern "C" fn dcomp_filter_set_present_mode(mode: i32) -> bool {
         PRESENT_MODE_GEN.fetch_add(1, Ordering::Release);
         let session_guard = SESSION.lock().unwrap();
         if let Some(session) = session_guard.as_ref() {
-            session.cv.notify_all();
+            notify_session(session);
         }
     }
     true
@@ -2160,19 +2562,18 @@ pub extern "C" fn dcomp_filter_get_stats(out: *mut u64) {
 #[no_mangle]
 pub extern "C" fn dcomp_filter_cleanup() {
     println!("[Cleanup] Starting cleanup...");
-    let mut session_guard = SESSION.lock().unwrap();
-    if let Some(mut session) = session_guard.take() {
-        session.running.store(false, Ordering::SeqCst);
-        session.active.store(false, Ordering::SeqCst);
-        session.cv.notify_all();
-        if let Some(h) = session.render_handle.take() {
-            println!("[Cleanup] Joining render handle...");
-            let _ = h.join();
-            println!("[Cleanup] Render handle joined.");
-        }
+    let old_session = {
+        let mut session_guard = SESSION.lock().unwrap();
+        session_guard.take()
+    };
+    let clean = match old_session {
+        Some(session) => join_session_bounded(session, SESSION_JOIN_TIMEOUT),
+        None => true,
+    };
+    if clean && !TEARDOWN_TIMED_OUT.load(Ordering::SeqCst) {
+        IS_HEALTHY.store(true, Ordering::SeqCst);
     }
-    IS_HEALTHY.store(true, Ordering::SeqCst);
-    println!("[Cleanup] Completed.");
+    println!("[Cleanup] Completed (clean={}).", clean);
 }
 
 #[cfg(test)]
@@ -2824,5 +3225,110 @@ mod tests {
             let _ = DestroyWindow(hwnd);
             let _ = DestroyWindow(target);
         }
+    }
+
+    #[test]
+    fn topology_rebuild_limiter_backs_off_caps_and_resets_after_stability() {
+        let mut limiter = TopologyRebuildLimiter::new();
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(50)));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(150)));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(300)));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(300)));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(300)));
+        // 6th consecutive rebuild without stable frames hits circuit breaker
+        assert_eq!(limiter.try_begin_rebuild(false), None);
+
+        // User present-mode toggle resets the limiter immediately with zero backoff
+        assert_eq!(limiter.try_begin_rebuild(true), Some(Duration::ZERO));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(50)));
+
+        // Sustained healthy frames reset consecutive rebuild streak
+        let t0 = Instant::now();
+        limiter.note_healthy_present(t0);
+        limiter.note_healthy_present(t0 + Duration::from_secs(TOPOLOGY_STABLE_RESET_SECS));
+        assert_eq!(limiter.try_begin_rebuild(false), Some(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn pack_bgra_subrect_strips_row_padding_and_crops_exact_pixels() {
+        // 4x3 image with pitch = 24 bytes (6 pixels stride = 4 real + 2 padding)
+        let pitch = 24usize;
+        let mut src = vec![0u8; pitch * 3];
+        for y in 0..3usize {
+            for x in 0..4usize {
+                let off = y * pitch + x * 4;
+                src[off] = (x + 1) as u8;
+                src[off + 1] = (y + 10) as u8;
+                src[off + 2] = 0xAA;
+                src[off + 3] = 0xFF;
+            }
+        }
+        let area = RECT { left: 1, top: 1, right: 3, bottom: 3 };
+        let mut dst = Vec::new();
+        let (cw, ch, stride) = pack_bgra_subrect(src.as_ptr(), pitch, area, &mut dst);
+        assert_eq!((cw, ch, stride), (2, 2, 8));
+        assert_eq!(
+            dst,
+            vec![
+                2, 11, 0xAA, 0xFF, 3, 11, 0xAA, 0xFF,
+                2, 12, 0xAA, 0xFF, 3, 12, 0xAA, 0xFF,
+            ]
+        );
+    }
+
+    #[test]
+    fn bounded_session_join_does_not_deadlock_on_stalled_worker() {
+        let running = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicBool::new(true));
+        let mode = Arc::new(AtomicI32::new(0));
+        let target_screen = Arc::new(AtomicI32::new(-1));
+        let cv = Arc::new(Condvar::new());
+        let lock = Arc::new(Mutex::new(()));
+        let (exit_guard, exited) = ExitSignal::new_pair();
+        let active_hwnds = Arc::new(Mutex::new(Vec::<isize>::new()));
+
+        let release_stall = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_clone = Arc::clone(&release_stall);
+        let handle = thread::spawn(move || {
+            let _guard = exit_guard;
+            let (m, c) = &*release_clone;
+            let mut go = m.lock().unwrap();
+            while !*go {
+                go = c.wait(go).unwrap();
+            }
+        });
+
+        let session = ActiveSession {
+            running,
+            active,
+            mode,
+            target_screen,
+            cv,
+            lock,
+            exited,
+            active_hwnds,
+            render_handle: Some(handle),
+        };
+
+        let t0 = Instant::now();
+        let clean = join_session_bounded(session, Duration::from_millis(80));
+        let elapsed = t0.elapsed();
+        assert!(!clean, "expected bounded join to time out on stalled worker");
+        assert!(elapsed < Duration::from_millis(500), "bounded join blocked too long: {:?}", elapsed);
+        assert_eq!(LAST_ERROR_CODE.load(Ordering::SeqCst), ERR_TIMEOUT);
+
+        // Release stalled worker so reaper clears TEARDOWN_TIMED_OUT cleanly.
+        {
+            let (m, c) = &*release_stall;
+            *m.lock().unwrap() = true;
+            c.notify_all();
+        }
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        while TEARDOWN_TIMED_OUT.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!TEARDOWN_TIMED_OUT.load(Ordering::SeqCst));
+        LAST_ERROR_CODE.store(ERR_NONE, Ordering::SeqCst);
+        IS_HEALTHY.store(true, Ordering::SeqCst);
     }
 }

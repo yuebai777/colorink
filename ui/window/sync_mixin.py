@@ -895,7 +895,14 @@ class SyncMixin:
         if connected or has_session_val:
             return
         self._csp_companion_prompted = True
-        QTimer.singleShot(400, self._setup_companion_connection)
+
+        def _invoke_setup() -> None:
+            try:
+                self._setup_companion_connection(reconnect_mode=False, auto_prompt=True)
+            except TypeError:
+                self._setup_companion_connection()
+
+        QTimer.singleShot(400, _invoke_setup)
 
     def maybe_prompt_photocraft_bridge(self):
         """One-time friendly setup prompt when PhotoCraft is running without its

@@ -65,3 +65,45 @@ class TestMagFilterControllerContract:
                             staticmethod(lambda: None))
         c = MagFilterController()
         assert c.is_available is False
+
+    def test_stop_waits_briefly_when_active_before_terminating(self, tmp_path, monkeypatch):
+        import core.mag_grayscale as mg
+
+        ctrl = tmp_path / "mag_filter_mode.txt"
+        monkeypatch.setattr(mg, "_CTRL_FILE", str(ctrl))
+        slept: list[float] = []
+        monkeypatch.setattr(mg.time, "sleep", lambda s: slept.append(s))
+
+        class _FakeProc:
+            def __init__(self):
+                self.terminated = False
+                self.waited = False
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.waited = True
+
+        proc = _FakeProc()
+        c = MagFilterController()
+        c._proc = proc
+        c._active = True
+        c.stop()
+
+        assert ctrl.read_text() == str(MODE_DISABLED)
+        assert slept == [0.25]
+        assert proc.terminated is True
+        assert proc.waited is True
+
+        # Inactive stop does not waste time sleeping
+        slept.clear()
+        proc2 = _FakeProc()
+        c._proc = proc2
+        c._active = False
+        c.stop()
+        assert slept == []
+        assert proc2.terminated is True

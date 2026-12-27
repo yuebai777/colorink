@@ -73,6 +73,7 @@ ZONE_LEN = 0xA0
 # ── panel modes ───────────────────────────────────────────────────────────
 MODES = ("vhsv", "hsv", "hsl")
 VALUE_MODES = ("vhsv", "hsv")
+_PANEL_MODE_BY_BYTE: dict[int, str] = {0: "vhsv", 1: "hsl", 2: "hsv"}
 DEFAULT_MODE = "auto"
 _MODE_ALIASES = {
     "": DEFAULT_MODE,
@@ -1032,10 +1033,35 @@ class SAI2UiSync:
         _log("skip: %s (streak %d)" % (why, self._fail_streak))
         return False
 
+    @staticmethod
+    def _read_panel_mode(sync) -> str | None:
+        """Read SAI2's authoritative colour-wheel mode byte when verified in layout.
+
+        Verified on live SAI2 (Preview.2024.08.14):
+        ``0 -> "vhsv"``, ``1 -> "hsl"``, ``2 -> "hsv"``.
+        """
+        layout = getattr(sync, "_layout", None)
+        addr = getattr(layout, "panel_mode_addr", None)
+        handle = getattr(sync, "_handle", None)
+        if not addr or not handle:
+            return None
+        try:
+            raw = sai2_brush_link._read_memory(handle, addr, 1)
+        except Exception:  # noqa: BLE001
+            return None
+        if not raw or len(raw) < 1:
+            return None
+        return _PANEL_MODE_BY_BYTE.get(raw[0])
+
     def observe(self, sync, *, external_rgb=None) -> str | None:
         """Learn from SAI before a write or from an initial native colour."""
         if self._mode in MODES:
             return self._mode
+        direct = self._read_panel_mode(sync)
+        if direct is not None:
+            self._resolved = direct
+            self._candidates = (direct,)
+            return direct
         now = time.monotonic()
         if external_rgb is not None and (
                 self._resolved or is_grey(external_rgb)
@@ -1092,7 +1118,14 @@ class SAI2UiSync:
                    for old, new in zip(self._last_fields, current))
 
     def _resolve_mode(self, sync) -> str | None:
-        return self._mode if self._mode in MODES else self._resolved
+        if self._mode in MODES:
+            return self._mode
+        direct = self._read_panel_mode(sync)
+        if direct is not None:
+            self._resolved = direct
+            self._candidates = (direct,)
+            return direct
+        return self._resolved
 
     def poll_native_color(
         self, sync, slot_rgb: Sequence[int],
@@ -1265,11 +1298,17 @@ class SAI2UiSync:
                 track_hwnd = tracks.get(ch)
                 if not track_hwnd or not _user32.IsWindow(track_hwnd):
                     continue
-                if ch not in addrs:
-                    addrs[ch] = _resolve_slider_value_addr(
+                cached = addrs.get(ch)
+                if not isinstance(cached, tuple) or cached[0] != track_hwnd:
+                    resolved_addr = _resolve_slider_value_addr(
                         handle, track_hwnd, _SLIDER_MAX_BY_CHANNEL[ch],
                     )
-                addr = addrs.get(ch)
+                    if resolved_addr is not None:
+                        addrs[ch] = (track_hwnd, resolved_addr)
+                        cached = addrs[ch]
+                    else:
+                        cached = None
+                addr = cached[1] if cached is not None else None
                 if addr and handle:
                     sai2_brush_link._write_memory(handle, addr, struct.pack("<i", val))
                     if _user32.IsWindowVisible(track_hwnd):

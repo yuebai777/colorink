@@ -8,9 +8,11 @@ Extracted from ``core/csp_companion_sync.py`` to keep ``core/`` free of
 from __future__ import annotations
 
 from collections.abc import Callable
+import threading
+import time
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QCursor
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QCursor, QImage
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -215,6 +217,32 @@ def position_dialog_clear_of_qr(
         dlg.move(*_clamp((qr_logical[0] + qr_logical[2]) // 2 - w // 2, qb + 20))
 
 
+class _CompanionConnectBridge(QObject):
+    """Thread-safe signal bridge delivering background TCP connect results to Qt."""
+
+    connect_done = pyqtSignal(int, bool, bool, int, bool)
+
+
+def _qimage_to_pil(qimg: QImage):
+    """Convert a Qt QImage into a PIL RGB Image without temporary files."""
+    if qimg.isNull():
+        return None
+    from PIL import Image
+
+    rgba = qimg.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = rgba.width(), rgba.height()
+    if w <= 0 or h <= 0:
+        return None
+    bits = rgba.constBits()
+    if bits is None:
+        return None
+    nbytes = rgba.sizeInBytes()
+    bits.setsize(nbytes)
+    stride = rgba.bytesPerLine()
+    raw = bytes(bits)
+    return Image.frombytes("RGBA", (w, h), raw, "raw", "RGBA", stride, 1).convert("RGB")
+
+
 def create_companion_dialog(
     parent: QWidget | None = None,
     *,
@@ -332,7 +360,10 @@ def create_companion_dialog(
     btn_layout.setSpacing(8)
 
     scan_btn = QPushButton(i18n.tr("📷 自动扫描二维码"))
-    scan_btn.setToolTip(i18n.tr("临时隐藏软件并截屏搜索 CSP 的二维码"))
+    scan_btn.setToolTip(i18n.tr("直接抓取 CSP 二维码窗口或临时隐藏软件截屏搜索"))
+
+    paste_btn = QPushButton(i18n.tr("📋 剪贴板导入"))
+    paste_btn.setToolTip(i18n.tr("从剪贴板读取二维码截图或连接 URL"))
 
     connect_btn = QPushButton(i18n.tr("连接"))
     connect_btn.setObjectName("CompanionPrimaryBtn")
@@ -341,6 +372,7 @@ def create_companion_dialog(
     cancel_btn = QPushButton(i18n.tr("稍后") if reconnect_mode else i18n.tr("取消"))
 
     btn_layout.addWidget(scan_btn)
+    btn_layout.addWidget(paste_btn)
     btn_layout.addStretch()
     btn_layout.addWidget(cancel_btn)
     btn_layout.addWidget(connect_btn)
@@ -350,12 +382,17 @@ def create_companion_dialog(
         "ok": False,
         "closed": False,
         "scanning": False,
+        "connecting": False,
+        "connect_gen": 0,
         "notified_connected": False,
         "qr_attempts": {},
         "pending_auto_hwnd": 0,
+        "last_qr_hwnd": 0,
+        "qr_first_seen_ts": 0.0,
         "last_qr_rect": None,
     }
     instance = CSPCompanionSync()
+    bridge = _CompanionConnectBridge(dlg)
     qr_finder = find_qr_window_cb or find_csp_companion_qr_window
 
     setattr(dlg, "result_ok", False)
@@ -380,13 +417,44 @@ def create_companion_dialog(
     restore_fn = restore_after_scan_cb or _default_restore
 
     watch_timer = QTimer(dlg)
-    watch_timer.setInterval(300)
+    watch_timer.setInterval(120)
+
+    def _set_buttons_enabled(enabled: bool) -> None:
+        connect_btn.setEnabled(enabled)
+        scan_btn.setEnabled(enabled)
+        paste_btn.setEnabled(enabled)
+
+    def _apply_qr_info(info: dict) -> None:
+        instance._host = info["host"]
+        hosts = info.get("hosts")
+        instance._candidate_hosts = list(hosts) if isinstance(hosts, list) and hosts else [info["host"]]
+        instance._port = info["port"]
+        instance._password = info["password"]
+        if info.get("generation"):
+            instance._generation = info["generation"]
+
+    def _show_vanished_qr_warning() -> None:
+        if not _is_alive() or state["ok"] or state["connecting"]:
+            return
+        _set_status(
+            status_lbl,
+            i18n.tr(
+                "检测到 CSP 二维码窗口一闪而过并已关闭（此现象属于 CSP 自身异常）：\n"
+                "1. 检查后台托盘或手机端是否已自动连接（连接成功时 CSP 会自动关闭二维码）\n"
+                "2. 临时关闭代理/VPN（如 Clash TUN）或安全软件拦截后重试\n"
+                "3. 确认 CSP 已打开画布且处于工作室模式，或在 CSP「首选项 → 连接智能手机」中更换端口"
+            ),
+            "warn",
+        )
+        _set_buttons_enabled(True)
+        scan_btn.setText(i18n.tr("重新扫描"))
 
     def _finish_connected() -> None:
         if state["notified_connected"]:
             return
         state["notified_connected"] = True
         state["ok"] = True
+        state["connecting"] = False
         setattr(dlg, "result_ok", True)
         watch_timer.stop()
         instance._disconnect()
@@ -404,31 +472,71 @@ def create_companion_dialog(
         )
         QTimer.singleShot(1000, lambda: dlg.accept() if _is_alive() else None)
 
-    def _complete_connect(auto_triggered: bool = False, qr_hwnd: int = 0) -> None:
-        if not _is_alive():
+    def _on_connect_done(
+        gen: int,
+        ok: bool,
+        auto_triggered: bool,
+        qr_hwnd: int,
+        from_clipboard_image: bool,
+    ) -> None:
+        if not _is_alive() or gen != int(state["connect_gen"]):
             return
-        connect_btn.setEnabled(False)
-        scan_btn.setEnabled(False)
+        state["connecting"] = False
+        if ok:
+            _finish_connected()
+            return
+
+        if auto_triggered and qr_hwnd:
+            attempts_map = state["qr_attempts"]
+            assert isinstance(attempts_map, dict)
+            attempts = int(attempts_map.get(qr_hwnd, 0))
+            if attempts < 2:
+                _set_status(status_lbl, i18n.tr("连接重试中，请保持 CSP 二维码窗口打开..."), "warn")
+                _set_buttons_enabled(True)
+                QTimer.singleShot(450, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
+                return
+
+        if from_clipboard_image:
+            msg = i18n.tr(
+                "已识别二维码，但连接被拒绝 — 请确认：\n"
+                "1. CSP 的\"连接智能手机\"窗口仍保持打开（窗口关闭后 CSP 会立即停止配对监听，截图也会随之失效）\n"
+                "2. 关闭代理/VPN（如 Clash TUN）并确认防火墙未阻止本地 TCP 连接"
+            )
+        else:
+            msg = i18n.tr(
+                "连接失败 — 请确认：\n"
+                "1. CSP 正在运行且\"连接智能手机\"窗口已打开\n"
+                "2. URL 完整且未过期（每次打开都会生成新的）\n"
+                "3. 防火墙未阻止 TCP 连接"
+            )
+        _set_status(status_lbl, msg, "error")
+        _set_buttons_enabled(True)
+        scan_btn.setText(i18n.tr("重新扫描"))
+
+    bridge.connect_done.connect(_on_connect_done)
+
+    def _complete_connect(
+        auto_triggered: bool = False,
+        qr_hwnd: int = 0,
+        from_clipboard_image: bool = False,
+    ) -> None:
+        if not _is_alive() or state["connecting"] or state["ok"]:
+            return
+        _set_buttons_enabled(False)
         url_text = url_input.text().strip()
 
         if url_text:
             info = CSPCompanionSync.decode_qr_text(url_text)
             if info:
-                instance._host = info["host"]
-                instance._port = info["port"]
-                instance._password = info["password"]
-                if info.get("generation"):
-                    instance._generation = info["generation"]
+                _apply_qr_info(info)
             else:
                 _set_status(status_lbl, i18n.tr("URL 格式不正确，请检查后重试"), "error")
-                connect_btn.setEnabled(True)
-                scan_btn.setEnabled(True)
+                _set_buttons_enabled(True)
                 return
 
         if not instance._host:
             _set_status(status_lbl, i18n.tr("请先扫描二维码或粘贴 URL"), "error")
-            connect_btn.setEnabled(True)
-            scan_btn.setEnabled(True)
+            _set_buttons_enabled(True)
             return
 
         _set_status(
@@ -436,53 +544,116 @@ def create_companion_dialog(
             i18n.tr("正在连接 {host}:{port}...", host=instance._host, port=instance._port),
             "info",
         )
-        QApplication.processEvents()
+        state["connecting"] = True
+        gen = int(state["connect_gen"]) + 1
+        state["connect_gen"] = gen
+        if hasattr(instance, "reset_abort"):
+            instance.reset_abort()
 
-        ok = instance.connect(
-            host=instance._host,
-            port=instance._port,
-            password=instance._password,
-            generation=instance._generation,
-        )
+        host = instance._host
+        port = instance._port
+        password = instance._password
+        generation = instance._generation
 
-        if ok:
-            _finish_connected()
-        else:
-            if auto_triggered and qr_hwnd:
-                attempts_map = state["qr_attempts"]
-                assert isinstance(attempts_map, dict)
-                attempts = int(attempts_map.get(qr_hwnd, 0))
-                if attempts < 2:
-                    _set_status(status_lbl, i18n.tr("连接重试中，请保持 CSP 二维码窗口打开..."), "warn")
-                    connect_btn.setEnabled(True)
-                    scan_btn.setEnabled(True)
-                    QTimer.singleShot(600, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
+        def _connect_worker() -> None:
+            ok = False
+            try:
+                ok = bool(
+                    instance.connect(
+                        host=host,
+                        port=port,
+                        password=password,
+                        generation=generation,
+                    )
+                )
+            except Exception:
+                ok = False
+            try:
+                bridge.connect_done.emit(
+                    gen, ok, auto_triggered, qr_hwnd, from_clipboard_image
+                )
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=_connect_worker,
+            daemon=True,
+            name="csp-companion-connect",
+        ).start()
+
+    def do_clipboard_import() -> None:
+        if not _is_alive() or state["scanning"] or state["connecting"] or state["ok"]:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        mime = clipboard.mimeData()
+        if mime is not None and mime.hasImage():
+            qimg = clipboard.image()
+            if not qimg.isNull():
+                try:
+                    pil_img = _qimage_to_pil(qimg)
+                    info = CSPCompanionSync.scan_qr_from_image(pil_img)
+                except Exception:
+                    info = None
+                if info:
+                    _set_status(
+                        status_lbl,
+                        i18n.tr("✓ 已从剪贴板图片识别 CSP 服务器: {host}:{port}", host=info["host"], port=info["port"]),
+                        "ok",
+                    )
+                    _apply_qr_info(info)
+                    url_input.clear()
+                    _complete_connect(auto_triggered=False, from_clipboard_image=True)
                     return
-            _set_status(
-                status_lbl,
-                i18n.tr(
-                    "连接失败 — 请确认：\n"
-                    "1. CSP 正在运行且\"连接智能手机\"窗口已打开\n"
-                    "2. URL 完整且未过期（每次打开都会生成新的）\n"
-                    "3. 防火墙未阻止 TCP 连接"
-                ),
-                "error",
-            )
-            connect_btn.setEnabled(True)
-            scan_btn.setEnabled(True)
-            scan_btn.setText(i18n.tr("重新扫描"))
+
+        text = (clipboard.text() or "").strip()
+        if text:
+            info = CSPCompanionSync.decode_qr_text(text)
+            if info:
+                url_input.setText(text)
+                _apply_qr_info(info)
+                _complete_connect(auto_triggered=False)
+                return
+
+        _set_status(
+            status_lbl,
+            i18n.tr("剪贴板中未检测到 CSP 二维码图片或连接 URL"),
+            "warn",
+        )
 
     def do_scan(
         auto_triggered: bool = False,
         target_rect: tuple[int, int, int, int] | None = None,
         qr_hwnd: int = 0,
     ) -> None:
-        if not _is_alive() or state["scanning"] or state["ok"]:
+        if not _is_alive() or state["scanning"] or state["connecting"] or state["ok"]:
             return
         state["scanning"] = True
-        scan_btn.setEnabled(False)
-        connect_btn.setEnabled(False)
+        _set_buttons_enabled(False)
         scan_btn.setText(i18n.tr("扫描中..."))
+
+        # Fast-path: capture the CSP QR dialog bitmap directly via PrintWindow
+        # with zero window-hide flicker and zero 180ms wait when a live HWND exists.
+        direct_hwnd = qr_hwnd or int(state["last_qr_hwnd"] or 0)
+        if direct_hwnd:
+            direct_info = None
+            try:
+                direct_info = CSPCompanionSync.scan_qr_from_hwnd(direct_hwnd)
+            except Exception:
+                direct_info = None
+            if direct_info:
+                state["scanning"] = False
+                _set_status(
+                    status_lbl,
+                    i18n.tr("✓ 发现 CSP 服务器: {host}:{port}", host=direct_info["host"], port=direct_info["port"]),
+                    "ok",
+                )
+                _apply_qr_info(direct_info)
+                url_input.clear()
+                _complete_connect(auto_triggered=auto_triggered, qr_hwnd=direct_hwnd)
+                return
+
         _set_status(status_lbl, i18n.tr("正在临时隐藏软件并扫描屏幕上的二维码..."), "info")
         QApplication.processEvents()
 
@@ -511,11 +682,7 @@ def create_companion_dialog(
                     i18n.tr("✓ 发现 CSP 服务器: {host}:{port}", host=info["host"], port=info["port"]),
                     "ok",
                 )
-                instance._host = info["host"]
-                instance._port = info["port"]
-                instance._password = info["password"]
-                if info.get("generation"):
-                    instance._generation = info["generation"]
+                _apply_qr_info(info)
                 url_input.clear()
                 _complete_connect(auto_triggered=auto_triggered, qr_hwnd=qr_hwnd)
             else:
@@ -529,10 +696,9 @@ def create_companion_dialog(
                             i18n.tr("已检测到「连接智能手机」窗口，等待二维码显示后重试..."),
                             "info",
                         )
-                        connect_btn.setEnabled(True)
-                        scan_btn.setEnabled(True)
+                        _set_buttons_enabled(True)
                         scan_btn.setText(i18n.tr("重新扫描"))
-                        QTimer.singleShot(600, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
+                        QTimer.singleShot(450, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
                         return
                     _set_status(
                         status_lbl,
@@ -548,14 +714,13 @@ def create_companion_dialog(
                         ),
                         "warn",
                     )
-                connect_btn.setEnabled(True)
-                scan_btn.setEnabled(True)
+                _set_buttons_enabled(True)
                 scan_btn.setText(i18n.tr("重新扫描"))
 
         QTimer.singleShot(180, _scan_tick)
 
     def _auto_scan_for_hwnd(hwnd: int) -> None:
-        if not _is_alive() or state["scanning"] or state["ok"]:
+        if not _is_alive() or state["scanning"] or state["connecting"] or state["ok"]:
             return
         if state["pending_auto_hwnd"] == hwnd:
             state["pending_auto_hwnd"] = 0
@@ -565,6 +730,10 @@ def create_companion_dialog(
         except Exception:
             hit = None
         if hit is None:
+            if int(state["last_qr_hwnd"] or 0) == hwnd:
+                state["last_qr_hwnd"] = 0
+                state["qr_first_seen_ts"] = 0.0
+                _show_vanished_qr_warning()
             return
         cur_hwnd, cur_rect = hit
         if cur_hwnd != hwnd:
@@ -579,7 +748,7 @@ def create_companion_dialog(
         do_scan(auto_triggered=True, target_rect=cur_rect, qr_hwnd=cur_hwnd)
 
     def _watch_tick() -> None:
-        if not _is_alive() or state["scanning"] or state["ok"]:
+        if not _is_alive() or state["scanning"] or state["connecting"] or state["ok"]:
             return
         try:
             hit = qr_finder()
@@ -593,13 +762,23 @@ def create_companion_dialog(
             except Exception:
                 pass
         if hit is None:
+            prev_hwnd = int(state["last_qr_hwnd"] or 0)
+            first_seen = float(state["qr_first_seen_ts"] or 0.0)
+            state["last_qr_hwnd"] = 0
+            state["qr_first_seen_ts"] = 0.0
             state["pending_auto_hwnd"] = 0
             attempts_map = state["qr_attempts"]
             assert isinstance(attempts_map, dict)
             attempts_map.clear()
+            if prev_hwnd and first_seen > 0.0 and (time.monotonic() - first_seen) < 2.0:
+                _show_vanished_qr_warning()
             return
 
         qr_hwnd, qr_rect = hit
+        if int(state["last_qr_hwnd"] or 0) != qr_hwnd:
+            state["last_qr_hwnd"] = qr_hwnd
+            state["qr_first_seen_ts"] = time.monotonic()
+
         if dlg.isVisible():
             dlg_rect = get_widget_screen_rect(dlg)
             if dlg_rect is not None and rects_overlap(dlg_rect, qr_rect, margin=16):
@@ -610,12 +789,13 @@ def create_companion_dialog(
         if int(attempts_map.get(qr_hwnd, 0)) == 0 and state["pending_auto_hwnd"] != qr_hwnd:
             state["pending_auto_hwnd"] = qr_hwnd
             _set_status(status_lbl, i18n.tr("已检测到 CSP「连接智能手机」窗口，准备自动扫描..."), "info")
-            QTimer.singleShot(300, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
+            QTimer.singleShot(80, lambda h=qr_hwnd: _auto_scan_for_hwnd(h))
 
     def _mark_connected_externally() -> None:
         if not _is_alive() or state["ok"]:
             return
         state["ok"] = True
+        state["connecting"] = False
         state["notified_connected"] = True
         setattr(dlg, "result_ok", True)
         watch_timer.stop()
@@ -624,7 +804,14 @@ def create_companion_dialog(
 
     def _on_finished(_res: int) -> None:
         state["closed"] = True
+        state["connecting"] = False
+        state["connect_gen"] = int(state["connect_gen"]) + 1
         watch_timer.stop()
+        if not state["ok"] and hasattr(instance, "abort"):
+            try:
+                instance.abort()
+            except Exception:
+                pass
         if callable(sync_overlap_cb):
             try:
                 sync_overlap_cb(None)
@@ -638,10 +825,13 @@ def create_companion_dialog(
 
     setattr(dlg, "is_scanning", lambda: bool(state["scanning"]))
     setattr(dlg, "trigger_scan", lambda: do_scan(auto_triggered=False))
+    setattr(dlg, "trigger_clipboard_import", do_clipboard_import)
     setattr(dlg, "watch_tick", _watch_tick)
     setattr(dlg, "mark_connected_externally", _mark_connected_externally)
+    setattr(dlg, "_status_label", status_lbl)
 
     _ = scan_btn.clicked.connect(lambda _checked=False: do_scan(auto_triggered=False))
+    _ = paste_btn.clicked.connect(lambda _checked=False: do_clipboard_import())
     _ = connect_btn.clicked.connect(lambda _checked=False: _complete_connect(auto_triggered=False))
     _ = cancel_btn.clicked.connect(dlg.reject)
     _ = dlg.finished.connect(_on_finished)

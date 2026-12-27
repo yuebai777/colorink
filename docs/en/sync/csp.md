@@ -29,11 +29,18 @@ CLIP STUDIO PAINT is deeply supported in Colorink. We strongly recommend **Compa
 
 ---
 
-### Manual URL Fallback
+### Manual URL & Clipboard Fallback
 If mixed-DPI layouts or window overlays prevent QR detection:
 1. Click **"If you cannot scan the QR code"** inside CSP's pairing dialog.
-2. Copy the local connection URL (e.g. `http://192.168.x.x:54321?...`).
-3. Paste it into Colorink's manual URL field and click **Connect**.
+2. Copy the companion URL (starting with `https://companion.clip-studio.com/rc/...?s=...`), or copy a screenshot of the **currently open** QR dialog to the clipboard.
+3. Paste it into Colorink's manual URL field or click **Import Clipboard** to connect.
+
+### Troubleshooting: CSP's QR Dialog Flashes and Closes Immediately
+If CSP's **Connect to Smartphone** dialog closes right away **even when Colorink is not running**, the root cause is inside CSP or the local network environment (and once the dialog closes, CSP stops its pairing listener, so scanning a screenshot afterwards will also fail):
+1. **Another client auto-reconnected**: CSP automatically closes the QR dialog the moment any companion client connects. Check whether Colorink is still running in the system tray or a phone/tablet on the same LAN is auto-reconnecting.
+2. **Proxy / VPN / Security software**: Temporarily disable VPN/proxy TUN adapters (e.g. Clash TUN) or third-party antivirus rules blocking `CLIPStudioPaint.exe` from binding a local port.
+3. **Port conflict or no open canvas**: Ensure CSP is in **Studio Mode** with an open canvas, and change the port in **Preferences → Connect to Smartphone** (e.g. from `32035` to `32036`).
+4. **Corrupted workspace or modified build**: Unofficial/patched CSP builds or corrupted workspace preferences can crash the pairing dialog — test with an official build or reset the workspace.
 
 ---
 

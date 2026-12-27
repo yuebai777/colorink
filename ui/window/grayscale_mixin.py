@@ -113,8 +113,9 @@ class GrayscaleMixin:
     def toggle_fullscreen_grayscale(self) -> bool:
         """Toggle the fullscreen grayscale filter with automatic Mag fallback."""
         fs_ctrl = getattr(self, "grayscale_overlay", None)
-        if fs_ctrl is None:
+        if fs_ctrl is None or getattr(self, "_grayscale_toggling", False):
             return False
+        self._grayscale_toggling = True
         try:
             region_ctrl = getattr(self, "region_grayscale_overlay", None)
             if region_ctrl is not None and region_ctrl.is_active:
@@ -178,6 +179,8 @@ class GrayscaleMixin:
             self._warn_grayscale("灰度滤镜", f"切换失败: {exc}")
             self._sync_sidebar_grayscale_ui()
             return False
+        finally:
+            self._grayscale_toggling = False
 
     def _warn_grayscale(self, title: str, message: str) -> None:
         from PyQt6.QtWidgets import QMessageBox, QWidget
@@ -392,8 +395,9 @@ class GrayscaleMixin:
     def toggle_region_grayscale(self) -> bool:
         """Toggle the window/region grayscale filter (maximized by default or custom regions)."""
         region_ctrl = getattr(self, "region_grayscale_overlay", None)
-        if region_ctrl is None:
+        if region_ctrl is None or getattr(self, "_grayscale_toggling", False):
             return False
+        self._grayscale_toggling = True
         try:
             # Deactivate fullscreen grayscale first if we are about to activate region grayscale
             if not region_ctrl.is_active:
@@ -424,6 +428,8 @@ class GrayscaleMixin:
             QMessageBox.warning(self, "区域灰度滤镜", f"切换区域灰度失败: {exc}")
             self._sync_sidebar_grayscale_ui()
             return False
+        finally:
+            self._grayscale_toggling = False
 
     def _ensure_region_grayscale_selector(self):
         selector = getattr(self, "region_grayscale_selector", None)

@@ -619,6 +619,94 @@ def test_dcomp_present_errors_with_capture_timeout_fails_instead_of_silent_succe
     assert "呈现" in c.last_error
 
 
+def test_dcomp_timeout_error_code_skips_retry_and_reports_actionable_message():
+    class TimedOutDLL:
+        def __init__(self):
+            self.cleanup_calls = 0
+            self.set_active_calls = []
+
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active):
+            self.set_active_calls.append(bool(active))
+            return False if active else True
+        def dcomp_filter_set_mode(self, mode): pass
+        def dcomp_filter_set_present_mode(self, mode): return True
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_active(self): return False
+        def dcomp_filter_is_healthy(self): return False
+        def dcomp_filter_get_last_error(self): return 5
+        def dcomp_filter_get_stats(self, buf): pass
+        def dcomp_filter_cleanup(self):
+            self.cleanup_calls += 1
+
+    c = DCompGrayscaleController()
+    c._dll = TimedOutDLL()
+    assert c.set_active(True) is False
+    assert c._dll.cleanup_calls == 0
+    assert c._dll.set_active_calls == [True]
+    assert "超时" in c.last_error
+
+
+def test_dcomp_wda_unsupported_skips_redundant_cleanup_retry():
+    class WdaFailDLL:
+        def __init__(self):
+            self.cleanup_calls = 0
+
+        def dcomp_filter_init(self): return True
+        def dcomp_filter_set_active(self, active): return True
+        def dcomp_filter_set_mode(self, mode): pass
+        def dcomp_filter_set_present_mode(self, mode): return True
+        def dcomp_filter_set_target(self, target): return True
+        def dcomp_filter_is_active(self): return False
+        def dcomp_filter_is_healthy(self): return False
+        def dcomp_filter_get_last_error(self): return 1
+        def dcomp_filter_get_stats(self, buf): pass
+        def dcomp_filter_cleanup(self):
+            self.cleanup_calls += 1
+
+    c = DCompGrayscaleController()
+    c._dll = WdaFailDLL()
+    assert c.set_active(True) is False
+    assert c._dll.cleanup_calls == 0
+    assert "WDA_EXCLUDEFROMCAPTURE" in c.last_error
+
+
+def test_toggle_fullscreen_grayscale_reentrancy_guard():
+    from ui.window.grayscale_mixin import GrayscaleMixin
+
+    nested_results = []
+
+    class ReentrantController:
+        is_active = False
+        last_error = ""
+
+        def __init__(self, host):
+            self.host = host
+            self.calls = 0
+
+        def toggle(self):
+            self.calls += 1
+            if self.calls == 1:
+                nested_results.append(self.host.toggle_fullscreen_grayscale())
+            return True
+
+    class Host(GrayscaleMixin):
+        def __init__(self):
+            self.cfg = {"grayscaleFilterMode": "oklch", "grayscaleFilterBackend": "dcomp"}
+            self.grayscale_overlay = ReentrantController(self)
+            self.region_grayscale_overlay = None
+
+        def _sync_sidebar_grayscale_ui(self):
+            pass
+
+    host = Host()
+    assert host.toggle_fullscreen_grayscale() is True
+    assert nested_results == [False]
+    assert host.grayscale_overlay.calls == 1
+    assert host.toggle_fullscreen_grayscale() is True
+    assert host.grayscale_overlay.calls == 2
+
+
 
 
 

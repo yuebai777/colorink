@@ -1269,3 +1269,128 @@ def test_sync_updates_slider_thumbs_and_numeric_readouts_when_mode_resolved(monk
     assert [data for _addr, data in writes if len(data) == 4] == []
 
 
+def test_auto_mode_reads_direct_panel_mode_byte_even_on_grey_and_live_switches(monkeypatch):
+    from core import sai2_brush_link
+
+    panel = ui._parse_color_panel_children(_sai2_color_panel_children(rgb_visible=False), panel_hwnd=0x900)
+    assert panel is not None
+    vis = {0x900, 0x102, 0x302, 0x303, 0x305, 0x306, 0x308, 0x309}
+    alive = {0x900, 0x102, *panel["tracks"].values(), *panel["readouts"].values()}
+
+    mode_addr = 0x1403207AE
+    live_mode = bytearray(b"\x00")  # starts in Mode 0 (vhsv)
+    wi_map = {}
+    mem = {}
+    expected_max = {"r": 255, "g": 255, "b": 255, "h": 359, "s": 100, "v": 100, "l": 100}
+    for i, (ch, th) in enumerate(panel["tracks"].items()):
+        wi_addr = 0x3000000 + i * 0x1000
+        obj_addr = 0x4000000 + i * 0x1000
+        wi_map[th] = wi_addr
+        mem.update(_make_slider_mem(th, wi_addr, obj_addr, vmax=expected_max[ch], cur_val=0))
+
+    writes = []
+    texts = []
+    monkeypatch.setattr(ui._user32, "GetPropW", lambda h, _name: wi_map.get(h))
+    monkeypatch.setattr(ui._user32, "IsWindow", lambda h: h in alive)
+    monkeypatch.setattr(ui._user32, "IsWindowVisible", lambda h: h in vis)
+    monkeypatch.setattr(ui._user32, "PostMessageW", lambda *a: 1)
+    monkeypatch.setattr(ui._user32, "InvalidateRect", lambda *a: 1)
+    monkeypatch.setattr(ui._user32, "SendMessageTimeoutW",
+                        lambda h, msg, _wp, text, _f, _t, _r: texts.append((h, msg, text)) or 1)
+
+    def fake_read(_h, addr, size):
+        if addr == mode_addr:
+            return bytes(live_mode[:size])
+        return mem.get(addr, b"")[:size] or None
+
+    monkeypatch.setattr(sai2_brush_link, "_read_memory", fake_read)
+    monkeypatch.setattr(sai2_brush_link, "_write_memory",
+                        lambda _h, addr, data: writes.append((addr, bytes(data))) or True)
+
+    fake = _FakeSync()
+    fake._handle = 0x1234
+    fake._pid = 42
+    fake._color_addr = 0x140321700
+    fake._layout = sai2_brush_link.SAI2MemoryLayout(
+        main_addr=0x140321700,
+        main_picker_addr=0x1403216E0,
+        panel_mode_addr=mode_addr,
+    )
+
+    s = ui.SAI2UiSync("auto")
+    s._controls = panel
+    s._controls_pid = 42
+
+    # Even starting from grey (where RGB heuristics cannot distinguish HSV vs VHSV),
+    # auto mode immediately resolves via panel_mode_addr and syncs brown (133, 82, 0).
+    assert s.observe(fake, external_rgb=(113, 113, 113)) == "vhsv"
+    assert s.sync(fake, (133, 82, 0)) is True
+    ro_by_ch = {
+        ch: txt for ch, rh in panel["readouts"].items()
+        for h, msg, txt in texts if h == rh and msg == ui.WM_SETTEXT
+    }
+    assert ro_by_ch["h"] == "037"
+    assert ro_by_ch["s"] == "061"  # V-HSV saturation for (133, 82, 0)
+    assert ro_by_ch["v"] == "052"
+
+    # Live switch inside SAI2: Mode 0 (vhsv) -> Mode 2 (hsv) takes effect immediately.
+    texts.clear()
+    live_mode[0] = 2
+    assert s.sync(fake, (133, 82, 0)) is True
+    ro_by_ch = {
+        ch: txt for ch, rh in panel["readouts"].items()
+        for h, msg, txt in texts if h == rh and msg == ui.WM_SETTEXT
+    }
+    assert ro_by_ch["s"] == "100"  # Standard HSV saturation for (133, 82, 0)
+    assert ro_by_ch["v"] == "052"
+
+    # Live switch inside SAI2: Mode 2 (hsv) -> Mode 1 (hsl).
+    texts.clear()
+    live_mode[0] = 1
+    assert s.sync(fake, (133, 82, 0)) is True
+    ro_by_ch = {
+        ch: txt for ch, rh in panel["readouts"].items()
+        for h, msg, txt in texts if h == rh and msg == ui.WM_SETTEXT
+    }
+    assert ro_by_ch["l"] == "026"
+
+    # Explicit user mode still overrides the memory byte.
+    s_fixed = ui.SAI2UiSync("hsv")
+    assert s_fixed.observe(fake) == "hsv"
+    assert s_fixed._resolve_mode(fake) == "hsv"
+
+
+def test_slider_value_addr_retries_after_transient_none(monkeypatch):
+    from core import sai2_brush_link
+
+    panel = ui._parse_color_panel_children(_sai2_color_panel_children(rgb_visible=False), panel_hwnd=0x900)
+    assert panel is not None
+    alive = {0x900, 0x102, *panel["tracks"].values(), *panel["readouts"].values()}
+    attempts = {"h": 0}
+    writes = []
+
+    def flaky_resolve(_handle, track_hwnd, _expected_max):
+        if track_hwnd == panel["tracks"]["h"]:
+            attempts["h"] += 1
+            return None if attempts["h"] == 1 else 0x500008C
+        return 0x600008C
+
+    monkeypatch.setattr(ui, "_resolve_slider_value_addr", flaky_resolve)
+    monkeypatch.setattr(ui._user32, "IsWindow", lambda h: h in alive)
+    monkeypatch.setattr(ui._user32, "IsWindowVisible", lambda _h: True)
+    monkeypatch.setattr(ui._user32, "InvalidateRect", lambda *a: 1)
+    monkeypatch.setattr(ui._user32, "SendMessageTimeoutW", lambda *a: 1)
+    monkeypatch.setattr(sai2_brush_link, "_write_memory",
+                        lambda _h, addr, data: writes.append((addr, struct.unpack("<i", data)[0])) or True)
+
+    fake = _FakeSync()
+    fake._handle = 0x1234
+    fields = ui.fields_for("hsv", (133, 82, 0))
+    ui.SAI2UiSync._sync_sliders_and_readouts(fake, panel, "hsv", (133, 82, 0), fields, keep_hue=False)
+    assert (0x500008C, 37) not in writes
+    # Next sync must retry H rather than permanently caching None
+    ui.SAI2UiSync._sync_sliders_and_readouts(fake, panel, "hsv", (133, 82, 0), fields, keep_hue=False)
+    assert attempts["h"] == 2
+    assert (0x500008C, 37) in writes
+
+

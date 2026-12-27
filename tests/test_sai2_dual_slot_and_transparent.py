@@ -176,6 +176,50 @@ def test_probe_decoy_only_degrades_to_the_slot_heuristic(monkeypatch):
     assert layout.main_picker_alpha_addr is None
 
 
+def test_probe_panel_mode_addr_finds_verified_three_way_setter(monkeypatch):
+    base, main = 0x140000000, 0x140321700
+    picker = main - 0x20
+    fn_ptr = base + 0x3203B0
+    mode_addr = base + 0x3207AE
+
+    image = bytearray(_x64_swap_image(base, main, code_off=0x100))
+    if len(image) < 0x1000:
+        image.extend(b"\x90" * (0x1000 - len(image)))
+
+    # Callsite at 0x400: 48 8D 0D <picker> ; FF 15 <fn_ptr>
+    pos = 0x400
+    image[pos:pos + 3] = b"\x48\x8D\x0D"
+    image[pos + 3:pos + 7] = struct.pack("<i", picker - (base + pos + 7))
+    pos += 7
+    image[pos:pos + 2] = b"\xFF\x15"
+    image[pos + 2:pos + 6] = struct.pack("<i", fn_ptr - (base + pos + 6))
+
+    # 3-way setter at 0x500 writing {0, 2, 1} to mode_addr right before storing fn_ptr
+    pos = 0x500
+    for mode_val in (0, 2, 1):
+        image[pos:pos + 2] = b"\xC6\x05"
+        image[pos + 2:pos + 6] = struct.pack("<i", mode_addr - (base + pos + 7))
+        image[pos + 6] = mode_val
+        pos += 7
+        image[pos:pos + 3] = b"\x48\x89\x05"
+        image[pos + 3:pos + 7] = struct.pack("<i", fn_ptr - (base + pos + 7))
+        pos += 7
+
+    memory = FakeMemory((base, bytes(image)), (main, _slot_bytes()), (mode_addr, b"\x00"))
+    monkeypatch.setattr(sl, "_read_memory", memory.read)
+
+    layout = sl._probe_layout_from_binary(0x1, base, len(image), main)
+    assert layout.panel_mode_addr == mode_addr
+    assert "panel_mode" in layout.capabilities()
+
+    # Invalid live byte (e.g. 9) must reject the candidate
+    memory_bad = FakeMemory((base, bytes(image)), (main, _slot_bytes()), (mode_addr, b"\x09"))
+    monkeypatch.setattr(sl, "_read_memory", memory_bad.read)
+    layout_bad = sl._probe_layout_from_binary(0x1, base, len(image), main)
+    assert layout_bad.panel_mode_addr is None
+    assert "panel_mode" not in layout_bad.capabilities()
+
+
 def test_universal_swap_fallback_accepts_2026_tail_and_rejects_decoy(monkeypatch):
     base, main = 0x140000000, 0x1404786D0
     decoy = _x64_decoy(base, main, code_off=0x200)

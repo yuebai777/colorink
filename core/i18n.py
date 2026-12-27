@@ -1043,6 +1043,22 @@ _EN: dict[str, str] = {
     "等待在 CSP 中打开「文件 → 连接智能手机」...": "Waiting for File → Connect to smartphone to open in CSP...",
     "📷 自动扫描二维码": "📷 Auto-scan QR code",
     "临时隐藏软件并截屏搜索 CSP 的二维码": "Temporarily hide Colorink and scan screen for CSP's QR code",
+    "直接抓取 CSP 二维码窗口或临时隐藏软件截屏搜索": "Capture CSP's QR dialog directly or hide Colorink to scan the screen",
+    "📋 剪贴板导入": "📋 Import Clipboard",
+    "从剪贴板读取二维码截图或连接 URL": "Read a QR screenshot or companion URL from the clipboard",
+    "检测到 CSP 二维码窗口一闪而过并已关闭（此现象属于 CSP 自身异常）：\n1. 检查后台托盘或手机端是否已自动连接（连接成功时 CSP 会自动关闭二维码）\n2. 临时关闭代理/VPN（如 Clash TUN）或安全软件拦截后重试\n3. 确认 CSP 已打开画布且处于工作室模式，或在 CSP「首选项 → 连接智能手机」中更换端口": (
+        "CSP's QR dialog closed immediately (this occurs inside CSP itself):\n"
+        "1. Check if Colorink in the tray or a phone already auto-connected (CSP auto-closes the QR dialog once connected)\n"
+        "2. Temporarily disable proxy/VPN (e.g. Clash TUN) or security software blocking local ports\n"
+        "3. Ensure a canvas is open in Studio Mode, or change the port in CSP Preferences → Connect to Smartphone"
+    ),
+    "已识别二维码，但连接被拒绝 — 请确认：\n1. CSP 的\"连接智能手机\"窗口仍保持打开（窗口关闭后 CSP 会立即停止配对监听，截图也会随之失效）\n2. 关闭代理/VPN（如 Clash TUN）并确认防火墙未阻止本地 TCP 连接": (
+        "QR code decoded, but connection was refused — verify:\n"
+        "1. CSP's \"Connect to smartphone\" window is still open (closing it stops CSP's pairing listener, invalidating screenshots)\n"
+        "2. Disable proxy/VPN (e.g. Clash TUN) and ensure firewall allows local TCP"
+    ),
+    "✓ 已从剪贴板图片识别 CSP 服务器: {host}:{port}": "✓ Decoded CSP server from clipboard image: {host}:{port}",
+    "剪贴板中未检测到 CSP 二维码图片或连接 URL": "No CSP QR code image or companion URL found in clipboard",
     "连接": "Connect",
     "✓ 重新连接成功！颜色同步已恢复": "✓ Reconnected! Color sync resumed",
     "✓ 连接成功！颜色同步已启动": "✓ Connected! Color sync started",

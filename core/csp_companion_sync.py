@@ -25,13 +25,15 @@ with MemorySyncThread.
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import json
 import os
 import select
 import socket
 import sys
 import time
-from typing import Callable, TypedDict
+from typing import Callable, NotRequired, TypedDict
+from urllib.parse import parse_qs, urlparse
 
 from core.logging_utils import get_logger
 
@@ -137,6 +139,7 @@ def _is_csp_or_self_foreground() -> bool:
 class QRInfo(TypedDict):
     """QR code connection parameters."""
     host: str
+    hosts: NotRequired[list[str]]
     port: int
     password: str
     generation: str
@@ -216,6 +219,47 @@ def _xor_hex(text: str, key: bytes) -> str:
 # QR code URL decoding
 # ---------------------------------------------------------------------------
 
+def _prioritize_qr_hosts(ips_str: str) -> list[str]:
+    """Parse and rank comma-separated candidate IPs from CSP's QR payload.
+
+    Prefer loopback and standard LAN IPv4 addresses ahead of virtual/VPN TUN
+    adapters (e.g. Clash 198.18.0.0/15, link-local 169.254.0.0/16), and append
+    127.0.0.1 as a final local fallback.
+    """
+    raw_hosts = [part.strip() for part in ips_str.split(",") if part.strip()]
+    if not raw_hosts:
+        return []
+
+    def _rank(ip_text: str) -> int:
+        try:
+            addr = ipaddress.ip_address(ip_text)
+        except ValueError:
+            return 5
+        if addr.version != 4:
+            return 4
+        if addr.is_loopback:
+            return 0
+        if addr.is_link_local:
+            return 4
+        # RFC 2544 benchmark range (198.18.0.0/15), commonly used by Clash/VPN TUN
+        if addr in ipaddress.IPv4Network("198.18.0.0/15"):
+            return 4
+        if addr in ipaddress.IPv4Network("192.168.0.0/16") or addr in ipaddress.IPv4Network("10.0.0.0/8"):
+            return 1
+        if addr in ipaddress.IPv4Network("172.16.0.0/12"):
+            return 2
+        return 3
+
+    ranked = sorted(raw_hosts, key=_rank)
+    deduped: list[str] = []
+    for h in ranked:
+        if h not in deduped:
+            deduped.append(h)
+    if "127.0.0.1" not in deduped:
+        deduped.append("127.0.0.1")
+    return deduped
+
+
 def _decode_qr_url(url: str) -> QRInfo | None:
     """Decode a CSP Companion QR URL into connection parameters.
 
@@ -223,10 +267,25 @@ def _decode_qr_url(url: str) -> QRInfo | None:
     The ``s=`` param is hex-encoded ciphertext XOR'd with REMOTE_KEY.
     Decrypted plaintext is tab-separated: ``ips\tport\tpassword\tgeneration``.
     """
-    if "?s=" not in url:
+    cleaned = (url or "").strip().strip('"').strip("'")
+    if not cleaned:
         return None
+    hex_part = ""
     try:
-        hex_part = url.split("?s=", 1)[1].split("&")[0]
+        parsed = urlparse(cleaned)
+        qs = parse_qs(parsed.query)
+        if qs.get("s"):
+            hex_part = qs["s"][0].strip()
+    except Exception:
+        hex_part = ""
+    if not hex_part:
+        if "?s=" in cleaned:
+            hex_part = cleaned.split("?s=", 1)[1].split("&", 1)[0].strip()
+        elif "&s=" in cleaned:
+            hex_part = cleaned.split("&s=", 1)[1].split("&", 1)[0].strip()
+        else:
+            return None
+    try:
         raw = bytes.fromhex(hex_part)
         plain = _xor_cycle(raw, _REMOTE_KEY).decode("utf-8", errors="replace")
         parts = plain.split("\t")
@@ -234,10 +293,12 @@ def _decode_qr_url(url: str) -> QRInfo | None:
             _log(f"QR decode: expected 4 fields, got {len(parts)}: {plain!r}")
             return None
         ips_str, port_str, password, generation = parts[0], parts[1], parts[2], parts[3]
-        # Take first IP
-        first_ip = ips_str.split(",")[0].strip()
+        hosts = _prioritize_qr_hosts(ips_str)
+        if not hosts:
+            return None
         return {
-            "host": first_ip,
+            "host": hosts[0],
+            "hosts": hosts,
             "port": int(port_str),
             "password": password,
             "generation": generation,
@@ -393,6 +454,7 @@ class CSPCompanionSync:
         self._was_idle: bool = False
         self._last_local_activity: float = 0.0
         self._host: str = ""
+        self._candidate_hosts: list[str] = []
         self._port: int = 0
         self._password: str = ""
         self._generation: str = "G#1:2022.12"
@@ -474,14 +536,171 @@ class CSPCompanionSync:
 
     @staticmethod
     def _decode_qr_from_image(img, zbar_decode) -> QRInfo | None:
-        codes = zbar_decode(img)
-        for code in codes:
-            url = code.data.decode("utf-8", errors="replace")
-            _log(f"QR found: {url[:80]}...")
-            info = _decode_qr_url(url)
+        def _try(candidate) -> QRInfo | None:
+            for code in zbar_decode(candidate):
+                url = code.data.decode("utf-8", errors="replace")
+                _log(f"QR found: {url[:80]}...")
+                info = _decode_qr_url(url)
+                if info:
+                    return info
+            return None
+
+        info = _try(img)
+        if info:
+            return info
+
+        # Fallback preprocessing for tiny, low-contrast, or tight-cropped QR images
+        try:
+            from PIL import Image as _PILImage
+            from PIL import ImageOps
+
+            gray = ImageOps.autocontrast(img.convert("L"))
+            info = _try(gray)
             if info:
                 return info
+
+            w, h = gray.size
+            if 0 < w <= 1600 and 0 < h <= 1600:
+                padded = ImageOps.expand(gray, border=16, fill=255)
+                if min(w, h) < 420:
+                    resample = getattr(
+                        getattr(_PILImage, "Resampling", _PILImage), "NEAREST", 0
+                    )
+                    padded = padded.resize((padded.width * 2, padded.height * 2), resample)
+                info = _try(padded)
+                if info:
+                    return info
+        except Exception:
+            pass
         return None
+
+    @staticmethod
+    def scan_qr_from_image(img) -> QRInfo | None:
+        """Decode a CSP Companion QR code directly from a PIL Image."""
+        if img is None:
+            return None
+        try:
+            from pyzbar.pyzbar import decode as zbar_decode
+        except ImportError:
+            _log("QR image decode skipped: install pyzbar")
+            return None
+        try:
+            return CSPCompanionSync._decode_qr_from_image(img, zbar_decode)
+        except Exception as exc:
+            _log(f"QR image decode error: {exc}")
+            return None
+
+    @staticmethod
+    def scan_qr_from_hwnd(hwnd: int) -> QRInfo | None:
+        """Capture a specific Win32 window bitmap via PrintWindow and scan for QR.
+
+        Captures without hiding Colorink windows or waiting for DWM repaints,
+        dramatically shrinking the capture latency for short-lived CSP dialogs.
+        Returns ``None`` on non-Windows, invalid HWNDs, blank captures, or miss.
+        """
+        if sys.platform != "win32" or not hwnd:
+            return None
+        try:
+            from PIL import Image
+            from pyzbar.pyzbar import decode as zbar_decode
+        except ImportError:
+            return None
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+            return None
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        class _BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", ctypes.c_uint32),
+                ("biWidth", ctypes.c_int32),
+                ("biHeight", ctypes.c_int32),
+                ("biPlanes", ctypes.c_uint16),
+                ("biBitCount", ctypes.c_uint16),
+                ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32),
+                ("biXPelsPerMeter", ctypes.c_int32),
+                ("biYPelsPerMeter", ctypes.c_int32),
+                ("biClrUsed", ctypes.c_uint32),
+                ("biClrImportant", ctypes.c_uint32),
+            ]
+
+        rect = _RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w < 50 or h < 50 or w > 4096 or h > 4096:
+            return None
+
+        win_dc = None
+        mem_dc = None
+        bmp = None
+        old_obj = None
+        try:
+            win_dc = user32.GetWindowDC(hwnd)
+            if not win_dc:
+                return None
+            mem_dc = gdi32.CreateCompatibleDC(win_dc)
+            if not mem_dc:
+                return None
+            bmp = gdi32.CreateCompatibleBitmap(win_dc, w, h)
+            if not bmp:
+                return None
+            old_obj = gdi32.SelectObject(mem_dc, bmp)
+            # PW_RENDERFULLCONTENT (0x2) captures DWM-composited/WebView content too.
+            ok = bool(user32.PrintWindow(hwnd, mem_dc, 0x00000002))
+            if not ok:
+                ok = bool(user32.PrintWindow(hwnd, mem_dc, 0))
+            if not ok:
+                return None
+
+            bmi = _BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bmi.biWidth = w
+            bmi.biHeight = -h  # top-down DIB
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biCompression = 0  # BI_RGB
+            buf = ctypes.create_string_buffer(w * h * 4)
+            lines = gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+            if lines <= 0:
+                return None
+            img = Image.frombytes("RGB", (w, h), buf.raw, "raw", "BGRX")
+            return CSPCompanionSync._decode_qr_from_image(img, zbar_decode)
+        except Exception as exc:
+            _log(f"PrintWindow QR scan skipped: {exc}")
+            return None
+        finally:
+            if mem_dc and old_obj:
+                try:
+                    gdi32.SelectObject(mem_dc, old_obj)
+                except Exception:
+                    pass
+            if bmp:
+                try:
+                    gdi32.DeleteObject(bmp)
+                except Exception:
+                    pass
+            if mem_dc:
+                try:
+                    gdi32.DeleteDC(mem_dc)
+                except Exception:
+                    pass
+            if win_dc:
+                try:
+                    user32.ReleaseDC(hwnd, win_dc)
+                except Exception:
+                    pass
 
     @staticmethod
     def scan_qr_code(
@@ -583,11 +802,41 @@ class CSPCompanionSync:
                 self._disconnect()
 
         try:
-            _log(f"Connecting to {self._host}:{self._port}...")
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._sock = sock
-            sock.settimeout(1.2)
-            sock.connect((self._host, self._port))
+            candidates: list[str] = [self._host]
+            extra_hosts = getattr(self, "_candidate_hosts", None) or []
+            if extra_hosts and self._host in extra_hosts:
+                for cand in extra_hosts:
+                    if cand and cand not in candidates:
+                        candidates.append(cand)
+
+            sock: socket.socket | None = None
+            last_exc: Exception | None = None
+            per_host_timeout = 0.8 if len(candidates) > 1 else 1.2
+            for cand_host in candidates:
+                if getattr(self, "_aborting", False):
+                    self._disconnect()
+                    return False
+                _log(f"Connecting to {cand_host}:{self._port}...")
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self._sock = s
+                s.settimeout(per_host_timeout)
+                try:
+                    s.connect((cand_host, self._port))
+                    self._host = cand_host
+                    sock = s
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                    if self._sock is s:
+                        self._sock = None
+                    continue
+
+            if sock is None:
+                raise last_exc or OSError("connect failed")
             if getattr(self, "_aborting", False):
                 self._disconnect()
                 return False
