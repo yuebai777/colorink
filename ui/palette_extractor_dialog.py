@@ -72,6 +72,7 @@ class PaletteExtractorDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("PaletteExtractorDialog")
         self.setWindowTitle(i18n.tr("从图片 / 剪贴板提取色板"))
         self.setAcceptDrops(True)
         self.resize(520, 400)

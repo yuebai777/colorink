@@ -388,10 +388,13 @@ class OnboardingDialog(QDialog):
 
 
 def _style(dark):
+    from ui.dialog_theme import dialog_qss
+
     bg, card, ink, hint, border, tint, link = (
         ("#191e28", "#242d3a", "#f3f6fa", "#abb9cd", "#414e62", "#213857", "#95bffa")
         if dark else ("#ffffff", "#f2f6fc", "#19283e", "#53657d", "#d6e0ec", "#eaf2ff", "#185db8")
     )
+    dialogs = dialog_qss(bg=bg, bar_bg=card, accent="#2169ce", font_size=13)
     return f"""
         QFrame#GuideSurface {{background:{bg}; border-radius:18px; border:1px solid {border};}}
         QWidget#Body, QDialog#DrawingPicker, QScrollArea,
@@ -420,4 +423,5 @@ def _style(dark):
         QPushButton:disabled {{color:{hint};}}
         QLabel#StatusDanger, QLabel#StatusWarning {{color:{"#ff9999" if dark else "#ae2b35"};}}
         QPushButton[hotkeyConflict="true"] {{border-color:#de5252;}}
+        {dialogs}
     """

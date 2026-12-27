@@ -349,6 +349,8 @@ class PresetsPage(QWidget):
 
     def refresh(self):
         """Read the current main.cfg (which may have been replaced), language and theme."""
+        from ui.dialog_theme import dialog_qss
+
         cfg = self._main.cfg
         theme = workspace_theme(self._main)
         bg = theme["bg"]
@@ -369,6 +371,7 @@ class PresetsPage(QWidget):
             #presetGrid QPushButton[destructive="true"]:hover {{ color: {danger};
                 background: {blend_colors(bg, readable_ink(danger), .35)}; border-color: {danger}; }}
             {vertical_scrollbar_qss(theme['groove_border'], theme['muted'])}
+            {dialog_qss(bg=bg, bar_bg=theme['bar_bg'], accent=theme['accent'], font_size=12)}
         """)
         for button, text in ((self._save_button, _tr("保存当前工作区", "Save workspace")),
                              (self._import_button, _tr("导入", "Import"))):

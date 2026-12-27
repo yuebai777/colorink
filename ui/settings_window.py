@@ -208,6 +208,8 @@ class SettingsWindow(QDialog):
         font_factor = self.sidebar.cfg.get("fontSize", 100) / 100.0
         font_size = int(11 * font_factor)
 
+        from ui.dialog_theme import dialog_qss
+
         self.setStyleSheet(f"""
             SettingsWindow {{
                 background-color: {bar_bg};
@@ -217,6 +219,7 @@ class SettingsWindow(QDialog):
                 font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
                 font-size: {font_size}px;
             }}
+            {dialog_qss(bg=bg, bar_bg=bar_bg, accent=c["accent"], font_size=max(12, font_size + 1))}
         """)
         self._title_bar.apply_theme(bg, text, border, bar_bg)
 

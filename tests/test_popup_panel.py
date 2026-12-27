@@ -816,3 +816,208 @@ def test_popup_rapid_toggle_with_animations_leaves_no_stale_state(qapp, monkeypa
         transitions.set_animation_mode(prev_mode)
         host.hide()
         host.deleteLater()
+
+
+def test_popup_shield_excludes_taskbar_and_disposes_on_tray_menu(qapp, monkeypatch):
+    """PopupClickShield must not cover the taskbar strip and must tear down on tray menu show."""
+    from PyQt6.QtWidgets import QMenu
+
+    screen = qapp.primaryScreen()
+    full_rect = QRect(0, 0, 1920, 1080)
+    avail_rect = QRect(0, 0, 1920, 1032)  # 48px docked taskbar at bottom
+    monkeypatch.setattr(screen, "geometry", lambda: full_rect)
+    monkeypatch.setattr(screen, "availableGeometry", lambda: avail_rect)
+
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    host.tray_icon = SimpleNamespace(setContextMenu=lambda _m: None)
+    host._build_tray_menu()
+    host.show()
+    qapp.processEvents()
+
+    assert host.toggle_popup_target(MAIN_POPUP_TARGET, avail_rect.center()) is True
+    shield = next(w for w in host._active_popup.shield.windows if w.screen() == screen)
+    assert shield.isVisible()
+
+    # The bottom taskbar / system-tray zone must stay uncovered by the shield.
+    tray_pt = QPoint(1880, 1060)
+    covered = shield.geometry().contains(tray_pt) and (
+        shield.mask().isEmpty() or shield.mask().contains(shield.mapFromGlobal(tray_pt))
+    )
+    assert not covered, "PopupClickShield must not cover the taskbar / system tray strip"
+
+    # Right-clicking the tray icon opens tray_menu (aboutToShow): active popup
+    # and its shield must dismiss/dispose immediately so the menu stays clickable.
+    assert isinstance(host.tray_menu, QMenu)
+    host.tray_menu.aboutToShow.emit()
+    qapp.processEvents()
+    assert host._active_popup is None
+    assert not shield.isVisible()
+    host.hide()
+
+
+def test_popup_shield_disarm_handles_nobutton_tablet_release_leave_proximity_and_tray(
+    qapp, monkeypatch
+):
+    """A disarming shield must never strand the user with a 30s unmasked screen overlay."""
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    host.tray_icon = SimpleNamespace(setContextMenu=lambda _m: None)
+    host._build_tray_menu()
+    host.show()
+    qapp.processEvents()
+
+    screen = qapp.primaryScreen()
+    center = screen.availableGeometry().center()
+    outside = QPoint(10, 10)
+
+    def _tablet(window, kind, pos, button, buttons):
+        event = QTabletEvent(
+            kind,
+            QPointingDevice.primaryPointingDevice(),
+            QPointF(pos),
+            QPointF(window.mapToGlobal(pos)),
+            0.5 if kind != QEvent.Type.TabletRelease else 0.0,
+            0, 0, 0, 0, 0,
+            Qt.KeyboardModifier.NoModifier,
+            button,
+            buttons,
+        )
+        event.ignore()
+        qapp.sendEvent(window, event)
+        return event
+
+    from PyQt6 import sip
+
+    # 1) Pen barrel-button press (RightButton) followed by Qt6 Windows TabletRelease(NoButton).
+    assert host.toggle_popup_target(MAIN_POPUP_TARGET, center) is True
+    shield = next(w for w in host._active_popup.shield.windows if w.screen() == screen)
+    _tablet(shield, QEvent.Type.TabletPress, outside,
+            Qt.MouseButton.RightButton, Qt.MouseButton.RightButton)
+    qapp.processEvents()
+    assert host._active_popup is None
+    assert not sip.isdeleted(shield) and shield.isVisible()
+    _tablet(shield, QEvent.Type.TabletRelease, outside,
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    qapp.processEvents()
+    assert sip.isdeleted(shield) or not shield.isVisible(), (
+        "TabletRelease(NoButton) must close a pending pen release"
+    )
+
+    # 2) Pen leaves digitizer proximity without delivering TabletRelease -> fail open.
+    assert host.toggle_popup_target(MAIN_POPUP_TARGET, center) is True
+    shield2 = next(w for w in host._active_popup.shield.windows if w.screen() == screen)
+    _tablet(shield2, QEvent.Type.TabletPress, outside,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton)
+    qapp.processEvents()
+    assert not sip.isdeleted(shield2) and shield2.isVisible()
+    _tablet(shield2, QEvent.Type.TabletLeaveProximity, outside,
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton)
+    qapp.processEvents()
+    assert sip.isdeleted(shield2) or not shield2.isVisible(), (
+        "TabletLeaveProximity must dispose a disarming pen shield"
+    )
+
+    # 3) A lingering disarming shield must be torn down when tray_menu opens.
+    assert host.toggle_popup_target(MAIN_POPUP_TARGET, center) is True
+    shield3 = next(w for w in host._active_popup.shield.windows if w.screen() == screen)
+    QTest.mousePress(shield3, Qt.MouseButton.LeftButton, pos=outside)
+    qapp.processEvents()
+    assert host._active_popup is None
+    assert not sip.isdeleted(shield3) and shield3.isVisible()
+    host.tray_menu.aboutToShow.emit()
+    qapp.processEvents()
+    assert sip.isdeleted(shield3) or not shield3.isVisible(), (
+        "Opening tray_menu must dispose lingering disarming shields"
+    )
+    host.hide()
+
+
+def test_popup_shield_auto_refreshes_mask_when_in_panel_menu_opens(qapp):
+    """Showing an in-panel QMenu while PopupClickShield is active must punch a hole automatically."""
+    from PyQt6.QtWidgets import QMenu
+
+    host = _PopupHarness({"popupBlockOutsideClick": True})
+    center = qapp.primaryScreen().availableGeometry().center()
+    host.toggle_popup_target(MAIN_POPUP_TARGET, center)
+    shield = next(
+        w for w in host._active_popup.shield.windows
+        if w.screen() == qapp.primaryScreen()
+    )
+    menu = QMenu(host)
+    menu.addAction("Copy")
+    menu_pos = shield.mapToGlobal(QPoint(40, 40))
+    menu.popup(menu_pos)
+    qapp.processEvents()
+    menu_center = shield.mapFromGlobal(menu.frameGeometry().center())
+    assert not shield.mask().contains(menu_center), (
+        "PopupClickShield must automatically carve out a newly opened QMenu"
+    )
+    menu.close()
+    menu.deleteLater()
+    qapp.processEvents()
+    host.dismiss_active_popup()
+    host.hide()
+
+
+def test_focus_guard_skips_popup_menus_and_popup_shield(qapp, monkeypatch):
+    """Stylus events on QMenu / PopupClickShield must not restore focus and close menus."""
+    from PyQt6.QtWidgets import QMenu
+    from ui.window import layout as layout_mod
+    from ui.window.popup_shield import _ShieldWindow
+
+    calls = []
+
+    class _RecGuard:
+        def capture(self):
+            calls.append("capture")
+            return True
+
+        def capture_drawing_app_fallback(self):
+            calls.append("fallback")
+
+        def restore(self):
+            calls.append("restore")
+
+    monkeypatch.setattr(layout_mod, "focus_guard", _RecGuard())
+
+    class _FilterHost(layout_mod.LayoutMixin, QWidget):
+        def __init__(self):
+            super().__init__()
+            self.cfg = {}
+            self.resizing = False
+            self._slider_pen_up = None
+            self._slider_pen_down = None
+
+        def _slider_pen_release(self, _w, _ev):
+            return False
+
+        def _is_slider_pen_mouse_echo(self, _w, _ev):
+            return False
+
+        def _maybe_handle_local_view_tablet(self, _ev):
+            return False
+
+    host = _FilterHost()
+    menu = QMenu(host)
+    menu.addAction("Quit")
+    shield_win = _ShieldWindow(host)
+
+    for widget in (menu, shield_win):
+        for kind in (QEvent.Type.TabletPress, QEvent.Type.TabletRelease):
+            ev = QTabletEvent(
+                kind,
+                QPointingDevice.primaryPointingDevice(),
+                QPointF(5, 5),
+                QPointF(5, 5),
+                0.5 if kind == QEvent.Type.TabletPress else 0.0,
+                0, 0, 0, 0, 0,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton if kind == QEvent.Type.TabletPress else Qt.MouseButton.NoButton,
+            )
+            host.eventFilter(widget, ev)
+
+    assert calls == [], f"focus_guard must not run for QMenu or _ShieldWindow, got {calls}"
+    menu.deleteLater()
+    shield_win.deleteLater()
+    host.deleteLater()
+

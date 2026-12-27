@@ -359,6 +359,9 @@ class HotkeyMixin:
                     _logger.debug("pickKey ignored: cursor over taskbar/tray/shell UI")
                     return
                 # Even minimum-alpha input surfaces can tint the picker snapshot.
+                dispose_lingering = getattr(self, "_dispose_lingering_popup_shields", None)
+                if callable(dispose_lingering):
+                    dispose_lingering()
                 active = getattr(self, "_active_popup", None)
                 if active is not None and active.shield is not None:
                     active.shield.hide()

@@ -133,6 +133,12 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         config.save_hotkey_config(self.cfg)
         self.refresh_slider_visibility_and_order()
 
+    def _on_panel_split_resized(self, tree):
+        record = getattr(self, "save_panel_layout", None)
+        if callable(record):
+            record(tree)
+            config.save_hotkey_config(self.cfg)
+
     def _on_panel_tab_changed(self, idx: int):
         record = getattr(self, "save_panel_layout", None)
         if callable(record):
@@ -342,9 +348,11 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         # LAB or next tab), used to deduplicate the tablet + synthetic-mouse
         # event pair.
         self._last_local_view_ts = 0.0
+        self._has_app_event_filter = False
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self)
+            self._has_app_event_filter = True
         # Deferred background update check → tray notification, not a modal.
         self._startup_update_checked = False
         self._pending_update = None
@@ -612,6 +620,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self.sliders_layout.addWidget(self.panel_host)
         self.panel_host.mount_changed.connect(self._panel_mount_changed)
         self.panel_host.rearranged.connect(self._panel_rearranged)
+        self.panel_host.split_resized.connect(self._on_panel_split_resized)
         self.panel_host.tab_changed.connect(self._on_panel_tab_changed)
         # A grip dragged clear of every host means "give it its own window".
         self.panel_host.float_requested.connect(self.float_panel)

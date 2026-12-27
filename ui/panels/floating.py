@@ -316,6 +316,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         # Seed the leaf without asking the provider to adopt any widgets yet.
         self.panel_host._tree = self._tree
         self.panel_host.rearranged.connect(self._on_host_rearranged)
+        self.panel_host.split_resized.connect(self._on_host_split_resized)
         self.panel_host.tab_changed.connect(self._on_host_tab_changed)
         self.panel_host.mount_finished.connect(self._sync_body_fill_policy)
         # A rebuild detaches and re-adopts every panel; the window decides its
@@ -655,6 +656,10 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         # panels move into a tab that shows only one page): follow the
         # content down as well, so no ghost band is left behind.
         self.adjust_size_for_content(shrink=True)
+        self.geometry_changed.emit(self.panel_id)
+
+    def _on_host_split_resized(self, new_tree):
+        self._tree = new_tree
         self.geometry_changed.emit(self.panel_id)
 
     def current_panel_id(self) -> str | None:

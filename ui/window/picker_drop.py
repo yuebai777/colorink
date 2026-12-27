@@ -98,6 +98,7 @@ class PickerDropController(QObject):
         host.set_allow_external_drops(True)
         host.set_external_drop_filter(self._can_host_accept_external)
         host.rearranged.connect(lambda tree, s=slot: self._on_host_rearranged(s, tree))
+        host.split_resized.connect(lambda _tree, s=slot: self._on_host_split_resized(s))
         host.tab_changed.connect(lambda idx, s=slot: self._on_host_tab_changed(s, idx))
         host.mount_changed.connect(lambda s=slot: self._on_host_mount_changed(s))
         host.float_requested.connect(self._on_dock_float_requested)
@@ -1350,6 +1351,13 @@ class PickerDropController(QObject):
         QTimer.singleShot(0, lambda h=host: self.deduplicate_hosts(h))
         self.sync_docks()
         self._finalize_arrangement(touched_wheel=any(registry.is_wheel_panel(p) for p in new_tree.panels()))
+
+    def _on_host_split_resized(self, _slot: str) -> None:
+        self.save_into_config()
+        cfg = getattr(self.owner, "cfg", None)
+        if isinstance(cfg, dict):
+            from core import config
+            config.save_hotkey_config(cfg)
 
     def _on_host_tab_changed(self, slot: str, _idx: int) -> None:
         if slot == SLOT_CENTER:

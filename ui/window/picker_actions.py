@@ -1298,6 +1298,9 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         mounted = None
         existing_saved = None
         if host is not None:
+            flush = getattr(host, "flush_pending_split_resize", None)
+            if callable(flush):
+                flush()
             # A return from a float may target the primary slot now and a
             # column slot in the next preset. Never inherit the old host mask.
             host.set_floating_panels(placement.off_main, remount=False)

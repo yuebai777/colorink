@@ -1941,20 +1941,53 @@ class LayoutMixin:
             if kind == QEvent.Type.TabletPress and isinstance(watched, QWidget):
                 self._slider_pen_up = None
                 self._slider_pen_down = None
-                if (isinstance(watched, (GradientSlider, LabSlider))
-                        and event.button() == Qt.MouseButton.LeftButton):
-                    self._slider_pen_down = weakref.ref(watched)
-                    _pen_debug("slider pen down", type(watched).__name__)
-                if not focus_guard.capture():
-                    fallback = getattr(focus_guard, "capture_drawing_app_fallback", None)
-                    if callable(fallback):
-                        fallback()
+                win = watched.window()
+                is_popup_or_shield = (
+                    type(watched).__name__ == "_ShieldWindow"
+                    or (win is not None
+                        and (win.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Popup)
+                    or QApplication.activePopupWidget() is not None
+                )
+                if not is_popup_or_shield:
+                    if (isinstance(watched, (GradientSlider, LabSlider))
+                            and event.button() == Qt.MouseButton.LeftButton):
+                        self._slider_pen_down = weakref.ref(watched)
+                        _pen_debug("slider pen down", type(watched).__name__)
+                    if not focus_guard.capture():
+                        fallback = getattr(focus_guard, "capture_drawing_app_fallback", None)
+                        if callable(fallback):
+                            fallback()
             elif kind == QEvent.Type.TabletRelease and isinstance(watched, QWidget):
                 self._slider_pen_down = None
-                if not self._slider_pen_release(watched, event):
+                win = watched.window()
+                is_popup_or_shield = (
+                    type(watched).__name__ == "_ShieldWindow"
+                    or (win is not None
+                        and (win.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Popup)
+                    or QApplication.activePopupWidget() is not None
+                )
+                if not is_popup_or_shield and not self._slider_pen_release(watched, event):
                     focus_guard.restore()
             elif kind == QEvent.Type.TabletLeaveProximity:
                 self._slider_pen_down = None
+                lingering = getattr(self, "_lingering_shields", None)
+                if lingering:
+                    for shield in list(lingering):
+                        pending = getattr(shield, "_pending_release", None)
+                        if pending is not None and pending[0] == QEvent.Type.TabletRelease:
+                            shield.dispose()
+            if (kind in (QEvent.Type.Show, QEvent.Type.Hide,
+                         QEvent.Type.Resize, QEvent.Type.Move)
+                    and isinstance(watched, QWidget)
+                    and (watched.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Popup):
+                active_popup = getattr(self, "_active_popup", None)
+                shield = getattr(active_popup, "shield", None) if active_popup is not None else None
+                if shield is not None:
+                    is_hide = kind == QEvent.Type.Hide
+                    shield.refresh(
+                        active_popup=None if is_hide else watched,
+                        exclude_popup=watched if is_hide else None,
+                    )
             elif (kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
                            QEvent.Type.MouseButtonRelease, QEvent.Type.MouseMove)
                   and isinstance(watched, (GradientSlider, LabSlider))

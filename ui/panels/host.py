@@ -13,6 +13,7 @@ import weakref
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QSizePolicy,
     QSplitter,
@@ -79,6 +80,7 @@ class PanelHost(QWidget):
     #: the transient detach/adopt of a rebuild is over.
     mount_finished = pyqtSignal()
     rearranged = pyqtSignal(object)
+    split_resized = pyqtSignal(object)
     tab_changed = pyqtSignal(int)
     #: Explicit float requests only, never a fallback for a cancelled drag.
     float_requested = pyqtSignal(str)
@@ -90,6 +92,13 @@ class PanelHost(QWidget):
         self._provider = provider
         self._tree = default_tree()
         self._splitters: list[tuple[QSplitter, Split]] = []
+        self._splitter_meta: dict[QSplitter, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+        self._split_handles: set[QWidget] = set()
+        self._split_resize_dirty = False
+        self._split_resize_timer = QTimer(self)
+        self._split_resize_timer.setSingleShot(True)
+        self._split_resize_timer.setInterval(150)
+        self._split_resize_timer.timeout.connect(self.flush_pending_split_resize)
         self._tabs: list[tuple[QTabWidget, Tabs]] = []
         self._stacks: list[tuple[QWidget, Split]] = []
         self._wrappers: list[QWidget] = []
@@ -195,7 +204,12 @@ class PanelHost(QWidget):
         if not self._drag_enabled and self._frames:
             self._release_frames()
         self._detach_mounted()
+        if self._split_resize_timer.isActive():
+            self._split_resize_timer.stop()
+        self._split_resize_dirty = False
         self._splitters.clear()
+        self._splitter_meta.clear()
+        self._split_handles.clear()
         self._tabs.clear()
         self._tab_pending.clear()
         self._stacks.clear()
@@ -328,6 +342,7 @@ class PanelHost(QWidget):
         margin = max(0, int(margin))
         if margin == self._non_picker_side_margin:
             return
+        self.flush_pending_split_resize()
         self._non_picker_side_margin = margin
         if self._mounted:
             self.set_tree(self._tree)
@@ -378,19 +393,20 @@ class PanelHost(QWidget):
         # matching PickerTabBar.
         return False
 
-    def _build(self, node, *, apply_side_margin: bool = True) -> QWidget | None:
+    def _build(self, node, *, apply_side_margin: bool = True,
+               _path: tuple[int, ...] = ()) -> QWidget | None:
         pad = self._non_picker_side_margin if apply_side_margin else 0
         if pad > 0 and not self._contains_picker_leaf(node):
             if isinstance(node, Split) and not node.resizable:
                 children = [
-                    self._build(child, apply_side_margin=False)
-                    for child in node.children
+                    self._build(child, apply_side_margin=False, _path=_path + (i,))
+                    for i, child in enumerate(node.children)
                 ]
                 children = [child for child in children if child is not None]
                 if not children:
                     return None
                 return self._build_stack(node, children, side_pad=pad)
-            built = self._build(node, apply_side_margin=False)
+            built = self._build(node, apply_side_margin=False, _path=_path)
             if built is None:
                 return None
             wrapper = QWidget(self)
@@ -407,7 +423,7 @@ class PanelHost(QWidget):
         if isinstance(node, Tabs):
             return self._build_tabs(node, apply_side_margin=apply_side_margin)
         if isinstance(node, Split):
-            return self._build_split(node, apply_side_margin=apply_side_margin)
+            return self._build_split(node, apply_side_margin=apply_side_margin, _path=_path)
         return None
 
     def _is_excluded(self, panel_id: str) -> bool:
@@ -752,16 +768,23 @@ class PanelHost(QWidget):
                 or all(pid.startswith(registry.SLIDER_PREFIX) for pid in ids))
 
     def _build_split(self, node: Split, *,
-                     apply_side_margin: bool = True) -> QWidget | None:
-        children = [self._build(child, apply_side_margin=apply_side_margin)
-                    for child in node.children]
-        children = [child for child in children if child is not None]
-        if not children:
+                     apply_side_margin: bool = True,
+                     _path: tuple[int, ...] = ()) -> QWidget | None:
+        mounted: list[tuple[int, QWidget]] = []
+        for idx, child in enumerate(node.children):
+            widget = self._build(
+                child, apply_side_margin=apply_side_margin, _path=_path + (idx,)
+            )
+            if widget is not None:
+                mounted.append((idx, widget))
+        if not mounted:
             return None
+        children = [widget for _, widget in mounted]
         if not node.resizable:
             return self._build_stack(node, children)
         if len(children) == 1:
             return children[0]
+        mounted_indices = tuple(idx for idx, _ in mounted)
         splitter = QSplitter(
             _ORIENTATION.get(node.orientation, Qt.Orientation.Vertical), self)
         splitter.setChildrenCollapsible(False)
@@ -770,26 +793,134 @@ class PanelHost(QWidget):
             splitter.setStretchFactor(
                 i, 1 if self._widget_fills_holder(child) else 0,
             )
-        if node.sizes and len(node.sizes) == len(children):
-            total = sum(node.sizes) or 1.0
-            splitter.setSizes([max(1, int(1000 * size / total)) for size in node.sizes])
-        elif self._equal_width_row(node):
-            splitter.setSizes([1000] * len(children))
-        else:
-            horizontal = node.orientation == HORIZONTAL
-            hints = []
-            for child in children:
-                if horizontal:
-                    hint = max(1, int(child.sizeHint().width()),
-                               int(child.minimumSizeHint().width()))
-                else:
-                    hint = max(1, int(child.sizeHint().height()),
-                               int(child.minimumSizeHint().height()))
-                hints.append(hint)
-            splitter.setSizes(hints)
+        applied_saved = False
+        if node.sizes and len(node.sizes) == len(node.children):
+            sub_sizes = [node.sizes[idx] for idx in mounted_indices]
+            sub_total = sum(sub_sizes)
+            if sub_total > 0:
+                splitter.setSizes(
+                    [max(1, round(10000 * size / sub_total)) for size in sub_sizes]
+                )
+                applied_saved = True
+        if not applied_saved:
+            if self._equal_width_row(node):
+                splitter.setSizes([10000] * len(children))
+            else:
+                horizontal = node.orientation == HORIZONTAL
+                hints = []
+                for child in children:
+                    if horizontal:
+                        hint = max(1, int(child.sizeHint().width()),
+                                   int(child.minimumSizeHint().width()))
+                    else:
+                        hint = max(1, int(child.sizeHint().height()),
+                                   int(child.minimumSizeHint().height()))
+                    hints.append(hint)
+                splitter.setSizes(hints)
+        splitter.splitterMoved.connect(
+            lambda _pos, _idx, sp=splitter: self._on_splitter_moved(sp)
+        )
+        for handle_idx in range(1, len(children)):
+            handle = splitter.handle(handle_idx)
+            if handle is not None:
+                handle.installEventFilter(self)
+                self._split_handles.add(handle)
         self._splitters.append((splitter, node))
+        self._splitter_meta[splitter] = (_path, mounted_indices)
         self._style_splitter(splitter, node)
         return splitter
+
+    @staticmethod
+    def _replace_split_sizes(
+        node,
+        path: tuple[int, ...],
+        new_sizes: tuple[float, ...],
+        mapping: dict[int, Split],
+    ):
+        if not path:
+            if isinstance(node, Split):
+                updated = Split(
+                    node.orientation, node.children, new_sizes,
+                    node.resizable, node.spacing, node.margins,
+                )
+                mapping[id(node)] = updated
+                return updated
+            return node
+        if isinstance(node, Split):
+            idx = path[0]
+            if 0 <= idx < len(node.children):
+                children = list(node.children)
+                children[idx] = PanelHost._replace_split_sizes(
+                    children[idx], path[1:], new_sizes, mapping
+                )
+                updated = Split(
+                    node.orientation, tuple(children), node.sizes,
+                    node.resizable, node.spacing, node.margins,
+                )
+                mapping[id(node)] = updated
+                return updated
+        return node
+
+    def _on_splitter_moved(self, splitter: QSplitter) -> None:
+        if self._mounting:
+            return
+        meta = self._splitter_meta.get(splitter)
+        if meta is None:
+            return
+        path, mounted_indices = meta
+        source = next((node for sp, node in self._splitters if sp is splitter), None)
+        if source is None:
+            return
+        live = splitter.sizes()
+        total = sum(live)
+        if total <= 0 or len(live) != len(mounted_indices) or any(v <= 0 for v in live):
+            return
+        if len(mounted_indices) == len(source.children):
+            new_sizes = tuple(v / total for v in live)
+        else:
+            count = len(source.children)
+            if source.sizes and len(source.sizes) == count and sum(source.sizes) > 0:
+                base_total = sum(source.sizes)
+                base = [s / base_total for s in source.sizes]
+            else:
+                base = [1.0 / count] * count
+            mounted_budget = sum(base[i] for i in mounted_indices)
+            if mounted_budget <= 0:
+                mounted_budget = len(mounted_indices) / count
+            for slot_i, px in zip(mounted_indices, live):
+                base[slot_i] = mounted_budget * (px / total)
+            norm = sum(base) or 1.0
+            new_sizes = tuple(s / norm for s in base)
+
+        mapping: dict[int, Split] = {}
+        self._tree = self._replace_split_sizes(self._tree, path, new_sizes, mapping)
+        self._splitters = [(sp, mapping.get(id(src), src)) for sp, src in self._splitters]
+        self._stacks = [(box, mapping.get(id(src), src)) for box, src in self._stacks]
+        self._split_resize_dirty = True
+        if QApplication.mouseButtons() == Qt.MouseButton.NoButton:
+            self.flush_pending_split_resize()
+        else:
+            self._split_resize_timer.start()
+
+    def flush_pending_split_resize(self) -> None:
+        """Emit split_resized immediately if a user splitter drag is waiting to persist."""
+        from PyQt6 import sip
+
+        if not self._split_resize_dirty:
+            timer = getattr(self, "_split_resize_timer", None)
+            if timer is not None and not sip.isdeleted(timer) and timer.isActive():
+                timer.stop()
+            return
+        timer = getattr(self, "_split_resize_timer", None)
+        if timer is not None and not sip.isdeleted(timer) and timer.isActive():
+            timer.stop()
+        self._split_resize_dirty = False
+        self.split_resized.emit(self.tree())
+
+    def hideEvent(self, event) -> None:
+        if getattr(self, "_split_resize_dirty", False):
+            self.flush_pending_split_resize()
+        super().hideEvent(event)
 
     @staticmethod
     def _widget_fills_holder(widget: QWidget | None) -> bool:
@@ -1302,6 +1433,9 @@ class PanelHost(QWidget):
         self._tab_pending.setdefault(bar, []).append((from_index, to_index))
 
     def eventFilter(self, obj, event):
+        if (obj in self._split_handles
+                and event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.TabletRelease)):
+            self.flush_pending_split_resize()
         if obj in self._tab_pending and event.type() == QEvent.Type.MouseButtonRelease:
             self._commit_tab_reorder(obj)
         # Qt can re-show every page of a freshly mounted tab stack while it is
@@ -1834,13 +1968,15 @@ class PanelHost(QWidget):
         if isinstance(node, Split):
             children = tuple(self._read(child) for child in node.children)
             sizes = node.sizes
-            for splitter, source in self._splitters:
-                if source is node:
-                    live = splitter.sizes()
-                    total = sum(live)
-                    if total > 0 and len(live) == len(children):
-                        sizes = tuple(value / total for value in live)
-                    break
+            # Split proportions are owned by the tree and updated on user
+            # splitter drags (_on_splitter_moved). Never scrape live
+            # QSplitter.sizes() passively here: hidden (100px), narrowed
+            # (min-width clamped), or child-hidden splitters report bogus
+            # 50/50 or 100/0 pixel widths that would corrupt saved ratios.
+            if sizes and len(sizes) == len(children):
+                total = sum(sizes)
+                if total > 0:
+                    sizes = tuple(value / total for value in sizes)
             return Split(node.orientation, children, sizes, node.resizable,
                          node.spacing, node.margins)
         if isinstance(node, Tabs):

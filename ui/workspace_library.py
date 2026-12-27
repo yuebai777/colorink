@@ -779,6 +779,8 @@ class ModuleLibrary(QWidget):
         self._theme = theme
         for heading in self._sections.values():
             heading.rule = QColor(theme["subtle_border"])
+        from ui.dialog_theme import dialog_qss
+
         self.setStyleSheet(f"""
             #moduleLibrary {{ background: {theme["bg"]}; }}
             QScrollArea, QLabel {{ background: transparent; color: {theme["channel_text"]}; }}
@@ -786,6 +788,7 @@ class ModuleLibrary(QWidget):
                            border: none; padding: 0 0 2px 0; }}
             QToolButton:hover, QToolButton:checked {{ color: {theme["accent"]}; }}
             {vertical_scrollbar_qss(theme["groove_border"], theme["channel_text"])}
+            {dialog_qss(bg=theme["bg"], bar_bg=theme["bar_bg"], accent=theme["accent"], font_size=12)}
         """)
 
     def refresh(self):

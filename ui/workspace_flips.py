@@ -706,6 +706,8 @@ class FlipEditor(QWidget):
             menu.deleteLater()
 
     def _theme(self, c):
+        from ui.dialog_theme import dialog_qss
+
         self.colors = c
         self.setStyleSheet(f'''
             #flipEditor, QScrollArea {{background: {c['bg']};}}
@@ -730,6 +732,7 @@ class FlipEditor(QWidget):
             #activeFace QPushButton#faceTitle {{background:{c['selected']};color:{c['selected_text']};}}
             QPushButton:hover, #addGroup:hover, #addMember:hover {{background:{c['hover']};color:{c['hover_text']};}}
             {vertical_scrollbar_qss(c['muted'], c['muted'])}
+            {dialog_qss(bg=c['bg'], bar_bg=c['bar_bg'], accent=c['accent'], font_size=12)}
         ''')
         self.icons.clear()
         for pid in registry.all_face_ids():

@@ -1272,10 +1272,13 @@ class ColorGroupsWidget(QWidget):
         return QSize(160, self._fixed_height_for_width(160))
 
     def _apply_widget_styles(self) -> None:
+        from ui.dialog_theme import dialog_qss
+
         bd = self._border.name()
         fg = self._text.name()
         ac = self._accent.name()
         r = self._radius
+        dlg_bg = self._bg.name() if self._bg.alpha() > 0 else ("#1e1e1e" if self._text.lightness() >= 128 else "#f5f5f5")
         qss = f"""
             QPushButton {{
                 background: transparent; color: {fg};
@@ -1292,6 +1295,7 @@ class ColorGroupsWidget(QWidget):
             QScrollBar::handle:vertical {{ background: {bd}; border-radius: 2px; min-height: 14px; }}
             QScrollBar::handle:vertical:hover {{ background: {ac}; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            {dialog_qss(bg=dlg_bg, accent=ac, font_size=12)}
         """
         self.setStyleSheet(qss)
 

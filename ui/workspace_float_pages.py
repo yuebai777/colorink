@@ -49,6 +49,8 @@ def _page_layout(page):
 
 
 def _style(page, main):
+    from ui.dialog_theme import dialog_qss
+
     c = workspace_theme(main)
     page.setStyleSheet(f'''
         #floatPage {{ background: {c['bg']}; }}
@@ -76,6 +78,7 @@ def _style(page, main):
         QPushButton:disabled, QSpinBox:disabled, QCheckBox:disabled {{
             background: {c['bg']}; color: {c['disabled']}; }}
         {vertical_scrollbar_qss(c['groove_border'], c['muted'])}
+        {dialog_qss(bg=c['bg'], bar_bg=c['bar_bg'], accent=c['accent'], font_size=12)}
     ''')
 
 

@@ -88,12 +88,25 @@ class PopupPanelMixin:
             return QPoint(active.orig_pos)
         return None
 
+    def _dispose_lingering_popup_shields(self) -> None:
+        """Immediately tear down any disarming click-shields awaiting release."""
+        lingering = getattr(self, "_lingering_shields", None)
+        if not lingering:
+            return
+        for shield in list(lingering):
+            try:
+                shield.dispose()
+            except Exception:
+                pass
+        lingering.clear()
+
     def toggle_popup_target(self, target_id: str, cursor_pos: QPoint | None = None) -> bool:
         """Toggle CSP-style pop-up at cursor for *target_id*."""
         win = self._resolve_popup_window(target_id)
         if self._is_popup_window_dead(win):
             return False
 
+        self._dispose_lingering_popup_shields()
         active = getattr(self, "_active_popup", None)
         if active is not None:
             if active.window is win:
@@ -137,8 +150,12 @@ class PopupPanelMixin:
             global_hotkeys.set_outside_click_watch_enabled(True)
         return True
 
-    def dismiss_active_popup(self, *, restore_pos: bool = True) -> bool:
+    def dismiss_active_popup(
+        self, *, restore_pos: bool = True, force_dispose_shield: bool = False
+    ) -> bool:
         """Dismiss the active pop-up, optionally snapping it back to its home pos."""
+        if force_dispose_shield:
+            self._dispose_lingering_popup_shields()
         active = getattr(self, "_active_popup", None)
         self._active_popup = None
         quick = getattr(self, "_inspection_quick_picker", None)
@@ -148,7 +165,10 @@ class PopupPanelMixin:
         if active is None:
             return False
         if active.shield is not None:
-            active.shield.disarm()
+            if force_dispose_shield:
+                active.shield.dispose()
+            else:
+                active.shield.disarm()
         win = active.window
         if restore_pos and not self._is_popup_window_dead(win):
             from ui.panels.transitions import (

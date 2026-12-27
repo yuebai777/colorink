@@ -7,6 +7,7 @@ from ui.settings.settings_helpers import (
     _ARROW_DOWN_LIGHT,
     _CHECKBOX_CHECK_ICON,
 )
+from ui.dialog_theme import dialog_qss
 from ui.theme_contrast import DARK_INK, muted_ink
 
 
@@ -444,4 +445,5 @@ def build_settings_stylesheet(c: dict, font_factor: float = 1.0) -> str:
         QScrollBar::sub-page:horizontal {{
             background: transparent;
         }}
+        {dialog_qss(bg=bg, bar_bg=barBg, accent=accent, font_size=max(12, font_size + 1))}
     """

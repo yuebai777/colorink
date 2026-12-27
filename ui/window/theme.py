@@ -25,6 +25,7 @@ from ui.chrome_opacity import (
     resolve_chrome_opacity,
     with_opacity,
 )
+from ui.dialog_theme import dialog_qss
 from ui import window_layout
 from ui.panels.drag import PanelTitleBar
 from ui.picker_panes import visible_picker_chrome_height
@@ -328,6 +329,11 @@ def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
     if picker_gap is not None:
         picker_gap.setFixedHeight(max(0, int(owner._floating_chrome.top_gap)))
     _apply_floating_panel_chrome(owner, owner._floating_chrome)
+    dialogs_css = dialog_qss(
+        bg=tokens["bg"],
+        bar_bg=tokens["bar_bg"],
+        font_size=max(12, int(tokens["lbl_font_size"]) + 1),
+    )
 
     _set_css(owner, f"""
         QWidget#CentralWidget {{
@@ -386,6 +392,7 @@ def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
             background: #eaeaea;
             border-color: #5a94e2;
         }}
+        {dialogs_css}
     """)
 
 

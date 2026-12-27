@@ -161,7 +161,7 @@ class TrayMixin:
         self.tray_full_quit_action = QAction(i18n.tr("完全退出（暂停联动）"), tray_menu)
         self.tray_full_quit_action.triggered.connect(self._finish_quit)
         tray_menu.addAction(self.tray_full_quit_action)
-        tray_menu.aboutToShow.connect(self._refresh_tray_quit_actions)
+        tray_menu.aboutToShow.connect(self._on_tray_menu_about_to_show)
         self._refresh_tray_quit_actions()
 
         quit_action = QAction(i18n.tr("退出"), tray_menu)
@@ -170,6 +170,21 @@ class TrayMixin:
 
         self.tray_menu = tray_menu
         self.tray_icon.setContextMenu(tray_menu)
+
+    def _on_tray_menu_about_to_show(self):
+        self._refresh_tray_quit_actions()
+        dismiss = getattr(self, "dismiss_active_popup", None)
+        if callable(dismiss):
+            dismiss(restore_pos=True, force_dispose_shield=True)
+        else:
+            dispose = getattr(self, "_dispose_lingering_popup_shields", None)
+            if callable(dispose):
+                dispose()
+        try:
+            from core.foreground import focus_guard
+            focus_guard.clear()
+        except Exception:
+            pass
 
     def _refresh_tray_quit_actions(self):
         self.tray_full_quit_action.setVisible(_can_wait_for_drawing_app(self.cfg))
