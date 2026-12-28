@@ -65,13 +65,13 @@ def fake_hook(monkeypatch):
 
 
 def test_native_dll_exposes_symmetric_swallow_api():
-    """The shipped DLL must export the drain API (a stale build must not be
-    silently trusted — the overlay probes for exactly these symbols)."""
+    """The shipped DLL must export the drain & keyboard swallow API."""
     assert os.path.isfile(_DLL_PATH), "core/picker_hook.dll is missing"
     dll = ctypes.CDLL(_DLL_PATH)
     for name in ("install", "uninstall", "uninstall_force", "pending",
                  "maintenance", "left_clicked", "right_clicked",
-                 "get_wheel_delta"):
+                 "get_wheel_delta", "is_key_down", "consume_key_pressed",
+                 "keyboard_hook_active"):
         assert hasattr(dll, name), f"picker_hook.dll is missing export {name}"
 
 
@@ -80,8 +80,99 @@ def test_dll_is_idle_when_no_hook_is_installed():
     dll = ctypes.CDLL(_DLL_PATH)
     dll.pending.restype = ctypes.c_int
     dll.maintenance.restype = ctypes.c_int
+    dll.keyboard_hook_active.restype = ctypes.c_int
+    dll.is_key_down.argtypes = [ctypes.c_int]
+    dll.is_key_down.restype = ctypes.c_int
+    dll.consume_key_pressed.argtypes = [ctypes.c_int]
+    dll.consume_key_pressed.restype = ctypes.c_int
     assert dll.pending() == 0
     assert dll.maintenance() == 0
+    assert dll.keyboard_hook_active() == 0
+    assert dll.is_key_down(0x46) == 0
+    assert dll.consume_key_pressed(0x46) == 0
+
+
+def test_dll_install_and_uninstall_activates_keyboard_hook():
+    """install() arms WH_KEYBOARD_LL alongside WH_MOUSE_LL; uninstall() cleans up."""
+    dll = ctypes.CDLL(_DLL_PATH)
+    dll.install.restype = ctypes.c_int
+    dll.uninstall.restype = None
+    dll.uninstall_force.restype = None
+    dll.keyboard_hook_active.restype = ctypes.c_int
+    dll.pending.restype = ctypes.c_int
+    dll.maintenance.restype = ctypes.c_int
+    try:
+        assert dll.install() == 1
+        assert dll.keyboard_hook_active() == 1
+        dll.uninstall()
+        assert dll.keyboard_hook_active() == 0
+        assert dll.pending() == 0
+        assert dll.maintenance() == 0
+    finally:
+        dll.uninstall_force()
+
+
+def test_overlay_reads_swallowed_keys_from_native_hook_when_async_state_is_zero(qapp, monkeypatch):
+    """When WH_KEYBOARD_LL swallows keys, GetAsyncKeyState may stay 0; the
+    overlay must read live held states and latched rising edges from the hook DLL."""
+    import win32con
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QCursor
+
+    class _FakeKeyboardHook:
+        def __init__(self):
+            self.down: set[int] = set()
+            self.pressed: set[int] = set()
+
+        def get_wheel_delta(self):
+            return 0
+
+        def left_clicked(self):
+            return 0
+
+        def right_clicked(self):
+            return 0
+
+        def uninstall(self):
+            pass
+
+        def keyboard_hook_active(self):
+            return 1
+
+        def is_key_down(self, vk: int) -> int:
+            return 1 if vk in self.down else 0
+
+        def consume_key_pressed(self, vk: int) -> int:
+            if vk in self.pressed:
+                self.pressed.remove(vk)
+                return 1
+            return 0
+
+    hook = _FakeKeyboardHook()
+    monkeypatch.setattr(cpo, "_hook_dll", hook)
+    monkeypatch.setattr(cpo, "_hook_has_keyboard", True)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda _vk: 0)
+    monkeypatch.setattr(QCursor, "pos", lambda: QPoint(100, 100))
+
+    overlay = ColorPickerOverlay(None)
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+    monkeypatch.setattr(overlay, "_resolve_shot_at", lambda _pos: None)
+
+    try:
+        overlay._active = True
+        # Fast tap on 'F' latched by hook -> toggles freeze ON
+        hook.pressed.add(0x46)
+        overlay._tick()
+        assert overlay._frozen is True
+
+        # Fast tap on Esc latched by hook -> exits picker even though GetAsyncKeyState==0
+        hook.pressed.add(win32con.VK_ESCAPE)
+        overlay._tick()
+        assert overlay.is_active is False
+    finally:
+        overlay.close()
 
 
 def test_release_hook_starts_drain_when_an_up_is_owed(qapp, fake_hook):

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import sys
 from pathlib import Path
@@ -39,6 +40,31 @@ ONEFILE_EXE = PROJECT_ROOT / "dist" / "Onefile" / "Colorink.exe"
 INSTALLER_EXE = PROJECT_ROOT / "dist" / "Installer" / "Colorink-Setup.exe"
 
 _DECL_RE = re.compile(r"_add_if_exists\('([^']+)'")
+REQUIRED_IMAGEFORMAT_PLUGINS = ("qjpeg.dll", "qwebp.dll", "qtiff.dll", "qgif.dll")
+
+
+def _required_sponsor_avatars() -> list[str]:
+    """Return bundled paths (`core/data/...`) for every avatar in sponsors.json."""
+    sponsors_path = PROJECT_ROOT / "core" / "data" / "sponsors.json"
+    if not sponsors_path.is_file():
+        return []
+    try:
+        doc = json.loads(sponsors_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in doc.get("sponsors", []) if isinstance(doc, dict) else []:
+        if not isinstance(entry, dict):
+            continue
+        av = str(entry.get("avatar") or "").strip().replace("\\", "/").lstrip("/")
+        if not av:
+            continue
+        rel = av if av.startswith("core/data/") else f"core/data/{av}"
+        if rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
 
 # 让 `import core.updater` 在任何入口下都可用。
 if str(PROJECT_ROOT) not in sys.path:
@@ -223,6 +249,13 @@ def check_onedir(resources: list[str]) -> None:
             _fail(f"onedir 产物缺少 _internal/{rel}")
     else:
         _ok(f"onedir _internal 含全部 {len(resources)} 个声明资源")
+    for dll in REQUIRED_IMAGEFORMAT_PLUGINS:
+        rel = f"PyQt6/Qt6/plugins/imageformats/{dll}"
+        if not (internal / rel).is_file():
+            _fail(f"onedir 产物缺少必需 Qt 图片插件：_internal/{rel}")
+    for rel in _required_sponsor_avatars():
+        if not (internal / rel).is_file():
+            _fail(f"onedir 产物缺少 sponsors.json 引用的头像：_internal/{rel}")
     total = sum(p.stat().st_size for p in ONEDIR_DIR.rglob("*") if p.is_file())
     print(f"         onedir 体积 {total / (1024 * 1024):.1f} MB")
 
@@ -242,6 +275,13 @@ def check_onefile(resources: list[str]) -> None:
             _fail(f"onefile 内嵌归档缺少 {rel}")
     else:
         _ok(f"onefile 内嵌归档含全部 {len(resources)} 个声明资源")
+    for dll in REQUIRED_IMAGEFORMAT_PLUGINS:
+        rel = f"PyQt6/Qt6/plugins/imageformats/{dll}"
+        if rel not in embedded:
+            _fail(f"onefile 内嵌归档缺少必需 Qt 图片插件：{rel}")
+    for rel in _required_sponsor_avatars():
+        if rel not in embedded:
+            _fail(f"onefile 内嵌归档缺少 sponsors.json 引用的头像：{rel}")
     print(f"         onefile 体积 {ONEFILE_EXE.stat().st_size / (1024 * 1024):.1f} MB")
 
 

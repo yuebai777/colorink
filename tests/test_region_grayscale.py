@@ -868,4 +868,200 @@ def test_region_grayscale_controller_forwards_present_mode(monkeypatch):
     assert ctrl.present_mode == "gdi"
 
 
+def test_build_monitor_maps_pairs_screens_by_geometry_not_raw_index(monkeypatch):
+    """When Qt screens() and native_dcomp screens disagree in order, each map keeps matching rect+dpr."""
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QGuiApplication
+    import core.dcomp_grayscale as dg
+    import ui.region_grayscale_selector as sel_mod
+
+    class FakeScreen:
+        def __init__(self, geo: QRect, dpr: float, name: str):
+            self._geo = geo
+            self._dpr = dpr
+            self._name = name
+
+        def geometry(self):
+            return self._geo
+
+        def devicePixelRatio(self):
+            return self._dpr
+
+        def name(self):
+            return self._name
+
+    # Qt reports: 0=DISPLAY1 (150%), 1=Wacom (125%, right), 2=DELL (100%, left portrait)
+    qt_display1 = FakeScreen(QRect(0, 0, 1707, 1067), 1.5, "DISPLAY1")
+    qt_wacom = FakeScreen(QRect(2560, 0, 2048, 1280), 1.25, "Wacom DTK168")
+    qt_dell = FakeScreen(QRect(-1440, 0, 1440, 2560), 1.0, "DELL P2423D")
+
+    class FakeApp(QGuiApplication):
+        pass
+
+    fake_app = FakeApp.__new__(FakeApp)
+    monkeypatch.setattr(sel_mod.QApplication, "instance", staticmethod(lambda: fake_app))
+    monkeypatch.setattr(FakeApp, "screens", lambda self: [qt_display1, qt_wacom, qt_dell])
+
+    # Native order has DELL at 1 and Wacom at 2 (swapped vs Qt!)
+    monkeypatch.setattr(
+        dg,
+        "enumerate_native_screens",
+        lambda dll=None: [
+            {"index": 0, "device": "\\\\.\\DISPLAY1", "name": "DISPLAY1", "rect": (0, 0, 2560, 1600)},
+            {"index": 1, "device": "\\\\.\\DISPLAY2", "name": "DELL P2423D", "rect": (-1440, 0, 1440, 2560)},
+            {"index": 2, "device": "\\\\.\\DISPLAY3", "name": "Wacom DTK168", "rect": (2560, 0, 2560, 1600)},
+        ],
+    )
+
+    maps = sel_mod.build_monitor_maps()
+    assert len(maps) == 3
+    # Index 1 must pair DELL's phys_rect with DELL's QScreen (dpr=1.0), NOT Wacom's (dpr=1.25)!
+    assert maps[1].phys_rect == (-1440, 0, 0, 2560)
+    assert maps[1].dpr == 1.0
+    assert maps[1].logical_geo == QRect(-1440, 0, 1440, 2560)
+    # Index 2 must pair Wacom's phys_rect with Wacom's QScreen (dpr=1.25), NOT DELL's!
+    assert maps[2].phys_rect == (2560, 0, 5120, 1600)
+    assert maps[2].dpr == 1.25
+    assert maps[2].logical_geo == QRect(2560, 0, 2048, 1280)
+
+
+def test_selector_per_monitor_surfaces_cover_all_mixed_dpi_screens_accurately(qapp, monkeypatch):
+    """Per-monitor surfaces must accurately draw, project, hit-test, move and delete on mixed-DPI monitors."""
+    from PyQt6.QtCore import QEvent, QRect, Qt
+    import ui.region_grayscale_selector as sel_mod
+    from ui.region_grayscale_selector import RegionGrayscaleSelector, _MonitorMap
+
+    # Exact mixed-DPI 3-monitor layout: Primary 150%, Right 175% portrait (neg Y), Left 125% (neg X)
+    m0 = _MonitorMap(0, (0, 0, 3840, 2160), QRect(0, 0, 2560, 1440), 1.5)
+    m1 = _MonitorMap(1, (3840, -140, 5440, 2420), QRect(3840, -140, 914, 1463), 1.75)
+    m2 = _MonitorMap(2, (-2560, 558, 0, 1998), QRect(-2560, 558, 2048, 1152), 1.25)
+
+    monkeypatch.setattr(sel_mod, "build_monitor_maps", lambda: [m0, m1, m2])
+
+    cur_phys = [0, 0]
+    monkeypatch.setattr(
+        RegionGrayscaleSelector,
+        "_physical_cursor_pos",
+        staticmethod(lambda _pt=None: (cur_phys[0], cur_phys[1])),
+    )
+
+    selector = RegionGrayscaleSelector(None)
+    try:
+        selector.start_selection(regions=[{"x": 688, "y": 233, "width": 2774, "height": 1590, "enabled": True}])
+        qapp.processEvents()
+
+        # Must create dedicated secondary surfaces (one per extra monitor), NOT one stretched window.
+        assert len(selector._extra_surfaces) == 2
+        s1, s2 = selector._extra_surfaces
+        assert selector.geometry() == m0.logical_geo
+        assert s1.geometry() == m1.logical_geo
+        assert s2.geometry() == m2.logical_geo
+
+        # 1. Draw a new region on Monitor 1 (175% portrait): physical (4000, 200) -> (5000, 1200)
+        cur_phys[:] = [4000, 200]
+        p1_start = selector._phys_to_surface_point(s1, 4000, 200)
+        s1.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, p1_start.x(), p1_start.y(), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        cur_phys[:] = [5000, 1200]
+        p1_end = selector._phys_to_surface_point(s1, 5000, 1200)
+        s1.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, p1_end.x(), p1_end.y(), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        s1.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, p1_end.x(), p1_end.y(), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+
+        assert len(selector._regions) == 2
+        r1 = selector._regions[1]
+        assert (r1["x"], r1["y"], r1["width"], r1["height"]) == (4000, 200, 1000, 1000)
+
+        # Projected local rect on Monitor 1 MUST sit inside s1.rect() at the exact pixel-proportional location!
+        lr1 = selector._phys_to_surface_rect(s1, r1["x"], r1["y"], r1["width"], r1["height"])
+        assert s1.rect().contains(lr1)
+        assert abs(lr1.x() - round((4000 - 3840) * s1.width() / 1600)) <= 1
+        assert abs(lr1.y() - round((200 - (-140)) * s1.height() / 2560)) <= 1
+        assert abs(lr1.width() - round(1000 * s1.width() / 1600)) <= 2
+        assert abs(lr1.height() - round(1000 * s1.height() / 2560)) <= 2
+        assert selector._hit_test_region(lr1.center(), surface=s1) == (1, "move")
+
+        # 2. Draw a new region on Monitor 2 (125% negative-X): physical (-2200, 700) -> (-800, 1500)
+        cur_phys[:] = [-2200, 700]
+        p2_start = selector._phys_to_surface_point(s2, -2200, 700)
+        s2.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, p2_start.x(), p2_start.y(), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        cur_phys[:] = [-800, 1500]
+        p2_end = selector._phys_to_surface_point(s2, -800, 1500)
+        s2.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, p2_end.x(), p2_end.y(), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        s2.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, p2_end.x(), p2_end.y(), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+
+        assert len(selector._regions) == 3
+        r2 = selector._regions[2]
+        assert (r2["x"], r2["y"], r2["width"], r2["height"]) == (-2200, 700, 1400, 800)
+        lr2 = selector._phys_to_surface_rect(s2, r2["x"], r2["y"], r2["width"], r2["height"])
+        assert s2.rect().contains(lr2)
+        assert abs(lr2.x() - round((-2200 - (-2560)) * s2.width() / 2560)) <= 1
+        assert abs(lr2.y() - round((700 - 558) * s2.height() / 1440)) <= 1
+
+        # Move region #2 on Monitor 2 by (+100, -50) physical px
+        cur_phys[:] = [-1500, 1100]
+        c2 = lr2.center()
+        s2.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, c2.x(), c2.y(), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        cur_phys[:] = [-1400, 1050]
+        s2.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, c2.x() + 80, c2.y() - 40, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
+        s2.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, c2.x() + 80, c2.y() - 40, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        assert (selector._regions[2]["x"], selector._regions[2]["y"]) == (-2100, 650)
+
+        # Right-clicking region #1 on Monitor 1 deletes it cleanly
+        s1.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, lr1.center().x(), lr1.center().y(), Qt.MouseButton.RightButton, Qt.MouseButton.RightButton))
+        assert len(selector._regions) == 2
+
+        selector.stop_selection()
+        assert not selector.isVisible()
+        assert not s1.isVisible()
+        assert not s2.isVisible()
+    finally:
+        selector.stop_selection()
+        selector.deleteLater()
+        qapp.processEvents()
+
+
+def test_live_selector_covers_all_physical_monitors_with_exact_hwnds(qapp):
+    """Live Windows verification: every monitor gets its own exact physical HWND matching its DPR."""
+    import ctypes
+    import ctypes.wintypes as wt
+    import sys
+    import pytest
+    from ui.region_grayscale_selector import RegionGrayscaleSelector, build_monitor_maps
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only")
+
+    maps = build_monitor_maps()
+    selector = RegionGrayscaleSelector(None)
+    try:
+        selector.start_selection()
+        qapp.processEvents()
+
+        surfaces = [selector, *selector._extra_surfaces]
+        assert len(surfaces) == len(maps)
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [("left", wt.LONG), ("top", wt.LONG), ("right", wt.LONG), ("bottom", wt.LONG)]
+
+        u32.GetWindowRect.argtypes = (wt.HWND, ctypes.POINTER(_RECT))
+        u32.GetWindowRect.restype = wt.BOOL
+
+        for m, surf in zip(maps, surfaces):
+            assert surf.geometry() == m.logical_geo
+            if qapp.platformName().lower() == "windows":
+                r = _RECT()
+                assert u32.GetWindowRect(wt.HWND(int(surf.winId())), ctypes.byref(r))
+                ml, mt, mr, mb = m.phys_rect
+                assert abs(r.left - ml) <= 2, f"Monitor {m.index}: left {r.left} != {ml}"
+                assert abs(r.top - mt) <= 2, f"Monitor {m.index}: top {r.top} != {mt}"
+                assert abs(r.right - mr) <= 2, f"Monitor {m.index}: right {r.right} != {mr}"
+                assert abs(r.bottom - mb) <= 2, f"Monitor {m.index}: bottom {r.bottom} != {mb}"
+    finally:
+        selector.stop_selection()
+        selector.deleteLater()
+        qapp.processEvents()
+
+
+
 

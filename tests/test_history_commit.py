@@ -364,6 +364,9 @@ class _StubPreviewBox:
     def set_compare_state(self, *args, **kwargs):
         pass
 
+    def update(self):
+        pass
+
 
 class _HistoryHost(ColorSlotsMixin, SyncMixin, HotkeyMixin, QWidget):
     def __init__(self, cfg: dict):
@@ -485,6 +488,48 @@ def test_stroke_mode_end_to_end_workflow_and_no_redundant_disk_writes(qapp, tmp_
         panel_drag._end_panel_drag()
     assert panel_drag.is_panel_drag_active() is False
     assert host.color_history.newest_color() == QColor(20, 80, 220)
+
+
+def test_continuous_picker_records_immediately_even_with_stroke_mode_enabled(qapp, tmp_path, monkeypatch):
+    """Continuous eyedropper picks (Ctrl+click while overlay stays active) must
+    still record every picked color into history even when '画下一笔后记录' is ON,
+    while normal single picks still wait for the next canvas stroke."""
+    monkeypatch.setattr(config, "get_user_data_dir", lambda: str(tmp_path))
+    cfg = config.load_hotkey_config()
+    cfg["historyRecordOnStroke"] = True
+    host = _HistoryHost(cfg)
+    c_old = QColor(30, 40, 50)
+    host.color_history.set_colors([c_old])
+
+    class _PickerStub:
+        def __init__(self, active: bool, slot: str = "fg"):
+            self.is_active = active
+            self.target_slot = slot
+
+    # 1) Continuous pick (overlay remains active): every pick must record immediately.
+    host.picker_overlay = _PickerStub(active=True, slot="fg")
+    host._on_picker_color_picked(255, 0, 0)
+    host._on_picker_color_picked(0, 255, 0)
+    host._on_picker_color_picked(0, 0, 255)
+    assert [c.name() for c in host.color_history._colors] == [
+        c_old.name(),
+        "#ff0000",
+        "#00ff00",
+        "#0000ff",
+    ]
+    assert host.color_history.newest_color() == QColor(0, 0, 255)
+
+    # 2) Continuous pick targeting inactive BG slot must also record immediately.
+    host.picker_overlay = _PickerStub(active=True, slot="bg")
+    host._on_picker_color_picked(128, 64, 32)
+    assert host.color_history.newest_color() == QColor(128, 64, 32)
+    assert host.active_slot == "fg"
+
+    # 3) Normal single pick (overlay stopped before emitting): still deferred by stroke mode.
+    host.picker_overlay = _PickerStub(active=False, slot="fg")
+    host._on_picker_color_picked(200, 200, 10)
+    assert host.color_history.newest_color() == QColor(128, 64, 32)
+    assert host.current_rgb == (200, 200, 10)
 
 
 def test_color_source_store_prunes_evicted_colors(qapp, tmp_path, monkeypatch):

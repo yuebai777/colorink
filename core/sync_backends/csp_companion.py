@@ -100,9 +100,18 @@ class CspCompanionBackend(BaseSyncBackend):
         colors = []
         if color:
             colors = [color]
-            owner.companion_hsv = (color["h"], color["s"], color["v"])
+            hsv_val = (color["h"], color["s"], color["v"])
+            rgb_val = (int(color["r"]), int(color["g"]), int(color["b"]))
+            idx_val = int(color.get("index", 0))
+            if hasattr(owner, "set_companion_hsv"):
+                owner.set_companion_hsv(hsv_val, rgb_val, color_index=idx_val)
+            else:
+                owner.companion_hsv = hsv_val
         else:
-            owner.companion_hsv = None
+            if hasattr(owner, "clear_companion_hsv"):
+                owner.clear_companion_hsv()
+            else:
+                owner.companion_hsv = None
 
         status_fn = getattr(client, "status_lite", None) or client.status
         status = status_fn()

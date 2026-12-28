@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -124,9 +125,27 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with tmp:
             tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def _backup_corrupt_file(path: str) -> None:
+    """Copy an unreadable/corrupt config file aside before falling back."""
+    try:
+        if not os.path.isfile(path):
+            return
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = f"{path}.corrupt-{stamp}.bak"
+        suffix = 1
+        while os.path.exists(backup):
+            backup = f"{path}.corrupt-{stamp}-{suffix}.bak"
+            suffix += 1
+        shutil.copy2(path, backup)
+    except OSError:
+        pass
 
 
 def load_window_config():
@@ -137,16 +156,19 @@ def load_window_config():
                 loaded = json.load(f)
             if isinstance(loaded, dict):
                 return loaded
+            _backup_corrupt_file(path)
+            _logger.warning("Corrupt %s (expected JSON object); backed up and falling back to empty dict", CFG_NAME)
         except (OSError, ValueError, TypeError) as exc:
-            _logger.warning("Failed to load %s (%s); falling back to empty dict", CFG_NAME, exc)
+            _backup_corrupt_file(path)
+            _logger.warning("Failed to load %s (%s); backed up and falling back to empty dict", CFG_NAME, exc)
     return {}
 
 def save_window_config(cfg):
     path = os.path.join(get_user_data_dir(), CFG_NAME)
     try:
         _atomic_write_json(path, cfg)
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.warning("Failed to save %s: %s", CFG_NAME, exc)
 
 
 _HOTKEY_DEFAULTS_VERSION = 2
@@ -334,6 +356,7 @@ def default_hotkey_config():
         # 仍然留着它们的位置，所以收回来能回到原处。
         "floatingPanels": {},
         "syncSoftware": "auto",
+        "companionAutoPrompt": True,
         "psVersion": "auto",
         "uiScale": 100,
         "fontSize": 100,
@@ -730,6 +753,7 @@ _BOOL_KEYS = frozenset({
     "historyRecordOnStroke", "mixerStepped",
     "showTitleBar", "showWindowBorder", "showTaskbarIcon", "lockWindowSize", "lockWindowPosition",
     "onlyShowInCsp", "hideOnPopupMenu", "openAtLogin", "checkUpdatesOnStartup",
+    "companionAutoPrompt",
     "followMouseEnabled", "noFocusMode", "showLabLightnessSlider",
     "mouseHotkeyZoneFilter", "popupBlockOutsideClick",
     "slidersTabs", "panelDrag",
@@ -779,22 +803,39 @@ def _sanitize_types(cfg: dict) -> dict:
             cfg[key] = bool(value)
         elif key in cfg:
             cfg.pop(key, None)  # 非法值删除 → merge 回填默认
-    if cfg.get("drawingStartupPaths") and cfg.get("openAtLogin") is False:
+    if cfg.get("drawingStartupPaths") and cfg.get("openAtLogin") is not True:
         from core.drawing_targets import normalize_paths
         cfg["drawingStartupPaths"] = normalize_paths(cfg["drawingStartupPaths"])
     else:
         cfg["drawingStartupPaths"] = []
+    _int_bounds = {
+        "uiScale": (50, 200),
+        "fontSize": (50, 150),
+        "backgroundOpacity": (0, 100),
+        "pickerZoom": (2, 20),
+        "historyColumns": (3, 24),
+        "historyRows": (1, 48),
+        "sliderScrollStep": (1, 10),
+        "sliderSameSpace": (2, 20),
+        "sliderDiffSpace": (2, 30),
+        "panelTopGap": (0, 30),
+    }
     for key in _INT_KEYS:
         value = cfg.get(key)
         if isinstance(value, bool):
             cfg.pop(key, None)
             continue
-        if isinstance(value, int):
-            continue
-        try:
-            cfg[key] = int(value)
-        except (TypeError, ValueError):
-            cfg.pop(key, None)
+        if not isinstance(value, int):
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                cfg.pop(key, None)
+                continue
+        bounds = _int_bounds.get(key)
+        if bounds is not None:
+            lo, hi = bounds
+            value = max(lo, min(hi, value))
+        cfg[key] = value
     if "colorValueReadoutMode" in cfg:
         mode = cfg.get("colorValueReadoutMode")
         if isinstance(mode, str) and mode.lower() in _VALID_READOUT_MODES:
@@ -1105,10 +1146,13 @@ def load_hotkey_config():
             with open(path, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
                 if not isinstance(loaded, dict):
+                    _backup_corrupt_file(path)
+                    _logger.warning("Corrupt %s (expected JSON object); backed up and falling back to defaults", HOTKEY_CFG_NAME)
                     return dict(default_hotkey_config())
                 return merge_imported_config(loaded)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            _logger.warning("Failed to load %s (%s); falling back to defaults", HOTKEY_CFG_NAME, exc)
+            _backup_corrupt_file(path)
+            _logger.warning("Failed to load %s (%s); backed up and falling back to defaults", HOTKEY_CFG_NAME, exc)
     return normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
 
 
@@ -1194,9 +1238,8 @@ def import_settings(data) -> dict:
 
 
 def export_settings_to_file(cfg: dict, path: str) -> None:
-    """Write the settings export envelope to *path* as UTF-8 JSON."""
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(export_settings(cfg), f, ensure_ascii=False, indent=2)
+    """Write the settings export envelope to *path* atomically as UTF-8 JSON."""
+    _atomic_write_json(path, export_settings(cfg))
 
 
 def import_settings_from_file(path: str) -> dict:

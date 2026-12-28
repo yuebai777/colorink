@@ -248,9 +248,11 @@ def test_check_for_update_extracts_assets():
         "html_url": "https://github.com/yuebai777/colorink/releases/tag/v99.0.0",
         "body": "notes",
         "assets": [
-            {"name": "Colorink.exe", "browser_download_url": "https://x/a.exe",
+            {"name": "Colorink.exe",
+             "browser_download_url": "https://github.com/yuebai777/colorink/releases/download/v99.0.0/Colorink.exe",
              "size": 100},
-            {"name": "Colorink.zip", "browser_download_url": "https://x/a.zip",
+            {"name": "Colorink.zip",
+             "browser_download_url": "https://github.com/yuebai777/colorink/releases/download/v99.0.0/Colorink.zip",
              "size": 200},
             {"name": "broken", "browser_download_url": "", "size": 0},
         ],
@@ -283,11 +285,20 @@ class _StaticHandler(http.server.BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def http_server():
+def http_server(monkeypatch):
     payload = b"colorink-payload-" * 4096
     handler = functools.partial(_StaticHandler)
     handler = type("BoundHandler", (_StaticHandler,), {"payload": payload})
     server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    local_prefix = f"http://127.0.0.1:{server.server_address[1]}/"
+    orig_trusted = updater._is_trusted_url
+    monkeypatch.setattr(
+        updater,
+        "_is_trusted_url",
+        lambda url, *, allow_mirrors=False: (
+            url.startswith(local_prefix) or orig_trusted(url, allow_mirrors=allow_mirrors)
+        ),
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:

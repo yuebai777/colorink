@@ -60,26 +60,309 @@ def test_picker_adjust_zoom_clamping_and_signal(qapp):
         overlay.close()
 
 
-def test_picker_alt_freeze_locks_sample_position(qapp):
-    """Alt freeze locks sample position to the snapshot cursor position."""
+def test_picker_alt_slow_mouse_mode_scales_movement_and_panel(qapp, monkeypatch):
+    """Holding Alt enables 0.25x precision movement for sample pos & panel without SetCursorPos."""
+    import win32con
+    from PyQt6.QtGui import QColor, QCursor, QImage
+    import ui.color_picker_overlay as cpo
+
+    img = QImage(400, 400, QImage.Format.Format_RGB32)
+    img.fill(QColor(10, 20, 30))
+    img.setPixelColor(110, 105, QColor(200, 120, 40))
+
+    cursor_pos = [QPoint(100, 100)]
+    down_keys: set[int] = set()
+    set_cursor_calls: list[tuple[int, int]] = []
+    picked: list[tuple[int, int, int]] = []
+
+    class _FakeHook:
+        def __init__(self):
+            self.left = 0
+
+        def get_wheel_delta(self):
+            return 0
+
+        def left_clicked(self):
+            v = self.left
+            self.left = 0
+            return v
+
+        def right_clicked(self):
+            return 0
+
+    hook = _FakeHook()
+    monkeypatch.setattr(cpo, "_hook_dll", hook)
+    monkeypatch.setattr(cpo, "_hook_has_keyboard", False)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down_keys else 0)
+    monkeypatch.setattr(cpo.win32api, "SetCursorPos", lambda p: set_cursor_calls.append(p))
+    monkeypatch.setattr(QCursor, "pos", lambda: QPoint(cursor_pos[0]))
+
     overlay = ColorPickerOverlay(None)
+    overlay.colorPicked.connect(lambda r, g, b: picked.append((r, g, b)))
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+    monkeypatch.setattr(overlay, "_resolve_shot_at", lambda pos: (img, pos.x(), pos.y()))
+
     try:
-        # Simulate active state without showing native overlay
         overlay._active = True
-        overlay._frozen = True
-        freeze_pt = QPoint(150, 250)
-        overlay._freeze_pos = freeze_pt
+        overlay._tick()
+        assert overlay._slow_mode is False
+        assert overlay._active_sample_pos == QPoint(100, 100)
+        base_panel_pos = overlay.pos()
 
-        # When frozen, moving cursor does not alter sample_pos
-        raw_cursor = QPoint(300, 400)
-        sample_pos = overlay._freeze_pos if overlay._frozen else raw_cursor
-        assert sample_pos == freeze_pt
+        # Hold Alt at (100, 100), then move raw cursor +40px X, +20px Y -> sample moves +10px, +5px
+        down_keys.add(win32con.VK_MENU)
+        overlay._tick()
+        assert overlay._slow_mode is True
+        assert overlay._frozen is False
+        assert overlay._active_sample_pos == QPoint(100, 100)
 
-        # Releasing Alt restores tracking
-        overlay._frozen = False
-        overlay._freeze_pos = None
-        sample_pos = overlay._freeze_pos if overlay._frozen else raw_cursor
-        assert sample_pos == raw_cursor
+        cursor_pos[0] = QPoint(140, 120)
+        overlay._tick()
+        assert overlay._active_sample_pos == QPoint(110, 105)
+        assert overlay._center_color == (200, 120, 40)
+        # Panel follows the slowed sample point, NOT the fast raw cursor
+        assert overlay.pos() - base_panel_pos == QPoint(10, 5)
+        # Never calls SetCursorPos (WinTab pressure safe)
+        assert set_cursor_calls == []
+
+        # Nudge 1px while in slow mode updates sample pos without SetCursorPos
+        overlay.nudge_sample(1, 0)
+        overlay._tick()
+        assert overlay._active_sample_pos == QPoint(111, 105)
+        overlay.nudge_sample(-1, 0)
+        overlay._tick()
+        assert overlay._active_sample_pos == QPoint(110, 105)
+
+        # Left click picks the exact slowed pixel
+        hook.left = 1
+        overlay._tick()
+        assert picked == [(200, 120, 40)]
+        assert overlay.is_active is False
+        assert overlay._slow_mode is False
+    finally:
+        overlay.close()
+
+
+def test_picker_f_key_toggles_screen_frame_freeze_while_cursor_moves_freely(qapp, monkeypatch):
+    """F freezes the visual screen frame (not cursor position): live video updates stop on
+    _PickerSurface while the cursor, magnifier, and left-click pick freely across the frozen frame."""
+    from PyQt6.QtGui import QColor, QCursor, QImage, QPixmap
+    import ui.color_picker_overlay as cpo
+
+    live_img = QImage(400, 400, QImage.Format.Format_RGB32)
+    live_img.fill(QColor(20, 40, 60))
+    live_img.setPixelColor(150, 150, QColor(90, 180, 240))
+    live_img.setPixelColor(220, 210, QColor(12, 200, 80))
+
+    frozen_img_holder: list[QImage] = []
+
+    cursor_pos = [QPoint(150, 150)]
+    down_keys: set[int] = set()
+    picked: list[tuple[int, int, int]] = []
+
+    class _FakeHook:
+        def __init__(self):
+            self.left = 0
+
+        def get_wheel_delta(self):
+            return 0
+
+        def left_clicked(self):
+            v = self.left
+            self.left = 0
+            return v
+
+        def right_clicked(self):
+            return 0
+
+    hook = _FakeHook()
+    monkeypatch.setattr(cpo, "_hook_dll", hook)
+    monkeypatch.setattr(cpo, "_hook_has_keyboard", False)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down_keys else 0)
+    monkeypatch.setattr(QCursor, "pos", lambda: QPoint(cursor_pos[0]))
+
+    overlay = ColorPickerOverlay(None)
+    overlay.colorPicked.connect(lambda r, g, b: picked.append((r, g, b)))
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+
+    screen = qapp.primaryScreen()
+    geo = screen.geometry()
+    surface = cpo._PickerSurface(overlay)
+    surface.setScreen(screen)
+    surface.setGeometry(geo)
+    overlay._cursor_surfaces = [surface]
+
+    def _fake_capture():
+        snap = live_img.copy()
+        frozen_img_holder.clear()
+        frozen_img_holder.append(snap)
+        overlay._shots = [(screen, snap, geo, 1.0)]
+        overlay._shot_pixmaps = [(screen, QPixmap.fromImage(snap), geo)]
+
+    monkeypatch.setattr(overlay, "_capture_all_screens", _fake_capture)
+    monkeypatch.setattr(
+        overlay, "_resolve_live_at", lambda pos, _half: (live_img, pos.x(), pos.y())
+    )
+    monkeypatch.setattr(
+        overlay,
+        "_resolve_shot_at",
+        lambda pos: (frozen_img_holder[0], pos.x(), pos.y()) if frozen_img_holder else None,
+    )
+
+    try:
+        overlay._active = True
+        overlay._live_capture_ok = True
+        overlay._seed_key_edges()
+
+        # 1. Live mode (unfrozen): sees live color at (150, 150)
+        overlay._tick()
+        assert overlay._frozen is False
+        assert overlay._center_color == (90, 180, 240)
+        assert surface._frozen_pixmap is None
+
+        # Live screen changes under stationary cursor -> refreshes after live idle interval
+        live_img.setPixelColor(150, 150, QColor(240, 50, 70))
+        overlay._last_live_capture_mono = 0.0
+        overlay._tick()
+        assert overlay._center_color == (240, 50, 70)
+
+        # 2. Press F -> freezes screen frame visually on _PickerSurface with smooth fade buffer
+        events_order: list[str] = []
+        orig_repaint = surface.repaint
+        orig_apply_alpha = surface._apply_surface_opacity
+
+        def _spy_repaint():
+            events_order.append(f"repaint:{surface._surface_opacity:.3f}")
+            orig_repaint()
+
+        def _spy_apply_alpha(val: float):
+            events_order.append(f"alpha:{val:.3f}")
+            orig_apply_alpha(val)
+
+        monkeypatch.setattr(surface, "repaint", _spy_repaint)
+        monkeypatch.setattr(surface, "_apply_surface_opacity", _spy_apply_alpha)
+
+        down_keys.add(0x46)
+        overlay._tick()
+        assert overlay._frozen is True
+        assert surface._frozen_pixmap is not None
+        # Must paint frozen frame BEFORE raising alpha (prevents blank-surface flash!)
+        assert events_order and events_order[0].startswith("repaint:")
+        assert overlay._freeze_fade_timer.isActive()
+        # Simulate fade-in completion
+        overlay._freeze_fade_start_mono -= 1.0
+        overlay._step_freeze_fade()
+        assert not overlay._freeze_fade_timer.isActive()
+        assert surface._surface_opacity == pytest.approx(1.0)
+        assert not surface.grab().isNull()
+
+        # 3. Underlying live screen changes completely, AND user moves mouse freely!
+        #    Cursor & magnifier MUST move freely, sampling the FROZEN frame!
+        down_keys.clear()
+        live_img.fill(QColor(0, 0, 0))
+        panel_before = overlay.pos()
+        cursor_pos[0] = QPoint(220, 210)
+        overlay._tick()
+        assert overlay._frozen is True
+        assert overlay._active_sample_pos == QPoint(220, 210)
+        assert overlay.pos() != panel_before
+        # Color comes from the frozen frame (12, 200, 80), NOT the black live screen!
+        assert overlay._center_color == (12, 200, 80)
+
+        # 4. Press F again -> immediately resumes live sampling while smoothly fading out surface
+        down_keys.add(0x46)
+        overlay._tick()
+        assert overlay._frozen is False
+        assert overlay._center_color == (0, 0, 0)
+        # Pixmap stays painted during fade-out (never clears while still opaque!)
+        assert overlay._freeze_fade_timer.isActive()
+        assert surface._frozen_pixmap is not None
+        # Complete fade-out -> pixmap clears once transparent
+        overlay._freeze_fade_start_mono -= 1.0
+        overlay._step_freeze_fade()
+        assert not overlay._freeze_fade_timer.isActive()
+        assert surface._frozen_pixmap is None
+        assert surface._surface_opacity == pytest.approx(cpo.CHROME_ALPHA_FLOOR, abs=0.01)
+
+        # 5. Re-freeze and left-click -> picks frozen frame color & immediately cleans up surfaces
+        live_img.setPixelColor(220, 210, QColor(77, 88, 99))
+        down_keys.clear()
+        overlay._tick()
+        down_keys.add(0x46)
+        overlay._tick()
+        live_img.fill(QColor(1, 2, 3))
+        down_keys.clear()
+        hook.left = 1
+        overlay._tick()
+        assert picked == [(77, 88, 99)]
+        assert overlay.is_active is False
+        assert not overlay._freeze_fade_timer.isActive()
+        assert surface._frozen_pixmap is None
+        assert surface._surface_opacity == pytest.approx(cpo.CHROME_ALPHA_FLOOR, abs=0.01)
+    finally:
+        surface.close()
+        overlay.close()
+
+
+def test_picker_preheld_alt_ignored_until_released_and_alt_works_on_frozen_frame(qapp, monkeypatch):
+    """Pre-held Alt doesn't trigger slow mode; once frozen via F, Alt slow mode still moves freely."""
+    import win32con
+    from PyQt6.QtGui import QColor, QCursor, QImage, QPixmap
+    import ui.color_picker_overlay as cpo
+
+    img = QImage(400, 400, QImage.Format.Format_RGB32)
+    img.fill(QColor(30, 30, 30))
+
+    cursor_pos = [QPoint(100, 100)]
+    down_keys = {win32con.VK_MENU}
+    monkeypatch.setattr(cpo, "_hook_dll", None)
+    monkeypatch.setattr(cpo, "_hook_has_keyboard", False)
+    monkeypatch.setattr(cpo.win32api, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down_keys else 0)
+    monkeypatch.setattr(QCursor, "pos", lambda: QPoint(cursor_pos[0]))
+
+    overlay = ColorPickerOverlay(None)
+    monkeypatch.setattr(overlay, "_release_hook", lambda: None)
+    monkeypatch.setattr(overlay, "_show_cursor", lambda: None)
+    monkeypatch.setattr(overlay, "_schedule_focus_restore", lambda: None)
+    monkeypatch.setattr(overlay, "_resolve_shot_at", lambda pos: (img, pos.x(), pos.y()))
+    screen = qapp.primaryScreen()
+    overlay._shots = [(screen, img, screen.geometry(), 1.0)]
+    overlay._shot_pixmaps = [(screen, QPixmap.fromImage(img), screen.geometry())]
+
+    try:
+        overlay._active = True
+        overlay._ignore_initial_alt = overlay._is_vk_down(win32con.VK_MENU)
+        overlay._seed_key_edges()
+
+        # While pre-held Alt is still down, movement stays 1:1 (not slow mode)
+        cursor_pos[0] = QPoint(140, 140)
+        overlay._tick()
+        assert overlay._slow_mode is False
+        assert overlay._active_sample_pos == QPoint(140, 140)
+
+        # Release Alt -> clears initial ignore
+        down_keys.clear()
+        overlay._tick()
+        assert overlay._ignore_initial_alt is False
+
+        # Press F to freeze screen frame, THEN hold Alt -> slow precision mode works over frozen frame!
+        down_keys.add(0x46)
+        overlay._tick()
+        assert overlay._frozen is True
+        down_keys.clear()
+        overlay._tick()
+
+        down_keys.add(win32con.VK_MENU)
+        overlay._tick()
+        cursor_pos[0] = QPoint(180, 140)
+        overlay._tick()
+        assert overlay._frozen is True
+        assert overlay._slow_mode is True
+        assert overlay._active_sample_pos == QPoint(150, 140)
     finally:
         overlay.close()
 
@@ -149,12 +432,14 @@ def test_picker_space_reticle_toggle(qapp):
 
 
 def test_picker_stop_resets_all_interactive_states(qapp):
-    """Calling stop() resets freeze, shift axis, reticle toggle, and active flags."""
+    """Calling stop() resets freeze, slow mode, shift axis, reticle toggle, and active flags."""
     overlay = ColorPickerOverlay(None)
     try:
         overlay._active = True
         overlay._frozen = True
-        overlay._freeze_pos = QPoint(100, 100)
+        overlay._slow_mode = True
+        overlay._slow_anchor_cursor = QPoint(100, 100)
+        overlay._slow_anchor_sample = QPoint(100, 100)
         overlay._shift_origin = QPoint(50, 50)
         overlay._shift_axis = 'X'
         overlay._hide_reticle = True
@@ -164,7 +449,9 @@ def test_picker_stop_resets_all_interactive_states(qapp):
 
         assert overlay._active is False
         assert overlay._frozen is False
-        assert overlay._freeze_pos is None
+        assert overlay._slow_mode is False
+        assert overlay._slow_anchor_cursor is None
+        assert overlay._slow_anchor_sample is None
         assert overlay._shift_origin is None
         assert overlay._shift_axis is None
         assert overlay._hide_reticle is False
@@ -575,10 +862,10 @@ def test_picker_nudge_copy_slot_toggle_and_english_hud(qapp, monkeypatch):
     old_lang = i18n.get_language()
     try:
         overlay._active = True
-        overlay._frozen = True
-        overlay._freeze_pos = QPoint(100, 200)
+        overlay._slow_mode = True
+        overlay._slow_anchor_sample = QPoint(100, 200)
         overlay.nudge_sample(1, -1)
-        assert overlay._freeze_pos == QPoint(101, 199)
+        assert overlay._slow_anchor_sample == QPoint(101, 199)
 
         overlay._center_color = (58, 155, 217)
         copied = overlay.copy_current_hex()
@@ -605,3 +892,76 @@ def test_picker_nudge_copy_slot_toggle_and_english_hud(qapp, monkeypatch):
     finally:
         i18n.set_language(old_lang)
         overlay.close()
+
+
+def test_picker_active_blocks_other_global_hotkeys(qapp):
+    """While global color picker is active, no other Colorink hotkey triggers or exits it."""
+    from types import SimpleNamespace
+    from ui.window.hotkey_mixin import HotkeyMixin
+
+    called: list[str] = []
+
+    class _DummyHost(HotkeyMixin):
+        def __init__(self):
+            self._onboarding_open = False
+            self._theme_pick_hiding = False
+            self.cfg = {}
+            self.picker_overlay = SimpleNamespace(
+                is_active=True,
+                stop=lambda: called.append("stop"),
+                start=lambda: called.append("start"),
+            )
+
+        def toggle_visibility(self):
+            called.append("hide")
+
+        def toggle_fullscreen_grayscale(self):
+            called.append("grayscale")
+
+        def toggle_region_grayscale(self):
+            called.append("region_grayscale")
+
+        def undo_color_edit(self):
+            called.append("undo")
+
+        def _show_settings_window(self):
+            called.append("settings")
+
+    host = _DummyHost()
+    for hk in (
+        "pickKey",
+        "hideWindowKey",
+        "grayscaleFilterKey",
+        "regionGrayscaleKey",
+        "colorUndoKey",
+        "__openSettings",
+    ):
+        host.on_hotkey_triggered(hk)
+
+    assert called == []
+
+
+def test_picker_shortcut_hints_describe_alt_slow_and_f_freeze(qapp):
+    """Shortcut HUD rows reflect Alt precision slow mode and F freeze toggle in ZH and EN."""
+    from core import i18n
+    from ui.color_picker_overlay import _shortcut_hint_rows
+
+    old_lang = i18n.get_language()
+    try:
+        i18n.set_language("zh")
+        zh_rows = _shortcut_hint_rows()
+        zh_by_key = {
+            "".join(tok for tok, _ in tokens): desc for tokens, desc in zh_rows
+        }
+        assert "Alt" in zh_by_key and "慢速" in zh_by_key["Alt"]
+        assert "F" in zh_by_key and "画面" in zh_by_key["F"] and "冻结" in zh_by_key["F"]
+
+        i18n.set_language("en")
+        en_rows = _shortcut_hint_rows()
+        en_by_key = {
+            "".join(tok for tok, _ in tokens): desc for tokens, desc in en_rows
+        }
+        assert "Alt" in en_by_key and "slow" in en_by_key["Alt"].lower()
+        assert "F" in en_by_key and "freeze" in en_by_key["F"].lower() and "screen" in en_by_key["F"].lower()
+    finally:
+        i18n.set_language(old_lang)

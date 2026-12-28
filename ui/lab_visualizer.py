@@ -248,6 +248,21 @@ class LabSquare(QWidget):
         self._cached_img = None
         self._cached_key = None
         self._prerender_img = None
+        self._failed_prewarm_key = None
+
+    def _is_actively_interacting(self) -> bool:
+        session = session_of(self)
+        if session is not None:
+            return bool(session.interacting)
+        win = self.window()
+        if win is not None and hasattr(win, "slider_widgets"):
+            for slider, _ in cast(Any, win).slider_widgets.values():
+                if slider.isSliderDown():
+                    return True
+        if win is not None and hasattr(win, "lab_slider"):
+            if cast(Any, win).lab_slider.dragging:
+                return True
+        return False
 
     def set_avoid_top(self, value: int) -> None:
         value = max(0, int(value))
@@ -270,12 +285,21 @@ class LabSquare(QWidget):
     def schedule_full_prewarm(self, delay_ms: int = 100) -> None:
         if self._prewarm_inflight or self._prewarm_timer.isActive():
             return
+        if self._is_actively_interacting():
+            return
+        if getattr(self, "_failed_prewarm_key", None) == self._cache_key(False):
+            return
         self._prewarm_timer.start(max(0, delay_ms))
 
     def prewarm_full(self) -> None:
         if self._prewarm_inflight:
             return
-        if self._cached_img is not None and self._cached_key == self._cache_key(False):
+        if self._is_actively_interacting():
+            return
+        full_key = self._cache_key(False)
+        if getattr(self, "_failed_prewarm_key", None) == full_key:
+            return
+        if self._cached_img is not None and self._cached_key == full_key:
             return
         size = self._plane_size()
         if size <= 10:
@@ -311,11 +335,13 @@ class LabSquare(QWidget):
         image.setDevicePixelRatio(request.pixel_ratio)
         self._cached_img = image
         self._cached_key = self._cache_key(False)
+        self._failed_prewarm_key = None
         self._prerender_img = None
         self.update()
 
     def _on_prewarm_failed(self, failure: object) -> None:
         self._prewarm_inflight = False
+        self._failed_prewarm_key = self._cache_key(False)
 
     def set_render_mode(self, mode):
         """Set render mode: 'lab' or 'oklab'. Invalidates cache."""
@@ -866,7 +892,6 @@ class LabSquare(QWidget):
         # Prefer a resident full-resolution cache. If it is not ready, keep
         # showing the low-res preview and let the worker finish without ever
         # running the full pixel loop on the page-switch event.
-        used_prerender = False
         full_key = self._cache_key(False)
         if (self._cached_key != full_key or self._cached_img is None) and (
                 self._prerender_img is None or self._prerender_key != full_key):
@@ -879,7 +904,6 @@ class LabSquare(QWidget):
             if prerender_img is not None:
                 target = QRectF(offset_x, offset_y, size, size)
                 painter.drawImage(target, prerender_img)
-                used_prerender = True
                 self.schedule_full_prewarm(0)
 
         if self.shape == "disc":
@@ -904,11 +928,6 @@ class LabSquare(QWidget):
             painter.setPen(QPen(color_border, 2.5))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(ix, iy), 8.0, 8.0)
-
-        if used_prerender:
-            # Delay the full-quality pass slightly so repeated LAB/wheel
-            # toggles stay responsive while the low-res preview is visible.
-            QTimer.singleShot(80, self.update)
 
     def _begin_press(self, pos: QPointF, on_point: bool) -> None:
         """Arm a press.  Point presses get the anti-jitter tolerance; blank

@@ -864,11 +864,14 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         self._chrome = chrome
         border_css = (f"{chrome.border_width}px solid {chrome.border_color}"
                       if chrome.border_width > 0 else "none")
-        self.setStyleSheet(
+        css = (
             "FloatingPanelWindow {"
             f" background-color: {chrome.background};"
             f" border: {border_css};"
             f" border-radius: {chrome.radius}px; }}")
+        if getattr(self, "_applied_floating_css", None) != css:
+            self._applied_floating_css = css
+            self.setStyleSheet(css)
         self.title_bar.apply_chrome(chrome)
         # Exactly the main window's own rule: the frame runs above the title
         # bar only when the border theme says so (title_bar_inset), and
@@ -1045,12 +1048,41 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         if self._resize_edge:
             self._resize_edge = ""
             self._resize_rect = None
+            self.unsetCursor()
             # The user chose this size on purpose. Content passes may still
             # grow the window, but they must not close it back down to the
             # content's own height — that is what dropped a deliberately
             # enlarged window to a stub on the next restart.
             self._user_resized = True
+            self._commit_display_anchor(reason="user_drag")
             self.geometry_changed.emit(self.panel_id)
+
+    def cancel_transient_interaction(self) -> None:
+        """Clear any stuck border resize or title-bar drag state safely."""
+        if self._resize_edge:
+            self._resize_edge = ""
+            self._resize_rect = None
+            self.unsetCursor()
+        self.set_drag_dimmed(False)
+        self.clear_drop_hint()
+        title_bar = getattr(self, "title_bar", None)
+        cancel_drag = getattr(title_bar, "cancel_drag", None)
+        if callable(cancel_drag):
+            cancel_drag()
+
+    def _commit_display_anchor(self, *, reason: str = "user_drag") -> None:
+        parent = self.parentWidget()
+        guard = getattr(parent, "_display_guard", None) if parent is not None else None
+        if guard is None:
+            return
+        home_pos_fn = getattr(parent, "_popup_home_pos_for", None)
+        home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
+        if home_pos is not None:
+            return
+        from ui.window.display_guard import floating_window_key
+        pids = getattr(self, "panel_ids", None) or (self.panel_id,)
+        key = floating_window_key(pids[0] if pids else self.panel_id)
+        guard.commit_window(key, self, reason=reason)
 
     def mousePressEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
@@ -1119,7 +1151,17 @@ class FloatingPanelWindow(PanelHolder, QWidget):
     def _on_dropped(self, global_pos) -> None:
         self.set_drag_dimmed(False)
         self.dropped_at.emit(self.panel_id, global_pos)
-        self.geometry_changed.emit(self.panel_id)
+        parent = self.parentWidget()
+        floating_fn = getattr(parent, "floating_windows", None) if parent is not None else None
+        still_floating = True
+        if callable(floating_fn):
+            try:
+                still_floating = self in floating_fn().values()
+            except RuntimeError:
+                still_floating = False
+        if still_floating and not self.isHidden():
+            self._commit_display_anchor(reason="user_drag")
+            self.geometry_changed.emit(self.panel_id)
 
     def closeEvent(self, event):
         parent = self.parentWidget()
@@ -1142,6 +1184,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
 
     def hideEvent(self, event):
         self._drag_dimmed = False
+        self.cancel_transient_interaction()
         cancel_window_animations(self, restore_opacity=1.0)
         super().hideEvent(event)
 
@@ -1151,6 +1194,15 @@ class FloatingPanelWindow(PanelHolder, QWidget):
                 import ctypes
                 import ctypes.wintypes
                 msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message in (0x0215, 0x001F):  # WM_CAPTURECHANGED / WM_CANCELMODE
+                    self.cancel_transient_interaction()
+                if msg.message in (0x0104, 0x0106):  # WM_SYSKEYDOWN / WM_SYSCHAR
+                    owner = self.parentWidget()
+                    handle_sys_space = getattr(owner, "_handle_win_sys_space_message", None)
+                    if callable(handle_sys_space) and handle_sys_space(
+                        int(msg.message), int(msg.wParam), int(msg.lParam)
+                    ):
+                        return True, 0
                 if msg.message == 0x0021:  # WM_MOUSEACTIVATE
                     if getattr(self, "_no_focus", False):
                         # MA_NOACTIVATE (3): Do not activate this window, but

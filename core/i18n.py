@@ -12,6 +12,8 @@ registered listeners re-apply their text.
 """
 
 import locale
+import os
+import sys
 
 LANG_ZH = "zh"
 LANG_EN = "en"
@@ -1349,6 +1351,10 @@ _EN: dict[str, str] = {
     "左键": "Left click",
     "连取颜色（松开 Ctrl 退出）": "Multi-pick (release Ctrl to exit)",
     "按住冻结采样位置": "Hold to freeze sample position",
+    "按住慢速精细移动": "Hold for slow precision move",
+    "按住进入慢速精细移动": "Hold for slow precision movement",
+    "冻结 / 解冻采样画面": "Toggle freeze / unfreeze sample view",
+    "冻结 / 解冻屏幕画面": "Freeze / unfreeze screen frame",
     "按住锁定水平 / 垂直": "Hold to lock X / Y axis",
     "按住隐藏准星": "Hold to hide reticle",
     "方向键": "Arrows",
@@ -1359,6 +1365,8 @@ _EN: dict[str, str] = {
     "右键": "Right click",
     "退出取色": "Exit picker",
     "冻结中": "Frozen",
+    "画面冻结": "Frame frozen",
+    "精细模式": "Precision",
     "水平锁定": "Lock X",
     "垂直锁定": "Lock Y",
     "隐藏准星": "No reticle",
@@ -1461,20 +1469,45 @@ _EN: dict[str, str] = {
     "撤销颜色编辑": "Undo color edit",
     "重做颜色编辑": "Redo color edit",
     "选择两端颜色的插值混色空间（sRGB / OKLab / LAB / OKLCh / 颜料混色）": "Choose interpolation color space (sRGB / OKLab / LAB / OKLCh / Pigment)",
+    "不再自动弹出此提示（可在「设置 → 同步」中重新开启）": "Don't show this prompt automatically (can be re-enabled in Settings → Sync)",
+    "自动弹出 CSP 手机连接向导": "Automatically prompt CSP Companion setup",
+    "关闭后，启动软件或 CSP 手机连接断开时不再自动弹出连接向导；需要时仍可在此页面手动点击连接。": "When disabled, Colorink will not automatically pop up the setup or reconnect wizard on startup or disconnect; you can still connect manually here.",
+    "忘记配对": "Forget Pairing",
+    "清除已保存的 CSP 智能手机配对记录并断开连接": "Clear the saved CSP Companion pairing and disconnect",
+    "连接 CSP 智能手机": "Connect CSP Smartphone",
+    "重新连接 CSP 智能手机": "Reconnect CSP Smartphone",
 }
 
 
-def _detect_language() -> str:
-    """Detect a catalog language from the system locale (auto mode).
-
-    Uses ``locale.getlocale()`` after an explicit ``setlocale`` so we do not
-    depend on the deprecated ``getdefaultlocale()``.
-    """
+def _win32_ui_lang_id() -> int | None:
+    """Query Windows UI language ID without mutating process LC_ALL."""
+    if sys.platform != "win32":
+        return None
     try:
-        locale.setlocale(locale.LC_ALL, "")
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetUserDefaultUILanguage.argtypes = ()
+        k32.GetUserDefaultUILanguage.restype = ctypes.c_uint16
+        return int(k32.GetUserDefaultUILanguage())
+    except Exception:
+        return None
+
+
+def _detect_language() -> str:
+    """Detect a catalog language without mutating process-global LC_ALL."""
+    lang_id = _win32_ui_lang_id()
+    if lang_id is not None:
+        primary = lang_id & 0x3FF
+        if primary == 0x09:  # LANG_ENGLISH
+            return LANG_EN
+        if primary == 0x04:  # LANG_CHINESE
+            return LANG_ZH
+    try:
         lang, _enc = locale.getlocale()
     except Exception:
         lang = None
+    if not lang:
+        lang = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
     if lang and lang.lower().startswith("en"):
         return LANG_EN
     return LANG_ZH
@@ -1517,6 +1550,14 @@ def add_language_listener(callback) -> None:
     """Register a zero-arg callback invoked after the language changes."""
     if callback not in _listeners:
         _listeners.append(callback)
+
+
+def remove_language_listener(callback) -> None:
+    """Unregister a previously registered language listener (idempotent)."""
+    try:
+        _listeners.remove(callback)
+    except ValueError:
+        pass
 
 
 def tr(text: str, **kwargs) -> str:

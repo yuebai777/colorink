@@ -51,17 +51,23 @@ class PopupClickShield(QObject):
     (different DPI scales), but share one gesture across all screens.
     """
 
+    _LINGER_IDLE_MS = 15_000
+    _LINGER_MAX_MS = 30_000
+
     def __init__(self, host, target):
         super().__init__(host)
         self._target = target
         self._idle = None
+        self._hard_cap = None
         self._pending_release = None
         self._disposed = False
         self._app_filter_installed = False
+        self._topology_connections = []
         self.windows = []
         flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
-        for screen in QApplication.screens():
+        screens = list(QApplication.screens())
+        for screen in screens:
             window = _ShieldWindow(host, flags)
             window.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -80,7 +86,68 @@ class PopupClickShield(QObject):
             if app is not None:
                 app.installEventFilter(self)
                 self._app_filter_installed = True
+        self._connect_topology_signals(screens)
         self.refresh()
+
+    def _connect_topology_signals(self, screens):
+        app = QApplication.instance()
+        signals = []
+        if app is not None:
+            for sig_name in ("screenAdded", "screenRemoved"):
+                sig = getattr(app, sig_name, None)
+                if sig is not None:
+                    signals.append(sig)
+        seen_screens: set[int] = set()
+        for screen in screens:
+            if screen is None:
+                continue
+            ident = id(screen)
+            if ident in seen_screens:
+                continue
+            seen_screens.add(ident)
+            for sig_name in ("geometryChanged", "availableGeometryChanged"):
+                sig = getattr(screen, sig_name, None)
+                if sig is not None:
+                    signals.append(sig)
+        for sig in signals:
+            try:
+                conn = sig.connect(self._on_display_topology_changed)
+                self._topology_connections.append((sig, conn))
+            except (TypeError, RuntimeError):
+                pass
+
+    def _disconnect_topology_signals(self):
+        conns = self._topology_connections
+        self._topology_connections = []
+        for sig, conn in conns:
+            disconnected = False
+            if conn is not None:
+                try:
+                    disconnected = bool(QObject.disconnect(conn))
+                except (TypeError, RuntimeError):
+                    disconnected = False
+            if not disconnected:
+                try:
+                    sig.disconnect(self._on_display_topology_changed)
+                except (TypeError, RuntimeError):
+                    pass
+
+    def _on_display_topology_changed(self, *_args):
+        if self._disposed:
+            return
+        if self._target is not None:
+            host = self.parent()
+            dismiss = (
+                getattr(host, "dismiss_active_popup", None)
+                if host is not None and not sip.isdeleted(host)
+                else None
+            )
+            if callable(dismiss):
+                dismiss(restore_pos=True, force_dispose_shield=True)
+                if not self._disposed:
+                    self.dispose()
+                return
+        self.dispose()
 
     def _remove_app_filter(self):
         if not self._app_filter_installed:
@@ -139,7 +206,7 @@ class PopupClickShield(QObject):
                     apply_no_activate(window, True)
 
     def disarm(self):
-        if self._disposed:
+        if self._disposed or self._idle is not None:
             return
         self._remove_app_filter()
         if self._target is not None and not sip.isdeleted(self._target):
@@ -161,11 +228,17 @@ class PopupClickShield(QObject):
             if not sip.isdeleted(window):
                 window.clearMask()
         # Fail open if a driver disappears without sending a release. Movement
-        # restarts the watchdog so long drags are not cut off mid-stroke.
+        # restarts _idle so normal drags are not cut off mid-stroke, while
+        # _hard_cap guarantees stuck button flags cannot keep the shield forever.
         self._idle = QTimer(self)
         self._idle.setSingleShot(True)
         self._idle.timeout.connect(self._dispose)
-        self._idle.start(30_000)
+        self._idle.start(self._LINGER_IDLE_MS)
+
+        self._hard_cap = QTimer(self)
+        self._hard_cap.setSingleShot(True)
+        self._hard_cap.timeout.connect(self._dispose)
+        self._hard_cap.start(self._LINGER_MAX_MS)
 
     def dispose(self):
         """Force immediate teardown (e.g. tray menu opening or new pop-up)."""
@@ -176,17 +249,20 @@ class PopupClickShield(QObject):
         if self._disposed:
             return
         self._disposed = True
+        self._disconnect_topology_signals()
         self._remove_app_filter()
         if self._target is not None and not sip.isdeleted(self._target):
             self._target.removeEventFilter(self)
         self._target = None
-        if self._idle is not None:
-            try:
-                self._idle.stop()
-                self._idle.deleteLater()
-            except RuntimeError:
-                pass
-            self._idle = None
+        for timer_attr in ("_idle", "_hard_cap"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                    timer.deleteLater()
+                except RuntimeError:
+                    pass
+                setattr(self, timer_attr, None)
         host = self.parent()
         if host is not None and not sip.isdeleted(host):
             lingering = getattr(host, "_lingering_shields", None)
@@ -198,6 +274,7 @@ class PopupClickShield(QObject):
             window.removeEventFilter(self)
             window.hide()
             window.deleteLater()
+        self.windows.clear()
         self.deleteLater()
 
     def _matches_pending_release(self, kind, event) -> bool:
@@ -245,6 +322,17 @@ class PopupClickShield(QObject):
                 self._dispose()
                 return False
             button = event.button() or Qt.MouseButton.LeftButton
+            if self._target is None and self._pending_release is not None:
+                pending_kind, pending_btn = self._pending_release
+                if kind == QEvent.Type.TabletPress and pending_kind == QEvent.Type.TabletRelease:
+                    self._dispose()
+                    return False
+                if kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                    held_buttons = event.buttons()
+                    pending_still_held = bool(held_buttons & pending_btn)
+                    if button == pending_btn or not pending_still_held:
+                        self._dispose()
+                        return False
             # Left click dismisses popups even though it cannot be a shortcut.
             name = "LeftButton" if button == Qt.MouseButton.LeftButton else MOUSE_BUTTON_NAME_BY_QT.get(button)
             if self._target is not None and global_hotkeys.is_outside_click_button(name):

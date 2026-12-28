@@ -184,14 +184,15 @@ class PhotoshopSync:
     K32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
     K32.CloseHandle.argtypes = (ctypes.c_void_p,)
 
-    def _is_process_alive(self) -> bool:
+    def _is_process_alive(self, *, allow_enum: bool = True) -> bool:
         """Check whether the cached Photoshop process is still running.
 
         Uses WaitForSingleObject (0ms timeout) on the process handle —
         returns instantly, unlike psutil which creates Python objects.
         When OpenProcess is denied (elevated Photoshop vs non-elevated
-        Colorink) fall back to process enumeration, which sees every
-        process regardless of elevation.
+        Colorink) fall back to process enumeration ONLY on background sync
+        calls (*allow_enum=True*); UI-thread ``status_lite()`` reads the
+        cached liveness result instead of enumerating all processes.
         """
         if self._pid is None:
             return False
@@ -199,15 +200,24 @@ class PhotoshopSync:
             # SYNCHRONIZE access — just enough to wait on the handle
             self._proc_handle = self.K32.OpenProcess(0x00100000, False, self._pid)
             if not self._proc_handle:
+                if not allow_enum:
+                    cached = getattr(self, "_cached_pid_alive", None)
+                    if cached is not None and cached[0] == self._pid:
+                        return bool(cached[1])
+                    return False
                 try:
-                    return any(
+                    alive = any(
                         p.info["pid"] == self._pid
                         for p in psutil.process_iter(["pid"])
                     )
                 except Exception:
-                    return False
+                    alive = False
+                self._cached_pid_alive = (self._pid, alive)
+                return alive
         # WAIT_OBJECT_0 (0) = process exited; anything else = still alive
-        return self.K32.WaitForSingleObject(self._proc_handle, 0) != 0
+        alive = self.K32.WaitForSingleObject(self._proc_handle, 0) != 0
+        self._cached_pid_alive = (self._pid, alive)
+        return alive
 
     def _ensure_bridge(self) -> bool:
         if self.backend == SCRIPT_BRIDGE_KIND and self._bridge is not None:
@@ -378,13 +388,17 @@ class PhotoshopSync:
         elif plan.write_main and plan.main_rgb is not None:
             if plan.swap_picker and not plan.write_sub:
                 # Switching slots before the previous slot's colour was known:
-                # swap first so PS preserves its existing foreground in bg.
-                self._bridge.send_swap(str(time.time_ns()), self._pid)
-                token = str(time.time_ns())
-            ok = self._bridge.send_color(
-                token, self._pid, 0,
-                plan.main_rgb[0], plan.main_rgb[1], plan.main_rgb[2],
-            )
+                # swap + set foreground atomically in one cmd.txt command so
+                # the swap cannot be overwritten before the 25 ms panel poll.
+                ok = self._bridge.send_swap_and_color(
+                    token, self._pid,
+                    plan.main_rgb[0], plan.main_rgb[1], plan.main_rgb[2],
+                )
+            else:
+                ok = self._bridge.send_color(
+                    token, self._pid, 0,
+                    plan.main_rgb[0], plan.main_rgb[1], plan.main_rgb[2],
+                )
         elif plan.write_sub and plan.sub_rgb is not None:
             ok = self._bridge.send_color(
                 token, self._pid, 1,
@@ -504,17 +518,22 @@ class PhotoshopSync:
 
     # -- status / meta -----------------------------------------------------------
 
-    def _has_target(self) -> bool:
-        return (self.backend == SCRIPT_BRIDGE_KIND and self._bridge is not None
-                and self._bridge.is_deployed() and self._is_process_alive())
+    def _has_target(self, *, allow_enum: bool = True) -> bool:
+        if not (self.backend == SCRIPT_BRIDGE_KIND and self._bridge is not None
+                and self._bridge.is_deployed()):
+            return False
+        try:
+            return bool(self._is_process_alive(allow_enum=allow_enum))
+        except TypeError:
+            return bool(self._is_process_alive())
 
     def status(self) -> dict[str, object]:
         # A missing heartbeat is not a reason to redeploy the panel or reset
         # the colour slots. Keep polling the same target while it starts up.
-        snapshot = self.status_lite()
+        snapshot = self._status_snapshot(allow_enum=True)
         if snapshot["pid"] is None:
             self.connect()
-            snapshot = self.status_lite()
+            snapshot = self._status_snapshot(allow_enum=True)
         self.last_error = str(snapshot["lastError"])
         return snapshot
 
@@ -577,14 +596,9 @@ class PhotoshopSync:
         self._detect(force=True)
         return self.connect()
 
-    def status_lite(self) -> dict[str, object]:
-        """Snapshot of the current connection state WITHOUT connecting.
-
-        Safe to call from the UI thread: never blocks on detection or
-        deployment. The sync loop keeps the real state fresh via :meth:`status`.
-        """
+    def _status_snapshot(self, *, allow_enum: bool) -> dict[str, object]:
         bridge = self._bridge
-        pid = self._pid if self._has_target() else None
+        pid = self._pid if self._has_target(allow_enum=allow_enum) else None
         alive = pid is not None and bridge is not None and bridge.is_alive(pid)
         error = self.last_error
         if pid is not None:
@@ -599,6 +613,10 @@ class PhotoshopSync:
             "panelStale": alive and bridge.panel_version(pid) != PANEL_VERSION,
             "lastError": error,
         }
+
+    def status_lite(self) -> dict[str, object]:
+        """Snapshot of the current connection state WITHOUT connecting or process_iter."""
+        return self._status_snapshot(allow_enum=False)
 
     def dump(self) -> dict[str, object]:
         color = self.get_color()
@@ -620,6 +638,7 @@ class PhotoshopSync:
             self.K32.CloseHandle(self._proc_handle)
             self._proc_handle = 0
         self._pid = None
+        self._cached_pid_alive = None
         self._bridge = None
         self.backend = ""
         self.coordinator.reset(0)

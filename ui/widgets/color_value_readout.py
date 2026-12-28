@@ -161,6 +161,10 @@ def format_readout_spec(
         li = _round_int(l_ok * 100.0)
         ai = _round_int(a_ok * 100.0)
         bi = _round_int(b_ok * 100.0)
+        a_r = round(float(a_ok), 3)
+        b_r = round(float(b_ok), 3)
+        a_str = f"{0.0 if a_r == 0.0 else a_r:.3f}"
+        b_str = f"{0.0 if b_r == 0.0 else b_r:.3f}"
         return ReadoutSpec(
             mode=m,
             prefix="OK",
@@ -169,12 +173,14 @@ def format_readout_spec(
                 ReadoutBadge("a", -1, str(ai), "-40"),
                 ReadoutBadge("b", -1, str(bi), "-40"),
             ),
-            copy_text=f"oklab({li}, {ai}, {bi})",
+            copy_text=f"oklab({li}% {a_str} {b_str})",
         )
     if m == "oklch":
         l_ok, c_ok, h_ok = color.oklch
         li = _round_int(l_ok * 100.0)
         c_val = _round_c(c_ok)
+        if c_val == 0.0:
+            c_val = 0.0
         hi = _round_int(h_ok)
         return ReadoutSpec(
             mode=m,
@@ -184,7 +190,7 @@ def format_readout_spec(
                 ReadoutBadge("C", -1, f"{c_val:.3f}", "0.400"),
                 ReadoutBadge("h", -1, str(hi), "360"),
             ),
-            copy_text=f"oklch({li}, {c_val:.3f}, {hi})",
+            copy_text=f"oklch({li}% {c_val:.3f} {hi})",
         )
     if m == "contrast":
         bg_rgb = bg_color.rgb if bg_color is not None else (255, 255, 255)
@@ -295,14 +301,46 @@ class ColorValueReadout(QWidget):
         hsv_override: tuple[float, float, float] | None = None,
     ) -> None:
         """Update the displayed color (without relayout unless size changes)."""
-        old_size = self.sizeHint()
+        if (
+            self._color == color
+            and self._hsv_override == hsv_override
+            and not getattr(self, "_pending_visual_refresh", False)
+        ):
+            return
+        self._pending_visual_refresh = False
+        old_size = getattr(self, "_last_size_hint", None)
         self._color = color
         self._hsv_override = hsv_override
         new_size = self.sizeHint()
-        if new_size != old_size:
+        self._last_size_hint = new_size
+        if old_size is not None and new_size != old_size:
             self.updateGeometry()
             self.layoutMetricsChanged.emit()
         self.update()
+
+    def set_color_deferred(
+        self,
+        color: Color,
+        hsv_override: tuple[float, float, float] | None = None,
+    ) -> None:
+        """Record a color update for a hidden readout without layout/repaint work."""
+        if self._color == color and self._hsv_override == hsv_override:
+            return
+        self._color = color
+        self._hsv_override = hsv_override
+        self._pending_visual_refresh = True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if getattr(self, "_pending_visual_refresh", False):
+            self._pending_visual_refresh = False
+            old_size = getattr(self, "_last_size_hint", None)
+            new_size = self.sizeHint()
+            self._last_size_hint = new_size
+            if old_size is not None and new_size != old_size:
+                self.updateGeometry()
+                self.layoutMetricsChanged.emit()
+            self.update()
 
     def set_mode(self, mode: str, *, emit: bool = False) -> bool:
         """Switch displayed numeric format. Returns True if the mode changed."""
@@ -389,20 +427,31 @@ class ColorValueReadout(QWidget):
             badge_px = max(6, round(6.4 * s))
             prefix_px = max(6, round(7.0 * s))
 
-        val_font = QFont(self.font())
-        val_font.setPixelSize(val_px)
-        val_font.setBold(False)
-        val_fm = QFontMetricsF(val_font)
+        font_cache = getattr(self, "_font_metrics_cache", None)
+        if font_cache is None:
+            font_cache = self._font_metrics_cache = {}
+        font_key = (self.font().key(), round(s, 4), is_compact)
+        cached_fonts = font_cache.get(font_key)
+        if cached_fonts is None:
+            if len(font_cache) >= 16:
+                font_cache.clear()
+            val_font = QFont(self.font())
+            val_font.setPixelSize(val_px)
+            val_font.setBold(False)
+            val_fm = QFontMetricsF(val_font)
 
-        badge_font = QFont(self.font())
-        badge_font.setPixelSize(badge_px)
-        badge_font.setBold(True)
-        badge_fm = QFontMetricsF(badge_font)
+            badge_font = QFont(self.font())
+            badge_font.setPixelSize(badge_px)
+            badge_font.setBold(True)
+            badge_fm = QFontMetricsF(badge_font)
 
-        prefix_font = QFont(self.font())
-        prefix_font.setPixelSize(prefix_px)
-        prefix_font.setBold(True)
-        prefix_fm = QFontMetricsF(prefix_font)
+            prefix_font = QFont(self.font())
+            prefix_font.setPixelSize(prefix_px)
+            prefix_font.setBold(True)
+            prefix_fm = QFontMetricsF(prefix_font)
+            cached_fonts = (val_font, val_fm, badge_font, badge_fm, prefix_font, prefix_fm)
+            font_cache[font_key] = cached_fonts
+        val_font, val_fm, badge_font, badge_fm, prefix_font, prefix_fm = cached_fonts
 
         return (
             s, badge_sz, height, pad_x, inner_gap, field_gap, prefix_gap,

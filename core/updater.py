@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # Bump this when shipping a new release. Must match the Windows file version
@@ -43,6 +44,59 @@ GITHUB_REPO = "colorink"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 GITHUB_URL = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}"
 RELEASE_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
+_TRUSTED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+_TRUSTED_MIRROR_HOSTS = frozenset(
+    h.lower()
+    for p in RELEASE_MIRRORS
+    for h in (urllib.parse.urlsplit(p).hostname,)
+    if h
+)
+_REAL_URLOPEN = urllib.request.urlopen
+
+
+def _is_trusted_url(url: str, *, allow_mirrors: bool = False) -> bool:
+    """Allow only HTTPS URLs on official GitHub release hosts (or approved mirrors)."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in _TRUSTED_DOWNLOAD_HOSTS:
+        return True
+    if allow_mirrors and host in _TRUSTED_MIRROR_HOSTS:
+        return True
+    return False
+
+
+class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP downgrades, non-HTTPS schemes, and untrusted redirect hosts."""
+
+    def __init__(self, *, allow_mirrors: bool = False):
+        super().__init__()
+        self._allow_mirrors = bool(allow_mirrors)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_trusted_url(resolved, allow_mirrors=self._allow_mirrors):
+            raise urllib.error.URLError(f"Blocked untrusted redirect target: {resolved}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_trusted_url(req: urllib.request.Request, *, timeout: float, allow_mirrors: bool = False):
+    if not _is_trusted_url(req.full_url, allow_mirrors=allow_mirrors):
+        raise urllib.error.URLError(f"Blocked untrusted URL: {req.full_url}")
+    if urllib.request.urlopen is not _REAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_TrustedRedirectHandler(allow_mirrors=allow_mirrors))
+    return opener.open(req, timeout=timeout)
 
 
 def _normalize_version(v: str) -> list[int]:
@@ -141,14 +195,16 @@ def check_for_update(timeout: float = 8.0) -> dict:
         {"name": a.get("name"), "url": a.get("browser_download_url"),
          "size": a.get("size"), "digest": a.get("digest")}
         for a in assets_raw
-        if isinstance(a, dict) and a.get("browser_download_url")
+        if isinstance(a, dict)
+        and isinstance(a.get("browser_download_url"), str)
+        and _is_trusted_url(a.get("browser_download_url"))
     ]
 
     body = data.get("body") or ""
     if not isinstance(body, str):
         body = ""
     release_url = data.get("html_url") or GITHUB_URL
-    if not isinstance(release_url, str):
+    if not isinstance(release_url, str) or not _is_trusted_url(release_url):
         release_url = GITHUB_URL
 
     return {
@@ -317,6 +373,9 @@ def download_release(
     called after each chunk when provided; ``total`` is *total_size* or the
     Content-Length header when available, else 0.
     """
+    if not _is_trusted_url(url, allow_mirrors=False):
+        return {"error": "下载失败：{detail}", "error_detail": "不受信任的下载地址"}
+
     # Only share public, versioned Colorink asset paths with mirrors. Never
     # forward signed URLs, API headers or assets without a trusted checksum.
     use_mirrors = (
@@ -333,8 +392,12 @@ def download_release(
         for attempt, source in enumerate(sources):
             if status_cb:
                 status_cb("切换线路..." if attempt else "下载中")
-            read_timeout = min(timeout, 15.0) if source != url else timeout
-            result = _download_once(source, part_path, total_size, progress_cb, read_timeout)
+            is_mirror = source != url
+            read_timeout = min(timeout, 15.0) if is_mirror else timeout
+            result = _download_once(
+                source, part_path, total_size, progress_cb, read_timeout,
+                allow_mirrors=is_mirror,
+            )
             if "error" in result:
                 continue
             if sha256 is not None and _sha256_file(part_path) != sha256.lower():
@@ -350,15 +413,16 @@ def download_release(
         _remove_file(part_path)
 
 
-def _download_once(url, part_path, total_size, progress_cb, timeout):
+def _download_once(url, part_path, total_size, progress_cb, timeout, *, allow_mirrors: bool = False):
     """Return network errors for retry, letting file errors propagate to the caller."""
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Colorink-Updater"},
     )
     downloaded = 0
+    overflow = False
     try:
-        response = urllib.request.urlopen(req, timeout=timeout)
+        response = _open_trusted_url(req, timeout=timeout, allow_mirrors=allow_mirrors)
     except urllib.error.HTTPError as e:
         return {"error": "下载失败：{detail}", "error_detail": f"HTTP {e.code}"}
     except urllib.error.URLError as e:
@@ -377,10 +441,17 @@ def _download_once(url, part_path, total_size, progress_cb, timeout):
                 break
             downloaded += len(chunk)
             if total and downloaded > total:
+                overflow = True
                 break
             f.write(chunk)
             if progress_cb is not None:
                 progress_cb(downloaded, total)
+
+    if overflow:
+        return {
+            "error": "下载超出预期大小：{detail}",
+            "error_detail": f"收到超过 {total} 字节的数据",
+        }
 
     # A partial download must never reach the self-replace/install step.
     # Check against the RESOLVED total: when the release asset carries no
@@ -702,8 +773,8 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         f"$zip = {_ps_quote(zip_path)}",
         f"$appDir = {_ps_quote(app_dir)}",
         f"$currentPid = {pid}",
-        "# Wait for the old process to release its file locks.",
-        "Wait-Process -Id $currentPid -ErrorAction SilentlyContinue",
+        "# Wait for the old process to release its file locks (bounded timeout).",
+        "Wait-Process -Id $currentPid -Timeout 30 -ErrorAction SilentlyContinue",
         "Start-Sleep -Milliseconds 800",
         "# Extract into a unique temp dir on the same volume as the app first,",
         "# so a bad/corrupt zip cannot destroy the running installation.",
@@ -736,10 +807,17 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         "    if (Test-Path -LiteralPath $oldHelper) {",
         "        [IO.File]::Open($oldHelper, 'Open', 'ReadWrite', 'None').Dispose()",
         "    }",
-        "    # Move old payload aside into a same-volume backup dir so a failed",
-        "    # move of the new payload can roll back cleanly without data loss.",
+        "    # Move all overwritten top-level items aside into a same-volume backup dir",
+        "    # so a failed move of the new payload rolls back without deleting files.",
         "    New-Item -ItemType Directory -Path $backupRoot | Out-Null",
-        "    foreach ($name in @('Colorink.exe', '_internal')) {",
+        "    $newItems = @(Get-ChildItem -LiteralPath $extracted -Force)",
+        "    $backupNames = @('Colorink.exe', '_internal')",
+        "    foreach ($item in $newItems) {",
+        "        if ($backupNames -notcontains $item.Name) {",
+        "            $backupNames += $item.Name",
+        "        }",
+        "    }",
+        "    foreach ($name in $backupNames) {",
         "        $oldPath = Join-Path $appDir $name",
         "        if (Test-Path -LiteralPath $oldPath) {",
         "            Move-Item -LiteralPath $oldPath -Destination (Join-Path $backupRoot $name) -Force",
@@ -747,7 +825,7 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         "        }",
         "    }",
         "    # Move the freshly extracted payload into place (same volume).",
-        "    foreach ($item in (Get-ChildItem -LiteralPath $extracted -Force)) {",
+        "    foreach ($item in $newItems) {",
         "        $dest = Join-Path $appDir $item.Name",
         "        Move-Item -LiteralPath $item.FullName -Destination $dest -Force",
         "        $movedItems += $item.Name",
@@ -759,6 +837,15 @@ def build_onedir_update_script(new_zip: str, current_exe: str, current_pid: int 
         "    Start-Process -FilePath (Join-Path $appDir 'Colorink.exe')",
         "}",
         "catch {",
+        "    try {",
+        "        $errDir = Join-Path $env:APPDATA 'Colorink'",
+        "        if (-not (Test-Path -LiteralPath $errDir)) {",
+        "            New-Item -ItemType Directory -Path $errDir -Force | Out-Null",
+        "        }",
+        "        $errLog = Join-Path $errDir 'update-error.log'",
+        "        $stamp = (Get-Date).ToString('s')",
+        "        Add-Content -LiteralPath $errLog -Value (\"[$stamp] Onedir update failed: \" + $_.Exception.Message) -Encoding UTF8",
+        "    } catch {}",
         "    if (-not $committed -and $backedUpItems.Count -gt 0) {",
         "        foreach ($name in $movedItems) {",
         "            $badPath = Join-Path $appDir $name",

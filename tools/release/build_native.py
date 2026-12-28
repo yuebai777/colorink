@@ -42,6 +42,7 @@ REQUIRED_DCOMP_EXPORTS: frozenset[str] = frozenset({
     "dcomp_filter_set_present_mode",
     "dcomp_filter_get_present_mode",
     "dcomp_filter_get_screen_count",
+    "dcomp_filter_get_screen_info",
     "dcomp_filter_get_frame_count",
     "dcomp_filter_get_stats",
     "dcomp_filter_cleanup",

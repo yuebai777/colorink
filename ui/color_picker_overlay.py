@@ -6,6 +6,8 @@ hook thread → no GIL contention → smooth + click interception.
 """
 
 import ctypes
+import ctypes.wintypes
+import math
 import os
 import sys
 import time
@@ -15,7 +17,16 @@ from typing import Any, cast
 import win32api
 import win32con
 from PyQt6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QCursor, QImage, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from core import i18n
@@ -27,6 +38,12 @@ _logger = get_logger("picker_overlay")
 
 _ZOOM=6; _RADIUS=7; _PREVIEW=32; _PAD=6; _BR=8
 _SAMPLE_SIZES = (1, 3, 5)
+_SLOW_MODE_SCALE = 0.25
+_LIVE_IDLE_INTERVAL = 0.033
+_FREEZE_FADE_IN_SEC = 0.14
+_FREEZE_FADE_OUT_SEC = 0.11
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_LWA_ALPHA = 0x00000002
 _CONT_STRIP_H = 18
 _CONT_MAX_DOTS = 6
 # Fixed magnifier display area in px (at default zoom × radius)
@@ -55,9 +72,10 @@ def _zoom_geometry(zoom):
     panel_h = _PANEL_H
     return cap_size, radius, grid_disp, panel_w, panel_h
 
-# Load native mouse hook DLL
+# Load native mouse & keyboard hook DLL
 _hook_dll = None
 _hook_has_drain = False
+_hook_has_keyboard = False
 try:
     _hook_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
                               "core", "picker_hook.dll")
@@ -76,8 +94,85 @@ try:
         _hook_has_drain = True
     except AttributeError:
         _hook_has_drain = False
+    # Global keyboard-swallow API (prevents Space/C/X/F/Alt/etc. leaking to
+    # foreground apps or triggering other Colorink hotkeys while picking).
+    try:
+        _hook_dll.is_key_down.argtypes = [ctypes.c_int]
+        _hook_dll.is_key_down.restype = ctypes.c_int
+        _hook_dll.consume_key_pressed.argtypes = [ctypes.c_int]
+        _hook_dll.consume_key_pressed.restype = ctypes.c_int
+        _hook_dll.keyboard_hook_active.restype = ctypes.c_int
+        _hook_has_keyboard = True
+    except AttributeError:
+        _hook_has_keyboard = False
 except Exception:
     pass  # DLL missing — clicks won't be intercepted but picker still works
+
+
+def _qround(v: float) -> int:
+    """Match Qt's C++ qRound() for non-negative DPI coordinate scaling."""
+    return int(math.floor(v + 0.5))
+
+
+def _apply_win_exclude_from_capture(widget: QWidget) -> bool:
+    """Hide *widget* from Windows screen capture (WDA_EXCLUDEFROMCAPTURE) so
+    live pixel sampling & on-demand screen freeze never self-capture picker UI."""
+    if sys.platform != "win32":
+        return False
+    app = QApplication.instance()
+    if app is None or app.platformName().lower() == "offscreen":
+        return False
+    try:
+        hwnd = int(widget.winId())
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        fn = user32.SetWindowDisplayAffinity
+        fn.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
+        fn.restype = ctypes.wintypes.BOOL
+        return bool(
+            fn(
+                ctypes.wintypes.HWND(hwnd),
+                ctypes.wintypes.DWORD(_WDA_EXCLUDEFROMCAPTURE),
+            )
+        )
+    except Exception:
+        return False
+
+
+def _set_win_layered_alpha(widget: QWidget, opacity: float) -> bool:
+    """Update DWM layered alpha in place without stripping WS_EX_LAYERED.
+
+    Calling Qt's ``setWindowOpacity(1.0)`` removes ``WS_EX_LAYERED``, forcing
+    Windows DWM to tear down and recreate the window surface (a full-screen
+    blink/flash).  Updating ``LWA_ALPHA`` directly keeps ``WS_EX_LAYERED`` and
+    ``WDA_EXCLUDEFROMCAPTURE`` intact for zero-flicker transitions.
+    """
+    if sys.platform != "win32" or not widget.isVisible():
+        return False
+    app = QApplication.instance()
+    if app is None or app.platformName().lower() == "offscreen":
+        return False
+    try:
+        hwnd = int(widget.winId())
+        alpha = max(1, min(255, round(opacity * 255)))
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        fn = user32.SetLayeredWindowAttributes
+        fn.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.COLORREF,
+            ctypes.c_ubyte,
+            ctypes.wintypes.DWORD,
+        ]
+        fn.restype = ctypes.wintypes.BOOL
+        return bool(
+            fn(
+                ctypes.wintypes.HWND(hwnd),
+                ctypes.wintypes.COLORREF(0),
+                ctypes.c_ubyte(alpha),
+                ctypes.wintypes.DWORD(_LWA_ALPHA),
+            )
+        )
+    except Exception:
+        return False
 
 
 def _apply_win_noactivate(widget: QWidget) -> None:
@@ -113,18 +208,51 @@ def _handle_win_mouseactivate(eventType, message) -> tuple[bool, int]:
 
 
 class _PickerSurface(QWidget):
-    """A hit target for the blank cursor, scoped to one screen during a pick."""
+    """Per-screen blank-cursor hit target; also renders the frozen screen frame."""
 
     def __init__(self, picker):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
                          | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        # Alpha zero lets hit testing fall through to the canvas. Sample the
-        # actual colors from the snapshots taken before these windows show.
+        # Alpha floor keeps WS_EX_LAYERED permanently armed while letting the
+        # live desktop show through.  Freezing paints the snapshot first, then
+        # smoothly ramps LWA_ALPHA to 255 without ever toggling WS_EX_LAYERED.
+        self._surface_opacity: float = CHROME_ALPHA_FLOOR
         self.setWindowOpacity(CHROME_ALPHA_FLOOR)
         self.setCursor(Qt.CursorShape.BlankCursor)
         self._picker = weakref.proxy(picker)
+        self._frozen_pixmap: QPixmap | None = None
+
+    def _apply_surface_opacity(self, opacity: float) -> None:
+        clamped = max(CHROME_ALPHA_FLOOR, min(1.0, float(opacity)))
+        self._surface_opacity = clamped
+        if not _set_win_layered_alpha(self, clamped):
+            self.setWindowOpacity(clamped)
+
+    def prepare_frozen_pixmap(self, pixmap: QPixmap | None) -> None:
+        """Store and synchronously paint *pixmap* before raising surface opacity."""
+        self._frozen_pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        if self._frozen_pixmap is not None:
+            self.repaint()
+
+    def clear_frozen_immediate(self) -> None:
+        """Immediately hide frozen surface (used on stop/exit) without blank flash."""
+        self._apply_surface_opacity(CHROME_ALPHA_FLOOR)
+        self._frozen_pixmap = None
+
+    def paintEvent(self, event):
+        if self._frozen_pixmap is not None and not self._frozen_pixmap.isNull():
+            p = QPainter(self)
+            try:
+                p.drawPixmap(self.rect(), self._frozen_pixmap)
+                # Subtle ice-blue screen-edge border fades in gently with the frame
+                p.setPen(QPen(QColor(100, 200, 255, 175), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            finally:
+                p.end()
 
     def nativeEvent(self, eventType, message):
         return _handle_win_mouseactivate(eventType, message)
@@ -226,7 +354,8 @@ def _shortcut_hint_rows() -> list[tuple[list[tuple[str, bool]], str]]:
         ([("1", True), ("2", True), ("3", True)], i18n.tr("采样半径 1×1 / 3×3 / 5×5")),
         ([("R", True)], i18n.tr("循环切换采样半径")),
         ([("Ctrl", True), ("+", False), (i18n.tr("左键"), True)], i18n.tr("连取颜色（松开 Ctrl 退出）")),
-        ([("Alt", True)], i18n.tr("按住冻结采样位置")),
+        ([("Alt", True)], i18n.tr("按住慢速精细移动")),
+        ([("F", True)], i18n.tr("冻结 / 解冻屏幕画面")),
         ([("Shift", True)], i18n.tr("按住锁定水平 / 垂直")),
         ([(i18n.tr("方向键"), True)], i18n.tr("微移采样位置 (1px)")),
         ([("C", True)], i18n.tr("复制当前 HEX 色值")),
@@ -405,9 +534,15 @@ class ColorPickerOverlay(QWidget):
         self._cap_size = 2 * _RADIUS + 1
         self._radius = _RADIUS
         self._cursor_surfaces: list[_PickerSurface] = []
-        self._shots = []  # list of (QScreen, QImage, QRect geometry, float dpr) snapshots captured at start()
+        self._shots = []  # list of (QScreen, QImage, QRect geometry, float dpr) snapshots
+        self._shot_pixmaps: list[tuple[Any, QPixmap, QRect]] = []
+        self._live_capture_ok = False
+        self._last_live_capture_mono = 0.0
         self._frozen = False
-        self._freeze_pos = None
+        self._slow_mode = False
+        self._slow_anchor_cursor: QPoint | None = None
+        self._slow_anchor_sample: QPoint | None = None
+        self._ignore_initial_alt = False
         self._shift_origin = None
         self._shift_axis = None
         self._hide_reticle = False
@@ -455,6 +590,14 @@ class ColorPickerOverlay(QWidget):
         self._focus_restore_timer.setInterval(16)
         self._focus_restore_timer.timeout.connect(self._poll_focus_restore)
         self._focus_restore_deadline = 0.0
+        # Smooth buffered fade for F-key screen-frame freeze / unfreeze.
+        self._freeze_fade_timer = QTimer(self)
+        self._freeze_fade_timer.setInterval(16)
+        self._freeze_fade_timer.timeout.connect(self._step_freeze_fade)
+        self._freeze_fade_start_mono = 0.0
+        self._freeze_fade_duration = _FREEZE_FADE_IN_SEC
+        self._freeze_fade_from = CHROME_ALPHA_FLOOR
+        self._freeze_fade_to = CHROME_ALPHA_FLOOR
 
     def _capture_all_screens(self):
         """Snapshot every screen once, before any picker UI is shown.
@@ -467,20 +610,89 @@ class ColorPickerOverlay(QWidget):
           * replacing / hiding the cursor (or any other visual overlay) is
             safe — it cannot corrupt the sampled pixels.
         """
-        shots=[]
+        shots = []
+        shot_pixmaps = []
         for sc in QApplication.screens():
-            geo=sc.geometry()
-            dpr=sc.devicePixelRatio()
-            if dpr<0.1: dpr=1.0
+            geo = sc.geometry()
+            dpr = sc.devicePixelRatio()
+            if dpr < 0.1:
+                dpr = 1.0
             try:
-                pix=sc.grabWindow(cast(Any, 0))
-                if pix is None or pix.isNull(): continue
-                img=pix.toImage().convertToFormat(QImage.Format.Format_RGB32)
-                if img.isNull(): continue
-                shots.append((sc, img, QRect(geo), float(dpr)))
+                pix = sc.grabWindow(cast(Any, 0))
+                if pix is None or pix.isNull():
+                    continue
+                img = pix.toImage().convertToFormat(QImage.Format.Format_RGB32)
+                if img.isNull():
+                    continue
+                rect = QRect(geo)
+                shots.append((sc, img, rect, float(dpr)))
+                shot_pixmaps.append((sc, pix, rect))
             except Exception:
                 continue
-        self._shots=shots
+        self._shots = shots
+        self._shot_pixmaps = shot_pixmaps
+
+    def _apply_frozen_surfaces(self) -> None:
+        """Synchronously paint the frozen frame on every surface, then smoothly fade in."""
+        if not self._cursor_surfaces:
+            return
+        for surface in self._cursor_surfaces:
+            pix: QPixmap | None = None
+            surf_screen = surface.screen()
+            surf_geo = surface.geometry()
+            for sc, candidate_pix, geo in self._shot_pixmaps:
+                if (sc is not None and sc is surf_screen) or geo == surf_geo:
+                    pix = candidate_pix
+                    break
+            if pix is None:
+                for sc, img, geo, dpr in self._shots:
+                    if (sc is not None and sc is surf_screen) or geo == surf_geo:
+                        pix = QPixmap.fromImage(img)
+                        if dpr > 0.1:
+                            pix.setDevicePixelRatio(dpr)
+                        break
+            surface.prepare_frozen_pixmap(pix)
+        self._start_freeze_fade(target=1.0, duration=_FREEZE_FADE_IN_SEC)
+
+    def _begin_unfreeze_surfaces(self) -> None:
+        """Smoothly fade frozen surfaces back to transparent before clearing pixmaps."""
+        if not self._cursor_surfaces:
+            return
+        self._start_freeze_fade(target=CHROME_ALPHA_FLOOR, duration=_FREEZE_FADE_OUT_SEC)
+
+    def _start_freeze_fade(self, *, target: float, duration: float) -> None:
+        cur_alpha = (
+            self._cursor_surfaces[0]._surface_opacity
+            if self._cursor_surfaces
+            else CHROME_ALPHA_FLOOR
+        )
+        self._freeze_fade_from = cur_alpha
+        self._freeze_fade_to = target
+        self._freeze_fade_duration = max(0.016, float(duration))
+        self._freeze_fade_start_mono = time.monotonic()
+        if not self._freeze_fade_timer.isActive():
+            self._freeze_fade_timer.start()
+
+    def _step_freeze_fade(self) -> None:
+        if not self._cursor_surfaces:
+            self._freeze_fade_timer.stop()
+            return
+        elapsed = time.monotonic() - self._freeze_fade_start_mono
+        t = min(1.0, max(0.0, elapsed / self._freeze_fade_duration))
+        eased = 1.0 - (1.0 - t) ** 3  # smooth ease-out cubic
+        val = self._freeze_fade_from + (self._freeze_fade_to - self._freeze_fade_from) * eased
+        for surface in self._cursor_surfaces:
+            surface._apply_surface_opacity(val)
+        if t >= 1.0:
+            self._freeze_fade_timer.stop()
+            if not self._frozen:
+                for surface in self._cursor_surfaces:
+                    surface._frozen_pixmap = None
+
+    def _clear_frozen_surfaces(self) -> None:
+        self._freeze_fade_timer.stop()
+        for surface in self._cursor_surfaces:
+            surface.clear_frozen_immediate()
 
     def _hide_cursor(self):
         # Never change Windows' shared cursor table, even on abnormal exit.
@@ -501,6 +713,7 @@ class ColorPickerOverlay(QWidget):
             _apply_win_noactivate(surface)
 
     def _show_cursor(self):
+        self._clear_frozen_surfaces()
         if not any(surface.isVisible() for surface in self._cursor_surfaces):
             return
         for surface in self._cursor_surfaces:
@@ -578,10 +791,29 @@ class ColorPickerOverlay(QWidget):
             self.update()
         return hex_text
 
+    def toggle_freeze(self) -> bool:
+        """Toggle freezing the screen frame visually while cursor remains free to move."""
+        if self._frozen:
+            self._frozen = False
+            self._begin_unfreeze_surfaces()
+        else:
+            if self._live_capture_ok or not self._shots:
+                self._capture_all_screens()
+            self._frozen = True
+            self._apply_frozen_surfaces()
+        self._last_tick_key = None
+        self._last_live_capture_mono = 0.0
+        if self._active:
+            self.update()
+        return self._frozen
+
     def nudge_sample(self, dx: int, dy: int) -> None:
         """Move the sampling point by (dx, dy) physical/logical pixels."""
-        if self._frozen and self._freeze_pos is not None:
-            self._freeze_pos = QPoint(self._freeze_pos.x() + dx, self._freeze_pos.y() + dy)
+        if self._slow_mode and self._slow_anchor_sample is not None:
+            self._slow_anchor_sample = QPoint(
+                self._slow_anchor_sample.x() + dx,
+                self._slow_anchor_sample.y() + dy,
+            )
         else:
             cur = QCursor.pos()
             target = QPoint(cur.x() + dx, cur.y() + dy)
@@ -638,6 +870,7 @@ class ColorPickerOverlay(QWidget):
                 self._hint_hud.show()
                 self._hint_hud.raise_()
                 self._hint_hud._apply_noactivate()
+                _apply_win_exclude_from_capture(self._hint_hud)
             else:
                 self._hint_hud.hide()
 
@@ -683,7 +916,12 @@ class ColorPickerOverlay(QWidget):
         self._active = True
         self._wheel_accumulator = 0
         self._frozen = False
-        self._freeze_pos = None
+        self._live_capture_ok = False
+        self._last_live_capture_mono = 0.0
+        self._slow_mode = False
+        self._slow_anchor_cursor = None
+        self._slow_anchor_sample = None
+        self._ignore_initial_alt = self._is_vk_down(win32con.VK_MENU)
         self._shift_origin = None
         self._shift_axis = None
         self._hide_reticle = False
@@ -745,6 +983,15 @@ class ColorPickerOverlay(QWidget):
         self.show()
         self.raise_()
         self._apply_noactivate()
+        # Exclude every picker window from Windows screen capture so live
+        # sampling (unfrozen) and on-demand screen freeze (F) never self-capture.
+        # Only arm live screen grabbing when initial screen capture succeeded.
+        wda_targets: list[QWidget] = [*self._cursor_surfaces, self._dot, self]
+        if self._show_shortcuts_hint:
+            wda_targets.append(self._hint_hud)
+        self._live_capture_ok = bool(self._shots) and bool(wda_targets) and all(
+            _apply_win_exclude_from_capture(w) for w in wda_targets
+        )
 
     def _watchdog_stop(self):
         if self._active:
@@ -869,6 +1116,7 @@ class ColorPickerOverlay(QWidget):
         self._timer.stop()
         self._watchdog.stop()
         self._release_hook()
+        self._clear_frozen_surfaces()
         self._show_cursor()
         self._dot.hide()
         self._hint_hud.hide()
@@ -876,8 +1124,14 @@ class ColorPickerOverlay(QWidget):
         # 在笔回到画布前交还焦点。确认键仍按下时，等它松开再还。
         self._schedule_focus_restore()
         self._shots = []  # free the snapshots
+        self._shot_pixmaps = []
+        self._live_capture_ok = False
+        self._last_live_capture_mono = 0.0
         self._frozen = False
-        self._freeze_pos = None
+        self._slow_mode = False
+        self._slow_anchor_cursor = None
+        self._slow_anchor_sample = None
+        self._ignore_initial_alt = False
         self._shift_origin = None
         self._shift_axis = None
         self._hide_reticle = False
@@ -900,6 +1154,7 @@ class ColorPickerOverlay(QWidget):
         self._drain_timer.stop()
         self._focus_restore_timer.stop()
         self._focus_restore_deadline = 0.0
+        self._freeze_fade_timer.stop()
         self._dot.close()
         self._hint_hud.close()
         self._show_cursor()
@@ -988,13 +1243,54 @@ class ColorPickerOverlay(QWidget):
         img, geo, dpr = shot
         if dpr < 0.1:
             dpr = 1.0
-        lx = int((pos.x() - geo.x()) * dpr)
-        ly = int((pos.y() - geo.y()) * dpr)
+        lx = max(0, min(img.width() - 1, _qround((pos.x() - geo.x()) * dpr)))
+        ly = max(0, min(img.height() - 1, _qround((pos.y() - geo.y()) * dpr)))
         return img, lx, ly
 
+    def _resolve_live_at(self, pos: QPoint, half: int):
+        """Capture a small live patch around *pos* directly from its QScreen."""
+        sc = QApplication.screenAt(pos)
+        if sc is None:
+            return None
+        geo = sc.geometry()
+        dpr = sc.devicePixelRatio()
+        if dpr < 0.1:
+            dpr = 1.0
+        lx_log = pos.x() - geo.x()
+        ly_log = pos.y() - geo.y()
+        lx_phys = _qround(lx_log * dpr)
+        ly_phys = _qround(ly_log * dpr)
+        pad_log = int(math.ceil((max(half, self._sample_size // 2) + 2) / dpr)) + 1
+        rx = max(0, lx_log - pad_log)
+        ry = max(0, ly_log - pad_log)
+        rw = min(geo.width() - rx, (lx_log + pad_log + 1) - rx)
+        rh = min(geo.height() - ry, (ly_log + pad_log + 1) - ry)
+        if rw <= 0 or rh <= 0:
+            return None
+        try:
+            pix = sc.grabWindow(cast(Any, 0), rx, ry, rw, rh)
+            if pix is None or pix.isNull():
+                return None
+            img = pix.toImage().convertToFormat(QImage.Format.Format_RGB32)
+            if img.isNull():
+                return None
+        except Exception:
+            return None
+        ox = max(0, min(img.width() - 1, lx_phys - _qround(rx * dpr)))
+        oy = max(0, min(img.height() - 1, ly_phys - _qround(ry * dpr)))
+        return img, ox, oy
+
+    def _resolve_frame_at(self, pos: QPoint, half: int):
+        """Sample frozen snapshot when frozen, live screen when unfrozen & supported."""
+        if not self._frozen and self._live_capture_ok:
+            live = self._resolve_live_at(pos, half)
+            if live is not None:
+                return live
+        return self._resolve_shot_at(pos)
+
     def _sample_pos(self, pos: QPoint) -> tuple[int, int, int] | None:
-        """Sample RGB (1×1 or averaged 3×3 / 5×5) from cached snapshots at *pos*."""
-        resolved = self._resolve_shot_at(pos)
+        """Sample RGB (1×1 or averaged 3×3 / 5×5) at *pos* from live or frozen frame."""
+        resolved = self._resolve_frame_at(pos, self._sample_size // 2)
         if resolved is None:
             return None
         img, lx, ly = resolved
@@ -1006,6 +1302,7 @@ class ColorPickerOverlay(QWidget):
         ("3", (0x33, 0x63)),  # '3' / Numpad 3
         ("R", (0x52,)),       # 'R'
         ("H", (0x48,)),       # 'H'
+        ("F", (0x46,)),       # 'F' toggle freeze / unfreeze
         ("C", (0x43,)),       # 'C' copy HEX
         ("X", (0x58,)),       # 'X' toggle FG / BG target slot
         ("LEFT", (0x25,)),
@@ -1015,11 +1312,45 @@ class ColorPickerOverlay(QWidget):
     )
 
     @staticmethod
-    def _any_vk_down(vks: tuple[int, ...]) -> bool:
+    def _use_hook_keyboard() -> bool:
+        if not (_hook_dll and _hook_has_keyboard):
+            return False
+        fn = getattr(_hook_dll, "keyboard_hook_active", None)
+        if not callable(fn):
+            return False
         try:
-            return any(bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
+            return bool(fn())
         except Exception:
             return False
+
+    @classmethod
+    def _is_vk_down(cls, vk: int) -> bool:
+        if cls._use_hook_keyboard():
+            try:
+                return bool(_hook_dll.is_key_down(int(vk)))
+            except Exception:
+                pass
+        try:
+            return bool(win32api.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            return False
+
+    @classmethod
+    def _any_vk_down(cls, vks: tuple[int, ...]) -> bool:
+        return any(cls._is_vk_down(vk) for vk in vks)
+
+    @classmethod
+    def _consume_hook_pressed(cls, vks: tuple[int, ...]) -> bool:
+        if not cls._use_hook_keyboard():
+            return False
+        fired = False
+        for vk in vks:
+            try:
+                if _hook_dll.consume_key_pressed(int(vk)):
+                    fired = True
+            except Exception:
+                pass
+        return fired
 
     def _seed_key_edges(self) -> None:
         """Record initial key state at start() so held keys don't misfire."""
@@ -1028,12 +1359,18 @@ class ColorPickerOverlay(QWidget):
         }
 
     def _consume_key_edges(self) -> None:
-        """Poll radius, hint, copy, slot-toggle & nudge shortcuts on rising edges."""
+        """Poll radius, freeze, hint, copy, slot-toggle & nudge shortcuts."""
+        use_hook = self._use_hook_keyboard()
         for name, vks in self._POLL_KEYS:
-            down = self._any_vk_down(vks)
-            was_down = self._prev_key_down.get(name, False)
-            self._prev_key_down[name] = down
-            if down and not was_down:
+            if use_hook:
+                triggered = self._consume_hook_pressed(vks)
+                self._prev_key_down[name] = self._any_vk_down(vks)
+            else:
+                down = self._any_vk_down(vks)
+                was_down = self._prev_key_down.get(name, False)
+                self._prev_key_down[name] = down
+                triggered = down and not was_down
+            if triggered:
                 if name == "1":
                     self.select_sample_size(1)
                 elif name == "2":
@@ -1044,6 +1381,8 @@ class ColorPickerOverlay(QWidget):
                     self.cycle_sample_size()
                 elif name == "H":
                     self.toggle_shortcuts_hint()
+                elif name == "F":
+                    self.toggle_freeze()
                 elif name == "C":
                     self.copy_current_hex()
                 elif name == "X":
@@ -1069,10 +1408,11 @@ class ColorPickerOverlay(QWidget):
             # Qt delivers colorPicked synchronously. Remove the input surfaces
             # and reticle before rebuilding gradients or dispatching the write.
             self.stop()
+        else:
+            self._continuous_active = True
         self.colorPickedForSlot.emit(r, g, b, target_slot)
         self.colorPicked.emit(r, g, b)
         if ctrl_down:
-            self._continuous_active = True
             self._continuous_colors.append((r, g, b))
             self._last_tick_key = None
             self._sync_panel_size()
@@ -1081,16 +1421,49 @@ class ColorPickerOverlay(QWidget):
             return False
         return True
 
+    def _clamp_to_shots(self, pt: QPoint) -> QPoint:
+        """Clamp *pt* inside the nearest captured screen when snapshots exist."""
+        if not self._shots:
+            return pt
+        for _s, _img, geo, _dpr in self._shots:
+            if geo.contains(pt):
+                return pt
+        best_pt = pt
+        best_dist2 = None
+        for _s, _img, geo, _dpr in self._shots:
+            cx = max(geo.left(), min(geo.right(), pt.x()))
+            cy = max(geo.top(), min(geo.bottom(), pt.y()))
+            d2 = (pt.x() - cx) ** 2 + (pt.y() - cy) ** 2
+            if best_dist2 is None or d2 < best_dist2:
+                best_dist2 = d2
+                best_pt = QPoint(cx, cy)
+        return best_pt
+
+    def _slow_adjusted_point(self, raw_cursor: QPoint) -> QPoint:
+        """Scale cursor delta by _SLOW_MODE_SCALE while Alt slow mode is held."""
+        if (
+            not self._slow_mode
+            or self._slow_anchor_cursor is None
+            or self._slow_anchor_sample is None
+        ):
+            return raw_cursor
+        dx = raw_cursor.x() - self._slow_anchor_cursor.x()
+        dy = raw_cursor.y() - self._slow_anchor_cursor.y()
+        pt = QPoint(
+            self._slow_anchor_sample.x() + round(dx * _SLOW_MODE_SCALE),
+            self._slow_anchor_sample.y() + round(dy * _SLOW_MODE_SCALE),
+        )
+        return self._clamp_to_shots(pt)
+
     def _sampling_point(self, pos: QPoint) -> QPoint:
-        if self._frozen and self._freeze_pos is not None:
-            return self._freeze_pos
+        base = self._slow_adjusted_point(pos)
         if self._shift_origin is not None:
             if self._shift_axis == 'X':
-                return QPoint(pos.x(), self._shift_origin.y())
+                return QPoint(base.x(), self._shift_origin.y())
             if self._shift_axis == 'Y':
-                return QPoint(self._shift_origin.x(), pos.y())
+                return QPoint(self._shift_origin.x(), base.y())
             return self._shift_origin
-        return pos
+        return base
 
     def _tick(self):
         if not self._active:
@@ -1109,15 +1482,11 @@ class ColorPickerOverlay(QWidget):
             except Exception:
                 pass
 
-        # 1b. Poll radius (1/2/3/R) and shortcut-hint toggle (H)
+        # 1b. Poll radius (1/2/3/R), freeze (F), hint (H), copy (C), slot (X) & nudge
         self._consume_key_edges()
 
         # 2. Check Space key: hold to hide reticle and cursor dot
-        try:
-            space_down = bool(win32api.GetAsyncKeyState(win32con.VK_SPACE) & 0x8000)
-        except Exception:
-            space_down = False
-
+        space_down = self._is_vk_down(win32con.VK_SPACE)
         if space_down != self._hide_reticle:
             self._hide_reticle = space_down
             if self._hide_reticle:
@@ -1125,34 +1494,35 @@ class ColorPickerOverlay(QWidget):
             else:
                 self._dot.show()
 
-        # 3. Check Alt key: hold to freeze sampling position
-        try:
-            alt_down = bool(win32api.GetAsyncKeyState(win32con.VK_MENU) & 0x8000)
-        except Exception:
-            alt_down = False
-
+        # 3. Check Alt key: hold for slow precision mouse movement (0.25x)
         raw_cursor = QCursor.pos()
+        alt_down = self._is_vk_down(win32con.VK_MENU)
+        if self._ignore_initial_alt:
+            if not alt_down:
+                self._ignore_initial_alt = False
+            else:
+                alt_down = False
+
         if alt_down:
-            if not self._frozen:
-                self._frozen = True
-                self._freeze_pos = raw_cursor
+            if not self._slow_mode:
+                self._slow_mode = True
+                self._slow_anchor_cursor = QPoint(raw_cursor)
+                self._slow_anchor_sample = QPoint(self._active_sample_pos or raw_cursor)
         else:
-            self._frozen = False
-            self._freeze_pos = None
+            self._slow_mode = False
+            self._slow_anchor_cursor = None
+            self._slow_anchor_sample = None
 
         # 4. Check Shift key: hold to lock sampling axis (X or Y)
-        try:
-            shift_down = bool(win32api.GetAsyncKeyState(win32con.VK_SHIFT) & 0x8000)
-        except Exception:
-            shift_down = False
-
+        shift_down = self._is_vk_down(win32con.VK_SHIFT)
+        motion_pos = self._slow_adjusted_point(raw_cursor)
         if shift_down:
             if self._shift_origin is None:
-                self._shift_origin = raw_cursor
+                self._shift_origin = QPoint(motion_pos)
                 self._shift_axis = None
             if self._shift_axis is None:
-                dx = abs(raw_cursor.x() - self._shift_origin.x())
-                dy = abs(raw_cursor.y() - self._shift_origin.y())
+                dx = abs(motion_pos.x() - self._shift_origin.x())
+                dy = abs(motion_pos.y() - self._shift_origin.y())
                 if dx >= 3 or dy >= 3:
                     self._shift_axis = 'X' if dx >= dy else 'Y'
         else:
@@ -1160,10 +1530,7 @@ class ColorPickerOverlay(QWidget):
             self._shift_axis = None
 
         # 4b. Check Ctrl key: hold for continuous multi-pick; release after >=1 pick to exit
-        try:
-            ctrl_down = bool(win32api.GetAsyncKeyState(win32con.VK_CONTROL) & 0x8000)
-        except Exception:
-            ctrl_down = False
+        ctrl_down = self._is_vk_down(win32con.VK_CONTROL)
         self._ctrl_down = ctrl_down
         if self._continuous_active and not ctrl_down:
             self.stop()
@@ -1174,7 +1541,7 @@ class ColorPickerOverlay(QWidget):
         self._active_sample_pos = sample_pos
         self._cursor_pos = raw_cursor
 
-        # 6. Check clicks
+        # 6. Check clicks & Escape (only Esc and Right-click cancel/exit)
         if _hook_dll and _hook_dll.left_clicked():
             if self._handle_left_pick(sample_pos, ctrl_down):
                 return
@@ -1183,21 +1550,24 @@ class ColorPickerOverlay(QWidget):
             self.stop()
             return
 
-        if win32api.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000:
+        if (
+            self._consume_hook_pressed((win32con.VK_ESCAPE,))
+            or self._is_vk_down(win32con.VK_ESCAPE)
+        ):
             self.stop()
             return
 
-        # 7. Sample pixels from snapshots (skip redraw when stationary & unchanged)
+        # 7. Sample pixels (live screen when unfrozen, frozen snapshot when frozen)
         try:
-            copied_active = time.monotonic() < self._copied_flash_until
+            now_mono = time.monotonic()
+            copied_active = now_mono < self._copied_flash_until
             tick_key = (
-                raw_cursor.x(),
-                raw_cursor.y(),
                 sample_pos.x(),
                 sample_pos.y(),
                 self._zoom,
                 self._sample_size,
                 self._frozen,
+                self._slow_mode,
                 self._shift_axis,
                 self._hide_reticle,
                 self._ctrl_down,
@@ -1205,25 +1575,36 @@ class ColorPickerOverlay(QWidget):
                 self._target_slot,
                 copied_active,
             )
-            if tick_key == self._last_tick_key and self._magnifier_img is not None:
+            live_refresh_due = (
+                not self._frozen
+                and self._live_capture_ok
+                and (now_mono - self._last_live_capture_mono) >= _LIVE_IDLE_INTERVAL
+            )
+            if (
+                tick_key == self._last_tick_key
+                and self._magnifier_img is not None
+                and not live_refresh_due
+            ):
                 return
             x, y = sample_pos.x(), sample_pos.y()
-            resolved = self._resolve_shot_at(sample_pos)
+            half = self._radius
+            resolved = self._resolve_frame_at(sample_pos, half)
             if resolved is None:
                 return
             img, lx, ly = resolved
-            half = self._radius
+            if not self._frozen and self._live_capture_ok:
+                self._last_live_capture_mono = now_mono
             self._magnifier_img = _extract_magnifier_image(img, lx, ly, half)
             self._pixel_grid = None
             avg = self._average_from_image(img, lx, ly, self._sample_size)
             self._center_color = avg if avg is not None else (0, 0, 0)
             self._last_tick_key = tick_key
 
-            sc = QApplication.screenAt(raw_cursor) or QApplication.primaryScreen()
+            sc = QApplication.screenAt(sample_pos) or QApplication.primaryScreen()
             if sc is not None:
-                pos = _compute_panel_pos(raw_cursor, self.size(), sc.geometry(), offset=8)
+                pos = _compute_panel_pos(sample_pos, self.size(), sc.geometry(), offset=8)
             else:
-                pos = QPoint(raw_cursor.x() + 8, raw_cursor.y() + 8)
+                pos = QPoint(sample_pos.x() + 8, sample_pos.y() + 8)
             self.move(pos)
             if not self._hide_reticle:
                 self._dot.follow(x, y)
@@ -1363,9 +1744,9 @@ class ColorPickerOverlay(QWidget):
             if time.monotonic() < self._copied_flash_until:
                 p.setPen(QPen(QColor(95, 220, 165)))
                 p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("已复制"))
-            elif self._frozen:
-                p.setPen(QPen(QColor(100, 200, 255)))
-                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("冻结中"))
+            elif self._slow_mode:
+                p.setPen(QPen(QColor(180, 165, 255)))
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("精细模式"))
             elif self._shift_axis == 'X':
                 p.setPen(QPen(QColor(130, 220, 130)))
                 p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("水平锁定"))
@@ -1375,6 +1756,9 @@ class ColorPickerOverlay(QWidget):
             elif self._hide_reticle:
                 p.setPen(QPen(QColor(255, 215, 100)))
                 p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("隐藏准星"))
+            elif self._frozen:
+                p.setPen(QPen(QColor(100, 200, 255)))
+                p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("画面冻结"))
             elif self._continuous_active or self._ctrl_down:
                 p.setPen(QPen(QColor(255, 175, 110)))
                 p.drawText(_PAD + _PREVIEW + 8, pry + 25, i18n.tr("连取中"))
@@ -1460,6 +1844,8 @@ class ColorPickerOverlay(QWidget):
             self.cycle_sample_size()
         elif key == Qt.Key.Key_H:
             self.toggle_shortcuts_hint()
+        elif key == Qt.Key.Key_F:
+            self.toggle_freeze()
         elif key == Qt.Key.Key_C:
             self.copy_current_hex()
         elif key == Qt.Key.Key_X:

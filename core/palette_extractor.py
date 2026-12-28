@@ -102,9 +102,15 @@ def extract_palette_from_array(
         raise ValueError("Expected non-empty (H, W, 3) or (H, W, 4) image array")
 
     if arr.dtype != np.uint8:
-        max_val = float(np.nanmax(arr)) if arr.size else 1.0
-        scale = 255.0 if max_val <= 1.0 else 1.0
-        arr = np.clip(np.rint(arr * scale), 0, 255).astype(np.uint8)
+        arr_f = np.asarray(arr, dtype=np.float64)
+        finite_mask = np.isfinite(arr_f)
+        if np.any(finite_mask):
+            max_val = float(np.max(arr_f[finite_mask]))
+            scale = 255.0 if max_val <= 1.0 else 1.0
+            arr_clean = np.where(finite_mask, arr_f, 0.0)
+            arr = np.clip(np.rint(arr_clean * scale), 0, 255).astype(np.uint8)
+        else:
+            arr = np.zeros(arr_f.shape, dtype=np.uint8)
 
     h, w = arr.shape[0], arr.shape[1]
     side_limit = max(16, int(max_side))

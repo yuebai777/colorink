@@ -1148,8 +1148,10 @@ class ThemeMixin:
                 and hasattr(self, 'title_bar')):
             return
         # Event-driven re-clamp once the container gets its real geometry
-        # (idempotent; the fit pass may run while it is still zero-sized).
-        self.sliders_container.installEventFilter(self)
+        # (install once per container instance to avoid filter-list churn).
+        if getattr(self, "_sliders_filter_installed_on", None) is not self.sliders_container:
+            self.sliders_container.installEventFilter(self)
+            self._sliders_filter_installed_on = self.sliders_container
 
         stack = getattr(self, "stack", None)
         stack_hidden = stack is not None and stack.isHidden() is True

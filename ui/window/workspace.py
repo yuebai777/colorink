@@ -356,6 +356,23 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             elif (self.x(), self.y()) != (final_x, final_y):
                 self.move(final_x, final_y)
                 moved = True
+            guard = getattr(self, '_display_guard', None)
+            if guard is not None:
+                from ui.window.display_guard import MAIN_WINDOW_KEY
+                if (final_x, final_y) != (int(x), int(y)):
+                    # Preset targets a monitor currently offline (e.g. asleep):
+                    # clamp visually for reachability, but keep the preset's
+                    # true coordinates as the displaced anchor so disk config
+                    # is not overwritten with a primary-screen edge.
+                    guard.record_offscreen_anchor(
+                        MAIN_WINDOW_KEY, (int(x), int(y), self.width(), self.height())
+                    )
+                else:
+                    guard.commit_rect(
+                        MAIN_WINDOW_KEY,
+                        (final_x, final_y, self.width(), self.height()),
+                        reason="workspace",
+                    )
         save_geom = getattr(self, 'save_window_geometry', None)
         if callable(save_geom):
             save_geom()

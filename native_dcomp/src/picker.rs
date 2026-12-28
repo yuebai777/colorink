@@ -234,15 +234,44 @@ impl Picker {
         params: &[f32],
         dst: *mut u8,
     ) -> Result<()> {
-        // Grow in blocks to avoid allocating a staging texture every resize.
-        let mut w = width.next_multiple_of(64);
-        let mut h = height.next_multiple_of(64);
-        if let Some(t) = &self.target {
-            w = w.max(t.width);
-            h = h.max(t.height);
-        }
-        if self.target.as_ref().map(|t| (t.width, t.height)) != Some((w, h)) {
-            self.target = Some(Target::new(&self.device, w, h)?);
+        // Grow in 64px blocks to avoid allocating a staging texture on every
+        // pixel of resize, and shrink when dimensions drop substantially so
+        // one-off large renders do not hold oversized GPU/staging memory forever.
+        let req_w = width.next_multiple_of(64);
+        let req_h = height.next_multiple_of(64);
+        let need_alloc = match &self.target {
+            None => true,
+            Some(t) => {
+                let too_small = req_w > t.width || req_h > t.height;
+                let cur_area = u64::from(t.width) * u64::from(t.height);
+                let req_area = u64::from(req_w) * u64::from(req_h);
+                let oversized = (t.width > 256 && req_w * 2 <= t.width)
+                    || (t.height > 256 && req_h * 2 <= t.height)
+                    || (cur_area > 256 * 256 && req_area * 4 <= cur_area);
+                too_small || oversized
+            }
+        };
+        if need_alloc {
+            let (new_w, new_h) = match &self.target {
+                Some(t) if req_w <= t.width && req_h <= t.height => (req_w, req_h),
+                Some(t) => {
+                    let w = if t.width > 256 && req_w * 2 <= t.width {
+                        req_w
+                    } else {
+                        req_w.max(t.width)
+                    };
+                    let h = if t.height > 256 && req_h * 2 <= t.height {
+                        req_h
+                    } else {
+                        req_h.max(t.height)
+                    };
+                    (w, h)
+                }
+                None => (req_w, req_h),
+            };
+            // Drop old textures first so VRAM is released before allocating new ones.
+            self.target = None;
+            self.target = Some(Target::new(&self.device, new_w, new_h)?);
         }
         let target = self.target.as_ref().ok_or_else(Error::empty)?;
         let ctx = &self.context;
@@ -292,8 +321,16 @@ impl Picker {
         let read = |slot: &ID3D11Texture2D, top: u32, bottom: u32| -> Result<()> {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             ctx.Map(slot, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            if mapped.pData.is_null() {
+                ctx.Unmap(slot, 0);
+                return Err(Error::empty());
+            }
             let src = mapped.pData.cast::<u8>();
             let pitch = mapped.RowPitch as usize;
+            if pitch < row {
+                ctx.Unmap(slot, 0);
+                return Err(Error::empty());
+            }
             let dest = dst.add(top as usize * row);
             let count = (bottom - top) as usize;
             if pitch == row {

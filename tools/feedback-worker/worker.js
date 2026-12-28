@@ -15,6 +15,8 @@
  */
 
 const DEFAULT_ALLOWED_ORIGINS = ['https://yuebai777.github.io']
+const MAX_BODY_BYTES = 16 * 1024
+const UPSTREAM_TIMEOUT_MS = 10_000
 
 const TYPE_MAP = {
   bug: { label: '🐛 遇到问题 / 崩溃', tag: 'bug' },
@@ -45,13 +47,30 @@ function buildCorsHeaders(request, env) {
   }
 }
 
+function neutralizeMentions(text) {
+  return String(text ?? '').replace(/@([A-Za-z0-9_-]+)/g, '@\u200B$1')
+}
+
 function sanitizeInline(value, maxLen, fallback) {
-  const text = String(value ?? '')
+  const text = neutralizeMentions(value)
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
     .replace(/`/g, "'")
     .trim()
   if (!text) return fallback
   return text.length > maxLen ? text.slice(0, maxLen) : text
+}
+
+function fenceMarkdown(content) {
+  const safe = neutralizeMentions(content)
+  let maxRun = 2
+  const matches = safe.match(/`+/g)
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) maxRun = m.length
+    }
+  }
+  const fence = '`'.repeat(Math.max(3, maxRun + 1))
+  return `${fence}text\n${safe}\n${fence}`
 }
 
 function jsonResponse(payload, status, headers) {
@@ -67,7 +86,8 @@ async function verifyTurnstile(token, secret, remoteIp) {
   }
   const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
     method: 'POST',
-    body: form
+    body: form,
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
   })
   if (!resp.ok) return false
   const data = await resp.json().catch(() => ({}))
@@ -112,30 +132,39 @@ export default {
         return jsonResponse(
           {
             success: false,
-            message: 'Worker 未配置 GITHUB_TOKEN，请维护者在 Cloudflare 后台设置环境变量。'
+            message: '服务暂未就绪，请稍后再试。'
           },
           500,
           corsHeaders
         )
       }
 
-      // 5. IP 简易限流（利用 Cache API，1 分钟内同一 IP 在当前边缘节点仅能提交一次）
-      const clientIp = request.headers.get('cf-connecting-ip') || 'unknown'
-      const cache = caches.default
-      const cacheKey = new Request(`https://rate-limit.local/${encodeURIComponent(clientIp)}`)
-      const cached = await cache.match(cacheKey)
-
-      if (cached) {
+      // 5. 限制请求体大小（先于 JSON 解析与上游请求）
+      const contentLength = Number(request.headers.get('content-length') || 0)
+      if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
         return jsonResponse(
-          { success: false, message: '提交过于频繁，请稍候 1 分钟后再试。' },
-          429,
+          { success: false, message: '请求体过大' },
+          413,
+          corsHeaders
+        )
+      }
+      const rawText = await request.text()
+      if (new TextEncoder().encode(rawText).byteLength > MAX_BODY_BYTES) {
+        return jsonResponse(
+          { success: false, message: '请求体过大' },
+          413,
           corsHeaders
         )
       }
 
       // 6. 解析并校验请求内容
-      const body = await request.json().catch(() => null)
-      if (!body || typeof body !== 'object') {
+      let body = null
+      try {
+        body = JSON.parse(rawText)
+      } catch {
+        body = null
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return jsonResponse(
           { success: false, message: '请求体必须是有效的 JSON 对象' },
           400,
@@ -148,20 +177,16 @@ export default {
         return jsonResponse({ success: true, issue_url: null, issue_number: null }, 200, corsHeaders)
       }
 
-      // 可选 Turnstile 人机校验（仅在 Worker 配置了 TURNSTILE_SECRET 时启用）
-      if (env.TURNSTILE_SECRET) {
-        const ok = await verifyTurnstile(body.turnstileToken, env.TURNSTILE_SECRET, clientIp)
-        if (!ok) {
-          return jsonResponse(
-            { success: false, message: '人机校验未通过，请重试。' },
-            403,
-            corsHeaders
-          )
-        }
+      if (typeof body.content !== 'string') {
+        return jsonResponse(
+          { success: false, message: '反馈内容必须是文本字符串' },
+          400,
+          corsHeaders
+        )
       }
 
       const type = Object.prototype.hasOwnProperty.call(TYPE_MAP, body.type) ? body.type : 'other'
-      const content = String(body.content ?? '').replace(/\r\n?/g, '\n').trim()
+      const content = body.content.replace(/\r\n?/g, '\n').trim()
       const contact = sanitizeInline(body.contact, 120, '未提供')
       const pageUrl = sanitizeInline(body.url, 300, '未获取')
       const userAgent = sanitizeInline(
@@ -186,17 +211,49 @@ export default {
         )
       }
 
-      // 7. 构造 Issue 标题与 Markdown 正文
+      // 7. IP 限流（在调用上游 Turnstile / GitHub 前立即落缓存，防并发穿透与失败刷配额）
+      const clientIp = request.headers.get('cf-connecting-ip') || 'unknown'
+      const cache = caches.default
+      const cacheKey = new Request(`https://rate-limit.local/${encodeURIComponent(clientIp)}`)
+      const cached = await cache.match(cacheKey)
+
+      if (cached) {
+        return jsonResponse(
+          { success: false, message: '提交过于频繁，请稍候 1 分钟后再试。' },
+          429,
+          corsHeaders
+        )
+      }
+
+      const rateLimitResponse = new Response('ok', {
+        headers: { 'Cache-Control': 'max-age=60' }
+      })
+      await cache.put(cacheKey, rateLimitResponse)
+
+      // 可选 Turnstile 人机校验（仅在 Worker 配置了 TURNSTILE_SECRET 时启用）
+      if (env.TURNSTILE_SECRET) {
+        const ok = await verifyTurnstile(body.turnstileToken, env.TURNSTILE_SECRET, clientIp)
+        if (!ok) {
+          return jsonResponse(
+            { success: false, message: '人机校验未通过，请重试。' },
+            403,
+            corsHeaders
+          )
+        }
+      }
+
+      // 8. 构造 Issue 标题与安全围栏 Markdown 正文
       const typeMeta = TYPE_MAP[type] || TYPE_MAP.other
       const titleSummary = sanitizeInline(content.split('\n')[0], 32, '用户反馈')
       const issueTitle = `[画师网页反馈] ${typeMeta.label.split(' ')[1] || '意见'}: ${titleSummary}`
+      const fencedContent = fenceMarkdown(content)
 
       const issueBody = `
 ### 📌 反馈分类
 ${typeMeta.label}
 
 ### 📝 反馈详情
-${content}
+${fencedContent}
 
 ---
 
@@ -214,7 +271,7 @@ ${content}
         labels.push(typeMeta.tag)
       }
 
-      // 8. 调用 GitHub REST API 创建 Issue
+      // 9. 调用 GitHub REST API 创建 Issue
       const ghRes = await fetch(`https://api.github.com/repos/${githubRepo}/issues`, {
         method: 'POST',
         headers: {
@@ -227,25 +284,20 @@ ${content}
           title: issueTitle,
           body: issueBody,
           labels
-        })
+        }),
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
       })
 
       const ghData = await ghRes.json().catch(() => ({}))
 
       if (!ghRes.ok) {
-        console.error('GitHub API Error:', ghData)
+        console.error('GitHub API Error:', ghRes.status, ghData)
         return jsonResponse(
-          { success: false, message: ghData.message || 'GitHub API 响应异常' },
-          ghRes.status,
+          { success: false, message: '提交失败，请稍后重试。' },
+          502,
           corsHeaders
         )
       }
-
-      // 9. 记录限流缓存（缓存 60 秒）
-      const rateLimitResponse = new Response('ok', {
-        headers: { 'Cache-Control': 'max-age=60' }
-      })
-      ctx.waitUntil(cache.put(cacheKey, rateLimitResponse))
 
       // 10. 成功返回
       return jsonResponse(
@@ -258,8 +310,9 @@ ${content}
         corsHeaders
       )
     } catch (err) {
+      console.error('Feedback Worker Error:', err)
       return jsonResponse(
-        { success: false, message: (err && err.message) || '内部处理错误' },
+        { success: false, message: '内部处理错误，请稍后重试。' },
         500,
         corsHeaders
       )

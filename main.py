@@ -54,26 +54,98 @@ def _install_faulthandler_log():
         faulthandler.enable(file=fh, all_threads=True)
         _FAULTHANDLER_FILES.append(fh)
     except Exception:
-        pass
+        try:
+            fh.close()
+        except Exception:
+            pass
 
-def _is_process_running(pid: int) -> bool:
-    """Check if a Windows process with the given PID is still running."""
+def _query_process_image_path(pid: int) -> tuple[bool, str]:
+    """Return ``(is_running, full_image_path)`` for *pid* using 64-bit-safe ctypes."""
+    if not pid or pid <= 0:
+        return False, ""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     ERROR_ACCESS_DENIED = 5
-    # 64 位安全：HANDLE 必须按 c_void_p 接收，否则高句柄值会被截断成 0，
-    # 把仍在运行的实例误判为"已死"并放行第二个实例。
     kernel32.OpenProcess.restype = ctypes.c_void_p
     kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
     kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.QueryFullProcessImageNameW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if handle:
-        kernel32.CloseHandle(handle)
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_uint32(len(buf))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return True, buf.value
+            return True, ""
+        finally:
+            kernel32.CloseHandle(handle)
+    if ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+        return True, ""
+    return False, ""
+
+
+def _is_process_running(pid: int) -> bool:
+    """Check if a Windows process with the given PID is still running."""
+    alive, _path = _query_process_image_path(pid)
+    return alive
+
+
+_DEFAULT_IS_PROCESS_RUNNING = _is_process_running
+
+
+def _is_same_app_process(pid: int) -> bool:
+    """Verify *pid* is running AND belongs to this application (prevents PID-reuse lockout)."""
+    if _is_process_running is not _DEFAULT_IS_PROCESS_RUNNING:
+        if not _is_process_running(pid):
+            return False
+        _alive, image_path = _query_process_image_path(pid)
+    else:
+        alive, image_path = _query_process_image_path(pid)
+        if not alive:
+            return False
+    if not image_path:
+        # Access denied (e.g. elevated Colorink instance) — conservatively treat as alive.
         return True
-    # OpenProcess can return access-denied for a live elevated process.  In
-    # that case the PID is almost certainly still running; treat it as alive
-    # instead of allowing a second instance to take over the lock.
-    return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    running_name = os.path.basename(image_path).lower()
+    expected_name = os.path.basename(sys.executable).lower()
+    if getattr(sys, "frozen", False):
+        return running_name == expected_name
+    return running_name in (expected_name, "python.exe", "pythonw.exe", "colorink.exe")
+
+
+def _write_shared_pid(shared_mem: QSharedMemory, pid: int) -> bool:
+    if not shared_mem.lock():
+        return False
+    try:
+        ptr = shared_mem.data()
+        if ptr is None:
+            return False
+        pid_bytes = struct.pack("I", pid)
+        ctypes.memmove(int(ptr), pid_bytes, 4)
+        return True
+    finally:
+        shared_mem.unlock()
+
+
+def _read_shared_pid(shared_mem: QSharedMemory) -> int | None:
+    if not shared_mem.lock():
+        return None
+    try:
+        ptr = shared_mem.data()
+        if ptr is None:
+            return None
+        pid_bytes = ctypes.string_at(int(ptr), 4)
+        return struct.unpack("I", pid_bytes)[0]
+    finally:
+        shared_mem.unlock()
+
 
 def _acquire_instance_lock(*, activate_existing=True) -> QSharedMemory | None:
     """
@@ -85,41 +157,45 @@ def _acquire_instance_lock(*, activate_existing=True) -> QSharedMemory | None:
     shared_mem = QSharedMemory(SINGLE_INSTANCE_KEY)
 
     if shared_mem.create(4):
-        # First instance — store PID and return the lock
-        pid_bytes = struct.pack('I', os.getpid())
-        shared_mem.lock()
-        ctypes.memmove(int(shared_mem.data()), pid_bytes, 4)
-        shared_mem.unlock()
+        if not _write_shared_pid(shared_mem, os.getpid()):
+            shared_mem.detach()
+            return None
         return shared_mem
 
     # Shared memory already exists — another instance may be running
     if not shared_mem.attach():
         return None
 
-    shared_mem.lock()
-    pid_bytes = ctypes.string_at(int(shared_mem.data()), 4)
-    existing_pid = struct.unpack('I', pid_bytes)[0]
-    shared_mem.unlock()
+    existing_pid = _read_shared_pid(shared_mem)
     shared_mem.detach()
+    if existing_pid is None:
+        return None
 
-    if _is_process_running(existing_pid):
+    if _is_same_app_process(existing_pid):
         if activate_existing:
             bring_process_to_foreground(existing_pid)
         return None  # Duplicate — exit
 
-    # Dead process from previous crash — take over
-    for attempt in range(3):
+    # Dead process (or PID reused by an unrelated app) — take over
+    for _attempt in range(3):
         if shared_mem.create(4):
-            pid_bytes = struct.pack('I', os.getpid())
-            shared_mem.lock()
-            ctypes.memmove(int(shared_mem.data()), pid_bytes, 4)
-            shared_mem.unlock()
+            if not _write_shared_pid(shared_mem, os.getpid()):
+                shared_mem.detach()
+                return None
             return shared_mem
-        # 旧进程的段可能尚未被系统完全释放（僵尸句柄等）——短暂重试，
-        # 避免直接落回"无锁运行"放行第二个实例。
         import time as _time
         _time.sleep(0.5)
     return None
+
+def _persistent_fallback_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.abspath(".")
+
+
+def _log_thread_exception(args) -> None:
+    _log_exception(args.exc_type, args.exc_value, args.exc_traceback)
+
 
 def _log_exception(exc_type, exc_value, exc_tb):
     """Global exception hook — write to stderr.log so crashes leave a trace,
@@ -135,7 +211,7 @@ def _log_exception(exc_type, exc_value, exc_tb):
         log_path = os.path.abspath(os.path.join(log_dir, STDERR_LOG_NAME))
         append_rotating_log(log_path, text)
     except Exception:
-        log_path = os.path.abspath("stderr.log")
+        log_path = os.path.abspath(os.path.join(_persistent_fallback_dir(), "stderr.log"))
         try:
             with open(log_path, "a", encoding="utf-8", errors="replace") as f:
                 f.write(text)
@@ -181,7 +257,7 @@ def _prompt_previous_crash(crash):
         elif log_path:
             target = os.path.dirname(log_path)
         else:
-            target = "."
+            target = _persistent_fallback_dir()
         try:
             os.startfile(target)
         except Exception:
@@ -233,8 +309,10 @@ class _StartupFocusGuard(QObject):
 
 
 def main():
-    # Install global exception hook early
+    # Install global exception hooks early (main thread + background threads)
+    import threading
     sys.excepthook = _log_exception
+    threading.excepthook = _log_thread_exception
 
     # Set explicit AppUserModelID on Windows for proper taskbar grouping
     if sys.platform == 'win32':

@@ -58,6 +58,12 @@ class PhotoshopBackend(BaseSyncBackend):
 
     def on_stop(self) -> None:
         self._cleanup("ps_cleanup_stop")
+        reset = getattr(self._client(), "_reset", None)
+        if callable(reset):
+            try:
+                reset()
+            except Exception:
+                pass
 
     def write_dual(self, p0: WritePayload, p1: WritePayload) -> bool:
         owner = self._owner

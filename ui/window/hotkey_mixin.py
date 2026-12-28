@@ -117,15 +117,195 @@ class HotkeyMixin:
             self._os_resume_handles = None
             win_hotkey_hooks.unregister_window_resume_notifications(prev)
 
+    def _tracked_display_windows(self) -> dict[str, object]:
+        """Collect live top-level windows managed by DisplayPlacementGuard."""
+        from ui.window.display_guard import MAIN_WINDOW_KEY, floating_window_key
+
+        windows: dict[str, object] = {MAIN_WINDOW_KEY: self}
+        floating_fn = getattr(self, "floating_windows", None)
+        if callable(floating_fn):
+            seen: set[int] = set()
+            for pid, win in (floating_fn() or {}).items():
+                if win is None or id(win) in seen:
+                    continue
+                seen.add(id(win))
+                pids = getattr(win, "panel_ids", None) or (getattr(win, "panel_id", pid),)
+                key = floating_window_key(pids[0] if pids else pid)
+                windows[key] = win
+        return windows
+
+    def _is_display_restore_busy(self) -> bool:
+        from PyQt6.QtWidgets import QApplication
+        from ui.panels.drag import is_panel_drag_active
+
+        if (getattr(self, "_in_native_move", False)
+                or getattr(self, "resizing", False)
+                or getattr(self, "_workspace_active", False)
+                or is_panel_drag_active()):
+            return True
+        try:
+            if bool(QApplication.mouseButtons()):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _schedule_display_restore(self, delay_ms: int = 350) -> None:
+        timer = getattr(self, "_display_restore_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._restore_displaced_windows)
+            self._display_restore_timer = timer
+        timer.start(max(0, int(delay_ms)))
+
+    def _restore_displaced_windows(self) -> list[str]:
+        guard = getattr(self, "_display_guard", None)
+        if guard is None:
+            return []
+        if self._is_display_restore_busy():
+            if guard.has_displaced():
+                self._schedule_display_restore(delay_ms=400)
+            return []
+        return guard.restore_displaced_windows(
+            self._tracked_display_windows(),
+            popup_state=getattr(self, "_active_popup", None),
+            is_busy_fn=self._is_display_restore_busy,
+        )
+
+    def _on_display_topology_changed(self, reason: str = "") -> None:
+        """React to monitor hotplug / sleep / resolution / WM_DISPLAYCHANGE."""
+        self._reset_transient_interactions(
+            reason=reason or "display_change",
+            dismiss_popups=True,
+            stop_picker=False,
+            cancel_hotkey_capture=False,
+        )
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            home_pos_fn = getattr(self, "_popup_home_pos_for", None)
+            guard.on_topology_changed(
+                self._tracked_display_windows(),
+                home_pos_fn=home_pos_fn if callable(home_pos_fn) else None,
+            )
+            self._schedule_display_restore(delay_ms=350)
+
+    def _reset_transient_interactions(
+        self,
+        *,
+        reason: str = "",
+        dismiss_popups: bool = False,
+        stop_picker: bool = False,
+        cancel_hotkey_capture: bool = False,
+    ) -> None:
+        """Unified barrier clearing transient drag/resize/capture/shield states."""
+        _ = reason
+        if getattr(self, "_in_native_move", False):
+            self._in_native_move = False
+        if getattr(self, "resizing", False):
+            self.resizing = False
+            self.resize_dir = None
+            self.resize_start_pos = None
+            self.resize_start_geometry = None
+            unset = getattr(self, "unsetCursor", None)
+            if callable(unset):
+                try:
+                    unset()
+                except Exception:
+                    pass
+        title_bar = getattr(self, "title_bar", None)
+        if title_bar is not None and getattr(title_bar, "drag_position", None) is not None:
+            title_bar.drag_position = None
+
+        floating_fn = getattr(self, "floating_windows", None)
+        if callable(floating_fn):
+            for win in set((floating_fn() or {}).values()):
+                cancel_fn = getattr(win, "cancel_transient_interaction", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn()
+                    except Exception:
+                        pass
+
+        if dismiss_popups:
+            dismiss = getattr(self, "dismiss_active_popup", None)
+            if callable(dismiss):
+                try:
+                    dismiss(restore_pos=True, force_dispose_shield=True)
+                except TypeError:
+                    dismiss(restore_pos=True)
+                except Exception:
+                    pass
+            else:
+                dispose = getattr(self, "_dispose_lingering_popup_shields", None)
+                if callable(dispose):
+                    try:
+                        dispose()
+                    except Exception:
+                        pass
+
+        if stop_picker:
+            picker = getattr(self, "picker_overlay", None)
+            if picker is not None and getattr(picker, "is_active", False):
+                stop_fn = getattr(picker, "stop", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:
+                        pass
+
+        if cancel_hotkey_capture:
+            try:
+                from ui import hotkey_button
+                cancel_cap = getattr(hotkey_button, "cancel_active_capture", None)
+                if callable(cancel_cap):
+                    cancel_cap()
+            except Exception:
+                pass
+
     def _on_system_suspend_or_lock(self) -> None:
-        """Clear shadow pressed-key state before entering sleep/hibernate/lock."""
+        """Snapshot window anchors and clear transient states before sleep/lock."""
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            home_pos_fn = getattr(self, "_popup_home_pos_for", None)
+            guard.on_suspend(
+                self._tracked_display_windows(),
+                home_pos_fn=home_pos_fn if callable(home_pos_fn) else None,
+            )
+        self._reset_transient_interactions(
+            reason="suspend",
+            dismiss_popups=True,
+            stop_picker=True,
+            cancel_hotkey_capture=True,
+        )
+        try:
+            from ui.picker_renderer import renderer
+            suspend_fn = getattr(renderer, "suspend", None)
+            if callable(suspend_fn):
+                suspend_fn()
+        except Exception:
+            pass
         global_hotkeys.reset_input_state()
 
     def _on_system_resume_or_unlock(self, reason: str = "resume") -> None:
-        """Recover global keyboard/mouse hooks immediately and again once settled."""
+        """Recover global keyboard/mouse hooks and restore displaced windows."""
         self._hotkey_resume_reason = reason
         self._last_watchdog_mono = time.monotonic()
         self._last_watchdog_unbiased = win_hotkey_hooks.query_unbiased_interrupt_seconds()
+        self._reset_transient_interactions(
+            reason=f"resume:{reason}",
+            dismiss_popups=False,
+            stop_picker=False,
+            cancel_hotkey_capture=False,
+        )
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            home_pos_fn = getattr(self, "_popup_home_pos_for", None)
+            guard.on_resume(
+                self._tracked_display_windows(),
+                home_pos_fn=home_pos_fn if callable(home_pos_fn) else None,
+            )
+            self._schedule_display_restore(delay_ms=350)
         from ui.panels import transitions as _transitions
         _transitions.system_animations_enabled(refresh=True)
         global_hotkeys.recover_hooks(reason=reason)
@@ -136,6 +316,7 @@ class HotkeyMixin:
     def _on_resume_settle_timeout(self) -> None:
         reason = getattr(self, "_hotkey_resume_reason", "") or "resume"
         global_hotkeys.recover_hooks(reason=f"{reason}:settled")
+        self._restore_displaced_windows()
         from ui.picker_renderer import renderer
         renderer.resume()
 
@@ -238,6 +419,12 @@ class HotkeyMixin:
     @pyqtSlot(str)
     def on_hotkey_triggered(self, hotkey_type):
         if getattr(self, "_onboarding_open", False):
+            return
+        picker = getattr(self, "picker_overlay", None)
+        if picker is not None and getattr(picker, "is_active", False):
+            # While the global color picker is active, suppress all other
+            # hotkeys (keyboard and mouse) so accidental presses cannot
+            # trigger unrelated actions or exit — only Esc / Right-click exit.
             return
         if hotkey_type.startswith(FLIP_HOTKEY_PREFIX):
             target = getattr(self, '_flip_hotkey_targets', {}).get(hotkey_type)
@@ -483,16 +670,25 @@ class HotkeyMixin:
     def _on_picker_color_picked(self, r, g, b):
         """Handle color picked from the global magnifier overlay."""
         picker = getattr(self, "picker_overlay", None)
+        is_continuous = bool(picker is not None and picker.is_active)
         target_slot = getattr(picker, "target_slot", None) if picker is not None else None
         if target_slot in ("fg", "bg") and target_slot != getattr(self, "active_slot", "fg"):
             self._apply_picked_color_to_inactive_slot(r, g, b, target_slot)
+            if is_continuous:
+                on_edit_started = getattr(self, "_on_local_color_edit_started", None)
+                if callable(on_edit_started):
+                    on_edit_started()
+                self._record_color_history(rgb=(int(round(r)), int(round(g)), int(round(b))))
             return
+        on_edit_started = getattr(self, "_on_local_color_edit_started", None)
+        if callable(on_edit_started):
+            on_edit_started()
         self.current_rgb = (r, g, b)
         self._source_space = "rgb"
         self._source_values = {"r": float(r), "g": float(g), "b": float(b)}
         on_settled = getattr(self, "_on_color_settled_for_history", None)
         if callable(on_settled):
-            on_settled("picker")
+            on_settled("picker_continuous" if is_continuous else "picker")
         else:
             self._record_color_history()
         color = self.color_state.set_from("rgb", (r, g, b))

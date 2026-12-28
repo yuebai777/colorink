@@ -22,6 +22,7 @@ FAULTHANDLER_LOG_NAME = "faulthandler.log"
 _ROOT_LOGGER_NAME = "colorink"
 _configured = False
 _config_lock = threading.RLock()
+_file_io_lock = threading.RLock()
 _throttle_lock = threading.Lock()
 _throttle_last: dict[str, float] = {}
 
@@ -36,22 +37,23 @@ def rotate_if_oversized(
     Returns ``True`` when a rotation happened, ``False`` otherwise. Best-effort:
     never raises on locked or unwritable files.
     """
-    try:
-        if not path or max_bytes <= 0 or backups <= 0:
+    with _file_io_lock:
+        try:
+            if not path or max_bytes <= 0 or backups <= 0:
+                return False
+            if not os.path.exists(path):
+                return False
+            if os.path.getsize(path) < max_bytes:
+                return False
+            for i in range(backups - 1, 0, -1):
+                src = f"{path}.{i}"
+                dst = f"{path}.{i + 1}"
+                if os.path.exists(src):
+                    os.replace(src, dst)
+            os.replace(path, f"{path}.1")
+            return True
+        except OSError:
             return False
-        if not os.path.exists(path):
-            return False
-        if os.path.getsize(path) < max_bytes:
-            return False
-        for i in range(backups - 1, 0, -1):
-            src = f"{path}.{i}"
-            dst = f"{path}.{i + 1}"
-            if os.path.exists(src):
-                os.replace(src, dst)
-        os.replace(path, f"{path}.1")
-        return True
-    except OSError:
-        return False
 
 
 def append_rotating_log(
@@ -61,12 +63,13 @@ def append_rotating_log(
     backups: int = LOG_BACKUPS,
 ) -> None:
     """Rotate *path* if oversized, then append UTF-8 *text*."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    rotate_if_oversized(path, max_bytes=max_bytes, backups=backups)
-    with open(path, "a", encoding="utf-8", errors="replace") as f:
-        f.write(text)
+    with _file_io_lock:
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        rotate_if_oversized(path, max_bytes=max_bytes, backups=backups)
+        with open(path, "a", encoding="utf-8", errors="replace") as f:
+            f.write(text)
 
 
 def _resolve_log_level() -> int:
@@ -105,7 +108,10 @@ def configure_logging(*, force_file: bool = False) -> logging.Logger:
         if _configured and not force_file:
             return root
         root.setLevel(_resolve_log_level())
-        if not root.handlers:
+        only_null = bool(root.handlers) and all(
+            isinstance(h, logging.NullHandler) for h in root.handlers
+        )
+        if not root.handlers or (force_file and only_null):
             in_pytest = "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
             if force_file or not in_pytest:
                 log_path = _resolve_app_log_path()
@@ -124,6 +130,9 @@ def configure_logging(*, force_file: bool = False) -> logging.Logger:
                                 datefmt="%Y-%m-%d %H:%M:%S",
                             )
                         )
+                        if only_null:
+                            for old in list(root.handlers):
+                                root.removeHandler(old)
                         root.addHandler(handler)
                     except OSError:
                         pass

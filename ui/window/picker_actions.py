@@ -23,6 +23,7 @@ from core.foreground import (  # noqa: F401 (compat re-exports for ForegroundMix
     _is_popup_menu_class,
     _resolve_process_exe,
     identify_drawing_app,
+    is_csp_running,
     is_drawing_app_menu_open,
     resolve_auto_sync_mode,
 )
@@ -1524,20 +1525,25 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             if callable(check_fg):
                 check_fg()
 
-        # Companion mode / CSP: show setup dialog if no saved session
-        is_csp = (mode in ("companion", "csp"))
-        if mode == "auto":
-            active_m = getattr(self.sync_thread, "software_mode", None)
-            if active_m in ("companion", "csp"):
-                is_csp = True
-        if is_csp:
+        # Companion mode: show setup dialog if no saved session.
+        # Do NOT prompt in legacy CSP memory mode ("csp") or in "auto" when
+        # CSP is not running.
+        active_m = getattr(self.sync_thread, "software_mode", None)
+        should_prompt_companion = (
+            mode == "companion"
+            or (mode == "auto" and active_m == "companion" and is_csp_running())
+        )
+        if should_prompt_companion:
             c = getattr(self.sync_thread, "companion_sync", None)
             has_session = (getattr(c, "has_session", None) or getattr(c, "_has_session", None)) if c else None
             has_session_val = bool(has_session()) if callable(has_session) else False
             if c is not None and not getattr(c, "_connected", False) and not has_session_val:
                 maybe_prompt = getattr(self, "maybe_prompt_companion_connection", None)
                 if callable(maybe_prompt):
-                    maybe_prompt()
+                    try:
+                        maybe_prompt(require_csp_running=(mode == "auto"))
+                    except TypeError:
+                        maybe_prompt()
                 else:
                     from PyQt6.QtCore import QTimer as _Qt
                     _Qt.singleShot(300, lambda: self._setup_companion_connection())

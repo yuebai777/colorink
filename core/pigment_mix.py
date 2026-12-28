@@ -170,8 +170,9 @@ def sample_four_corners(
     uc = max(0.0, min(1.0, float(u)))
     vc = max(0.0, min(1.0, float(v)))
     if grid_size >= 2:
-        uc = round(uc * (grid_size - 1)) / (grid_size - 1)
-        vc = round(vc * (grid_size - 1)) / (grid_size - 1)
+        g = int(grid_size)
+        uc = min(g - 1, int(uc * g)) / (g - 1)
+        vc = min(g - 1, int(vc * g)) / (g - 1)
     tl, tr, bl, br = corners[0], corners[1], corners[2], corners[3]
     mode = str(space).lower()
     if mode == "pigment":

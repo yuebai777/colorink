@@ -83,8 +83,18 @@ def _read(path, limit):
     return data
 
 
+_HUION_PEN_FUNC_WIN_INK = 0x04  # Bit 2 of HuionTablet v20's PenFuncOpt bitmask.
+
+
 def _huion_ink(data: bytes, exceptions: bytes) -> bool | None:
-    """HuionTablet 20 stores model templates alongside configured devices."""
+    """HuionTablet 20 stores model templates alongside configured devices.
+
+    HuionTablet v20+ persists the live Windows Ink toggle in ``PenFuncOpt``
+    (bit ``0x04``) and leaves the legacy factory-template ``WinInk`` boolean
+    untouched; ``TabletDriver.exe`` only reads ``PenFuncOpt``.  Read
+    ``PenFuncOpt`` first whenever present, and fall back to ``WinInk`` only
+    for older profiles that do not carry ``PenFuncOpt``.
+    """
     def unique_fields(pairs):
         fields = dict(pairs)
         if len(fields) != len(pairs):
@@ -109,12 +119,17 @@ def _huion_ink(data: bytes, exceptions: bytes) -> bool | None:
     # infer the active device by taking the first entry or the majority.
     devices = [profile for key, profile in profiles.items()
                if key.startswith('HUION_') and isinstance(profile, dict)
-               and ('Apps' in profile or 'DPens' in profile)]
+               and ('Apps' in profile or 'DPens' in profile or 'PenFuncOpt' in profile)]
     if len(devices) != 1:
         return None
     device = devices[0]
     if device.get('Apps') != [] or not isinstance(device.get('DPens'), dict) or not device['DPens']:
         return None  # App-specific profiles need a known mapping to this exact PS.
+    if 'PenFuncOpt' in device:
+        opt = device['PenFuncOpt']
+        if isinstance(opt, int) and not isinstance(opt, bool) and opt >= 0:
+            return bool(opt & _HUION_PEN_FUNC_WIN_INK)
+        return None
     ink = device.get('WinInk')
     return ink if isinstance(ink, bool) else None
 

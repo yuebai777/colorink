@@ -379,10 +379,19 @@ def _fetch_remote_doc(timeout: float = _REQUEST_TIMEOUT,
     return generated_at, entries
 
 
+import threading
+import time
+
+_refresh_lock = threading.Lock()
+_AFDIAN_TOTAL_DEADLINE = 12.0
+
+
 def _fetch_afdian_web_names(timeout: float = _REQUEST_TIMEOUT, opener=None,
-                            max_pages: int = 20) -> list[str] | None:
+                            max_pages: int = 20,
+                            total_deadline: float = _AFDIAN_TOTAL_DEADLINE) -> list[str] | None:
     names: list[str] = []
     seen: set[str] = set()
+    deadline = time.monotonic() + max(timeout, float(total_deadline))
 
     def _collect(items: object):
         if not isinstance(items, list):
@@ -396,6 +405,9 @@ def _fetch_afdian_web_names(timeout: float = _REQUEST_TIMEOUT, opener=None,
                 names.append(name)
 
     for page in range(1, max_pages + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         query = urllib.parse.urlencode({
             "user_id": AFDIAN_CREATOR_ID,
             "type": "new",
@@ -403,7 +415,7 @@ def _fetch_afdian_web_names(timeout: float = _REQUEST_TIMEOUT, opener=None,
         })
         raw = _fetch_json(
             f"{AFDIAN_WEB_SPONSORS_URL}?{query}",
-            timeout=timeout,
+            timeout=min(timeout, remaining),
             opener=opener,
             headers=_WEB_HEADERS,
         )
@@ -417,17 +429,19 @@ def _fetch_afdian_web_names(timeout: float = _REQUEST_TIMEOUT, opener=None,
         if not data.get("has_more") or not page_items:
             break
 
-    top_query = urllib.parse.urlencode({"user_id": AFDIAN_CREATOR_ID})
-    top_raw = _fetch_json(
-        f"{AFDIAN_WEB_TOP_SPONSORS_URL}?{top_query}",
-        timeout=timeout,
-        opener=opener,
-        headers=_WEB_HEADERS,
-    )
-    if isinstance(top_raw, dict) and top_raw.get("ec") == 200:
-        top_data = top_raw.get("data")
-        if isinstance(top_data, dict):
-            _collect(top_data.get("list"))
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        top_query = urllib.parse.urlencode({"user_id": AFDIAN_CREATOR_ID})
+        top_raw = _fetch_json(
+            f"{AFDIAN_WEB_TOP_SPONSORS_URL}?{top_query}",
+            timeout=min(timeout, remaining),
+            opener=opener,
+            headers=_WEB_HEADERS,
+        )
+        if isinstance(top_raw, dict) and top_raw.get("ec") == 200:
+            top_data = top_raw.get("data")
+            if isinstance(top_data, dict):
+                _collect(top_data.get("list"))
 
     return names
 
@@ -438,62 +452,63 @@ def refresh_sponsors(timeout: float = _REQUEST_TIMEOUT, opener=None) -> dict:
     Updates the user's cache file atomically when at least one source succeeds.
     Never raises; returns ``{"ok": bool, "changed": bool, "sponsors": list}``.
     """
-    before = sorted_sponsors()
+    with _refresh_lock:
+        before = sorted_sponsors()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_remote = pool.submit(_fetch_remote_doc, timeout, opener)
-        fut_afdian = pool.submit(_fetch_afdian_web_names, timeout, opener)
-        remote_doc = fut_remote.result()
-        afdian_names = fut_afdian.result()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_remote = pool.submit(_fetch_remote_doc, timeout, opener)
+            fut_afdian = pool.submit(_fetch_afdian_web_names, timeout, opener)
+            remote_doc = fut_remote.result()
+            afdian_names = fut_afdian.result()
 
-    if remote_doc is None and afdian_names is None:
-        return {"ok": False, "changed": False, "sponsors": before}
+        if remote_doc is None and afdian_names is None:
+            return {"ok": False, "changed": False, "sponsors": before}
 
-    bundled_doc = _read_json_doc(_data_path())
-    cache_doc = _read_json_doc(_cache_path()) or {}
-    today = _today_str()
+        bundled_doc = _read_json_doc(_data_path())
+        cache_doc = _read_json_doc(_cache_path()) or {}
+        today = _today_str()
 
-    if remote_doc is not None:
-        remote_gen_at, remote_items = remote_doc
-        cache_doc["has_remote"] = True
-        cache_doc["remote_generated_at"] = remote_gen_at
-        cache_doc["remote_sponsors"] = remote_items
+        if remote_doc is not None:
+            remote_gen_at, remote_items = remote_doc
+            cache_doc["has_remote"] = True
+            cache_doc["remote_generated_at"] = remote_gen_at
+            cache_doc["remote_sponsors"] = remote_items
 
-    curated_names = {s.name for s in _select_curated(bundled_doc, cache_doc)}
+        curated_names = {s.name for s in _select_curated(bundled_doc, cache_doc)}
 
-    if afdian_names is not None:
-        prior_afdian = {
-            s.name: s
-            for s in _parse_entries(cache_doc.get("afdian_sponsors"), allow_avatar=False)
-        }
-        updated_afdian: list[dict] = []
-        seen: set[str] = set()
-        for name in afdian_names:
-            if name in seen or name in curated_names:
-                continue
-            seen.add(name)
-            prev = prior_afdian.get(name)
-            last_pay = prev.last_pay if (prev and prev.last_pay) else today
-            updated_afdian.append({
-                "name": name,
-                "since": prev.since if prev else "",
-                "last_pay": last_pay,
-                "message": "",
-                "avatar": "",
-            })
-        for name, prev in prior_afdian.items():
-            if name in seen or name in curated_names:
-                continue
-            seen.add(name)
-            updated_afdian.append(_entry_to_dict(prev))
-        cache_doc["afdian_sponsors"] = updated_afdian
+        if afdian_names is not None:
+            prior_afdian = {
+                s.name: s
+                for s in _parse_entries(cache_doc.get("afdian_sponsors"), allow_avatar=False)
+            }
+            updated_afdian: list[dict] = []
+            seen: set[str] = set()
+            for name in afdian_names:
+                if name in seen or name in curated_names:
+                    continue
+                seen.add(name)
+                prev = prior_afdian.get(name)
+                last_pay = prev.last_pay if (prev and prev.last_pay) else today
+                updated_afdian.append({
+                    "name": name,
+                    "since": prev.since if prev else "",
+                    "last_pay": last_pay,
+                    "message": "",
+                    "avatar": "",
+                })
+            for name, prev in prior_afdian.items():
+                if name in seen or name in curated_names:
+                    continue
+                seen.add(name)
+                updated_afdian.append(_entry_to_dict(prev))
+            cache_doc["afdian_sponsors"] = updated_afdian
 
-    cache_doc["schema"] = 1
-    cache_doc["updated_at"] = today
-    try:
-        config._atomic_write_json(str(_cache_path()), cache_doc)
-    except Exception as exc:  # noqa: BLE001 - read-only disk must not crash UI
-        logger.debug("failed to write sponsor cache: %s", exc)
+        cache_doc["schema"] = 1
+        cache_doc["updated_at"] = today
+        try:
+            config._atomic_write_json(str(_cache_path()), cache_doc)
+        except Exception as exc:  # noqa: BLE001 - read-only disk must not crash UI
+            logger.debug("failed to write sponsor cache: %s", exc)
 
-    after = sorted_sponsors()
-    return {"ok": True, "changed": after != before, "sponsors": after}
+        after = sorted_sponsors()
+        return {"ok": True, "changed": after != before, "sponsors": after}

@@ -137,6 +137,8 @@ class ForegroundMixin:
     def check_foreground_window(self):
         if getattr(self, "_workspace_active", False):
             return
+        if getattr(self, "_in_native_move", False) or getattr(self, "resizing", False):
+            return
         if getattr(self, "_qr_scan_hiding", False) or getattr(self, "_theme_pick_hiding", False):
             return
 
@@ -263,6 +265,16 @@ class ForegroundMixin:
                         maybe_pc()
 
         if detected_app == "csp":
+            if sync_software == "companion" and sync_thread is not None:
+                c_sync = getattr(sync_thread, "companion_sync", None)
+                has_session = (
+                    getattr(c_sync, "has_session", None) or getattr(c_sync, "_has_session", None)
+                ) if c_sync is not None else None
+                has_session_val = bool(has_session()) if callable(has_session) else False
+                if not has_session_val:
+                    maybe_prompt = getattr(self, "maybe_prompt_companion_connection", None)
+                    if callable(maybe_prompt):
+                        maybe_prompt()
             if (
                 getattr(self, "_companion_reconnect_pending", False)
                 and not getattr(self, "_companion_reconnect_prompted", False)
@@ -277,8 +289,9 @@ class ForegroundMixin:
             if dlg is not None and getattr(dlg, "_auto_prompt", False):
                 try:
                     dlg.reject()
-                    self._companion_reconnect_prompted = False
-                    self._companion_reconnect_pending = True
+                    if bool(self.cfg.get("companionAutoPrompt", True)):
+                        self._companion_reconnect_prompted = False
+                        self._companion_reconnect_pending = True
                 except Exception:
                     pass
 
@@ -375,9 +388,11 @@ class ForegroundMixin:
                     def _show_auto() -> None:
                         if has_attr_api and not prev_no_activate:
                             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                        self._suppress_floating_visibility_mirror = True
                         try:
                             self.show()
                         finally:
+                            self._suppress_floating_visibility_mirror = False
                             if has_attr_api and prev_no_activate is False:
                                 self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
                         self.raise_()
@@ -387,7 +402,7 @@ class ForegroundMixin:
             else:
                 dismiss = getattr(self, "dismiss_active_popup", None)
                 if callable(dismiss):
-                    dismiss(restore_pos=True)
+                    dismiss(restore_pos=True, force_dispose_shield=True)
                 if self.isVisible():
                     from ui.panels.transitions import (
                         cancel_window_animations,
@@ -397,7 +412,11 @@ class ForegroundMixin:
                     cancel_window_animations(self, restore_opacity=1.0)
                     if not (hide_on_popup_menu and menu_open):
                         spawn_fade_out_ghost(self, duration_ms=85)
-                    self.hide()
+                    self._suppress_floating_visibility_mirror = True
+                    try:
+                        self.hide()
+                    finally:
+                        self._suppress_floating_visibility_mirror = False
                 self.auto_hidden = True
 
             palette_visible = bool(should_be_visible

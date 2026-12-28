@@ -137,6 +137,7 @@ class FloatingLabPage(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._was_shown_once = True
         # Tabs, flips and reparenting can reveal a cached page without a
         # fresh colour event. Restore native coordinates, not 8-bit RGB.
         self.sync_lab_settings()

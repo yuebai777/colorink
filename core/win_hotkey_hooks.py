@@ -221,7 +221,7 @@ class _ManagedWinHook:
         self._thread: threading.Thread | None = None
         self._tid: int = 0
         self._hhook: int = 0
-        self._proc_ref = None  # strong ref to WINFUNCTYPE callback
+        self._generation: int = 0
         self._handler_factory = None
         self._ready = threading.Event()
         self._rehook_done = threading.Event()
@@ -230,26 +230,35 @@ class _ManagedWinHook:
 
     @property
     def is_alive(self) -> bool:
-        t = self._thread
+        with self._lock:
+            t = self._thread
         return bool(t is not None and t.is_alive())
 
     @property
     def hhook(self) -> int:
-        return self._hhook
+        with self._lock:
+            return self._hhook
 
     @property
     def thread_id(self) -> int:
-        return self._tid
+        with self._lock:
+            return self._tid
 
     @property
     def rehook_count(self) -> int:
-        return self._rehook_count
+        with self._lock:
+            return self._rehook_count
 
-    def _install_hook_on_thread(self) -> int:
+    def _install_hook_on_thread(self, proc_ref) -> int:
         assert _user32 is not None and _kernel32 is not None
-        if self._proc_ref is None:
+        if proc_ref is None:
             return 0
-        proc_ptr = ctypes.cast(self._proc_ref, c_void_p)
+        try:
+            proc_ptr = ctypes.cast(proc_ref, c_void_p)
+        except (TypeError, ctypes.ArgumentError):
+            # Unit tests may monkeypatch _HOOKPROC and _user32 with plain Python
+            # callables that are not ctypes _CFuncPtr objects.
+            proc_ptr = proc_ref
         hmod = _kernel32.GetModuleHandleW(None)
         hhook = _user32.SetWindowsHookExW(self.hook_id, proc_ptr, hmod, 0)
         if not hhook:
@@ -258,25 +267,17 @@ class _ManagedWinHook:
         if not hhook:
             err = ctypes.get_last_error()
             _logger.warning("SetWindowsHookExW(%s) failed: winerr=%s", self.name, err)
-            self._hhook = 0
             return 0
-        self._hhook = int(hhook)
-        return self._hhook
+        return int(hhook)
 
-    def _uninstall_hook_on_thread(self) -> None:
+    @staticmethod
+    def _uninstall_hook_handle(hhook: int) -> None:
         assert _user32 is not None
-        hhook = self._hhook
-        self._hhook = 0
         if hhook:
             try:
                 _user32.UnhookWindowsHookEx(hhook)
             except Exception:
                 pass
-
-    def _reinstall_hook_on_thread(self) -> None:
-        self._uninstall_hook_on_thread()
-        if self._install_hook_on_thread():
-            self._rehook_count += 1
 
     def run_on_current_thread(self, handler_factory) -> None:
         """Run the Win32 hook message loop on the caller's thread.
@@ -289,38 +290,67 @@ class _ManagedWinHook:
             return
         assert _user32 is not None and _kernel32 is not None and _HOOKPROC is not None
 
+        cur_thread = threading.current_thread()
+        # Keep the WINFUNCTYPE callback and HHOOK strictly thread-local so a
+        # superseded thread's callback cannot be GC'd while still installed in
+        # the kernel and its exit cleanup can never unhook a newer thread's HHOOK.
+        local_proc_ref = _HOOKPROC(handler_factory())
+        local_hhook = 0
+
         with self._lock:
+            self._generation += 1
+            my_gen = self._generation
             self._handler_factory = handler_factory
-            self._thread = threading.current_thread()
+            self._thread = cur_thread
+            self._tid = 0
+            self._hhook = 0
             self._stopped_explicitly = False
             self._ready.clear()
-            self._proc_ref = _HOOKPROC(handler_factory())
-
-        # Ensure this thread has a Win32 message queue before exposing _tid.
-        msg = wintypes.MSG()
-        _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
-        self._tid = int(_kernel32.GetCurrentThreadId())
-        self._install_hook_on_thread()
-        self._ready.set()
 
         try:
+            # Ensure this thread has a Win32 message queue before exposing _tid.
+            msg = wintypes.MSG()
+            _user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+            local_tid = int(_kernel32.GetCurrentThreadId())
+            local_hhook = self._install_hook_on_thread(local_proc_ref)
+
+            with self._lock:
+                if self._generation != my_gen:
+                    # Superseded while starting up; exit cleanly so finally
+                    # unhooks our own handle without touching the newer generation.
+                    return
+                self._tid = local_tid
+                self._hhook = local_hhook
+                self._ready.set()
+
             while True:
                 res = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if res <= 0:
                     # 0 == WM_QUIT, -1 == error; exit cleanly.
                     break
                 if msg.message == WM_APP_REHOOK:
-                    self._reinstall_hook_on_thread()
+                    self._uninstall_hook_handle(local_hhook)
+                    local_hhook = self._install_hook_on_thread(local_proc_ref)
+                    with self._lock:
+                        if self._generation == my_gen:
+                            self._hhook = local_hhook
+                            if local_hhook:
+                                self._rehook_count += 1
                     self._rehook_done.set()
                     continue
                 _user32.TranslateMessage(ctypes.byref(msg))
                 _user32.DispatchMessageW(ctypes.byref(msg))
         finally:
-            self._uninstall_hook_on_thread()
+            self._uninstall_hook_handle(local_hhook)
+            local_hhook = 0
+            # Keep local_proc_ref alive until UnhookWindowsHookEx has returned.
+            del local_proc_ref
             with self._lock:
-                if self._thread is threading.current_thread():
+                if self._generation == my_gen:
                     self._tid = 0
+                    self._hhook = 0
                     self._thread = None
+            self._rehook_done.set()
 
     def rehook(self, *, listener=None, respawn_target=None, wait: bool = False, timeout: float = 1.0) -> bool:
         """Reinstall the OS hook in-place, or respawn the hook thread if dead."""
@@ -336,58 +366,83 @@ class _ManagedWinHook:
             if lt is not None and lt.is_alive() and not self._ready.is_set():
                 self._ready.wait(timeout=min(0.5, timeout))
 
+        attempted_thread: threading.Thread | None = None
+        ready: threading.Event | None = None
+        tid = 0
         with self._lock:
             t = self._thread
-            tid = self._tid
-            factory = self._handler_factory
+            if t is not None and t.is_alive():
+                if self._tid:
+                    attempted_thread = t
+                    tid = self._tid
+                    self._rehook_done.clear()
+                else:
+                    # Another respawn/startup thread is already initializing;
+                    # do not spawn a duplicate thread.
+                    ready = self._ready
 
-        if t is not None and t.is_alive() and tid:
-            self._rehook_done.clear()
+        if attempted_thread is not None and tid:
             posted = bool(_user32.PostThreadMessageW(tid, WM_APP_REHOOK, 0, 0))
             if posted:
                 if wait:
                     self._rehook_done.wait(timeout=timeout)
                 return True
+        elif ready is not None:
+            if wait:
+                ready.wait(timeout=timeout)
+            return True
 
-        # Thread died or never completed startup — respawn it cleanly without
-        # calling listener.init() (which would wipe registered hotkeys).
-        if respawn_target is not None:
-            new_thread = threading.Thread(
-                target=respawn_target,
-                name=f"colorink-{self.name}-hook",
-                daemon=True,
-            )
-            self._ready.clear()
-            if listener is not None:
-                listener.listening_thread = new_thread
-            new_thread.start()
-            if wait:
-                self._ready.wait(timeout=timeout)
-            return True
-        if factory is not None:
-            new_thread = threading.Thread(
-                target=self.run_on_current_thread,
-                args=(factory,),
-                name=f"colorink-{self.name}-hook",
-                daemon=True,
-            )
-            self._ready.clear()
-            if listener is not None:
-                listener.listening_thread = new_thread
-            new_thread.start()
-            if wait:
-                self._ready.wait(timeout=timeout)
-            return True
-        return False
+        # Thread died, never completed startup, or PostThreadMessageW failed.
+        # Serialize respawn under self._lock so concurrent callers spawn at most
+        # one replacement thread without calling listener.init() (which would
+        # wipe registered hotkeys).
+        with self._lock:
+            cur_t = self._thread
+            if cur_t is not None and cur_t.is_alive() and (
+                cur_t is not attempted_thread or self._tid == 0
+            ):
+                ready = self._ready
+            else:
+                factory = self._handler_factory
+                if respawn_target is not None:
+                    new_thread = threading.Thread(
+                        target=respawn_target,
+                        name=f"colorink-{self.name}-hook",
+                        daemon=True,
+                    )
+                elif factory is not None:
+                    new_thread = threading.Thread(
+                        target=self.run_on_current_thread,
+                        args=(factory,),
+                        name=f"colorink-{self.name}-hook",
+                        daemon=True,
+                    )
+                else:
+                    return False
+
+                self._generation += 1
+                self._thread = new_thread
+                self._tid = 0
+                self._hhook = 0
+                self._stopped_explicitly = False
+                self._ready.clear()
+                if listener is not None:
+                    listener.listening_thread = new_thread
+                new_thread.start()
+                ready = self._ready
+
+        if wait and ready is not None:
+            ready.wait(timeout=timeout)
+        return True
 
     def stop(self, timeout: float = 0.5) -> None:
         """Gracefully exit the hook message loop and unhook."""
-        self._stopped_explicitly = True
-        if not _WIN32_APIS_READY or _user32 is None:
-            return
         with self._lock:
+            self._stopped_explicitly = True
             t = self._thread
             tid = self._tid
+        if not _WIN32_APIS_READY or _user32 is None:
+            return
         if t is not None and t.is_alive() and tid:
             try:
                 _user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
@@ -505,6 +560,22 @@ def reset_input_state() -> None:
         pass
 
 
+_MODIFIER_TUPLES: tuple[tuple[str, ...], ...] = tuple(
+    tuple(
+        name
+        for bit, name in (
+            (1, "shift"),
+            (2, "alt gr"),
+            (4, "num lock"),
+            (8, "caps lock"),
+            (16, "scroll lock"),
+        )
+        if mask & bit
+    )
+    for mask in range(32)
+)
+
+
 def _make_keyboard_hook_handler(callback):
     """Build a 64-bit-safe WH_KEYBOARD_LL callback feeding ``keyboard``."""
     import keyboard._winkeyboard as winkb
@@ -518,19 +589,25 @@ def _make_keyboard_hook_handler(callback):
         WM_SYSKEYUP: KEY_UP,
     }
     shift_vks = winkb.shift_vks
+    to_name = winkb.to_name
+    keypad_keys = winkb.keypad_keys
     fake_alt = LLKHF_INJECTED | LLKHF_ALTDOWN
+    monotonic = time.monotonic
 
     def _low_level_keyboard_handler(nCode, wParam, lParam):
-        assert _user32 is not None
-        if nCode < 0 or wParam not in kb_event_types:
-            return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+        u32 = _user32
+        assert u32 is not None
+        if nCode < 0:
+            return u32.CallNextHookEx(None, nCode, wParam, lParam)
+        event_type = kb_event_types.get(wParam)
+        if event_type is None:
+            return u32.CallNextHookEx(None, nCode, wParam, lParam)
 
         try:
             info = _KBDLLHOOKSTRUCT.from_address(lParam)
             vk = info.vk_code
             flags = info.flags
             if vk != VK_PACKET and (flags & fake_alt) != fake_alt:
-                event_type = kb_event_types[wParam]
                 is_extended = bool(flags & LLKHF_EXTENDED)
                 scan_code = info.scan_code
                 eff_sc = scan_code or -vk
@@ -538,34 +615,43 @@ def _make_keyboard_hook_handler(callback):
                 # Pressing AltGr also generates an extra Right Alt event.
                 if vk == 0xA5 and winkb.ignore_next_right_alt:
                     winkb.ignore_next_right_alt = False
-                    return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+                    return u32.CallNextHookEx(None, nCode, wParam, lParam)
 
                 # Heal stuck Shift state if Shift's KEY_UP was lost on a secure desktop.
                 if vk not in shift_vks and winkb.shift_is_pressed:
-                    if not (_user32.GetAsyncKeyState(VK_SHIFT) & 0x8000):
+                    if not (u32.GetAsyncKeyState(VK_SHIFT) & 0x8000):
                         winkb.shift_is_pressed = False
 
                 is_injected = bool(flags & LLKHF_INJECTED)
                 if event_type == KEY_DOWN:
-                    prune_stale_pressed_keys(eff_sc)
-                    if not is_injected:
-                        with _pressed_key_meta_lock:
-                            _pressed_key_meta[eff_sc] = (int(vk), time.monotonic())
-                else:
+                    now = monotonic()
+                    need_prune = False
+                    with _pressed_key_meta_lock:
+                        if _pressed_key_meta:
+                            for prev_sc, (_prev_vk, prev_ts) in _pressed_key_meta.items():
+                                if prev_sc != eff_sc and (now - prev_ts) >= GHOST_KEY_MIN_AGE_SEC:
+                                    need_prune = True
+                                    break
+                        if not is_injected:
+                            _pressed_key_meta[eff_sc] = (int(vk), now)
+                    if need_prune:
+                        prune_stale_pressed_keys(eff_sc, now=now)
+                elif _pressed_key_meta:
                     with _pressed_key_meta_lock:
                         _pressed_key_meta.pop(eff_sc, None)
 
-                modifiers = (
-                    ("shift",) * bool(winkb.shift_is_pressed)
-                    + ("alt gr",) * bool(winkb.altgr_is_pressed)
-                    + ("num lock",) * bool(_user32.GetKeyState(VK_NUMLOCK) & 1)
-                    + ("caps lock",) * bool(_user32.GetKeyState(VK_CAPITAL) & 1)
-                    + ("scroll lock",) * bool(_user32.GetKeyState(VK_SCROLL) & 1)
+                mod_mask = (
+                    (1 if winkb.shift_is_pressed else 0)
+                    | (2 if winkb.altgr_is_pressed else 0)
+                    | (4 if (u32.GetKeyState(VK_NUMLOCK) & 1) else 0)
+                    | (8 if (u32.GetKeyState(VK_CAPITAL) & 1) else 0)
+                    | (16 if (u32.GetKeyState(VK_SCROLL) & 1) else 0)
                 )
-                entry = (scan_code, vk, is_extended, modifiers)
-                if entry not in winkb.to_name:
-                    winkb.to_name[entry] = list(winkb.get_event_names(*entry))
-                names = winkb.to_name[entry]
+                entry = (scan_code, vk, is_extended, _MODIFIER_TUPLES[mod_mask])
+                names = to_name.get(entry)
+                if names is None:
+                    names = list(winkb.get_event_names(*entry))
+                    to_name[entry] = names
                 name = names[0] if names else None
 
                 if vk in shift_vks:
@@ -574,7 +660,7 @@ def _make_keyboard_hook_handler(callback):
                     winkb.ignore_next_right_alt = True
                     winkb.altgr_is_pressed = (event_type == KEY_DOWN)
 
-                is_keypad = (scan_code, vk, is_extended) in winkb.keypad_keys
+                is_keypad = (scan_code, vk, is_extended) in keypad_keys
                 should_continue = callback(
                     KeyboardEvent(
                         event_type=event_type,
@@ -589,7 +675,7 @@ def _make_keyboard_hook_handler(callback):
             log_throttled(_logger, "kb_hook_err", "Error in keyboard hook: %s", exc,
                           interval=30.0, level=logging.WARNING)
 
-        return _user32.CallNextHookEx(None, nCode, wParam, lParam)
+        return u32.CallNextHookEx(None, nCode, wParam, lParam)
 
     return _low_level_keyboard_handler
 
@@ -798,7 +884,7 @@ def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
         import keyboard
 
         kb_listener = keyboard._listener
-        if getattr(kb_listener, "listening", False):
+        if getattr(kb_listener, "listening", False) and not _kb_hook._stopped_explicitly:
             res = _kb_hook.rehook(
                 listener=kb_listener,
                 respawn_target=lambda: _patched_keyboard_listen(kb_listener.direct_callback),
@@ -814,7 +900,7 @@ def recover_hooks(*, reason: str = "", wait: bool = False) -> bool:
         import mouse as _mouse
 
         ms_listener = _mouse._listener
-        if getattr(ms_listener, "listening", False):
+        if getattr(ms_listener, "listening", False) and not _mouse_hook._stopped_explicitly:
             res = _mouse_hook.rehook(
                 listener=ms_listener,
                 respawn_target=lambda: _patched_mouse_listen(ms_listener.queue),

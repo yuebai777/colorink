@@ -322,7 +322,7 @@ function claimStaleCmd() {
             }
             claimed = true;
         } else {
-            var s = "(function(){try{var f=new File('" + d0 + "/cmd.txt');" +
+            var s = "(function(){try{var f=new File(" + JSON.stringify(d0 + "/cmd.txt") + ");" +
                 "if(f.exists){var t=f.modified?f.modified.getTime():0;if(t>0&&t<" + panelStart + "){f.remove();}}return true;}catch(e){return false;}})()";
             evalScript(s, function (result) { claimed = true; });
         }
@@ -337,7 +337,7 @@ claimStaleCmd();
         if (useNodeFs) {
             fs.writeFileSync(d0 + '/nodefs.txt', '1');
         } else {
-            evalScript("(function(){try{var f=new File('" + d0 + "/nodefs.txt');f.open('w');f.write('0');f.close();}catch(e){}})()", function () {});
+            evalScript("(function(){try{var f=new File(" + JSON.stringify(d0 + "/nodefs.txt") + ");f.open('w');f.write('0');f.close();}catch(e){}})()", function () {});
         }
     } catch (e) {}
 })();
@@ -417,7 +417,7 @@ function applyScript(d, parts) {
     // input context and brush dynamics without dropping first-stroke pressure.
     // Fallback: mutate existing SolidColor objects in place if ActionManager fails.
     var suff = pidSuffix();
-    var s = "(function(){try{var d='" + d + "';";
+    var s = "(function(){try{var d=" + JSON.stringify(d) + ";";
     s += "function _setAM(isBg,r,g,b){try{" +
         "var d0=new ActionDescriptor();var r0=new ActionReference();" +
         "r0.putProperty(charIDToTypeID('Clr '),isBg?charIDToTypeID('BckC'):charIDToTypeID('FrgC'));" +
@@ -432,16 +432,19 @@ function applyScript(d, parts) {
         "}catch(eAM){" +
         "var c=isBg?app.backgroundColor:app.foregroundColor;" +
         "c.rgb.red=r;c.rgb.green=g;c.rgb.blue=b;}};" +
+        "function _swapAM(){try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
+        "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
+        "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
+        "var br=bg.rgb.red;var bg3=bg.rgb.green;var bb=bg.rgb.blue;" +
+        "fg.rgb.red=br;fg.rgb.green=bg3;fg.rgb.blue=bb;" +
+        "bg.rgb.red=fr;bg.rgb.green=fg2;bg.rgb.blue=fb;}};" +
         "/* both fg.rgb.red= bg.rgb.red= */";
     if (parts[2] === 'clear' || parts[2] === 'paint') {
         // Mode only. Preserve both physical RGB values.
     } else if (parts[2] === 'swap') {
-        s += "try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
-            "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
-            "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
-            "var br=bg.rgb.red;var bg3=bg.rgb.green;var bb=bg.rgb.blue;" +
-            "fg.rgb.red=br;fg.rgb.green=bg3;fg.rgb.blue=bb;" +
-            "bg.rgb.red=fr;bg.rgb.green=fg2;bg.rgb.blue=fb;}";
+        s += "_swapAM();";
+    } else if (parts[2] === 'swap_and_set' && parts.length >= 6) {
+        s += "_swapAM();_setAM(false," + parseInt(parts[3], 10) + "," + parseInt(parts[4], 10) + "," + parseInt(parts[5], 10) + ");";
     } else if (parts[2] === 'both' && parts.length >= 9) {
         s += "_setAM(false," + parseInt(parts[3], 10) + "," + parseInt(parts[4], 10) + "," + parseInt(parts[5], 10) + ");" +
             "_setAM(true," + parseInt(parts[6], 10) + "," + parseInt(parts[7], 10) + "," + parseInt(parts[8], 10) + ");";
@@ -490,15 +493,15 @@ function poll() {
                 }
             } catch (eFocus) {}
             try {
-                var st = fs.existsSync(d + '/cmd.txt') ? fs.statSync(d + '/cmd.txt') : null;
-                var m = 0;
-                try {
-                    m = st ? (st.mtimeMs !== undefined ? st.mtimeMs : st.mtime.getTime()) : 0;
-                } catch (e2) { m = 0; }
-                var changed = (m !== cmdMtime);
-                cmdMtime = m;
-                if (changed) {
-                    var raw = fs.readFileSync(d + '/cmd.txt', 'utf8');
+                var cmdPath = d + '/cmd.txt';
+                if (fs.existsSync(cmdPath)) {
+                    var st = fs.statSync(cmdPath);
+                    var m = 0;
+                    try {
+                        m = st ? (st.mtimeMs !== undefined ? st.mtimeMs : st.mtime.getTime()) : 0;
+                    } catch (e2) { m = 0; }
+                    cmdMtime = m;
+                    var raw = fs.readFileSync(cmdPath, 'utf8');
                     var parts = String(raw).split('|');
                     var forUs = (myPid === "" || parts[1] === myPid);
                     if (forUs && parts.length >= 3 && parts[0] !== lastToken) {
@@ -522,6 +525,8 @@ function poll() {
                         });
                         return;  // apply already wrote state back
                     }
+                } else {
+                    cmdMtime = 0;
                 }
             } catch (e) {
                 // Diagnostics: never silently swallow a broken poll path.
@@ -584,7 +589,7 @@ function poll() {
             if (!fallbackBeatDue && !fallbackNeedsScript(d, suff, doState)) return;
             var script =
                 "(function(){var __ckDidFocus=false;try{" +
-                "var d='" + d + "';var my='" + myPid + "';" +
+                "var d=" + JSON.stringify(d) + ";var my=" + JSON.stringify(myPid) + ";" +
                 // Focus-restore trigger — see the Node-fs branch. Record it
                 // first so it is still reported when the early returns fire.
                 "var ckff=new File(d+'/focus" + suff + ".txt');" +
@@ -600,15 +605,6 @@ function poll() {
                 "var parts=String(line).split('|');" +
                 "var applied=false;" +
                 "if(parts.length>=3&&(my==''||parts[1]==my)&&parts[0]!=last){" +
-                "if(parts[2]=='clear'||parts[2]=='paint'){applied=true;}else if(parts[2]=='swap'){" +
-                "try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
-                "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
-                "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
-                "var br=bg.rgb.red;var bg3=bg.rgb.green;var bb=bg.rgb.blue;" +
-                "fg.rgb.red=br;fg.rgb.green=bg3;fg.rgb.blue=bb;" +
-                "bg.rgb.red=fr;bg.rgb.green=fg2;bg.rgb.blue=fb;}" +
-                "applied=true;" +
-                "}else if(parts[2]=='both'&&parts.length>=9){" +
                 "function _setAMFb(isBg,r,g,b){try{" +
                 "var d0=new ActionDescriptor();var r0=new ActionReference();" +
                 "r0.putProperty(charIDToTypeID('Clr '),isBg?charIDToTypeID('BckC'):charIDToTypeID('FrgC'));" +
@@ -619,24 +615,22 @@ function poll() {
                 "d0.putString(charIDToTypeID('Srce'),'photoshopPicker');" +
                 "executeAction(charIDToTypeID('setd'),d0,DialogModes.NO);" +
                 "}catch(eAM){var c=isBg?app.backgroundColor:app.foregroundColor;c.rgb.red=r;c.rgb.green=g;c.rgb.blue=b;}}" +
+                "function _swapAMFb(){try{executeAction(charIDToTypeID('Exch'),undefined,DialogModes.NO);}catch(eEx){" +
+                "var fg=app.foregroundColor;var bg=app.backgroundColor;" +
+                "var fr=fg.rgb.red;var fg2=fg.rgb.green;var fb=fg.rgb.blue;" +
+                "var br=bg.rgb.red;var bg3=bg.rgb.green;var bb=bg.rgb.blue;" +
+                "fg.rgb.red=br;fg.rgb.green=bg3;fg.rgb.blue=bb;" +
+                "bg.rgb.red=fr;bg.rgb.green=fg2;bg.rgb.blue=fb;}}" +
+                "if(parts[2]=='clear'||parts[2]=='paint'){applied=true;}else if(parts[2]=='swap'){" +
+                "_swapAMFb();applied=true;" +
+                "}else if(parts[2]=='swap_and_set'&&parts.length>=6){" +
+                "_swapAMFb();_setAMFb(false,parseInt(parts[3],10),parseInt(parts[4],10),parseInt(parts[5],10));applied=true;" +
+                "}else if(parts[2]=='both'&&parts.length>=9){" +
                 "_setAMFb(false,parseInt(parts[3],10),parseInt(parts[4],10),parseInt(parts[5],10));" +
                 "_setAMFb(true,parseInt(parts[6],10),parseInt(parts[7],10),parseInt(parts[8],10));" +
                 "applied=true;" +
                 "}else if(parts.length>=6){" +
-                "var isBg=(parseInt(parts[2],10)==1);" +
-                "var r=parseInt(parts[3],10),g=parseInt(parts[4],10),b=parseInt(parts[5],10);" +
-                "try{" +
-                "var d0=new ActionDescriptor();var r0=new ActionReference();" +
-                "r0.putProperty(charIDToTypeID('Clr '),isBg?charIDToTypeID('BckC'):charIDToTypeID('FrgC'));" +
-                "d0.putReference(charIDToTypeID('null'),r0);" +
-                "var cd=new ActionDescriptor();" +
-                "cd.putDouble(charIDToTypeID('Rd  '),r);cd.putDouble(charIDToTypeID('Grn '),g);cd.putDouble(charIDToTypeID('Bl  '),b);" +
-                "d0.putObject(charIDToTypeID('T   '),charIDToTypeID('RGBC'),cd);" +
-                "d0.putString(charIDToTypeID('Srce'),'photoshopPicker');" +
-                "executeAction(charIDToTypeID('setd'),d0,DialogModes.NO);" +
-                "}catch(eAM){" +
-                "var c=isBg?app.backgroundColor:app.foregroundColor;" +
-                "c.rgb.red=r;c.rgb.green=g;c.rgb.blue=b;}" +
+                "_setAMFb(parseInt(parts[2],10)==1,parseInt(parts[3],10),parseInt(parts[4],10),parseInt(parts[5],10));" +
                 "applied=true;" +
                 "}" +
                 "var a=new File(d+'/applied" + suff + ".txt');a.open('w');" +
@@ -835,6 +829,12 @@ class PhotoshopScriptBridge:
         """Swap that Photoshop's foreground/background (like pressing X)."""
         return self._write_cmd(f"{token}|{int(pid)}|swap")
 
+    def send_swap_and_color(self, token: str, pid: int, r: int, g: int, b: int) -> bool:
+        """Atomically swap FG/BG and set the new foreground color in one command."""
+        return self._write_cmd(
+            f"{token}|{int(pid)}|swap_and_set|{int(r)}|{int(g)}|{int(b)}"
+        )
+
     def send_brush_mode(
         self, token: str, pid: int, clear: bool,
         main: tuple[int, int, int] | None = None,
@@ -931,31 +931,46 @@ class PhotoshopScriptBridge:
         age = self.heartbeat_age(pid)
         return age is not None and age <= max_age
 
-    def touch_client_alive(self) -> None:
-        """Touch client_alive.txt so the CEP bridge knows Colorink is active."""
+    def _atomic_write_text(self, filename: str, content: str) -> bool:
         try:
             os.makedirs(self.dir, exist_ok=True)
-            path = os.path.join(self.dir, CLIENT_ALIVE_FILENAME)
-            with open(path, "w", encoding="ascii") as f:
-                f.write(str(int(time.time() * 1000)))
-        except Exception:
-            pass
+            tmp = os.path.join(self.dir, filename + ".tmp")
+            with open(tmp, "w", encoding="ascii", newline="\n") as f:
+                f.write(content)
+            os.replace(tmp, os.path.join(self.dir, filename))
+            return True
+        except OSError:
+            return False
+
+    def touch_client_alive(self) -> None:
+        """Touch client_alive.txt at most once per ~1s (panel timeout is 4s)."""
+        now = time.monotonic()
+        last = getattr(self, "_last_client_alive_ts", 0.0)
+        if last and (now - last) < 1.0:
+            return
+        if self._atomic_write_text(CLIENT_ALIVE_FILENAME, str(int(time.time() * 1000))):
+            self._last_client_alive_ts = now
 
     def set_drawing(self, is_drawing: bool) -> None:
-        """Flag whether the user is actively painting in Photoshop."""
+        """Flag whether the user is actively painting in Photoshop (throttled & atomic)."""
         try:
-            os.makedirs(self.dir, exist_ok=True)
+            flag = bool(is_drawing)
+            now = time.monotonic()
+            prev = getattr(self, "_last_drawing_state", None)
+            last_ts = getattr(self, "_last_drawing_write_ts", 0.0)
             path = os.path.join(self.dir, DRAWING_FILENAME)
-            if is_drawing:
-                with open(path, "w", encoding="ascii") as f:
-                    f.write("1\n")
+            if flag:
+                if prev is True and last_ts and (now - last_ts) < 0.7:
+                    return
+                if self._atomic_write_text(DRAWING_FILENAME, "1\n"):
+                    self._last_drawing_state = True
+                    self._last_drawing_write_ts = now
             else:
+                if prev is False:
+                    return
+                self._last_drawing_state = False
+                self._last_drawing_write_ts = 0.0
                 if os.path.isfile(path):
-                    try:
-                        with open(path, "w", encoding="ascii") as f:
-                            f.write("0\n")
-                    except OSError:
-                        pass
                     try:
                         os.remove(path)
                     except OSError:

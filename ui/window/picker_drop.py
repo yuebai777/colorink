@@ -1332,7 +1332,7 @@ class PickerDropController(QObject):
         scale = float(getattr(chrome, "scale", 1.0) or 1.0)
         sp = max(2, int(4 * scale))
         self.middle_row.layout().setSpacing(sp)
-        self.center_tab_bar.setStyleSheet(
+        css = (
             f"QTabBar#PickerDockTabBar::tab {{"
             f" background: transparent; color: {chrome.text};"
             f" padding: {max(2, int(3 * scale))}px {max(6, int(10 * scale))}px;"
@@ -1343,6 +1343,9 @@ class PickerDropController(QObject):
             f" border-bottom: 2px solid palette(highlight);"
             f"}}"
         )
+        if getattr(self, "_applied_tab_bar_css", None) != css:
+            self._applied_tab_bar_css = css
+            self.center_tab_bar.setStyleSheet(css)
 
     # ── Host Signal Slots ────────────────────────────────────────────────
 

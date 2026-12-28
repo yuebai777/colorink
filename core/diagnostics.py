@@ -223,13 +223,27 @@ def collect_diagnostics(sync_thread=None, cfg=None, mixin=None,
             f" | UDM: {getattr(sync_thread, 'udm_version', '?')}"
             f" | PS: {getattr(sync_thread, 'ps_version', '?')}")
 
-        # SAI2 连接细节：颜色槽的解析方式与失败原因（core.sai2_brush_link）。
-        # reason 取值: ok / not_running / access_denied / open_failed:N /
-        #              module_info_failed / no_signature / write_verify_failed
+        # SAI2 连接细节：严禁在 UI 线程调用会发起连接/扫内存的 sai2.status()，
+        # 优先使用无阻塞 status_lite()，否则仅读取只读缓存属性。
         try:
             sai2 = getattr(sync_thread, "sai2_sync", None)
-            if sai2 is not None and hasattr(sai2, "status"):
-                s = sai2.status() or {}
+            if sai2 is not None:
+                lite_fn = getattr(sai2, "status_lite", None)
+                if callable(lite_fn):
+                    s = lite_fn() or {}
+                else:
+                    def _fmt_addr(val):
+                        if val is None or val == "":
+                            return None
+                        return f"0x{val:X}" if isinstance(val, int) else str(val)
+
+                    s = {
+                        "resolvedBy": getattr(sai2, "resolved_by", None),
+                        "reason": getattr(sai2, "last_error", None) or getattr(sai2, "reason", None),
+                        "colorAddr": _fmt_addr(getattr(sai2, "color_addr", None)),
+                        "subAddr": _fmt_addr(getattr(sai2, "sub_addr", None)),
+                        "capabilities": getattr(sai2, "capabilities", None),
+                    }
                 caps = s.get("capabilities") or []
                 caps_text = ",".join(str(c) for c in caps) if caps else "-"
                 add(f"SAI2 解析: {s.get('resolvedBy') or '-'}"

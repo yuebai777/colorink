@@ -171,17 +171,22 @@ def _refresher_loop():
         _refresh_wake.clear()
 
 
+_refresh_lock = threading.Lock()
+
+
 def start_background_refresh():
-    """Do one synchronous refresh (called from the GUI thread at bind time)
-    and start the daemon that keeps the snapshot fresh. Idempotent."""
+    """Start the background daemon that keeps the taskbar-rect snapshot fresh.
+
+    Never runs synchronous shell RPCs on the caller (GUI) thread. Idempotent.
+    """
     global _refresh_thread
     if not _AVAILABLE:
         return
-    _refresh_snapshot()
-    if _refresh_thread is None or not _refresh_thread.is_alive():
-        _refresh_thread = threading.Thread(
-            target=_refresher_loop, daemon=True, name="colorink-zone-rects")
-        _refresh_thread.start()
+    with _refresh_lock:
+        if _refresh_thread is None or not _refresh_thread.is_alive():
+            _refresh_thread = threading.Thread(
+                target=_refresher_loop, daemon=True, name="colorink-zone-rects")
+            _refresh_thread.start()
 
 
 def taskbar_rects():
@@ -216,17 +221,34 @@ def _process_image_name(hwnd):
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
     if not pid:
         return ""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    k32.QueryFullProcessImageNameW.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    k32.QueryFullProcessImageNameW.restype = ctypes.c_int
     handle = None
     try:
-        handle = win32api.OpenProcess(
-            win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        return os.path.basename(win32process.GetModuleFileNameEx(handle, 0)).lower()
+        handle = k32.OpenProcess(
+            win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ""
+        buf = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_uint32(len(buf))
+        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return os.path.basename(buf.value).lower()
     except Exception:
         return ""
     finally:
         if handle:
             try:
-                win32api.CloseHandle(handle)
+                k32.CloseHandle(handle)
             except Exception:
                 pass
 

@@ -134,6 +134,14 @@ def parse_color_text(text: str) -> tuple[str, tuple[float, ...]] | None:
     if fn == "lab":
         if u0 in ("deg", "°") or u1 in ("deg", "°") or u2 in ("deg", "°"):
             return None
+        if u1 == "%":
+            if not (-100.0 <= v1 <= 100.0):
+                return None
+            v1 = v1 * 1.25
+        if u2 == "%":
+            if not (-100.0 <= v2 <= 100.0):
+                return None
+            v2 = v2 * 1.25
         if not (0.0 <= v0 <= 100.0 and -128.0 <= v1 <= 128.0 and -128.0 <= v2 <= 128.0):
             return None
         return ("lab", (v0, v1, v2))
@@ -149,6 +157,14 @@ def parse_color_text(text: str) -> tuple[str, tuple[float, ...]] | None:
             L = v0 / 100.0
         else:
             L = v0
+        if u1 == "%":
+            if not (-100.0 <= v1 <= 100.0):
+                return None
+            v1 = v1 * 0.004
+        if u2 == "%":
+            if not (-100.0 <= v2 <= 100.0):
+                return None
+            v2 = v2 * 0.004
         if not (0.0 <= L <= 1.0 and -0.5 <= v1 <= 0.5 and -0.5 <= v2 <= 0.5):
             return None
         return ("oklab", (L, v1, v2))
@@ -164,6 +180,10 @@ def parse_color_text(text: str) -> tuple[str, tuple[float, ...]] | None:
             L = v0 / 100.0
         else:
             L = v0
+        if u1 == "%":
+            if not (0.0 <= v1 <= 100.0):
+                return None
+            v1 = v1 * 0.004
         if not (0.0 <= L <= 1.0 and 0.0 <= v1 <= 0.5):
             return None
         return ("oklch", (L, v1, v2 % 360.0))

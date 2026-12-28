@@ -203,3 +203,4 @@ class ProcessMixin:
         self.pid = None
         self.module_base = None
         self.target = None
+        self._resolve_fail_count = 0

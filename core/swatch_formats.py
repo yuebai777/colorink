@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import colorsys
 import json
+import math
 import os
 import re
 import struct
@@ -49,10 +50,14 @@ _MAX_CLS_BLOCK_BYTES = 1024
 
 
 def _clamp01(x: float) -> float:
+    if not math.isfinite(x):
+        return 0.0
     return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
 
 
 def _clamp_byte(x: float) -> int:
+    if not math.isfinite(x):
+        return 0
     return max(0, min(255, int(round(x))))
 
 
@@ -188,24 +193,28 @@ def parse_ase(data: bytes, *, default_name: str = DEFAULT_GROUP_PREFIX) -> list[
             entry: dict | None = None
             if model == b"RGB " and pos + 12 <= len(block_data):
                 rf, gf, bf = struct.unpack_from(">fff", block_data, pos)
-                entry = {
-                    "rgb": [_clamp_byte(_clamp01(rf) * 255.0), _clamp_byte(_clamp01(gf) * 255.0), _clamp_byte(_clamp01(bf) * 255.0)]
-                }
+                if math.isfinite(rf) and math.isfinite(gf) and math.isfinite(bf):
+                    entry = {
+                        "rgb": [_clamp_byte(_clamp01(rf) * 255.0), _clamp_byte(_clamp01(gf) * 255.0), _clamp_byte(_clamp01(bf) * 255.0)]
+                    }
             elif model == b"LAB " and pos + 12 <= len(block_data):
                 lf, af, bf = struct.unpack_from(">fff", block_data, pos)
-                L = lf * 100.0
-                entry = {
-                    "rgb": _lab_to_rgb255(L, af, bf),
-                    "s": "lab",
-                    "v": [round(L, 4), round(af, 4), round(bf, 4)],
-                }
+                if math.isfinite(lf) and math.isfinite(af) and math.isfinite(bf):
+                    L = lf * 100.0
+                    entry = {
+                        "rgb": _lab_to_rgb255(L, af, bf),
+                        "s": "lab",
+                        "v": [round(L, 4), round(af, 4), round(bf, 4)],
+                    }
             elif model == b"CMYK" and pos + 16 <= len(block_data):
                 cf, mf, yf, kf = struct.unpack_from(">ffff", block_data, pos)
-                entry = {"rgb": _cmyk_to_rgb255(cf, mf, yf, kf)}
+                if all(math.isfinite(v) for v in (cf, mf, yf, kf)):
+                    entry = {"rgb": _cmyk_to_rgb255(cf, mf, yf, kf)}
             elif model == b"Gray" and pos + 4 <= len(block_data):
                 (gray,) = struct.unpack_from(">f", block_data, pos)
-                g_byte = _clamp_byte(_clamp01(gray) * 255.0)
-                entry = {"rgb": [g_byte, g_byte, g_byte]}
+                if math.isfinite(gray):
+                    g_byte = _clamp_byte(_clamp01(gray) * 255.0)
+                    entry = {"rgb": [g_byte, g_byte, g_byte]}
 
             if entry is None:
                 continue

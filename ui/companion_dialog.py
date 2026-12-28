@@ -15,6 +15,7 @@ from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCursor, QImage
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -122,6 +123,13 @@ def _build_companion_dialog_qss(tokens: dict[str, str]) -> str:
             background-color: {tokens["bg"]};
             color: {tokens["muted"]};
             border-color: {tokens["border"]};
+        }}
+        QCheckBox#CompanionSuppressCheck {{
+            color: {tokens["muted"]};
+            background: transparent;
+            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
+            font-size: 11px;
+            spacing: 6px;
         }}
     """
 
@@ -248,6 +256,8 @@ def create_companion_dialog(
     *,
     reconnect_mode: bool = False,
     auto_show_without_activating: bool = False,
+    auto_prompt_enabled: bool = True,
+    on_auto_prompt_changed_cb: Callable[[bool], None] | None = None,
     hide_for_scan_cb: Callable[[QDialog], object] | None = None,
     restore_after_scan_cb: Callable[[object, QDialog], None] | None = None,
     find_qr_window_cb: Callable[[], tuple[int, tuple[int, int, int, int]] | None] | None = None,
@@ -356,6 +366,24 @@ def create_companion_dialog(
     status_lbl.setWordWrap(True)
     layout.addWidget(status_lbl)
 
+    suppress_cb: QCheckBox | None = None
+    if auto_show_without_activating:
+        suppress_cb = QCheckBox(
+            i18n.tr("不再自动弹出此提示（可在「设置 → 同步」中重新开启）")
+        )
+        suppress_cb.setObjectName("CompanionSuppressCheck")
+        suppress_cb.setChecked(not bool(auto_prompt_enabled))
+
+        def _on_suppress_toggled(checked: bool) -> None:
+            if callable(on_auto_prompt_changed_cb):
+                try:
+                    on_auto_prompt_changed_cb(not bool(checked))
+                except Exception:
+                    pass
+
+        _ = suppress_cb.toggled.connect(_on_suppress_toggled)
+        layout.addWidget(suppress_cb)
+
     btn_layout = QHBoxLayout()
     btn_layout.setSpacing(8)
 
@@ -398,6 +426,7 @@ def create_companion_dialog(
     setattr(dlg, "result_ok", False)
     setattr(dlg, "_reconnect_mode", reconnect_mode)
     setattr(dlg, "_auto_prompt", auto_show_without_activating)
+    setattr(dlg, "_suppress_auto_prompt_cb", suppress_cb)
 
     def _is_alive() -> bool:
         return not bool(state["closed"])

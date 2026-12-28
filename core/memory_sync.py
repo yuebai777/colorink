@@ -249,7 +249,50 @@ class MemorySyncThread(QThread):
         if hasattr(self, "_wake_event"):
             self._wake_event.set()
 
+    def set_companion_hsv(
+        self,
+        hsv: tuple[float, float, float] | None,
+        rgb: tuple[int, int, int] | None = None,
+        *,
+        color_index: int = 0,
+    ) -> None:
+        """Store companion HSV paired with its RGB under _state_lock."""
+        idx = int(color_index)
+        with self._state_lock:
+            self.companion_hsv = hsv
+            by_slot = getattr(self, "_companion_hsv_by_slot", None)
+            if by_slot is None:
+                by_slot = self._companion_hsv_by_slot = {}
+            if hsv is None or rgb is None:
+                by_slot.pop(idx, None)
+            else:
+                by_slot[idx] = (hsv, (int(rgb[0]), int(rgb[1]), int(rgb[2])))
+
+    def clear_companion_hsv(self) -> None:
+        with self._state_lock:
+            self.companion_hsv = None
+            by_slot = getattr(self, "_companion_hsv_by_slot", None)
+            if isinstance(by_slot, dict):
+                by_slot.clear()
+
+    def get_companion_hsv(
+        self,
+        rgb: tuple[int, int, int],
+        color_index: int = 0,
+    ) -> tuple[float, float, float] | None:
+        """Return companion HSV only when it matches *rgb* for *color_index*."""
+        target_rgb = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+        idx = int(color_index)
+        with self._state_lock:
+            by_slot = getattr(self, "_companion_hsv_by_slot", None)
+            if isinstance(by_slot, dict):
+                entry = by_slot.get(idx)
+                if entry is not None and entry[1] == target_rgb:
+                    return entry[0]
+            return None
+
     def set_sync_enabled(self, enabled):
+        backends_to_disable = []
         with self._state_lock:
             self.sync_enabled = enabled
             if not enabled:
@@ -262,8 +305,12 @@ class MemorySyncThread(QThread):
                 self._pending_active_slot = None
                 self.companion_hsv = None
                 self._last_companion_hsv = None
-                for backend in self._backends.values():
-                    backend.on_disable()
+                by_slot = getattr(self, "_companion_hsv_by_slot", None)
+                if isinstance(by_slot, dict):
+                    by_slot.clear()
+                backends_to_disable = list(self._backends.values())
+        for backend in backends_to_disable:
+            backend.on_disable()
 
     def write_color(self, r, g, b, hsv_u32=None, source_space=None, source_values=None,
                     transparent=False, color_index=0, slot_change: bool = False,
@@ -321,10 +368,13 @@ class MemorySyncThread(QThread):
         gen, mode = self._active_write_session or (self._sync_generation, self.software_mode)
         if enabled and not ok:
             self._emit_session_signal(gen, mode, "transparent_changed", index, False)
+        clear_other = False
         with self._state_lock:
             if gen != self._sync_generation or mode != self.software_mode:
                 return
-            self._last_read_transparent[index] = bool(enabled and ok)
+            if not ok:
+                return
+            self._last_read_transparent[index] = bool(enabled)
             clear_other = bool(self._last_read_transparent.get(1 - index))
             if clear_other:
                 self._last_read_transparent[1 - index] = False

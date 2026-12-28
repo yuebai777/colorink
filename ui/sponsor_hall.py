@@ -25,7 +25,7 @@ import webbrowser
 from dataclasses import dataclass
 
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -42,6 +42,28 @@ from PyQt6.QtWidgets import (
 
 from core import i18n, sponsors
 from ui.theme_contrast import muted_ink, readable_ink
+
+
+class _SponsorLanguageRelay(QObject):
+    """Single process-wide i18n relay so closed dialogs aren't pinned in _listeners."""
+
+    changed = pyqtSignal()
+
+
+_LANGUAGE_RELAY: _SponsorLanguageRelay | None = None
+
+
+def _get_language_relay() -> _SponsorLanguageRelay:
+    global _LANGUAGE_RELAY
+    if _LANGUAGE_RELAY is None or sip.isdeleted(_LANGUAGE_RELAY):
+        relay = _SponsorLanguageRelay()
+        _LANGUAGE_RELAY = relay
+        i18n.add_language_listener(
+            lambda _lang=None, r=relay: (
+                r.changed.emit() if not sip.isdeleted(r) else None
+            )
+        )
+    return _LANGUAGE_RELAY
 
 _DIALOG_WIDTH = 420
 _AVATAR_SIZE = 34
@@ -341,14 +363,9 @@ class SponsorHallDialog(QDialog):
         if parent is not None and hasattr(parent, "installEventFilter"):
             parent.installEventFilter(self)
 
-        # Live language follow, the analogue of the theme follow above. The
-        # language combo sits on the same settings page as the button that
-        # opens this roll, so switching it while the roll is open is an
-        # ordinary thing to do. The listener is held on the instance so it does
-        # not outlive the dialog, and the guard below makes a stale entry (the
-        # table has no unregister) harmless.
-        self._language_listener = self.retranslate
-        i18n.add_language_listener(self._language_listener)
+        # Live language follow via a single process-wide Qt relay so closing
+        # the dialog auto-disconnects and lets Python GC the dialog cleanly.
+        _get_language_relay().changed.connect(self.retranslate)
 
         if auto_refresh and not os.environ.get("PYTEST_CURRENT_TEST"):
             self.refresh_async()
@@ -592,7 +609,7 @@ class SponsorHallDialog(QDialog):
     def hideEvent(self, event):
         # A close the user asked for (× / Esc) ends the intent to come back;
         # a hide forced by the host window does not.
-        if not self._hiding_with_host:
+        if not getattr(self, "_hiding_with_host", False):
             self._restore_with_host = False
         super().hideEvent(event)
 
@@ -603,7 +620,8 @@ class SponsorHallDialog(QDialog):
         this) must take the roll off the screen; bringing it back should bring
         the roll back too, unless the user had already dismissed it.
         """
-        if obj is self._host and event is not None:
+        host = getattr(self, "_host", None)
+        if host is not None and obj is host and event is not None:
             event_type = event.type()
             if event_type == QEvent.Type.Hide:
                 self._hiding_with_host = True
@@ -611,7 +629,7 @@ class SponsorHallDialog(QDialog):
                     self.hide()
                 finally:
                     self._hiding_with_host = False
-            elif event_type == QEvent.Type.Show and self._restore_with_host:
+            elif event_type == QEvent.Type.Show and getattr(self, "_restore_with_host", False):
                 self.show()
                 self.raise_()
         return super().eventFilter(obj, event)

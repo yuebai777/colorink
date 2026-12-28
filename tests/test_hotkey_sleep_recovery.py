@@ -83,9 +83,13 @@ def test_win32_hook_threads_survive_queued_messages_and_rehook(qapp):
         assert win_hotkey_hooks._kb_hook.hhook != 0
         assert win_hotkey_hooks._mouse_hook.hhook != 0
 
-        # If a hook thread exits unexpectedly, are_hooks_alive() detects it and
-        # recover_hooks() respawns it without wiping registered hotkeys.
-        win_hotkey_hooks._kb_hook.stop(timeout=1.0)
+        # If a hook thread exits unexpectedly (not via explicit .stop()),
+        # are_hooks_alive() detects it and recover_hooks() respawns it
+        # without wiping registered hotkeys.
+        kb_thread = win_hotkey_hooks._kb_hook._thread
+        assert user32.PostThreadMessageW(win_hotkey_hooks._kb_hook._tid, 0x0012, 0, 0)
+        if kb_thread is not None:
+            kb_thread.join(timeout=1.5)
         assert win_hotkey_hooks._kb_hook.is_alive is False
         assert global_hotkeys.are_hooks_alive() is False
 

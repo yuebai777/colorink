@@ -48,17 +48,95 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             self._floating_windows_map = windows
         return windows
 
-    def _retire_floating_window(self, window) -> None:
-        """Park a floating window instead of deleteLater-ing it.
+    def _disconnect_floating_window_signals(self, window) -> None:
+        """Disconnect all signals connected to *window* so retirement drops handlers."""
+        for sig_name in (
+            "dock_requested",
+            "dropped_at",
+            "moving_at",
+            "menu_requested",
+            "panel_float_requested",
+            "panel_dropped_here",
+            "options_requested",
+            "geometry_changed",
+        ):
+            sig = getattr(window, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+        panel_host = getattr(window, "panel_host", None)
+        rearranged = getattr(panel_host, "rearranged", None) if panel_host is not None else None
+        if rearranged is not None:
+            try:
+                rearranged.disconnect()
+            except (TypeError, RuntimeError):
+                pass
 
-        A QDrag (or a deferred drop-finish) can still hold a reference to a
-        window that is being torn down; deleting the C++ object and letting
-        PyQt recycle the wrapper turns live-looking pointers into freed ones
-        in ``drop_target_at`` — the access violation the user hits after the
-        third panel lands in one floating window. Retired windows are hidden
-        and never shown again; they are a small bounded set (one per panel
-        group) and only keep the C++ side alive.
-        """
+    def _drain_retired_floating_windows(self) -> None:
+        """Safely deleteLater retired floating windows once no panel drag is active."""
+        from ui.panels.drag import is_panel_drag_active
+
+        retired = getattr(self, "_retired_floating_windows", None)
+        if not retired:
+            timer = getattr(self, "_retired_cleanup_timer", None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
+            return
+        if is_panel_drag_active():
+            self._schedule_retired_floating_cleanup()
+            return
+        pending_drops = getattr(self, "_pending_floating_drops", None) or {}
+        pending_wins = {
+            id(w)
+            for d in pending_drops.values()
+            for w in (getattr(d, "window", None), getattr(d, "source", None))
+            if w is not None
+        }
+        still_pending: list = []
+        for win in list(retired):
+            if self._floating_window_dead(win):
+                continue
+            if id(win) in pending_wins:
+                still_pending.append(win)
+                continue
+            try:
+                win.deleteLater()
+            except RuntimeError:
+                pass
+        retired[:] = still_pending
+        if still_pending:
+            self._schedule_retired_floating_cleanup()
+
+    def _schedule_retired_floating_cleanup(self) -> None:
+        timer = getattr(self, "_retired_cleanup_timer", None)
+        if timer is None:
+            from PyQt6.QtCore import QObject, QTimer
+            timer = QTimer(self if isinstance(self, QObject) else None)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._drain_retired_floating_windows)
+            self._retired_cleanup_timer = timer
+        if not timer.isActive():
+            timer.start(20)
+
+    def _forget_floating_anchor(self, panel_id: str) -> None:
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None and panel_id:
+            from ui.window.display_guard import floating_window_key
+            guard.forget(floating_window_key(panel_id))
+
+    def _migrate_floating_anchor(self, old_id: str, new_id: str) -> None:
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None and old_id and new_id and old_id != new_id:
+            from ui.window.display_guard import floating_window_key
+            guard.migrate(floating_window_key(old_id), floating_window_key(new_id))
+
+    def _retire_floating_window(self, window) -> None:
+        """Disconnect signals, hide, and defer deleteLater until any drag settles."""
         self._cancel_floating_drops(window)
         active = getattr(self, "_active_popup", None)
         if active is not None and active.window is window:
@@ -68,12 +146,33 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if window in getattr(self, "_float_editors", {}):
             self.finish_workspace(window)
         cancel_window_animations(window, restore_opacity=1.0)
-        window.hide()
+        self._disconnect_floating_window_signals(window)
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            from ui.window.display_guard import floating_window_key
+            live_leaders = set()
+            for live_win in set(self.floating_windows().values()):
+                if live_win is window or self._floating_window_dead(live_win):
+                    continue
+                pids_live = getattr(live_win, "panel_ids", None) or (live_win.panel_id,)
+                if pids_live:
+                    live_leaders.add(pids_live[0])
+            old_pids = set(getattr(window, "panel_ids", ()) or ())
+            if getattr(window, "panel_id", ""):
+                old_pids.add(window.panel_id)
+            for pid in old_pids:
+                if pid and pid not in live_leaders:
+                    guard.forget(floating_window_key(pid))
+        try:
+            window.hide()
+        except RuntimeError:
+            pass
         retired = getattr(self, "_retired_floating_windows", None)
         if retired is None:
             retired = self._retired_floating_windows = []
         if window not in retired:
             retired.append(window)
+        self._schedule_retired_floating_cleanup()
         self._refresh_floating_hotkeys_state()
 
     @staticmethod
@@ -704,12 +803,22 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         window = windows.pop(pid, None)
         if window is None:
             return False
+        old_pids = getattr(window, "panel_ids", None) or (window.panel_id,)
+        old_leader = old_pids[0] if old_pids else pid
         window._title_override = None
         window.take_panel(pid)
         self._release_floating_lab_page(pid)
         if window in windows.values():
+            new_pids = getattr(window, "panel_ids", None) or (window.panel_id,)
+            new_leader = new_pids[0] if new_pids else ""
+            if new_leader and old_leader != new_leader:
+                self._migrate_floating_anchor(old_leader, new_leader)
+            elif pid != new_leader:
+                self._forget_floating_anchor(pid)
             self._refresh_floating_hotkeys_state()
         else:
+            self._forget_floating_anchor(old_leader)
+            self._forget_floating_anchor(pid)
             self._retire_floating_window(window)
         self._save_floating_state()
         if window in windows.values() and getattr(window, '_workspace_options', None):
@@ -724,6 +833,8 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         window = windows.pop(panel_id, None)
         if window is None:
             return False
+        old_pids = getattr(window, "panel_ids", None) or (window.panel_id,)
+        old_leader = old_pids[0] if old_pids else panel_id
         snapshot = capture_window_snapshot(window)
         widget = window.take_panel(panel_id)
         page = getattr(self, "_floating_wheel_pages", {}).pop(panel_id, None)
@@ -734,7 +845,16 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 previews.remove(page.preview)
             page.deleteLater()
         if not any(w is window for w in windows.values()):
+            self._forget_floating_anchor(old_leader)
+            self._forget_floating_anchor(panel_id)
             self._retire_floating_window(window)
+        else:
+            new_pids = getattr(window, "panel_ids", None) or (window.panel_id,)
+            new_leader = new_pids[0] if new_pids else ""
+            if new_leader and old_leader != new_leader:
+                self._migrate_floating_anchor(old_leader, new_leader)
+            elif panel_id != new_leader:
+                self._forget_floating_anchor(panel_id)
         if widget is None:
             self._save_floating_state()
             self._refresh_floating_hotkeys_state()
@@ -873,6 +993,10 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if screens:
             target_rect = QRect(*rect)
             if not any(s.geometry().intersects(target_rect) for s in screens):
+                guard = getattr(self, "_display_guard", None)
+                if guard is not None:
+                    from ui.window.display_guard import floating_window_key
+                    guard.record_offscreen_anchor(floating_window_key(panel_id), rect)
                 prim = QApplication.primaryScreen()
                 if prim:
                     pg = prim.availableGeometry()
@@ -927,6 +1051,10 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             # Nothing claimed it (the group is not in the current tree):
             # keep it out of limbo rather than leaking a parentless widget.
             widget.hide()
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            from ui.window.display_guard import floating_window_key
+            guard.forget(floating_window_key(panel_id))
         self._save_floating_state()
         if refresh:
             if callable(fn):
@@ -1057,7 +1185,21 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             if tree is None:
                 from ui.panels.tree import VERTICAL, Leaf, Split
                 tree = Split(VERTICAL, tuple(Leaf(pid) for pid in widgets))
+            tree_pids = tuple(tree.panels())
+            canonical_leader = tree_pids[0] if tree_pids else leader_id
             rect = leader_state.rect
+            screens = QApplication.screens()
+            if screens:
+                target_rect = QRect(*rect)
+                if not any(s.geometry().intersects(target_rect) for s in screens):
+                    guard = getattr(self, "_display_guard", None)
+                    if guard is not None:
+                        from ui.window.display_guard import floating_window_key
+                        guard.record_offscreen_anchor(floating_window_key(canonical_leader), rect)
+                    prim = QApplication.primaryScreen()
+                    if prim:
+                        pg = prim.availableGeometry()
+                        rect = (pg.x() + 50, pg.y() + 50, rect[2], rect[3])
             with window.batch_setup():
                 window.set_tree(tree)
                 window.setGeometry(*rect)
@@ -1069,7 +1211,14 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             window.reveal_animated()
             window.geometry_changed.connect(lambda _pid: self._save_floating_state())
 
+        guard = getattr(self, "_display_guard", None)
         for window in set(windows.values()):
+            if guard is not None:
+                from ui.window.display_guard import floating_window_key
+                pids_w = getattr(window, "panel_ids", None) or (window.panel_id,)
+                wkey = floating_window_key(pids_w[0] if pids_w else window.panel_id)
+                if not guard.is_displaced(wkey):
+                    guard.commit_window(wkey, window, reason="restore")
             if local_options(getattr(self, 'cfg', {}) or {}, window):
                 self._sync_float_options(window)
             elif registry.LAB_FLOAT_ID in window.panel_ids and registry.OKLAB_FLOAT_ID not in window.panel_ids:
@@ -1149,7 +1298,13 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 rect_rec = win.geometry_record()
                 home_pos_fn = getattr(self, "_popup_home_pos_for", None)
                 home_pos = home_pos_fn(win) if callable(home_pos_fn) else None
-                if home_pos is not None:
+                guard = getattr(self, "_display_guard", None)
+                if guard is not None:
+                    from ui.window.display_guard import floating_window_key
+                    rect_rec = guard.persisted_rect(
+                        floating_window_key(pids[0]), rect_rec, home_pos=home_pos
+                    )
+                elif home_pos is not None:
                     rect_rec = (home_pos.x(), home_pos.y(), rect_rec[2], rect_rec[3])
                 if len(pids) == 1:
                     floating_records[pids[0]] = store.FloatingState(
@@ -1380,6 +1535,8 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
     def showEvent(self, event):
         """The palette is on screen again: its windows come back too."""
         super().showEvent(event)
+        if getattr(self, "_suppress_floating_visibility_mirror", False):
+            return
         # A pen-tip summon of the manually hidden palette is main-only.
         if getattr(self, "_user_hidden", False):
             return
@@ -1390,6 +1547,8 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         torn-off windows with it. The tracker calls the same path explicitly;
         this covers the user-initiated hide/show toggles."""
         super().hideEvent(event)
+        if getattr(self, "_suppress_floating_visibility_mirror", False):
+            return
         self.set_floating_foreground_visible(False)
 
     def refresh_floating_focus(self) -> None:

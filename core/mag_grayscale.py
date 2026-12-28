@@ -10,13 +10,31 @@ Mag 后端在 DWM 合成级应用 5x5 颜色矩阵（与 Windows 自带颜色滤
 仅提供 BT.709 Luma 灰度（线性矩阵无法表达 OKLCh 的立方根非线性，
 编码空间线性近似的感知收益有限，故不提供 OKLCh 模式）。
 """
+import ctypes
+from ctypes import wintypes
+from functools import lru_cache
 import os
 import subprocess
+import sys
+import threading
 import time
-from typing import Optional
 
 _CTRL_FILE = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "Temp", "mag_filter_mode.txt")
+_STOP_EVENT_NAME = r"Local\ColorinkMagFilterStop_v1"
+_EVENT_MODIFY_STATE = 0x0002
 MODE_DISABLED, MODE_ENABLED = 0, 1
+
+
+@lru_cache(maxsize=1)
+def _private_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = (wintypes.HANDLE,)
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
 
 
 class MagFilterController:
@@ -48,16 +66,57 @@ class MagFilterController:
     def is_active(self): return self._active
 
     def _write_mode(self, mode: int) -> bool:
-        """Write the control file; returns False (and records last_error)
-        when the write fails — a silent swallow would leave is_active
-        claiming the filter is on while the screen is unchanged."""
+        """Atomically write the control file (temp + flush + os.replace);
+        returns False (and records last_error) when the write fails — a silent
+        swallow would leave is_active claiming the filter is on while the screen
+        is unchanged."""
+        tmp_path = None
         try:
-            os.makedirs(os.path.dirname(_CTRL_FILE), exist_ok=True)
-            with open(_CTRL_FILE, "w") as f:
-                f.write(str(mode))
+            ctrl_dir = os.path.dirname(_CTRL_FILE)
+            if ctrl_dir:
+                os.makedirs(ctrl_dir, exist_ok=True)
+            tmp_path = f"{_CTRL_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp_path, "w", encoding="ascii") as f:
+                f.write(str(int(mode)))
+                f.flush()
+            last_perm_err: PermissionError | None = None
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, _CTRL_FILE)
+                    tmp_path = None
+                    last_perm_err = None
+                    break
+                except PermissionError as exc:
+                    last_perm_err = exc
+                    if attempt < 2:
+                        time.sleep(0.01)
+            if last_perm_err is not None:
+                raise last_perm_err
             return True
         except Exception as exc:
             self.last_error = f"写入 Mag 控制文件失败: {exc}"
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            return False
+
+    @staticmethod
+    def _signal_stop_event() -> bool:
+        """Signal mag_filter.exe's named stop event so it restores identity and exits cleanly."""
+        if sys.platform != "win32":
+            return False
+        try:
+            k32 = _private_kernel32()
+            handle = k32.OpenEventW(_EVENT_MODIFY_STATE, False, _STOP_EVENT_NAME)
+            if not handle:
+                return False
+            try:
+                return bool(k32.SetEvent(handle))
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
             return False
 
     def set_mode(self, mode: str):
@@ -106,10 +165,17 @@ class MagFilterController:
         self._active = False
         if self._proc:
             try:
-                if was_active and self._proc.poll() is None:
-                    # Give mag_filter.exe (200ms poll) one cycle to reset the
-                    # fullscreen color matrix back to identity before terminating.
-                    time.sleep(0.25)
+                if self._proc.poll() is None:
+                    signaled = self._signal_stop_event()
+                    if signaled:
+                        try:
+                            self._proc.wait(timeout=1.5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    elif was_active:
+                        # Fallback for older mag_filter.exe without stop event:
+                        # give one 200ms poll cycle to reset the color matrix.
+                        time.sleep(0.25)
                 if self._proc.poll() is None:
                     self._proc.terminate()
                     self._proc.wait(timeout=3)

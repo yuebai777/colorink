@@ -208,12 +208,25 @@ class PickerRenderer:
                 self._failures = 0
                 self._restart_locked()
 
+    def suspend(self):
+        """Drop the GPU handle before sleep/display-off so wake repaints use CPU."""
+        with self._state_lock:
+            self._generation += 1
+            self._device = None
+            self._profiles = {}
+            self._retry_at = float("inf")
+            if self.mode != "cpu":
+                self.status = "fallback"
+
     def resume(self):
         """A settled OS wake allows a fresh probe, even after exhausted retries."""
         with self._state_lock:
-            if self.mode != "cpu" and self.status != "starting":
-                self._failures = 0
-                self._restart_locked()
+            if self.mode == "cpu" or self.status == "starting":
+                return
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._failures = 0
+            self._restart_locked()
 
     def _restart_locked(self):
         self._generation += 1
@@ -291,7 +304,8 @@ class PickerRenderer:
             device = self._device
             if device is None:
                 # Retry only on demand. Never wake a sleeping GPU for a hidden panel.
-                if self.status == "fallback" and time.monotonic() >= self._retry_at:
+                if (self.status == "fallback" and time.monotonic() >= self._retry_at
+                        and not (self._worker is not None and self._worker.is_alive())):
                     self._restart_locked()
                 return None
             profile = self._profiles.get(_family(mode))

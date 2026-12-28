@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QScreen,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -43,31 +44,139 @@ class _MonitorMap:
     phys_rect: tuple[int, int, int, int]  # (left, top, right, bottom)
     logical_geo: QRect
     dpr: float
+    screen: object = None
+
+
+def _match_qt_screen_for_phys_rect(
+    phys_rect: tuple[int, int, int, int],
+    qt_screens: list,
+    used_indices: set[int],
+):
+    """Find the QScreen corresponding to a canonical physical monitor rect (x, y, w, h)."""
+    px, py, pw, ph = phys_rect
+
+    # Pass 1: exact physical origin + physical size (standard Windows Qt6 Per-Monitor DPI v2).
+    for idx, scr in enumerate(qt_screens):
+        if idx in used_indices:
+            continue
+        geo = scr.geometry()
+        dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+        sw = int(round(geo.width() * dpr))
+        sh = int(round(geo.height() * dpr))
+        if geo.x() == px and geo.y() == py and abs(sw - pw) <= 2 and abs(sh - ph) <= 2:
+            used_indices.add(idx)
+            return scr
+
+    # Pass 2: physical size match, preferring closest origin.
+    best_idx = None
+    best_dist = float("inf")
+    for idx, scr in enumerate(qt_screens):
+        if idx in used_indices:
+            continue
+        geo = scr.geometry()
+        dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+        sw = int(round(geo.width() * dpr))
+        sh = int(round(geo.height() * dpr))
+        if abs(sw - pw) <= 2 and abs(sh - ph) <= 2:
+            dist = abs(geo.x() - px) + abs(geo.y() - py)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+    if best_idx is not None:
+        used_indices.add(best_idx)
+        return qt_screens[best_idx]
+
+    # Pass 3: closest remaining screen by origin.
+    for idx, scr in enumerate(qt_screens):
+        if idx in used_indices:
+            continue
+        geo = scr.geometry()
+        dist = abs(geo.x() - px) + abs(geo.y() - py)
+        if dist < best_dist:
+            best_dist = dist
+            best_idx = idx
+    if best_idx is not None:
+        used_indices.add(best_idx)
+        return qt_screens[best_idx]
+    return None
 
 
 def build_monitor_maps() -> list[_MonitorMap]:
-    """构建物理桌面像素与 Qt 逻辑屏幕几何之间的映射."""
+    """构建物理桌面像素与 Qt 逻辑屏幕几何之间的规范映射（顺序与 native_dcomp 一致）."""
+    from core.dcomp_grayscale import enumerate_native_screens
     from core.region_grayscale import enumerate_physical_monitor_rects
 
     app = QApplication.instance()
-    screens = list(app.screens()) if isinstance(app, QGuiApplication) else []
-    if not screens:
+    qt_screens = list(app.screens()) if isinstance(app, QGuiApplication) else []
+
+    native_screens = enumerate_native_screens()
+    if native_screens:
+        phys_rects = [tuple(s["rect"]) for s in native_screens]
+    else:
+        phys_rects = enumerate_physical_monitor_rects()
+
+    if not phys_rects and not qt_screens:
         return [_MonitorMap(0, (0, 0, 1920, 1080), QRect(0, 0, 1920, 1080), 1.0)]
 
-    phys_rects = enumerate_physical_monitor_rects()
-    maps: list[_MonitorMap] = []
-    for idx, scr in enumerate(screens):
-        geo = scr.geometry()
-        dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
-        if idx < len(phys_rects):
-            px, py, pw, ph = phys_rects[idx]
-            matched = (px, py, px + pw, py + ph)
+    if not phys_rects:
+        maps: list[_MonitorMap] = []
+        for idx, scr in enumerate(qt_screens):
+            geo = scr.geometry()
+            dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+            pw = int(round(geo.width() * dpr))
+            ph = int(round(geo.height() * dpr))
+            px = int(geo.x())
+            py = int(geo.y())
+            maps.append(_MonitorMap(idx, (px, py, px + pw, py + ph), QRect(geo), dpr, scr))
+        return maps
+
+    used_qt: set[int] = set()
+    maps = []
+    for idx, (px, py, pw, ph) in enumerate(phys_rects):
+        scr = _match_qt_screen_for_phys_rect((px, py, pw, ph), qt_screens, used_qt)
+        if scr is not None:
+            geo = QRect(scr.geometry())
+            dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
         else:
-            px = int(round(geo.x() * dpr))
-            py = int(round(geo.y() * dpr))
-            matched = (px, py, px + int(round(geo.width() * dpr)), py + int(round(geo.height() * dpr)))
-        maps.append(_MonitorMap(idx, matched, geo, dpr))
+            geo = QRect(px, py, pw, ph)
+            dpr = 1.0
+        maps.append(_MonitorMap(idx, (px, py, px + pw, py + ph), geo, dpr, scr))
     return maps
+
+
+class _MonitorSelectorSurface(QWidget):
+    """Per-monitor frameless overlay surface forwarding input and painting to the controller."""
+
+    def __init__(self, controller: RegionGrayscaleSelector, monitor: _MonitorMap) -> None:
+        super().__init__(None)
+        self._controller = controller
+        self._monitor = monitor
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._controller._handle_mouse_press(event, self)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._controller._handle_mouse_move(event, self)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._controller._handle_mouse_release(event, self)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        self._controller._handle_mouse_double_click(event, self)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        self._controller.keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        self._controller._paint_surface(self, event)
 
 
 def describe_region_screens(rx: int, ry: int, rw: int, rh: int, tr_fn=None) -> str:
@@ -114,6 +223,8 @@ class RegionGrayscaleSelector(QWidget):
 
         self._is_selecting = False
         self._monitors: list[_MonitorMap] = []
+        self._primary_monitor: _MonitorMap | None = None
+        self._extra_surfaces: list[_MonitorSelectorSurface] = []
         self._regions: list[dict] = []  # [{"x", "y", "width", "height", "enabled": True, "name": ...}]
         self._guide_regions: list[tuple[int, int, int, int]] = []
         self._replace_index: int | None = None
@@ -247,14 +358,34 @@ class RegionGrayscaleSelector(QWidget):
             self._btn_reset.setVisible(True)
 
         self._toolbar.adjustSize()
-        primary = QGuiApplication.primaryScreen()
-        scr_geo = primary.geometry() if primary else self.rect()
-        local_center_x = scr_geo.center().x() - self.geometry().x()
-        local_top_y = scr_geo.top() - self.geometry().y() + 24
         tw = self._toolbar.width()
         th = self._toolbar.height()
-        tx = max(8, min(int(round(local_center_x - tw / 2)), max(8, self.width() - tw - 8)))
-        self._toolbar.setGeometry(tx, max(8, int(local_top_y)), tw, th)
+        tx = max(8, min(int(round((self.width() - tw) / 2)), max(8, self.width() - tw - 8)))
+        self._toolbar.setGeometry(tx, 24, tw, th)
+
+    def _all_surfaces(self) -> list[QWidget]:
+        return [self, *self._extra_surfaces]
+
+    def _update_all_surfaces(self) -> None:
+        for surface in self._all_surfaces():
+            surface.update()
+
+    def _set_cursor_all_surfaces(self, cursor: Qt.CursorShape) -> None:
+        for surface in self._all_surfaces():
+            surface.setCursor(cursor)
+
+    def _clear_extra_surfaces(self) -> None:
+        for surface in self._extra_surfaces:
+            try:
+                surface.hide()
+                surface.deleteLater()
+            except RuntimeError:
+                pass
+        self._extra_surfaces.clear()
+
+    def closeEvent(self, event) -> None:
+        self._clear_extra_surfaces()
+        super().closeEvent(event)
 
     @staticmethod
     def _physical_cursor_pos(fallback_global: QPoint | None = None) -> tuple[int, int]:
@@ -274,35 +405,45 @@ class RegionGrayscaleSelector(QWidget):
             self._monitors = build_monitor_maps()
         return self._monitors
 
-    def _phys_to_local_point(self, px: int, py: int) -> QPoint:
-        maps = self._ensure_monitors()
-        chosen = maps[0]
-        for m in maps:
-            ml, mt, mr, mb = m.phys_rect
-            if ml <= px <= mr and mt <= py <= mb:
-                chosen = m
-                break
-        else:
-            # 找最近的显示器外推
-            best_dist = float("inf")
-            for m in maps:
-                ml, mt, mr, mb = m.phys_rect
-                cx = max(ml, min(px, mr))
-                cy = max(mt, min(py, mb))
-                dist = (px - cx) ** 2 + (py - cy) ** 2
-                if dist < best_dist:
-                    best_dist = dist
-                    chosen = m
+    def _surface_monitor(self, surface: QWidget) -> _MonitorMap:
+        if isinstance(surface, _MonitorSelectorSurface):
+            return surface._monitor
+        if self._primary_monitor is not None:
+            return self._primary_monitor
+        if self._monitors:
+            return self._monitors[0]
+        geo = surface.geometry()
+        w = max(1, geo.width())
+        h = max(1, geo.height())
+        return _MonitorMap(0, (geo.x(), geo.y(), geo.x() + w, geo.y() + h), geo, 1.0)
 
-        ml, mt, _, _ = chosen.phys_rect
-        gx = chosen.logical_geo.x() + (px - ml) / chosen.dpr
-        gy = chosen.logical_geo.y() + (py - mt) / chosen.dpr
-        return QPoint(int(round(gx - self.geometry().x())), int(round(gy - self.geometry().y())))
+    def _phys_to_surface_point(self, surface: QWidget, px: int, py: int) -> QPoint:
+        mon = self._surface_monitor(surface)
+        ml, mt, mr, mb = mon.phys_rect
+        pw = max(1, mr - ml)
+        ph = max(1, mb - mt)
+        sw = max(1, surface.width())
+        sh = max(1, surface.height())
+        lx = int(round((px - ml) * sw / pw))
+        ly = int(round((py - mt) * sh / ph))
+        return QPoint(lx, ly)
+
+    def _phys_to_surface_rect(
+        self, surface: QWidget, rx: int, ry: int, rw: int, rh: int
+    ) -> QRect:
+        tl = self._phys_to_surface_point(surface, rx, ry)
+        br = self._phys_to_surface_point(surface, rx + rw, ry + rh)
+        left = min(tl.x(), br.x())
+        top = min(tl.y(), br.y())
+        right = max(tl.x(), br.x())
+        bottom = max(tl.y(), br.y())
+        return QRect(left, top, max(0, right - left), max(0, bottom - top))
+
+    def _phys_to_local_point(self, px: int, py: int) -> QPoint:
+        return self._phys_to_surface_point(self, px, py)
 
     def _phys_to_local_rect(self, rx: int, ry: int, rw: int, rh: int) -> QRect:
-        tl = self._phys_to_local_point(rx, ry)
-        br = self._phys_to_local_point(rx + rw, ry + rh)
-        return QRect(tl, br).normalized()
+        return self._phys_to_surface_rect(self, rx, ry, rw, rh)
 
     @staticmethod
     def _entry_to_tuple(entry: dict) -> tuple[int, int, int, int]:
@@ -313,7 +454,7 @@ class RegionGrayscaleSelector(QWidget):
         regions: list | None = None,
         replace_index: int | None = None,
     ) -> None:
-        """显示全屏框选遮罩."""
+        """显示按显示器隔离的全屏框选遮罩（每屏独立窗口，精准匹配各自 DPI）."""
         if self._is_selecting:
             return
         try:
@@ -322,7 +463,9 @@ class RegionGrayscaleSelector(QWidget):
         except Exception:
             pass
 
+        self._clear_extra_surfaces()
         self._monitors = build_monitor_maps()
+        self._primary_monitor = self._monitors[0] if self._monitors else None
         self._is_selecting = True
         self._drag_mode = None
         self._drag_region_idx = None
@@ -346,41 +489,55 @@ class RegionGrayscaleSelector(QWidget):
             if self._regions:
                 self._selected_idx = len(self._regions) - 1
 
-        # 覆盖所有显示器的虚拟桌面范围
-        virtual_rect = QRect()
-        app = QApplication.instance()
-        if isinstance(app, QGuiApplication):
-            for screen in app.screens():
-                virtual_rect = virtual_rect.united(screen.geometry())
-        if virtual_rect.isEmpty():
+        # 主遮罩覆盖主显示器（索引 0），其余每个显示器分配独立的同 DPI 遮罩窗口。
+        if self._primary_monitor is not None:
+            if isinstance(self._primary_monitor.screen, QScreen):
+                self.setScreen(self._primary_monitor.screen)
+            self.setGeometry(self._primary_monitor.logical_geo)
+        else:
             primary = QGuiApplication.primaryScreen()
-            virtual_rect = primary.geometry() if primary else QRect(0, 0, 1920, 1080)
+            self.setGeometry(primary.geometry() if primary else QRect(0, 0, 1920, 1080))
 
-        self.setGeometry(virtual_rect)
+        for mon in self._monitors[1:]:
+            surface = _MonitorSelectorSurface(self, mon)
+            if isinstance(mon.screen, QScreen):
+                surface.setScreen(mon.screen)
+            surface.setGeometry(mon.logical_geo)
+            self._extra_surfaces.append(surface)
+
         self._sync_toolbar()
         self._toolbar.show()
+        for surface in self._extra_surfaces:
+            surface.show()
+            surface.raise_()
         self.show()
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        self.update()
+        self._update_all_surfaces()
 
     def stop_selection(self) -> None:
-        """关闭框选遮罩并恢复原前台窗口焦点."""
-        if not self._is_selecting and not self.isVisible():
+        """关闭所有显示器的框选遮罩并恢复原前台窗口焦点."""
+        if not self._is_selecting and not self.isVisible() and not self._extra_surfaces:
             return
         self._is_selecting = False
         self._drag_mode = None
         self._drag_region_idx = None
         self._toolbar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        for surface in self._extra_surfaces:
+            try:
+                surface.hide()
+            except RuntimeError:
+                pass
         self.hide()
         try:
             focus_guard.restore()
         except Exception:
             pass
 
-    def _current_draw_local_rect(self) -> QRect:
-        return QRect(self._start_local, self._current_local).normalized()
+    def _current_draw_local_rect(self, surface: QWidget | None = None) -> QRect:
+        rx, ry, rw, rh = self._current_draw_physical_rect()
+        return self._phys_to_surface_rect(surface or self, rx, ry, rw, rh)
 
     def _current_draw_physical_rect(self) -> tuple[int, int, int, int]:
         x1, y1 = self._start_phys
@@ -391,9 +548,9 @@ class RegionGrayscaleSelector(QWidget):
         height = abs(y2 - y1)
         return left, top, width, height
 
-    def _region_local_rect(self, idx: int) -> QRect:
+    def _region_local_rect(self, idx: int, surface: QWidget | None = None) -> QRect:
         e = self._regions[idx]
-        return self._phys_to_local_rect(e["x"], e["y"], e["width"], e["height"])
+        return self._phys_to_surface_rect(surface or self, e["x"], e["y"], e["width"], e["height"])
 
     def _close_button_rect(self, local_rect: QRect) -> QRect:
         s = self._CLOSE_BTN_SIZE
@@ -404,13 +561,16 @@ class RegionGrayscaleSelector(QWidget):
             cy = max(4, local_rect.top() - s - 4)
         return QRect(cx, cy, s, s)
 
-    def _hit_test_region(self, local_pt: QPoint) -> tuple[int | None, str]:
+    def _hit_test_region(
+        self, local_pt: QPoint, surface: QWidget | None = None
+    ) -> tuple[int | None, str]:
         """返回命中的区域索引及区域部位: 'close' | 'resize:<edges>' | 'move' | ''."""
         if self._replace_index is not None:
             return None, ""
+        target_surface = surface or self
         tol = self._HANDLE_TOL
         for idx in range(len(self._regions) - 1, -1, -1):
-            r = self._region_local_rect(idx)
+            r = self._region_local_rect(idx, target_surface)
             if self._close_button_rect(r).adjusted(-2, -2, 2, 2).contains(local_pt):
                 return idx, "close"
 
@@ -462,7 +622,7 @@ class RegionGrayscaleSelector(QWidget):
             self._hover_idx = None
             self._hover_close_idx = None
             self._sync_toolbar()
-            self.update()
+            self._update_all_surfaces()
 
     def _clear_all_regions(self) -> None:
         self._regions.clear()
@@ -470,7 +630,7 @@ class RegionGrayscaleSelector(QWidget):
         self._hover_idx = None
         self._hover_close_idx = None
         self._sync_toolbar()
-        self.update()
+        self._update_all_surfaces()
 
     def _confirm_selection(self) -> None:
         if self._replace_index is not None:
@@ -494,10 +654,22 @@ class RegionGrayscaleSelector(QWidget):
         self.canceled.emit()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._handle_mouse_press(event, self)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        self._handle_mouse_move(event, self)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._handle_mouse_release(event, self)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        self._handle_mouse_double_click(event, self)
+
+    def _handle_mouse_press(self, event: QMouseEvent, surface: QWidget) -> None:
         local_pt = event.position().toPoint()
         if event.button() == Qt.MouseButton.RightButton:
             if self._replace_index is None:
-                hit_idx, _ = self._hit_test_region(local_pt)
+                hit_idx, _ = self._hit_test_region(local_pt, surface=surface)
                 if hit_idx is not None:
                     self._remove_region(hit_idx)
                     event.accept()
@@ -515,7 +687,7 @@ class RegionGrayscaleSelector(QWidget):
             self._current_phys = phys_pt
 
             force_draw = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-            hit_idx, hit_kind = (None, "") if force_draw else self._hit_test_region(local_pt)
+            hit_idx, hit_kind = (None, "") if force_draw else self._hit_test_region(local_pt, surface=surface)
 
             if hit_idx is not None and hit_kind == "close":
                 self._remove_region(hit_idx)
@@ -538,10 +710,10 @@ class RegionGrayscaleSelector(QWidget):
                 self._drag_region_idx = None
 
             self._toolbar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self.update()
+            self._update_all_surfaces()
             event.accept()
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+    def _handle_mouse_move(self, event: QMouseEvent, surface: QWidget) -> None:
         local_pt = event.position().toPoint()
         if self._drag_mode is not None:
             self._current_local = local_pt
@@ -574,23 +746,23 @@ class RegionGrayscaleSelector(QWidget):
                 entry["width"] = right - left
                 entry["height"] = bottom - top
 
-            self.update()
+            self._update_all_surfaces()
             event.accept()
             return
 
         # 未拖拽时更新悬停光标与高亮
         force_draw = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        hit_idx, hit_kind = (None, "") if force_draw else self._hit_test_region(local_pt)
+        hit_idx, hit_kind = (None, "") if force_draw else self._hit_test_region(local_pt, surface=surface)
         new_hover = hit_idx
         new_hover_close = hit_idx if hit_kind == "close" else None
         if new_hover != self._hover_idx or new_hover_close != self._hover_close_idx:
             self._hover_idx = new_hover
             self._hover_close_idx = new_hover_close
-            self.update()
-        self.setCursor(self._cursor_for_hit(hit_kind))
+            self._update_all_surfaces()
+        surface.setCursor(self._cursor_for_hit(hit_kind))
         event.accept()
 
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+    def _handle_mouse_release(self, event: QMouseEvent, surface: QWidget) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._drag_mode is not None:
             mode = self._drag_mode
             self._drag_mode = None
@@ -620,10 +792,10 @@ class RegionGrayscaleSelector(QWidget):
                     })
                     self._selected_idx = len(self._regions) - 1
             self._sync_toolbar()
-            self.update()
+            self._update_all_surfaces()
             event.accept()
 
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+    def _handle_mouse_double_click(self, event: QMouseEvent, _surface: QWidget) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             if self._replace_index is not None:
                 event.accept()
@@ -664,28 +836,37 @@ class RegionGrayscaleSelector(QWidget):
             return
         super().keyPressEvent(event)
 
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
+    def paintEvent(self, event) -> None:
+        self._paint_surface(self, event)
+
+    def _paint_surface(self, surface: QWidget, _event) -> None:
+        painter = QPainter(surface)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        full_rect = QRectF(self.rect())
+        surf_rect = surface.rect()
+        full_rect = QRectF(surf_rect)
         overlay_path = QPainterPath()
         overlay_path.addRect(full_rect)
 
-        draw_rect = self._current_draw_local_rect() if self._drag_mode == "draw" else QRect()
+        draw_rect = self._current_draw_local_rect(surface) if self._drag_mode == "draw" else QRect()
         local_regions: list[tuple[int, QRect, tuple[int, int, int, int]]] = []
         for idx, entry in enumerate(self._regions):
-            lr = self._region_local_rect(idx)
+            lr = self._region_local_rect(idx, surface)
+            if not lr.intersects(surf_rect):
+                continue
             local_regions.append((idx, lr, self._entry_to_tuple(entry)))
-            if not lr.isEmpty() and lr.width() > 2 and lr.height() > 2:
+            clipped = lr.intersected(surf_rect)
+            if not clipped.isEmpty() and clipped.width() > 2 and clipped.height() > 2:
                 hole = QPainterPath()
-                hole.addRect(QRectF(lr))
+                hole.addRect(QRectF(clipped))
                 overlay_path = overlay_path.subtracted(hole)
 
-        if not draw_rect.isEmpty() and draw_rect.width() > 2 and draw_rect.height() > 2:
-            hole = QPainterPath()
-            hole.addRect(QRectF(draw_rect))
-            overlay_path = overlay_path.subtracted(hole)
+        if not draw_rect.isEmpty() and draw_rect.intersects(surf_rect):
+            clipped_draw = draw_rect.intersected(surf_rect)
+            if not clipped_draw.isEmpty() and clipped_draw.width() > 2 and clipped_draw.height() > 2:
+                hole = QPainterPath()
+                hole.addRect(QRectF(clipped_draw))
+                overlay_path = overlay_path.subtracted(hole)
 
         painter.fillPath(overlay_path, QColor(10, 14, 22, 128))
 
@@ -695,7 +876,9 @@ class RegionGrayscaleSelector(QWidget):
             painter.setPen(guide_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             for gx, gy, gw, gh in self._guide_regions:
-                painter.drawRect(QRectF(self._phys_to_local_rect(gx, gy, gw, gh)))
+                gr = self._phys_to_surface_rect(surface, gx, gy, gw, gh)
+                if gr.intersects(surf_rect):
+                    painter.drawRect(QRectF(gr))
 
         badge_font = QFont("Consolas", 9)
         badge_font.setBold(True)
@@ -729,16 +912,17 @@ class RegionGrayscaleSelector(QWidget):
                 for hx, hy in pts:
                     painter.drawRect(QRectF(hx - half, hy - half, hs, hs))
 
-            # 编号 + 物理尺寸标签
+            # 编号 + 物理尺寸标签（夹紧到当前屏幕可见范围）
             badge_text = f"#{idx + 1}  {rw} × {rh} ({rx}, {ry})"
             painter.setFont(badge_font)
             bfm = painter.fontMetrics()
             bw = bfm.horizontalAdvance(badge_text) + 16
             bh = bfm.height() + 8
-            bx = float(lr.left())
-            by = float(lr.top() - bh - 5)
+            vis = lr.intersected(surf_rect)
+            bx = max(8.0, min(float(vis.left()), max(8.0, float(surface.width() - bw - 8))))
+            by = float(vis.top() - bh - 5)
             if by < 8:
-                by = float(lr.top() + 5)
+                by = float(vis.top() + 5)
             badge_rect = QRectF(bx, by, bw, bh)
             painter.setPen(QPen(QColor(78, 168, 255, 175), 1.0))
             painter.setBrush(QColor(18, 22, 32, 228))
@@ -747,37 +931,41 @@ class RegionGrayscaleSelector(QWidget):
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
             # 右上角删除按钮 ×
-            cb_rect = QRectF(self._close_button_rect(lr))
-            is_close_hover = (idx == self._hover_close_idx)
-            painter.setPen(QPen(QColor(255, 255, 255, 130), 1.0))
-            painter.setBrush(
-                QColor(239, 68, 68, 235) if is_close_hover else QColor(20, 24, 34, 215)
-            )
-            painter.drawEllipse(cb_rect)
-            painter.setFont(close_font)
-            painter.setPen(QColor(255, 255, 255))
-            painter.drawText(cb_rect, Qt.AlignmentFlag.AlignCenter, "×")
+            cb_local = self._close_button_rect(lr)
+            if cb_local.intersects(surf_rect):
+                cb_rect = QRectF(cb_local)
+                is_close_hover = (idx == self._hover_close_idx)
+                painter.setPen(QPen(QColor(255, 255, 255, 130), 1.0))
+                painter.setBrush(
+                    QColor(239, 68, 68, 235) if is_close_hover else QColor(20, 24, 34, 215)
+                )
+                painter.drawEllipse(cb_rect)
+                painter.setFont(close_font)
+                painter.setPen(QColor(255, 255, 255))
+                painter.drawText(cb_rect, Qt.AlignmentFlag.AlignCenter, "×")
 
         # 绘制正在拖拽的新建矩形
-        if self._drag_mode == "draw" and not draw_rect.isEmpty() and draw_rect.width() > 2 and draw_rect.height() > 2:
-            painter.setPen(QPen(QColor(96, 190, 255, 245), 2.0))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(QRectF(draw_rect))
+        if self._drag_mode == "draw" and not draw_rect.isEmpty() and draw_rect.intersects(surf_rect):
+            if draw_rect.width() > 2 and draw_rect.height() > 2:
+                painter.setPen(QPen(QColor(96, 190, 255, 245), 2.0))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(QRectF(draw_rect))
 
-            rx, ry, rw, rh = self._current_draw_physical_rect()
-            next_num = (self._replace_index + 1) if self._replace_index is not None else (len(self._regions) + 1)
-            badge_text = f"#{next_num}  {rw} × {rh} px  ({rx}, {ry})"
-            painter.setFont(badge_font)
-            bfm = painter.fontMetrics()
-            bw = bfm.horizontalAdvance(badge_text) + 18
-            bh = bfm.height() + 10
-            bx = float(draw_rect.left())
-            by = float(draw_rect.top() - bh - 6)
-            if by < 8:
-                by = float(draw_rect.top() + 6)
-            badge_rect = QRectF(bx, by, bw, bh)
-            painter.setPen(QPen(QColor(96, 190, 255, 180), 1.0))
-            painter.setBrush(QColor(18, 22, 32, 230))
-            painter.drawRoundedRect(badge_rect, 6.0, 6.0)
-            painter.setPen(QColor(235, 242, 255))
-            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+                rx, ry, rw, rh = self._current_draw_physical_rect()
+                next_num = (self._replace_index + 1) if self._replace_index is not None else (len(self._regions) + 1)
+                badge_text = f"#{next_num}  {rw} × {rh} px  ({rx}, {ry})"
+                painter.setFont(badge_font)
+                bfm = painter.fontMetrics()
+                bw = bfm.horizontalAdvance(badge_text) + 18
+                bh = bfm.height() + 10
+                vis = draw_rect.intersected(surf_rect)
+                bx = max(8.0, min(float(vis.left()), max(8.0, float(surface.width() - bw - 8))))
+                by = float(vis.top() - bh - 6)
+                if by < 8:
+                    by = float(vis.top() + 6)
+                badge_rect = QRectF(bx, by, bw, bh)
+                painter.setPen(QPen(QColor(96, 190, 255, 180), 1.0))
+                painter.setBrush(QColor(18, 22, 32, 230))
+                painter.drawRoundedRect(badge_rect, 6.0, 6.0)
+                painter.setPen(QColor(235, 242, 255))
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)

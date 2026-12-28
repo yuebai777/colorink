@@ -1145,7 +1145,10 @@ class SAI2UiSync:
         changed = self._fields_changed_externally(fields)
         mode = self._resolve_mode(sync)
         if mode is None:
-            mode = self.observe(sync)
+            now = time.monotonic()
+            if now - self._last_observe >= self.observe_interval:
+                self._last_observe = now
+                mode = self.observe(sync)
         if mode is None:
             return None, False
 
@@ -1153,10 +1156,12 @@ class SAI2UiSync:
         err = max(abs(a - b) for a, b in zip(back, slot)) if back is not None else 999.0
         if err > MODE_TOL_LEVELS:
             if self._mode == "auto":
-                self._last_observe = 0.0
-                mode = self.observe(sync)
-                back = rgb_from_fields(mode, fields) if mode is not None else None
-                err = max(abs(a - b) for a, b in zip(back, slot)) if back is not None else 999.0
+                now = time.monotonic()
+                if now - self._last_observe >= self.observe_interval:
+                    self._last_observe = now
+                    mode = self.observe(sync)
+                    back = rgb_from_fields(mode, fields) if mode is not None else None
+                    err = max(abs(a - b) for a, b in zip(back, slot)) if back is not None else 999.0
             if mode is None or err > MODE_TOL_LEVELS:
                 return None, False
 
@@ -1299,6 +1304,14 @@ class SAI2UiSync:
                 if not track_hwnd or not _user32.IsWindow(track_hwnd):
                     continue
                 cached = addrs.get(ch)
+                if isinstance(cached, tuple) and cached[0] == track_hwnd and handle:
+                    # Re-verify _SLIDER_MAGIC at obj base (val_addr - 0x8C) so a
+                    # recreated control reusing the same HWND cannot corrupt heap memory.
+                    obj_addr = int(cached[1]) - 0x8C
+                    magic = sai2_brush_link._read_memory(handle, obj_addr, 8) if obj_addr > 0 else None
+                    if magic != _SLIDER_MAGIC:
+                        addrs.pop(ch, None)
+                        cached = None
                 if not isinstance(cached, tuple) or cached[0] != track_hwnd:
                     resolved_addr = _resolve_slider_value_addr(
                         handle, track_hwnd, _SLIDER_MAX_BY_CHANNEL[ch],
@@ -1307,6 +1320,7 @@ class SAI2UiSync:
                         addrs[ch] = (track_hwnd, resolved_addr)
                         cached = addrs[ch]
                     else:
+                        addrs.pop(ch, None)
                         cached = None
                 addr = cached[1] if cached is not None else None
                 if addr and handle:

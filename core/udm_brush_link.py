@@ -583,6 +583,7 @@ if sys.platform == "win32":
     ]
     _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p)
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _user32.GetForegroundWindow.argtypes = []
     _user32.GetForegroundWindow.restype = ctypes.c_void_p
@@ -590,6 +591,8 @@ if sys.platform == "win32":
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
     _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.EnumWindows.argtypes = (_WNDENUMPROC, ctypes.c_void_p)
+    _user32.EnumWindows.restype = wintypes.BOOL
 
 
 def _enumerate_udm_processes(extra_names: Sequence[str] = ()) -> list[tuple[int, str]]:
@@ -634,8 +637,6 @@ def _visible_window_pids() -> tuple[int | None, set[int]]:
 
     visible: set[int] = set()
     try:
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p)
-
         def _cb(hwnd, _lparam):
             if _user32.IsWindowVisible(hwnd):
                 pid = wintypes.DWORD(0)
@@ -644,7 +645,7 @@ def _visible_window_pids() -> tuple[int | None, set[int]]:
                     visible.add(int(pid.value))
             return True
 
-        cb = WNDENUMPROC(_cb)
+        cb = _WNDENUMPROC(_cb)
         _user32.EnumWindows(cb, 0)
     except Exception:
         pass
@@ -1537,17 +1538,23 @@ class UDMSync:
             return None
 
         snapshots: dict[str, dict[str, Any]] = {}
-        for space_name, addresses in space_addrs.items():
-            raws = tuple(self._read_u32(addr) for addr in addresses)
-            if self.target is not None and not self.use_abs:
-                offsets = tuple(addr - self.target for addr in addresses)
-            else:
-                offsets = addresses
-            snapshots[space_name] = {
-                "offsets": offsets,
-                "raws": raws,
-                "values": decode_space_raws(space_name, raws),
-            }
+        try:
+            for space_name, addresses in space_addrs.items():
+                raws = tuple(self._read_u32(addr) for addr in addresses)
+                if self.target is not None and not self.use_abs:
+                    offsets = tuple(addr - self.target for addr in addresses)
+                else:
+                    offsets = addresses
+                snapshots[space_name] = {
+                    "offsets": offsets,
+                    "raws": raws,
+                    "values": decode_space_raws(space_name, raws),
+                }
+        except Exception as exc:
+            _log(f"get_color: read error: {exc}")
+            self.target = None
+            self._count_resolve_failure()
+            return None
 
         source_space, rgb, source_values = resolve_active_rgb(snapshots)
         if source_space == "hsv":
@@ -1620,9 +1627,13 @@ class UDMSync:
         if transparent:
             # Transparent belongs to the ACTIVE slot: activate the target slot first,
             # then set the transparent flag.
-            if self.target is not None:
-                self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 1 if color_index == 1 else 0)
-            return self._write_transparent_flag(True)
+            try:
+                if self.target is not None:
+                    self._write_u32(self.target + _TRANSPARENT_FLAG_OFFS, 1 if color_index == 1 else 0)
+                return self._write_transparent_flag(True)
+            except Exception as exc:
+                _log(f"set_color (transparent): exception: {exc}")
+                return False
 
         if color_index == 1:
             # Sub slot (background)

@@ -121,6 +121,9 @@ def test_unconfirmed_driver_only_suggests_checking(installation, monkeypatch, ca
 @pytest.mark.parametrize('case,expected', [
     ('on', MISMATCH), ('off', None), ('override', UNKNOWN), ('excluded', UNKNOWN),
     ('two_devices', UNKNOWN), ('templates_only', UNKNOWN), ('invalid', UNKNOWN),
+    ('v20_off_stale_winink_true', None),
+    ('v20_on_stale_winink_false', MISMATCH),
+    ('v20_invalid_penfuncopt', UNKNOWN),
 ])
 def test_huion_settings(installation, tmp_path, monkeypatch, case, expected):
     monkeypatch.setattr(psutil, 'process_iter', lambda attrs: [SimpleNamespace(info={'name': 'HuionTablet.exe'})])
@@ -132,6 +135,15 @@ def test_huion_settings(installation, tmp_path, monkeypatch, case, expected):
     exceptions.write_text(json.dumps({'Using': 1, 'Apps': apps}))
     profiles = {'HUION_M19F': {'WinInk': True}, 'HUION_T221': {'WinInk': False}}
     device = {'Apps': [], 'DPens': {'PenID_0': {}}, 'WinInk': case != 'off'}
+    if case == 'v20_off_stale_winink_true':
+        device['WinInk'] = True
+        device['PenFuncOpt'] = 0x43  # 67: bit 0x04 cleared -> Windows Ink OFF
+    elif case == 'v20_on_stale_winink_false':
+        device['WinInk'] = False
+        device['PenFuncOpt'] = 0x47  # 71: bit 0x04 set -> Windows Ink ON
+    elif case == 'v20_invalid_penfuncopt':
+        device['WinInk'] = True
+        device['PenFuncOpt'] = True  # invalid bool instead of bitmask int
     if case == 'override':
         device['Apps'] = [EXE]
     if case != 'templates_only':

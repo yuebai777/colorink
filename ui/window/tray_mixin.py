@@ -83,18 +83,18 @@ class TrayMixin:
 
         tray_menu = QMenu(self)
 
-        show_action = QAction(i18n.tr("显示/隐藏"), self)
+        show_action = QAction(i18n.tr("显示/隐藏"), tray_menu)
         show_action.triggered.connect(self.toggle_visibility)
         tray_menu.addAction(show_action)
 
-        title_action = QAction(i18n.tr("显示标题栏"), self)
+        title_action = QAction(i18n.tr("显示标题栏"), tray_menu)
         title_action.setCheckable(True)
         title_action.setChecked(self.cfg.get("showTitleBar", True))
         title_action.triggered.connect(self.set_title_bar_visible)
         tray_menu.addAction(title_action)
         self.tray_title_action = title_action
 
-        border_action = QAction(i18n.tr("显示窗口边框"), self)
+        border_action = QAction(i18n.tr("显示窗口边框"), tray_menu)
         border_action.setCheckable(True)
         border_action.setChecked(self.cfg.get("showWindowBorder", True))
         border_action.triggered.connect(self.set_window_border_visible)
@@ -105,31 +105,31 @@ class TrayMixin:
 
         toggle_quick_picker = getattr(self, "toggle_inspection_quick_picker", None)
         if callable(toggle_quick_picker):
-            quick_picker_action = QAction(i18n.tr("打开检视快选盘..."), self)
+            quick_picker_action = QAction(i18n.tr("打开检视快选盘..."), tray_menu)
             quick_picker_action.triggered.connect(
                 lambda _checked=False, fn=toggle_quick_picker: fn()
             )
             tray_menu.addAction(quick_picker_action)
             self.tray_inspection_picker_action = quick_picker_action
 
-        region_toggle_action = QAction(i18n.tr("切换区域灰度滤镜"), self)
+        region_toggle_action = QAction(i18n.tr("切换区域灰度滤镜"), tray_menu)
         region_toggle_action.triggered.connect(self.toggle_region_grayscale)
         tray_menu.addAction(region_toggle_action)
         self.tray_region_grayscale_action = region_toggle_action
 
-        region_select_action = QAction(i18n.tr("框选灰度区域..."), self)
+        region_select_action = QAction(i18n.tr("框选灰度区域..."), tray_menu)
         region_select_action.triggered.connect(self.start_select_grayscale_region)
         tray_menu.addAction(region_select_action)
         self.tray_select_region_action = region_select_action
 
-        region_reset_action = QAction(i18n.tr("重置灰度区域为最大化"), self)
+        region_reset_action = QAction(i18n.tr("重置灰度区域为最大化"), tray_menu)
         region_reset_action.triggered.connect(self.reset_grayscale_region_to_maximized)
         tray_menu.addAction(region_reset_action)
         self.tray_reset_region_action = region_reset_action
 
         open_extractor = getattr(self, "open_palette_extractor", None)
         if callable(open_extractor):
-            extract_action = QAction(i18n.tr("从图片 / 剪贴板提取色板..."), self)
+            extract_action = QAction(i18n.tr("从图片 / 剪贴板提取色板..."), tray_menu)
             extract_action.triggered.connect(
                 lambda _checked=False, fn=open_extractor: fn()
             )
@@ -138,23 +138,23 @@ class TrayMixin:
 
         tray_menu.addSeparator()
 
-        companion_action = QAction(i18n.tr("连接 / 重连 CSP 智能手机..."), self)
-        companion_action.triggered.connect(self._on_tray_companion_reconnect)
-        tray_menu.addAction(companion_action)
-        self.tray_companion_action = companion_action
-
         self._pen_notice_action = QAction(i18n.tr("Photoshop 压感设置建议…"), tray_menu)
         self._pen_notice_action.setVisible(bool(getattr(self, '_pen_notice', None)))
         self._pen_notice_action.triggered.connect(self._show_pen_advice)
         tray_menu.addAction(self._pen_notice_action)
 
-        workspace_action = QAction(i18n.tr("编辑工作区"), self)
+        workspace_action = QAction(i18n.tr("编辑工作区"), tray_menu)
         workspace_action.triggered.connect(lambda: self.open_workspace())
         tray_menu.addAction(workspace_action)
 
-        settings_action = QAction(i18n.tr("打开设置"), self)
+        settings_action = QAction(i18n.tr("打开设置"), tray_menu)
         settings_action.triggered.connect(self.toggle_settings_sidebar)
         tray_menu.addAction(settings_action)
+
+        self.tray_companion_action = QAction(i18n.tr("重新连接 CSP 智能手机"), tray_menu)
+        self.tray_companion_action.triggered.connect(self._on_tray_companion_connect)
+        self.tray_companion_action.setVisible(False)
+        tray_menu.addAction(self.tray_companion_action)
 
         tray_menu.addSeparator()
 
@@ -173,6 +173,7 @@ class TrayMixin:
 
     def _on_tray_menu_about_to_show(self):
         self._refresh_tray_quit_actions()
+        self._refresh_tray_companion_action()
         dismiss = getattr(self, "dismiss_active_popup", None)
         if callable(dismiss):
             dismiss(restore_pos=True, force_dispose_shield=True)
@@ -185,6 +186,42 @@ class TrayMixin:
             focus_guard.clear()
         except Exception:
             pass
+
+    @staticmethod
+    def _companion_has_session(companion) -> bool:
+        if companion is None:
+            return False
+        has_fn = getattr(companion, "has_session", None) or getattr(companion, "_has_session", None)
+        return bool(has_fn()) if callable(has_fn) else False
+
+    def _refresh_tray_companion_action(self):
+        action = getattr(self, "tray_companion_action", None)
+        if action is None:
+            return
+        sync_thread = getattr(self, "sync_thread", None)
+        c = getattr(sync_thread, "companion_sync", None) if sync_thread is not None else None
+        if c is None or getattr(c, "_connected", False):
+            action.setVisible(False)
+            return
+        has_sess = self._companion_has_session(c)
+        cfg_mode = (getattr(self, "cfg", None) or {}).get("syncSoftware", "auto")
+        active_mode = getattr(sync_thread, "software_mode", None)
+        show_action = has_sess or cfg_mode == "companion" or active_mode == "companion"
+        action.setText(
+            i18n.tr("重新连接 CSP 智能手机") if has_sess else i18n.tr("连接 CSP 智能手机")
+        )
+        action.setVisible(bool(show_action))
+
+    def _on_tray_companion_connect(self):
+        sync_thread = getattr(self, "sync_thread", None)
+        c = getattr(sync_thread, "companion_sync", None) if sync_thread is not None else None
+        has_sess = self._companion_has_session(c)
+        setup_fn = getattr(self, "_setup_companion_connection", None)
+        if callable(setup_fn):
+            try:
+                setup_fn(reconnect_mode=has_sess, auto_prompt=False)
+            except TypeError:
+                setup_fn()
 
     def _refresh_tray_quit_actions(self):
         self.tray_full_quit_action.setVisible(_can_wait_for_drawing_app(self.cfg))
@@ -401,14 +438,7 @@ class TrayMixin:
 
     def _on_tray_companion_reconnect(self):
         """Open CSP Companion setup/reconnect dialog from the tray menu."""
-        setup_fn = getattr(self, "_setup_companion_connection", None)
-        if callable(setup_fn):
-            c = getattr(getattr(self, "sync_thread", None), "companion_sync", None)
-            has_sess = bool(c._has_session()) if (c is not None and hasattr(c, "_has_session")) else False
-            try:
-                setup_fn(reconnect_mode=has_sess, auto_prompt=False)
-            except TypeError:
-                setup_fn()
+        self._on_tray_companion_connect()
 
     def _on_tray_message_clicked(self):
         """Dispatch tray balloon clicks between companion reconnect & update."""
@@ -520,14 +550,22 @@ class TrayMixin:
         dpr = self.devicePixelRatio() if hasattr(self, "devicePixelRatio") else 1.0
         if dpr < 0.1:
             dpr = 1.0
-        saved_w = getattr(self, "_user_logical_width", self.width())
-        saved_h = (getattr(self, "_user_manual_height", self.height())
-                   if getattr(self, "_manual_height_override", False)
-                   else self.height())
+        user_w = getattr(self, "_user_logical_width", None)
+        saved_w = user_w if user_w is not None else self.width()
+        if getattr(self, "_manual_height_override", False):
+            user_h = getattr(self, "_user_manual_height", None)
+            saved_h = user_h if user_h is not None else self.height()
+        else:
+            saved_h = self.height()
         home_pos_fn = getattr(self, "_popup_home_pos_for", None)
         home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
-        pos_x = home_pos.x() if home_pos is not None else self.x()
-        pos_y = home_pos.y() if home_pos is not None else self.y()
+        guard = getattr(self, "_display_guard", None)
+        if guard is not None:
+            from ui.window.display_guard import MAIN_WINDOW_KEY
+            pos_x, pos_y = guard.persisted_pos(MAIN_WINDOW_KEY, self, home_pos=home_pos)
+        else:
+            pos_x = home_pos.x() if home_pos is not None else self.x()
+            pos_y = home_pos.y() if home_pos is not None else self.y()
         cfg = {
             "x": pos_x,
             "y": pos_y,
@@ -553,6 +591,9 @@ class TrayMixin:
         self.save_window_geometry()
 
         # Clean up hotkeys, OS resume notifications, and hook threads
+        disconnect_disp = getattr(self, "_disconnect_display_signals", None)
+        if callable(disconnect_disp):
+            disconnect_disp()
         teardown_hist = getattr(self, "_teardown_history_commit_timers", None)
         if callable(teardown_hist):
             teardown_hist()

@@ -195,6 +195,9 @@ class FloatingHandoffMixin:
                 drop_target = target_win.drop_target_at(target_win.mapFromGlobal(global_pos))
                 if drop_target is not None:
                     source_pids = source_window.panel_ids
+                    src_old_leader = source_pids[0] if source_pids else panel_id
+                    tgt_old_pids = getattr(target_win, "panel_ids", None) or (target_win.panel_id,)
+                    tgt_old_leader = tgt_old_pids[0] if tgt_old_pids else ""
                     moved = rearrange.drop_panels(target_win.tree(), source_pids, *drop_target)
                     if moved is None or not set(source_pids).issubset(moved.panels()):
                         return
@@ -206,6 +209,11 @@ class FloatingHandoffMixin:
                         widgets[pid] = widget
                         windows[pid] = target_win
                     target_win.adopt_panels(widgets, moved)
+                    tgt_new_pids = getattr(target_win, "panel_ids", None) or (target_win.panel_id,)
+                    tgt_new_leader = tgt_new_pids[0] if tgt_new_pids else ""
+                    self._forget_floating_anchor(src_old_leader)
+                    if tgt_old_leader and tgt_new_leader and tgt_old_leader != tgt_new_leader:
+                        self._migrate_floating_anchor(tgt_old_leader, tgt_new_leader)
                     self._retire_floating_window(source_window)
                     try:
                         target_win.show()
@@ -213,6 +221,7 @@ class FloatingHandoffMixin:
                     except RuntimeError:
                         pass
                     self._save_floating_state()
+                    self._refresh_floating_hotkeys_state()
                     if snapshot is not None and target_win.isVisible():
                         dest = QRect(target_win.mapToGlobal(QPoint(0, 0)), target_win.size())
                         transitions.spawn_dock_ghost(snapshot, dest, no_focus=no_focus)
@@ -365,9 +374,17 @@ class FloatingHandoffMixin:
         transitions.register_tear_snapshot(
             panel_id, transitions.capture_widget_snapshot(snap_src or source_window)
         )
+        old_src_pids = getattr(source_window, "panel_ids", None) or (source_window.panel_id,)
+        old_src_leader = old_src_pids[0] if old_src_pids else ""
         widget = source_window.take_panel(panel_id)
         if widget is None:
             return
+        new_src_pids = getattr(source_window, "panel_ids", None) or ()
+        new_src_leader = new_src_pids[0] if new_src_pids else ""
+        if old_src_leader and new_src_leader and old_src_leader != new_src_leader:
+            self._migrate_floating_anchor(old_src_leader, new_src_leader)
+        elif old_src_leader and not new_src_leader:
+            self._forget_floating_anchor(old_src_leader)
         if registry.is_wheel_panel(panel_id):
             # The wrapper belongs to the old window. Pull the raw wheel out
             # and let float_wheel_module wrap it in a fresh page with its
@@ -516,12 +533,24 @@ class FloatingHandoffMixin:
         widget = drop.widget
         source_snapshot = (transitions.capture_window_snapshot(old_win) if old_win is not None
                            else transitions.capture_widget_snapshot(widget))
+        old_win_leader = ""
+        if old_win is not None:
+            old_pids = getattr(old_win, "panel_ids", None) or (old_win.panel_id,)
+            old_win_leader = old_pids[0] if old_pids else ""
+        tgt_old_pids = getattr(target_window, "panel_ids", None) or (target_window.panel_id,)
+        tgt_old_leader = tgt_old_pids[0] if tgt_old_pids else ""
         if old_win is not None:
             if old_win.take_panel(panel_id) is None:
                 return
             windows[panel_id] = target_window
             if old_win not in windows.values():
+                self._forget_floating_anchor(old_win_leader)
                 self._retire_floating_window(old_win)
+            else:
+                new_old_pids = getattr(old_win, "panel_ids", None) or ()
+                new_old_leader = new_old_pids[0] if new_old_pids else ""
+                if old_win_leader and new_old_leader and old_win_leader != new_old_leader:
+                    self._migrate_floating_anchor(old_win_leader, new_old_leader)
 
         fn = getattr(self, "refresh_slider_visibility_and_order", None)
         pdrop = getattr(self, "picker_drop", None)
@@ -552,6 +581,10 @@ class FloatingHandoffMixin:
             widget = self._wrap_floating_wheel(panel_id, widget)
 
         target_window.adopt_panels({panel_id: widget}, moved)
+        tgt_new_pids = getattr(target_window, "panel_ids", None) or (target_window.panel_id,)
+        tgt_new_leader = tgt_new_pids[0] if tgt_new_pids else ""
+        if tgt_old_leader and tgt_new_leader and tgt_old_leader != tgt_new_leader:
+            self._migrate_floating_anchor(tgt_old_leader, tgt_new_leader)
         # The main host may have just re-mounted its remaining panels; re-apply
         # visibility so a hidden group cannot reappear after a drop.
         if callable(fn):

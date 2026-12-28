@@ -30,16 +30,55 @@ static FnMagSetFullscreenTransform g_MagSetFullscreenTransform;
 static FnMagSetFullscreenColorEffect g_MagSetFullscreenColorEffect;
 
 static std::wstring g_sysTemp;
+static constexpr ULONGLONG kMaxLogBytes = 256 * 1024;
+static constexpr DWORD kMaxControlBytes = 64;
+static constexpr const wchar_t* kStopEventName = L"Local\\ColorinkMagFilterStop_v1";
 
 static void Log(const wchar_t* msg) {
     std::wstring p = g_sysTemp + L"\\mag_filter.log";
-    HANDLE h = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(
+        p.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
-    SYSTEMTIME st; GetLocalTime(&st);
+
+    LARGE_INTEGER logSize{};
+    if (GetFileSizeEx(h, &logSize) && static_cast<ULONGLONG>(logSize.QuadPart) >= kMaxLogBytes) {
+        CloseHandle(h);
+        // Truncate once the log reaches kMaxLogBytes so %SYSTEMROOT%\Temp never grows unbounded.
+        h = CreateFileW(
+            p.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
     wchar_t buf[1024];
-    int n = swprintf(buf, 1024, L"[%02d:%02d:%02d.%03d] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
-    DWORD w; WriteFile(h, buf, n * sizeof(wchar_t), &w, nullptr);
+    int n = swprintf(
+        buf,
+        1024,
+        L"[%02d:%02d:%02d.%03d] %s\r\n",
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        st.wMilliseconds,
+        msg);
+    if (n <= 0 || n >= 1024) {
+        CloseHandle(h);
+        return;
+    }
+    DWORD w = 0;
+    WriteFile(h, buf, static_cast<DWORD>(n) * sizeof(wchar_t), &w, nullptr);
     CloseHandle(h);
 }
 
@@ -52,22 +91,49 @@ static std::wstring GetEnv(const wchar_t* name, const wchar_t* fallback) {
     return v;
 }
 
-static std::string ReadAsciiFile(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return "";
-    DWORD size = GetFileSize(h, nullptr);
+static bool ReadAsciiFile(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    DWORD highSize = 0;
+    DWORD size = GetFileSize(h, &highSize);
+    if (size == INVALID_FILE_SIZE || highSize != 0 || size == 0 || size > kMaxControlBytes) {
+        CloseHandle(h);
+        return false;
+    }
+
     std::string s(size, '\0');
     DWORD read = 0;
-    ReadFile(h, &s[0], size, &read, nullptr);
+    BOOL ok = ReadFile(h, &s[0], size, &read, nullptr);
     CloseHandle(h);
-    return s;
+    if (!ok || read == 0) return false;
+
+    s.resize(read);
+    out = std::move(s);
+    return true;
 }
 
+// Returns 1 (enabled), 0 (disabled), or -1 on transient read/parse failure.
 static int ReadMode() {
-    std::string content = ReadAsciiFile(g_sysTemp + L"\\mag_filter_mode.txt");
-    if (content.empty()) return 0;
-    return content[0] == '1' ? 1 : 0;
+    std::string content;
+    if (!ReadAsciiFile(g_sysTemp + L"\\mag_filter_mode.txt", content)) {
+        return -1;
+    }
+    for (char ch : content) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '1') return 1;
+        if (ch == '0') return 0;
+        return -1;
+    }
+    return -1;
 }
 
 // Identity 5x5 color matrix (COLOREFFECT layout, row-major)
@@ -113,6 +179,9 @@ static bool ApplyEffect(bool on) {
         // Own the pipeline at zoom 1.0 (full-screen, no magnification).
         if (g_MagSetFullscreenTransform) g_MagSetFullscreenTransform(1.0f, 0, 0);
         BOOL ok = g_MagSetFullscreenColorEffect(GRAYSCALE);
+        if (!ok && g_MagUninitialize) {
+            g_MagUninitialize();
+        }
         Log(ok ? L"Grayscale ON" : L"MagSetFullscreenColorEffect failed (ON)");
         return ok != FALSE;
     } else {
@@ -137,21 +206,52 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
         return 2;
     }
 
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, kStopEventName);
+    if (stopEvent) {
+        ResetEvent(stopEvent);
+    }
+
     // NVDA stale-state workaround before first real init.
     ClearStaleApiState();
 
     int mode = ReadMode();
-    if (mode) ApplyEffect(true);
-    Log(mode ? L"Startup: active" : L"Startup: idle");
-
-    int lastMode = mode;
-    for (;;) {
-        Sleep(200);
-        int m = ReadMode();
-        if (m != lastMode) {
-            lastMode = m;
-            ApplyEffect(m != 0);
+    int lastMode = 0;
+    if (mode == 1) {
+        if (ApplyEffect(true)) {
+            lastMode = 1;
         }
+    }
+    Log(lastMode ? L"Startup: active" : L"Startup: idle");
+
+    for (;;) {
+        if (stopEvent) {
+            DWORD waitRes = WaitForSingleObject(stopEvent, 200);
+            if (waitRes == WAIT_OBJECT_0) {
+                Log(L"Stop event signaled; restoring identity and exiting");
+                break;
+            }
+        } else {
+            Sleep(200);
+        }
+
+        int m = ReadMode();
+        if (m < 0) {
+            // Transient file read failure: keep lastMode to avoid flicker.
+            continue;
+        }
+        if (m != lastMode) {
+            if (ApplyEffect(m != 0)) {
+                lastMode = m;
+            }
+        }
+    }
+
+    if (lastMode != 0) {
+        ApplyEffect(false);
+        lastMode = 0;
+    }
+    if (stopEvent) {
+        CloseHandle(stopEvent);
     }
     return 0;
 }

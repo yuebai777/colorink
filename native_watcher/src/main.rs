@@ -74,14 +74,46 @@ fn local_drive_type(kind: u32) -> bool {
     matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
 }
 
-fn read_settings(config: &Path) -> Option<Targets> {
-    let mut targets = parse_settings(&std::fs::read_to_string(config).ok()?)?;
+#[derive(Debug, PartialEq, Eq)]
+enum SettingsRead {
+    Ready(Targets),
+    Disabled,
+    TransientError,
+}
+
+fn read_settings_checked(config: &Path) -> SettingsRead {
+    let raw = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SettingsRead::Disabled,
+        Err(_) => return SettingsRead::TransientError,
+    };
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+    if trimmed.is_empty() {
+        return SettingsRead::TransientError;
+    }
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_err() {
+        return SettingsRead::TransientError;
+    }
+    let Some(mut targets) = parse_settings(&raw) else {
+        return SettingsRead::Disabled;
+    };
     targets.retain(|path| {
         let root = [path.as_bytes()[0] as u16, b':' as u16, b'\\' as u16, 0];
         // Check the drive before probing the file so mapped shares are skipped.
         local_drive_type(unsafe { GetDriveTypeW(root.as_ptr()) }) && Path::new(path).is_file()
     });
-    (!targets.is_empty()).then_some(targets)
+    if targets.is_empty() {
+        SettingsRead::Disabled
+    } else {
+        SettingsRead::Ready(targets)
+    }
+}
+
+fn read_settings(config: &Path) -> Option<Targets> {
+    match read_settings_checked(config) {
+        SettingsRead::Ready(targets) => Some(targets),
+        SettingsRead::Disabled | SettingsRead::TransientError => None,
+    }
 }
 
 fn main_path(watcher: &Path) -> Option<PathBuf> {
@@ -144,6 +176,7 @@ fn created(process: &OwnedHandle) -> Option<u64> {
     Some(((c.dwHighDateTime as u64) << 32) | c.dwLowDateTime as u64)
 }
 
+#[cfg(test)]
 fn process_id(pid: u32) -> Option<Identity> {
     Some((pid, created(&open_process(pid)?)?))
 }
@@ -265,11 +298,34 @@ fn snapshot(targets: &Targets) -> Option<HashSet<Identity>> {
 fn snapshot_pids(pids: &[u32], current_session: u32) -> Option<HashSet<Identity>> {
     // Never acknowledge a partial handoff. A transient query failure could
     // otherwise cause an existing process to appear new on the next poll.
+    // Elevated/protected peers that fail with ERROR_ACCESS_DENIED cannot be
+    // launched by candidate() either, so skip them cleanly without aborting
+    // the handoff snapshot.
     let mut result = HashSet::new();
     for &pid in pids {
-        if session(pid)? == current_session {
-            result.insert(process_id(pid)?);
+        let mut proc_session = 0;
+        if unsafe { ProcessIdToSessionId(pid, &mut proc_session) } == 0 {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                continue;
+            }
+            return None;
         }
+        if proc_session != current_session {
+            continue;
+        }
+        let Some(process) = open_process(pid) else {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                continue;
+            }
+            return None;
+        };
+        let Some(start_time) = created(&process) else {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                continue;
+            }
+            return None;
+        };
+        result.insert((pid, start_time));
     }
     Some(result)
 }
@@ -403,7 +459,7 @@ fn run() -> Option<()> {
     if !config.is_absolute() {
         return None;
     }
-    let targets = read_settings(&config)?;
+    let mut targets = read_settings(&config)?;
     let user = User::current()?;
     let timer = owned(unsafe { CreateWaitableTimerW(null(), 0, null()) })?;
     let excluded = match after {
@@ -414,17 +470,32 @@ fn run() -> Option<()> {
         for pid in matching_pids(&targets).unwrap_or_default() {
             if let Some(process) = candidate(pid, &user, &targets, &excluded) {
                 // Re-read consent and keep the same process handle through the last check.
-                let latest = read_settings(&config)?;
-                let Some(path) = process_path(&process) else {
-                    continue;
-                };
-                if !latest.contains(&path) {
-                    return None;
-                }
-                if stop.active()
-                    && unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT
-                {
-                    return launch(&main, &stop);
+                match read_settings_checked(&config) {
+                    SettingsRead::Ready(latest) => {
+                        targets = latest;
+                        let Some(path) = process_path(&process) else {
+                            continue;
+                        };
+                        if !targets.contains(&path) {
+                            // This specific target was removed, but other configured
+                            // drawing apps remain enabled — keep watching them.
+                            continue;
+                        }
+                        if stop.active()
+                            && unsafe { WaitForSingleObject(process.as_raw_handle(), 0) }
+                                == WAIT_TIMEOUT
+                        {
+                            return launch(&main, &stop);
+                        }
+                    }
+                    SettingsRead::TransientError => {
+                        // Config transiently locked or mid-write; skip this tick
+                        // instead of killing the resident watcher.
+                        continue;
+                    }
+                    SettingsRead::Disabled => {
+                        return None;
+                    }
                 }
             }
         }
@@ -448,4 +519,58 @@ fn run() -> Option<()> {
 
 fn main() {
     let _ = run();
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn read_settings_checked_distinguishes_transient_and_disabled() {
+        let local = std::env::current_exe().unwrap();
+        let config = local.with_extension(format!("audit-test-{}.json", id()));
+
+        // Missing file -> Disabled
+        let _ = std::fs::remove_file(&config);
+        assert_eq!(read_settings_checked(&config), SettingsRead::Disabled);
+
+        // Truncated/empty/corrupt mid-write -> TransientError
+        std::fs::write(&config, "").unwrap();
+        assert_eq!(read_settings_checked(&config), SettingsRead::TransientError);
+        std::fs::write(&config, "{\"openAtLogin\":false").unwrap();
+        assert_eq!(read_settings_checked(&config), SettingsRead::TransientError);
+
+        // Valid JSON with openAtLogin=true -> Disabled
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "openAtLogin": true,
+                "schemaVersion": 10,
+                "drawingStartupPaths": [local],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_settings_checked(&config), SettingsRead::Disabled);
+
+        // Valid JSON with existing target -> Ready
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "openAtLogin": false,
+                "schemaVersion": 10,
+                "drawingStartupPaths": [local],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        match read_settings_checked(&config) {
+            SettingsRead::Ready(targets) => {
+                assert!(targets.contains(&normalize(local.to_str().unwrap())));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_file(&config);
+    }
 }

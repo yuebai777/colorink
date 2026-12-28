@@ -195,7 +195,7 @@ class Color:
             vhsv = (h, s, vhsv[2])
             if space != "hls":
                 hls = (h, hls[1], s)
-        if oklch[1] == 0.0 and hue_oklch is not None:
+        if space != "oklch" and oklch[1] == 0.0 and hue_oklch is not None:
             oklch = (oklch[0], 0.0, hue_oklch)
 
         return cls((r8, g8, b8), rgb_f, hsv, vhsv, hls, lab, oklab, oklch, space, values)

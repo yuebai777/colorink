@@ -349,6 +349,32 @@ class Win32Backend:
         u.GetGUIThreadInfo.argtypes = (
             wintypes.DWORD, ctypes.POINTER(self._GUITHREADINFO),
         )
+        u.GetDC.argtypes = (wintypes.HWND,)
+        u.GetDC.restype = wintypes.HDC
+        u.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
+        u.ReleaseDC.restype = ctypes.c_int
+        u.PrintWindow.restype = wintypes.BOOL
+        g = self._gdi32
+        g.CreateCompatibleDC.argtypes = (wintypes.HDC,)
+        g.CreateCompatibleDC.restype = wintypes.HDC
+        g.CreateCompatibleBitmap.argtypes = (wintypes.HDC, ctypes.c_int, ctypes.c_int)
+        g.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        g.SelectObject.argtypes = (wintypes.HDC, wintypes.HGDIOBJ)
+        g.SelectObject.restype = wintypes.HGDIOBJ
+        g.DeleteObject.argtypes = (wintypes.HGDIOBJ,)
+        g.DeleteObject.restype = wintypes.BOOL
+        g.DeleteDC.argtypes = (wintypes.HDC,)
+        g.DeleteDC.restype = wintypes.BOOL
+        g.GetDIBits.argtypes = (
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        )
+        g.GetDIBits.restype = ctypes.c_int
 
     # -- queries ---------------------------------------------------------
     def is_window(self, hwnd: int) -> bool:
@@ -1176,6 +1202,7 @@ class SAIUiRefresher:
             # Coalesce bursts (dragging the wheel writes ~10x/s) but keep the
             # colour so the trailing tick still lands the final value.
             self._dirty_rgb = rgb
+            self._dirty_previous = previous
             return False
 
         try:

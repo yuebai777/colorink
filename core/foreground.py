@@ -6,22 +6,29 @@ tracker. Extracted from the main-window god class so the matching logic stays
 unit-testable without a live Windows session.
 """
 
+import ctypes
+from ctypes import wintypes
+from functools import lru_cache
 import json
 import os
 import re
 
 # Drawing applications recognized by the "only show while the drawing app is
-# in the foreground" tracker (onlyShowInCsp). Process basenames are matched
-# with the ".exe" extension stripped; window titles are lowercased.
-# Drawing applications recognized by the "only show while the drawing app is
 # in the foreground" tracker (onlyShowInCsp) and automatic sync switching.
 _DRAWING_APP_MODES = (
     ("photoshop", "ps"),         # Adobe Photoshop
     ("photocraft", "photocraft"),  # PhotoCraft image editor (ArtCraft suite)
-    ("sai", "sai"),              # PaintTool SAI 1.x / 2.x (sai.exe / sai2.exe)
     ("clipstudiopaint", "csp"),  # CLIP Studio Paint main + painting process
     ("clipstudio", "csp"),       # CSP launcher / companion processes
     ("udmpaint", "udm"),         # UDM Paint (UDMPaintPro.exe / UDMPaintEx.exe)
+)
+
+# Match PaintTool SAI executable stems (sai.exe, sai2.exe, sai_v2.exe, sai-2.exe,
+# sai2_x64.exe, painttoolsai.exe, painttool_sai.exe) without false-positiving on
+# unrelated executables containing the substring "sai" (corsair.exe, mosaic.exe,
+# saintsrow.exe, bonsai.exe, sailfish.exe).
+_SAI_EXE_STEM_RE = re.compile(
+    r"^(?:.*paint[\s_-]*tool[\s_-]*)?sai(?:[0-9]+(?:[\s_.-].*)?|[\s_.-].*)?$"
 )
 
 # Executables known to be non-drawing applications (browsers, shells, editors, chat).
@@ -122,6 +129,8 @@ def identify_drawing_app(
         for marker, mode in _DRAWING_APP_MODES:
             if marker in stem:
                 return mode
+        if _SAI_EXE_STEM_RE.match(stem):
+            return "sai"
         if is_known_non_drawing_exe(exe_name):
             return None
 
@@ -149,9 +158,10 @@ def identify_drawing_app(
                 return "photocraft"
         if "clip studio paint" in title_lower or "clip studio" in title_lower:
             return "csp"
-        if re.search(r"(?<![a-z0-9])sai", title_lower):
-            if (title_lower.startswith("sai") or "sai ver" in title_lower
-                    or "paint tool sai" in title_lower or "- sai" in title_lower):
+        if re.search(r"(?<![a-z0-9])sai(?![a-z])", title_lower):
+            if (re.match(r"^sai(?![a-z])", title_lower) or "sai ver" in title_lower
+                    or "paint tool sai" in title_lower or "painttool sai" in title_lower
+                    or "- sai" in title_lower):
                 return "sai"
         if "优动漫" in title_lower or "udm paint" in title_lower or re.search(r"(?<![a-z0-9])udm", title_lower):
             return "udm"
@@ -427,6 +437,118 @@ def resolve_auto_sync_mode(
     return detected_app
 
 
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+class _MENUBARINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcBar", wintypes.RECT),
+        ("hMenu", wintypes.HMENU),
+        ("hwndMenu", wintypes.HWND),
+        ("fBarFocused_fFocused", wintypes.DWORD),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _private_kernel32():
+    """Return a private kernel32 WinDLL with explicit 64-bit HANDLE prototypes."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    return k32
+
+
+@lru_cache(maxsize=1)
+def _private_user32():
+    """Return a private user32 WinDLL with explicit 64-bit HWND prototypes."""
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    u32.IsWindowVisible.restype = wintypes.BOOL
+    u32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetParent.argtypes = (wintypes.HWND,)
+    u32.GetParent.restype = wintypes.HWND
+    u32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    u32.GetWindow.restype = wintypes.HWND
+    u32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.EnumWindows.argtypes = (_WNDENUMPROC, wintypes.LPARAM)
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.IsIconic.argtypes = (wintypes.HWND,)
+    u32.IsIconic.restype = wintypes.BOOL
+    u32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+    u32.ShowWindowAsync.restype = wintypes.BOOL
+    u32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    u32.BringWindowToTop.restype = wintypes.BOOL
+    u32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    u32.SetForegroundWindow.restype = wintypes.BOOL
+    u32.GetMenuBarInfo.argtypes = (
+        wintypes.HWND,
+        wintypes.LONG,
+        wintypes.LONG,
+        ctypes.POINTER(_MENUBARINFO),
+    )
+    u32.GetMenuBarInfo.restype = wintypes.BOOL
+    u32.GetGUIThreadInfo.argtypes = (wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO))
+    u32.GetGUIThreadInfo.restype = wintypes.BOOL
+    if hasattr(u32, "GetClassLongPtrW"):
+        u32.GetClassLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+        u32.GetClassLongPtrW.restype = ctypes.c_size_t
+    if hasattr(u32, "GetClassLongW"):
+        u32.GetClassLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+        u32.GetClassLongW.restype = wintypes.DWORD
+    return u32
+
+
+def _user32():
+    """Return the private 64-bit-typed WinDLL in production, or honor test doubles
+    that replace ``ctypes.windll`` or ``ctypes.windll.user32``."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is not None:
+        if not isinstance(windll, ctypes.LibraryLoader):
+            return windll.user32
+        u32 = windll.__dict__.get("user32")
+        if u32 is not None and not isinstance(u32, ctypes.WinDLL):
+            return u32
+    return _private_user32()
+
+
+def _kernel32():
+    """Return the private 64-bit-typed kernel32 WinDLL in production, or honor test doubles."""
+    windll = getattr(ctypes, "windll", None)
+    if windll is not None:
+        if not isinstance(windll, ctypes.LibraryLoader):
+            return windll.kernel32
+        k32 = windll.__dict__.get("kernel32")
+        if k32 is not None and not isinstance(k32, ctypes.WinDLL):
+            return k32
+    return _private_kernel32()
+
+
 def _resolve_process_exe(pid: int) -> str:
     """Resolve a PID to its executable basename (lowercased).
 
@@ -442,24 +564,14 @@ def _resolve_process_exe(pid: int) -> str:
     except Exception:
         pass
     try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _kernel32()
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        # 64 位安全：HANDLE 按 c_void_p 接收，避免句柄截断。
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-        kernel32.QueryFullProcessImageNameW.argtypes = (
-            ctypes.c_void_p, ctypes.c_uint32,
-            ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong),
-        )
-        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return ""
         try:
             buf = ctypes.create_unicode_buffer(32768)
-            size = ctypes.c_ulong(len(buf))
+            size = wintypes.DWORD(len(buf))
             if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
                 return os.path.basename(buf.value).lower()
         finally:
@@ -470,33 +582,30 @@ def _resolve_process_exe(pid: int) -> str:
 
 
 def bring_process_to_foreground(pid: int) -> bool:
-    import ctypes
-    user32 = ctypes.windll.user32
+    user32 = _user32()
 
     hwnd_to_focus = None
 
-    def enum_windows_callback(hwnd, lParam):
+    def enum_windows_callback(hwnd, _lParam):
         nonlocal hwnd_to_focus
         if user32.IsWindowVisible(hwnd):
-            window_pid = ctypes.c_ulong()
+            window_pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(window_pid))
             if window_pid.value == pid:
                 parent = user32.GetParent(hwnd)
                 owner = user32.GetWindow(hwnd, 4)  # GW_OWNER = 4
-                if parent == 0 or parent is None:
+                if not parent:
                     length = user32.GetWindowTextLengthW(hwnd)
                     if length > 0:
                         # Prefer ownerless window (main window)
-                        if owner == 0 or owner is None:
+                        if not owner:
                             hwnd_to_focus = hwnd
                             return False  # Stop enumeration
-                        else:
-                            if hwnd_to_focus is None:
-                                hwnd_to_focus = hwnd
+                        if hwnd_to_focus is None:
+                            hwnd_to_focus = hwnd
         return True
 
-    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-    callback = WNDENUMPROC(enum_windows_callback)
+    callback = _WNDENUMPROC(enum_windows_callback)
     user32.EnumWindows(callback, 0)
 
     if hwnd_to_focus:
@@ -542,34 +651,6 @@ def _focus_debug(*parts) -> None:
     """
     if os.environ.get("COLORINK_DEBUG_PEN"):
         print("[focus]", *parts, flush=True)
-
-
-import ctypes
-from ctypes import wintypes
-
-
-class _GUITHREADINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("hwndActive", wintypes.HWND),
-        ("hwndFocus", wintypes.HWND),
-        ("hwndCapture", wintypes.HWND),
-        ("hwndMenuOwner", wintypes.HWND),
-        ("hwndMoveSize", wintypes.HWND),
-        ("hwndCaret", wintypes.HWND),
-        ("rcCaret", wintypes.RECT),
-    ]
-
-
-class _MENUBARINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcBar", wintypes.RECT),
-        ("hMenu", wintypes.HMENU),
-        ("hwndMenu", wintypes.HWND),
-        ("fBarFocused_fFocused", wintypes.DWORD),
-    ]
 
 
 # Win32 GUIThreadInfo flags for active menu / popup menu loops
@@ -677,7 +758,7 @@ def _get_class_style(hwnd: int, win32gui_module=None) -> int:
         except Exception:
             pass
     try:
-        user32 = ctypes.windll.user32
+        user32 = _user32()
         fn = getattr(user32, "GetClassLongPtrW", None) or getattr(user32, "GetClassLongW", None)
         if fn is not None:
             return int(fn(wintypes.HWND(int(hwnd)), _GCL_STYLE) or 0) & 0xFFFFFFFF
@@ -695,7 +776,7 @@ def _get_window_owner(hwnd: int, win32gui_module=None) -> int:
         except Exception:
             pass
     try:
-        return int(ctypes.windll.user32.GetWindow(wintypes.HWND(int(hwnd)), _GW_OWNER) or 0)
+        return int(_user32().GetWindow(wintypes.HWND(int(hwnd)), _GW_OWNER) or 0)
     except Exception:
         return 0
 
@@ -716,7 +797,7 @@ def _query_menu_bar_open(fg_hwnd: int, win32gui_module=None) -> bool:
     try:
         mbi = _MENUBARINFO()
         mbi.cbSize = ctypes.sizeof(_MENUBARINFO)
-        if ctypes.windll.user32.GetMenuBarInfo(
+        if _user32().GetMenuBarInfo(
             wintypes.HWND(int(fg_hwnd)), _OBJID_MENU, 0, ctypes.byref(mbi)
         ):
             return bool(mbi.hwndMenu)
@@ -761,7 +842,7 @@ def _query_thread_menu_info(tid: int, win32gui_module=None) -> tuple[bool, int, 
     try:
         gui = _GUITHREADINFO()
         gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
-        if ctypes.windll.user32.GetGUIThreadInfo(int(tid or 0), ctypes.byref(gui)):
+        if _user32().GetGUIThreadInfo(int(tid or 0), ctypes.byref(gui)):
             flags = int(gui.flags or 0)
             menu_owner = int(gui.hwndMenuOwner or 0)
             active = int(gui.hwndActive or 0)
@@ -1074,7 +1155,7 @@ def _resolve_thread_focus(tid: int, win32gui_module=None) -> int:
     try:
         gui = _GUITHREADINFO()
         gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
-        if ctypes.windll.user32.GetGUIThreadInfo(int(tid or 0), ctypes.byref(gui)):
+        if _user32().GetGUIThreadInfo(int(tid or 0), ctypes.byref(gui)):
             return int(gui.hwndFocus or 0)
     except Exception:
         pass
@@ -1273,6 +1354,15 @@ class StylusFocusGuard:
             return False
 
     @staticmethod
+    def _dispatch_photoshop_focus(pid: int) -> None:
+        try:
+            from core import photoshop_script_bridge as _psb
+            ok = _psb.request_focus_restore(int(pid))
+            _focus_debug("photoshop loseFocus requested, bridge-write", ok)
+        except Exception:
+            pass
+
+    @staticmethod
     def _request_photoshop_focus(pid: int) -> None:
         """目标是 Photoshop 时，经 CEP 面板让 PS 主动收回焦点。
 
@@ -1290,10 +1380,23 @@ class StylusFocusGuard:
                 return
         except Exception:
             return
+        StylusFocusGuard._dispatch_photoshop_focus(pid)
+
+    def _invoke_photoshop_focus(self, pid: int, detected_app: str | None) -> None:
+        """Invoke PS focus request without re-resolving exe when app is already known."""
+        if self._request_photoshop_focus is _DEFAULT_REQUEST_PHOTOSHOP_FOCUS:
+            if detected_app == "ps":
+                self._dispatch_photoshop_focus(pid)
+        else:
+            self._request_photoshop_focus(pid)
+
+    def _dispatch_photocraft_focus(self) -> None:
+        cb = getattr(self, "_photocraft_focus_cb", None)
+        if not callable(cb):
+            return
         try:
-            from core import photoshop_script_bridge as _psb
-            ok = _psb.request_focus_restore(int(pid))
-            _focus_debug("photoshop loseFocus requested, bridge-write", ok)
+            cb()
+            _focus_debug("photocraft ui.focus fallback requested")
         except Exception:
             pass
 
@@ -1311,13 +1414,44 @@ class StylusFocusGuard:
                 return
         except Exception:
             return
-        try:
-            cb()
-            _focus_debug("photocraft ui.focus fallback requested")
-        except Exception:
-            pass
+        self._dispatch_photocraft_focus()
 
-    def _restore_photoshop(self, hwnd: int, pid: int) -> bool:
+    def _invoke_photocraft_focus(self, pid: int, detected_app: str | None) -> None:
+        """Invoke PhotoCraft focus request without re-resolving exe when app is already known."""
+        if type(self)._request_photocraft_focus is _DEFAULT_REQUEST_PHOTOCRAFT_FOCUS:
+            if detected_app == "photocraft":
+                self._dispatch_photocraft_focus()
+        else:
+            self._request_photocraft_focus(pid)
+
+    def _identify_target_app(self, pid: int) -> tuple[bool, str | None]:
+        """Resolve whether *pid* is a drawing app and its app ID with at most one exe lookup."""
+        if self._is_drawing_app is _DEFAULT_IS_DRAWING_APP:
+            if not pid:
+                return False, None
+            try:
+                exe = _resolve_process_exe(int(pid))
+            except Exception:
+                return False, None
+            if not exe:
+                return False, None
+            try:
+                app = identify_drawing_app(exe_name=exe)
+            except Exception:
+                return False, None
+            return app is not None, app
+        # Honor monkeypatched _is_drawing_app in unit tests.
+        is_drawing = bool(self._is_drawing_app(pid))
+        if not is_drawing or not pid:
+            return is_drawing, None
+        try:
+            exe = _resolve_process_exe(int(pid))
+            app = identify_drawing_app(exe_name=exe) if exe else None
+        except Exception:
+            app = None
+        return True, app
+
+    def _restore_photoshop(self, hwnd: int, pid: int, *, detected_app: str | None = None) -> bool:
         """Issue #5：只交还被 Colorink 拿走的窗口焦点。
 
         PS 可能已切到另一文档或调板。强行 AttachThreadInput + SetFocus
@@ -1356,7 +1490,10 @@ class StylusFocusGuard:
             return False
         # 仅在输入仍留在 Colorink 时向 CEP 求助。写入请求后还要等面板消费，
         # 不能把请求已发出记作交还成功，也不要在交还成功后再发一次。
-        self._request_photoshop_focus(pid)
+        if detected_app is not None:
+            self._invoke_photoshop_focus(pid, detected_app)
+        else:
+            self._request_photoshop_focus(pid)
         return False
 
     def restore(self) -> bool:
@@ -1382,13 +1519,13 @@ class StylusFocusGuard:
             if win32gui.IsIconic(hwnd):
                 _focus_debug("restore skip: target minimized", hwnd)
                 return False  # 用户把它最小化了，别自作主张恢复
-            target_is_drawing_app = self._is_drawing_app(pid)
-            app = (identify_drawing_app(exe_name=_resolve_process_exe(pid))
-                   if target_is_drawing_app and not self.forced() else None)
+            target_is_drawing_app, detected_app = self._identify_target_app(pid)
+            forced = self.forced()
+            app = detected_app if (target_is_drawing_app and not forced) else None
             if app == "ps":
                 # Issue #5：保留 PS 专用分支，避免落入下方通用的线程输入队列操作。
-                return self._restore_photoshop(hwnd, pid)
-            if (not self.forced() and target_is_drawing_app
+                return self._restore_photoshop(hwnd, pid, detected_app=detected_app)
+            if (not forced and target_is_drawing_app
                     and self._target_holds_input(hwnd, pid)):
                 # 目标仍握着前台与键盘焦点 —— 全局热键取色的正常路径。
                 # 此时重申激活/焦点会搅动输入状态（AttachThreadInput +
@@ -1414,14 +1551,14 @@ class StylusFocusGuard:
                     return False
                 win32gui.SetForegroundWindow(hwnd)
                 return win32gui.GetForegroundWindow() == hwnd
-            if (not self.forced() and not target_is_drawing_app
+            if (not forced and not target_is_drawing_app
                     and not self.we_hold_input()):
                 _focus_debug("restore skip: we hold neither foreground nor focus")
                 return False  # 用户已经去用别的软件了，不抢
             if target_is_drawing_app:
                 # 画图软件：无论看不看得见"被抢走"，都重申一次（幂等）。
                 _focus_debug("restore: drawing app target -> re-assert activation+focus",
-                             "forced" if self.forced() else "")
+                             "forced" if forced else "")
             cur_tid = int(win32api.GetCurrentThreadId())
             fg = win32gui.GetForegroundWindow()
             fg_tid = 0
@@ -1452,9 +1589,9 @@ class StylusFocusGuard:
                         pass
             ok = win32gui.GetForegroundWindow() == hwnd
             if target_is_drawing_app and not ok:
-                if self.forced():
-                    self._request_photoshop_focus(pid)
-                self._request_photocraft_focus(pid)
+                if forced:
+                    self._invoke_photoshop_focus(pid, detected_app)
+                self._invoke_photocraft_focus(pid, detected_app)
             _focus_debug("restore ->", hwnd, "ok" if ok else "foreground-call-refused")
             return ok
         except Exception as exc:
@@ -1465,6 +1602,11 @@ class StylusFocusGuard:
         self._hwnd = 0
         self._tid = 0
         self._pid = 0
+
+
+_DEFAULT_IS_DRAWING_APP = StylusFocusGuard._is_drawing_app
+_DEFAULT_REQUEST_PHOTOSHOP_FOCUS = StylusFocusGuard._request_photoshop_focus
+_DEFAULT_REQUEST_PHOTOCRAFT_FOCUS = StylusFocusGuard._request_photocraft_focus
 
 
 #: 进程级单例：取色浮层和主窗口共用一份采集/交还状态。

@@ -198,10 +198,15 @@ class ShadingRampWidget(QWidget):
         n = len(self._steps)
         if n <= 0:
             return -1
+        gap = max(1.0, round(1.5 * self._scale))
         pad = 1.0
-        span = max(1.0, self.width() - 2.0 * pad)
-        frac = max(0.0, min(0.9999, (x - pad) / span))
-        return int(frac * n)
+        total_w = max(1.0, self.width() - 2.0 * pad - gap * (n - 1))
+        cell_w = total_w / n
+        stride = cell_w + gap
+        if stride <= 0.0:
+            return 0
+        idx = int((x - pad) // stride)
+        return max(0, min(n - 1, idx))
 
     def _pick_at(self, x: float) -> None:
         idx = self._index_at(x)
@@ -246,6 +251,19 @@ class ShadingRampWidget(QWidget):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        pending = getattr(self, "_pending_external_rgb", None)
+        if pending is not None:
+            self._pending_external_rgb = None
+            self.sync_external_color(*pending)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._dragging = False
+            self.interactionFinished.emit()
+        super().hideEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:

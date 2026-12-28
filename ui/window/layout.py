@@ -21,7 +21,12 @@ from core.logging_utils import get_logger
 
 _logger = get_logger("layout")
 from ui import preview_clearance, window_layout
-from ui.hotkey_button import MOUSE_BUTTON_NAME_BY_QT, capture_active, parse_key_event
+from ui.hotkey_button import (
+    MOUSE_BUTTON_NAME_BY_QT,
+    capture_active,
+    format_win_alt_space_hotkey,
+    parse_key_event,
+)
 from ui.lab_visualizer import LabSlider
 from ui.picker_panes import visible_picker_chrome_height
 from ui.ringless_mode import RinglessConfig, RinglessLayout, resolve_ringless_layout
@@ -660,7 +665,7 @@ class LayoutMixin:
             # retry a correction rejected by window constraints.
             try:
                 screen = self.screen()
-                self._last_dpr = screen.devicePixelRatio() if screen else 1.0
+                self._last_dpr = screen.devicePixelRatio() if screen else (self._last_dpr or 1.0)
                 width, height = self._dpi_logical_size()
                 if (self.width(), self.height()) != (width, height):
                     self.resize(width, height)
@@ -1385,7 +1390,7 @@ class LayoutMixin:
     def resizeEvent(self, event):
         """Never resize the top-level window recursively during a DPI switch."""
         screen = self.screen()
-        dpr = screen.devicePixelRatio() if screen else 1.0
+        dpr = screen.devicePixelRatio() if screen else (self._last_dpr or 1.0)
         if self._last_dpr is not None and abs(dpr - self._last_dpr) > 0.01:
             self._dpi_transition = True
         self._last_dpr = dpr
@@ -1550,6 +1555,21 @@ class LayoutMixin:
             is_down = True
             
         if not is_down:
+            if getattr(self, "resizing", False):
+                self.resizing = False
+                self.resize_dir = None
+                self.resize_start_pos = None
+                self.resize_start_geometry = None
+                self.unsetCursor()
+            floating_fn = getattr(self, "floating_windows", None)
+            if callable(floating_fn):
+                for win in set((floating_fn() or {}).values()):
+                    cancel_fn = getattr(win, "cancel_transient_interaction", None)
+                    if callable(cancel_fn):
+                        try:
+                            cancel_fn()
+                        except Exception:
+                            pass
             # Tablet drags can cross a window boundary without ever setting
             # VK_LBUTTON. Only the tablet's release can settle that slider.
             pen_ref = getattr(self, "_slider_pen_down", None)
@@ -1831,9 +1851,8 @@ class LayoutMixin:
         self._last_local_view_ts = now
         return True
 
-    def _maybe_handle_local_view_key(self, event) -> bool:
-        """Handle local tab-switch and local LAB-toggle keyboard shortcuts."""
-        pressed = parse_key_event(event)
+    def _maybe_handle_local_view_hotkey_str(self, pressed: str) -> bool:
+        """Dispatch a parsed hotkey string to local tab-switch / LAB-toggle."""
         if not pressed:
             return False
         hit_tab = self._matches_cfg_hotkey("toggleLabKey", pressed)
@@ -1849,6 +1868,39 @@ class LayoutMixin:
                 self._run_lab_view_shortcut()
         else:
             self._run_lab_view_shortcut()
+        return True
+
+    def _maybe_handle_local_view_key(self, event) -> bool:
+        """Handle local tab-switch and local LAB-toggle keyboard shortcuts."""
+        return self._maybe_handle_local_view_hotkey_str(parse_key_event(event))
+
+    def _handle_win_sys_space_message(self, msg_id: int, wparam: int, lparam: int) -> bool:
+        """Handle focused Windows Alt+Space combos for local hover shortcuts.
+
+        Windows routes WM_SYSKEYDOWN(VK_SPACE) -> WM_SYSCHAR(0x20) to
+        DefWindowProc(SC_KEYMENU) without emitting a Qt KeyPress event, so
+        Alt+Space bound to toggleLabKey / toggleLabLocalKey would otherwise
+        open the system menu whenever a Colorink window has focus.
+        """
+        if capture_active() or getattr(self, "_onboarding_open", False):
+            return False
+        if msg_id == 0x0106 and wparam == 0x20:  # WM_SYSCHAR + VK_SPACE
+            if getattr(self, "_swallow_next_sys_space_char", False):
+                self._swallow_next_sys_space_char = False
+                return True
+            return False
+        if msg_id != 0x0104 or wparam != 0x20:  # WM_SYSKEYDOWN + VK_SPACE
+            return False
+        pressed = format_win_alt_space_hotkey()
+        if not (self._matches_cfg_hotkey("toggleLabKey", pressed)
+                or self._matches_cfg_hotkey("toggleLabLocalKey", pressed)):
+            return False
+        focus_widget = QApplication.focusWidget()
+        if isinstance(focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return False
+        self._swallow_next_sys_space_char = True
+        if not (lparam & 0x40000000):  # Ignore auto-repeat; still swallow message
+            self._maybe_handle_local_view_hotkey_str(pressed)
         return True
 
     def _dispatch_local_pointer_shortcut(self, event) -> bool:

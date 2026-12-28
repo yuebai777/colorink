@@ -95,7 +95,10 @@ class _SwatchCell(QWidget):
         return self._color
 
     def set_color(self, color):
-        self._color = QColor(color) if color is not None else QColor(0, 0, 0, 0)
+        new_color = QColor(color) if color is not None else QColor(0, 0, 0, 0)
+        if new_color == self._color:
+            return
+        self._color = new_color
         self.update()
 
     def clear(self):

@@ -894,6 +894,10 @@ class ColorUpdatesMixin:
         current = self.color_state.current
         if current is None:
             return
+        if (not getattr(self, "_force_slider_gradients", False)
+                and not self._is_slider_group_visible("OKLCh")):
+            self._dirty_slider_groups().add("OKLCh")
+            return
         L_cur, C_cur, h_cur = current.oklch
         max_c = find_max_oklch_c(L_cur, h_cur)
 
@@ -1562,7 +1566,14 @@ class ColorUpdatesMixin:
             for _ro in iter_ro():
                 if other_qcolor is not None and hasattr(_ro, "set_compare_bg"):
                     _ro.set_compare_bg(other_qcolor)
-                _ro.set_color(color, resolved_hsv)
+                if (
+                    hasattr(_ro, "isVisible")
+                    and not _ro.isVisible()
+                    and hasattr(_ro, "set_color_deferred")
+                ):
+                    _ro.set_color_deferred(color, resolved_hsv)
+                else:
+                    _ro.set_color(color, resolved_hsv)
         try:
             self.update_ui_colors(color.r, color.g, color.b, source=source,
                                   hsv=resolved_hsv,
@@ -1688,7 +1699,10 @@ class ColorUpdatesMixin:
             if source == "init":
                 self.shading_ramp.set_base_color(r_i, g_i, b_i, force=True)
             elif source != "shading_ramp":
-                self.shading_ramp.sync_external_color(r_i, g_i, b_i)
+                if self._is_slider_group_visible("ShadingRamp"):
+                    self.shading_ramp.sync_external_color(r_i, g_i, b_i)
+                else:
+                    self.shading_ramp._pending_external_rgb = (r_i, g_i, b_i)
         if source != "mixing_pad" and hasattr(self, "mixing_pad"):
             self.mixing_pad.sync_external_color(r_i, g_i, b_i)
         for cg_panel in getattr(self, "color_group_panels", {}).values():
@@ -1718,7 +1732,20 @@ class ColorUpdatesMixin:
                     lab_page._sync_after_drag = (lsq is not lab_source
                                                  or getattr(self, "_sv_lock_projection", False))
                 elif lsq is not lab_source:
-                    lab_page._sync_lab_from_owner()
+                    is_hidden_page = (
+                        source != "init"
+                        and hasattr(lab_page, "isVisible")
+                        and not lab_page.isVisible()
+                        and (
+                            not getattr(lab_page, "is_floating_lab_page", False)
+                            or getattr(lab_page, "_was_shown_once", False)
+                            or (hasattr(lab_page, "parentWidget") and lab_page.parentWidget() is not None)
+                        )
+                    )
+                    if is_hidden_page:
+                        lab_page._pending_owner_sync = True
+                    else:
+                        lab_page._sync_lab_from_owner()
             except (RuntimeError, AttributeError):
                 continue
 

@@ -238,20 +238,11 @@ class AppearancePanelMixin:
     @staticmethod
     def _grayscale_screen_items() -> list[str]:
         """Return the same screen labels the native runtime uses."""
-        items = ["all"]
-        app = QApplication.instance()
-        if app is not None:
-            try:
-                for i, screen in enumerate(app.screens()):
-                    geo = screen.geometry()
-                    dpr = screen.devicePixelRatio()
-                    name = screen.name().replace("\\\\.\\", "")
-                    pw = int(geo.width() * dpr)
-                    ph = int(geo.height() * dpr)
-                    items.append(f"{i}: {name} ({pw}x{ph})")
-            except Exception:
-                pass
-        return items
+        try:
+            from core.dcomp_grayscale import DCompGrayscaleController
+            return DCompGrayscaleController.available_screens()
+        except Exception:
+            return ["all"]
 
     def _update_grayscale_present_mode_options(self, backend):
         combo = getattr(self, "combo_grayscale_present_mode", None)
@@ -592,7 +583,15 @@ class AppearancePanelMixin:
                 "success": success, "warning": warning, "danger": danger}
 
     def apply_theme(self):
-        self.setStyleSheet(self._settings_stylesheet(self.theme_colors()))
+        colors = self.theme_colors()
+        theme_key = (tuple(sorted(colors.items())), self.cfg.get("fontSize", 100))
+        if getattr(self, "_applied_sidebar_theme_key", None) == theme_key:
+            return
+        self._applied_sidebar_theme_key = theme_key
+        css = self._settings_stylesheet(colors)
+        if getattr(self, "_applied_sidebar_css", None) != css:
+            self._applied_sidebar_css = css
+            self.setStyleSheet(css)
         self._refresh_nav_icons()
         for page in self._workspace_pages.values():
             page.apply_theme()
@@ -667,7 +666,11 @@ class AppearancePanelMixin:
         parent = getattr(self, "_parent", None)
         if parent is not None:
             parent.cfg[CHROME_OPACITY_KEY] = value
-            parent.apply_theme(is_resize_event=True)
+            apply_style = getattr(parent, "apply_style", None)
+            if callable(apply_style):
+                apply_style()
+            else:
+                parent.apply_theme(is_resize_event=True)
         if not self.opacity_slider.isSliderDown():
             # Arrow keys, page steps and groove clicks change the value
             # without ever emitting sliderReleased, so they commit here
@@ -2041,8 +2044,12 @@ class AppearancePanelMixin:
             (i18n.tr("滚轮"), i18n.tr("上下滚动调节放大镜倍率 (2× ~ 20×)")),
             ("1~3 / R", i18n.tr("切换采样范围 1×1 / 3×3 / 5×5")),
             (i18n.tr("Ctrl + 左键"), i18n.tr("连续取色（松开 Ctrl 退出）")),
-            ("Alt", i18n.tr("按住或松开临时冻结取色画面")),
+            ("Alt", i18n.tr("按住进入慢速精细移动")),
+            ("F", i18n.tr("冻结 / 解冻屏幕画面")),
             ("Shift", i18n.tr("按住锁定水平或垂直采样轴")),
+            (i18n.tr("方向键"), i18n.tr("微移采样位置 (1px)")),
+            ("C", i18n.tr("复制当前 HEX 色值")),
+            ("X", i18n.tr("切换取入前景 / 背景槽")),
             (i18n.tr("空格"), i18n.tr("按住临时隐藏准星，查看底层像素")),
             ("H", i18n.tr("显示 / 隐藏左下角快捷操作提示")),
             (i18n.tr("右键 / Esc"), i18n.tr("取消并退出取色")),

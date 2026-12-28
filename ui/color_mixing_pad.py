@@ -198,14 +198,20 @@ class ColorMixingPadWidget(QWidget):
         return None
 
     def _ensure_image(self, w: int, h: int) -> QImage:
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        if dpr <= 0.0:
+            dpr = 1.0
+        pw = max(1, int(round(w * dpr)))
+        ph = max(1, int(round(h * dpr)))
         grid = self._grid_size if self._stepped else 0
-        key = (w, h, self._color_space, grid, tuple(self._corners))
+        key = (pw, ph, round(dpr, 4), self._color_space, grid, tuple(self._corners))
         if self._cached_img is not None and self._cached_key == key:
             return self._cached_img
         arr = render_mixing_pad_rgb(
-            tuple(self._corners), w, h, space=self._color_space, grid_size=grid
+            tuple(self._corners), pw, ph, space=self._color_space, grid_size=grid
         )
-        img = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+        img = QImage(arr.data, pw, ph, pw * 3, QImage.Format.Format_RGB888).copy()
+        img.setDevicePixelRatio(dpr)
         self._cached_img = img
         self._cached_key = key
         return img
@@ -218,10 +224,15 @@ class ColorMixingPadWidget(QWidget):
             g = self._grid_size
             ix = min(g - 1, int(u * g))
             iy = min(g - 1, int(v * g))
-            u = ix / (g - 1)
-            v = iy / (g - 1)
-        rf, gf, bf = self.sample_at(u, v)
-        self._active_uv = (u, v)
+            sample_u = ix / (g - 1)
+            sample_v = iy / (g - 1)
+            display_u = (ix + 0.5) / g
+            display_v = (iy + 0.5) / g
+        else:
+            sample_u, sample_v = u, v
+            display_u, display_v = u, v
+        rf, gf, bf = self.sample_at(sample_u, sample_v)
+        self._active_uv = (display_u, display_v)
         self._active_rgb = (round(rf), round(gf), round(bf))
         self.update()
         self.color_picked.emit(float(rf), float(gf), float(bf))
@@ -274,6 +285,12 @@ class ColorMixingPadWidget(QWidget):
             self._hover_corner = None
             self.update()
         super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            self._dragging = False
+            self.interactionFinished.emit()
+        super().hideEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         event.ignore()

@@ -651,6 +651,53 @@ def get_photocraft_theme(config_dir: str | None = None) -> dict[str, str] | None
     }
 
 
+_CLOSE_USER32_CACHE = None
+
+
+def _get_close_user32():
+    """Return (user32, WNDENUMPROC) with explicit 64-bit Win32 prototypes."""
+    global _CLOSE_USER32_CACHE
+    if _CLOSE_USER32_CACHE is None:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+        u32.EnumWindows.argtypes = (enum_proc, ctypes.wintypes.LPARAM)
+        u32.EnumWindows.restype = ctypes.wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = (ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD))
+        u32.GetWindowThreadProcessId.restype = ctypes.wintypes.DWORD
+        u32.IsWindowVisible.argtypes = (ctypes.wintypes.HWND,)
+        u32.IsWindowVisible.restype = ctypes.wintypes.BOOL
+        u32.PostMessageW.argtypes = (
+            ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM,
+        )
+        u32.PostMessageW.restype = ctypes.wintypes.BOOL
+        _CLOSE_USER32_CACHE = (u32, enum_proc)
+    return _CLOSE_USER32_CACHE
+
+
+def _graceful_close_windows(pid: int) -> bool:
+    WM_CLOSE = 0x0010
+    sent_any = False
+    try:
+        user32, enum_proc = _get_close_user32()
+        hwnds: list[int] = []
+
+        @enum_proc
+        def _enum_cb(hwnd, _lparam):
+            wpid = ctypes.wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid and user32.IsWindowVisible(hwnd):
+                hwnds.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        for hwnd in hwnds:
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            sent_any = True
+    except Exception:
+        pass
+    return sent_any
+
+
 def graceful_close_photocraft(pid: int, timeout: float = 8.0) -> str:
     """Ask PhotoCraft to close via ``WM_CLOSE`` so unsaved documents prompt safely.
 
@@ -667,26 +714,7 @@ def graceful_close_photocraft(pid: int, timeout: float = 8.0) -> str:
     except psutil.AccessDenied:
         return "cancelled_or_timeout"
 
-    WM_CLOSE = 0x0010
-    sent_any = False
-    try:
-        user32 = ctypes.windll.user32
-        hwnds: list[int] = []
-
-        @ctypes.WINFUNCTYPE(ctypes.wintypes.BOOL, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
-        def _enum_cb(hwnd, _lparam):
-            wpid = ctypes.wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
-            if wpid.value == pid and user32.IsWindowVisible(hwnd):
-                hwnds.append(int(hwnd))
-            return True
-
-        user32.EnumWindows(_enum_cb, 0)
-        for hwnd in hwnds:
-            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-            sent_any = True
-    except Exception:
-        pass
+    sent_any = _graceful_close_windows(int(pid))
 
     if not sent_any:
         # No visible window to receive WM_CLOSE; fall back to clean terminate.
@@ -773,6 +801,7 @@ class PhotoCraftSync:
         self._last_color_panel_bg: bool | None = None
         self._last_color_panel_sync_ts: float = 0.0
         self._color_panel_supported: bool = True
+        self._sock_lock = threading.Lock()
 
     # -- lifecycle / abort --------------------------------------------------
 
@@ -794,15 +823,25 @@ class PhotoCraftSync:
         self._popup_menu_open = False
 
     def _close_socket(self) -> None:
-        with self._io_lock:
+        # Grab and clear socket/rfile under a dedicated short lock (NEVER _io_lock)
+        # so abort() / disconnect() from the UI thread immediately interrupts an
+        # in-flight blocking connect/readline instead of stalling up to 4s.
+        sock_lock = getattr(self, "_sock_lock", None)
+        if sock_lock is not None:
+            with sock_lock:
+                rfile = self._rfile
+                sock = self._sock
+                self._rfile = None
+                self._sock = None
+        else:
             rfile = self._rfile
             sock = self._sock
             self._rfile = None
             self._sock = None
-            self._last_used = 0.0
-            self._last_color_panel_bg = None
-            self._last_color_panel_sync_ts = 0.0
-            self._color_panel_supported = True
+        self._last_used = 0.0
+        self._last_color_panel_bg = None
+        self._last_color_panel_sync_ts = 0.0
+        self._color_panel_supported = True
         if rfile is not None:
             try:
                 rfile.close()
@@ -865,6 +904,7 @@ class PhotoCraftSync:
 
     def _open_authenticated_socket(self, port: int, token: str) -> tuple[socket.socket, Any]:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        rfile = None
         sock.settimeout(CONNECT_TIMEOUT_S)
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -877,6 +917,11 @@ class PhotoCraftSync:
             self._authenticate(sock, rfile, token)
             return sock, rfile
         except Exception:
+            if rfile is not None:
+                try:
+                    rfile.close()
+                except Exception:
+                    pass
             try:
                 sock.close()
             except Exception:
@@ -1064,18 +1109,18 @@ class PhotoCraftSync:
                 self.last_error = f"无法连接 PhotoCraft 控制通道（端口 {port}）：{exc}"
                 return False
 
-            self._sock = sock
-            self._rfile = rfile
+            with self._sock_lock:
+                self._sock = sock
+                self._rfile = rfile
             self._last_used = time.monotonic()
             if prev_pid is not None and prev_pid != int(target_pid):
                 # Connected to a newly restarted PhotoCraft process: reset slot mapping.
-                self._active_slot = 0
+                self.coordinator.reset(0)
                 self._cached_fg = None
                 self._cached_bg = None
                 self._cached_slot_units = {}
-                self._cached_raw_fg = None
-                self._cached_raw_bg = None
-                self._brush_clear = self._restore_behind = False
+                self._brush_clear = False
+                self._restore_behind = False
             self._pid = int(target_pid)
             self._port = port
             self._token = token
@@ -1574,29 +1619,16 @@ class PhotoCraftSync:
             allow_retry=False,
         )
         if ok:
-            self._cached_fg, self._cached_bg = self._cached_bg, self._cached_fg
-            if self._cached_fg is not None:
-                self._cached_fg = dict(self._cached_fg, index=0)
-            if self._cached_bg is not None:
-                self._cached_bg = dict(self._cached_bg, index=1)
-            u0 = self._cached_slot_units.get(0)
-            u1 = self._cached_slot_units.get(1)
-            if u0 is not None or u1 is not None:
-                new_units: dict[int, list[float]] = {}
-                if u1 is not None:
-                    new_units[0] = u1
-                if u0 is not None:
-                    new_units[1] = u0
-                self._cached_slot_units = new_units
+            target_slot = 1 - self.coordinator.active_slot
             if self._cached_fg is not None and self._cached_bg is not None:
                 plan = self.coordinator.seed_palette(
                     (self._cached_fg["r"], self._cached_fg["g"], self._cached_fg["b"]),
                     (self._cached_bg["r"], self._cached_bg["g"], self._cached_bg["b"]),
-                    active_slot=self.coordinator.active_slot,
+                    active_slot=target_slot,
                 )
                 self.coordinator.commit_write(plan)
             else:
-                self.coordinator.reset(self.coordinator.active_slot)
+                self.coordinator.reset(target_slot)
             self._last_color_panel_bg = None
             self.note_color_applied()
         return ok
@@ -1700,53 +1732,22 @@ class PhotoCraftSync:
     def status_lite(self) -> dict[str, object]:
         """Non-blocking snapshot safe to call from the UI thread and diagnostics.
 
-        Never opens TCP sockets and never exposes the bearer token.
+        Never opens TCP sockets, never runs psutil.process_iter, never mutates
+        internal metadata, and never exposes the bearer token.
         """
         connected = self.is_connected
         if not connected:
-            instances = self._detect_instances(force=False)
-            cfg_dir = (
-                instances[0].config_dir
-                if instances
-                else (self._config_dir or resolve_config_dir())
-            )
-            self._refresh_config_snapshot(cfg_dir)
+            instances = list(self._instances)
             running = bool(instances)
-            if not running:
-                bridge_state = "not_running"
+            bridge_state = self.bridge_state or ("not_running" if not running else "connect_failed")
+            last_error = self.last_error
+            if not running and bridge_state == "not_running" and not last_error:
                 last_error = "未检测到运行中的 PhotoCraft 进程（请先启动 PhotoCraft）"
-            else:
-                self._pid = instances[0].pid
-                self._exe_path = instances[0].exe_path
-                conn = read_agent_connection(cfg_dir)
-                if conn is not None and conn.get("pid") in {i.pid for i in instances}:
-                    bridge_state = "ready_to_connect"
-                    last_error = ""
-                elif not self._allow_agent_control:
-                    bridge_state = "control_refused"
-                    last_error = (
-                        "PhotoCraft 已禁用外部控制（allowAgentControl=false）："
-                        "请在「设置 → 同步」点击「启用同步桥」"
-                    )
-                elif self._mcp_flag:
-                    bridge_state = "launcher_switch_required"
-                    last_error = (
-                        "请在 ArtCraft Launcher → 设置 → AI agents 中启用"
-                        "「Let AI agents use Craft apps」（无需重启）"
-                    )
-                elif self._config_enabled:
-                    bridge_state = "awaiting_restart"
-                    last_error = "同步桥已启用：重启 PhotoCraft 后生效"
-                else:
-                    bridge_state = "bridge_disabled"
-                    last_error = (
-                        "尚未启用 PhotoCraft 本地控制通道：请在「设置 → 同步」一键启用"
-                    )
             return {
                 "connected": False,
                 "running": running,
-                "pid": instances[0].pid if instances else None,
-                "exePath": instances[0].exe_path if instances else "",
+                "pid": instances[0].pid if instances else self._pid,
+                "exePath": instances[0].exe_path if instances else self._exe_path,
                 "port": None,
                 "app": self._app_version,
                 "configDir": self._config_dir,

@@ -5,7 +5,7 @@ import sys
 import site
 from build_pyqt import watcher_datas
 
-spec_root = os.path.dirname(os.path.abspath(SPECPATH))
+spec_root = os.path.abspath(SPECPATH)
 
 # Helper: only add data file if it exists (avoid build failures for unbuilt overlays)
 def _add_if_exists(path_rel, dest_dir, datas_list, label=""):
@@ -37,11 +37,7 @@ _UNUSED_BIN_NAMES = {
     'qpdf.dll',
     'qsvg.dll',
     'qsvgicon.dll',
-    'qjpeg.dll',
-    'qwebp.dll',
-    'qtiff.dll',
     'qicns.dll',
-    'qgif.dll',
     'qtga.dll',
     'qwbmp.dll',
     'qtuiotouchplugin.dll',
@@ -94,8 +90,17 @@ _add_if_exists('icons/arrow_down_light.png', 'icons', _datas, 'arrow down light 
 _add_if_exists('icons/arrow_down_accent.png', 'icons', _datas, 'arrow down accent icon')
 _add_if_exists('core/picker_hook.dll', 'core', _datas, 'picker hook DLL')
 _add_if_exists('core/data/sponsors.json', 'core/data', _datas, 'sponsor list')
-_add_if_exists('core/data/avatars/miya.jpg', 'core/data/avatars', _datas, 'sponsor avatar (みや)')
-_add_if_exists('core/data/avatars/shenge.jpg', 'core/data/avatars', _datas, 'sponsor avatar (生哥)')
+_AVATAR_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp')
+for _base in (spec_root, os.getcwd()):
+    _avatar_dir = os.path.join(_base, 'core', 'data', 'avatars')
+    if os.path.isdir(_avatar_dir):
+        for _fname in sorted(os.listdir(_avatar_dir)):
+            if _fname.lower().endswith(_AVATAR_EXTS):
+                _full = os.path.join(_avatar_dir, _fname)
+                if os.path.isfile(_full):
+                    _datas.append((_full, 'core/data/avatars'))
+                    print(f"  -> Including sponsor avatar: {_full}")
+        break
 _add_if_exists('mag_overlay/build/mag_filter.exe', 'mag_overlay/build', _datas, 'Mag filter')
 _add_if_exists('native_dcomp/dcomp_filter.dll', 'native_dcomp', _datas, 'DComp grayscale filter DLL')
 

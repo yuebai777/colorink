@@ -7,7 +7,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication
 
-from core import i18n, memory_sync
+from core import config, i18n, memory_sync
 from core.foreground import (
     find_csp_companion_qr_rect,
     find_csp_companion_qr_window,
@@ -113,25 +113,35 @@ class SyncMixin:
                 has_companion_session=has_session_val,
             ) or "csp"
             self.sync_thread.set_software_mode(initial_mode)
-            if (running == "csp" or initial_mode in ("csp", "companion")) and not has_session_val:
-                from PyQt6.QtCore import QTimer
-                QTimer.singleShot(1000, self.maybe_prompt_companion_connection)
+            if (
+                running == "csp"
+                and not has_session_val
+                and bool(self.cfg.get("companionAutoPrompt", True))
+            ):
+                QTimer.singleShot(
+                    1000,
+                    lambda: self.maybe_prompt_companion_connection(require_csp_running=True),
+                )
             elif running == "photocraft" or initial_mode == "photocraft":
-                from PyQt6.QtCore import QTimer
                 QTimer.singleShot(1000, self.maybe_prompt_photocraft_bridge)
         else:
             self.sync_thread.set_software_mode(mode)
-            if mode in ("csp", "companion"):
+            if mode == "companion":
                 c_sync = getattr(self.sync_thread, "companion_sync", None)
                 has_session = (
                     getattr(c_sync, "has_session", None) or getattr(c_sync, "_has_session", None)
                 )
                 has_session_val = bool(has_session()) if callable(has_session) else False
-                if not has_session_val:
-                    from PyQt6.QtCore import QTimer
-                    QTimer.singleShot(1000, self.maybe_prompt_companion_connection)
+                if (
+                    not has_session_val
+                    and is_csp_running()
+                    and bool(self.cfg.get("companionAutoPrompt", True))
+                ):
+                    QTimer.singleShot(
+                        1000,
+                        lambda: self.maybe_prompt_companion_connection(require_csp_running=True),
+                    )
             elif mode == "photocraft":
-                from PyQt6.QtCore import QTimer
                 QTimer.singleShot(1000, self.maybe_prompt_photocraft_bridge)
 
         self.sync_thread.csp_version = self.cfg.get("cspVersion", "auto")
@@ -226,7 +236,11 @@ class SyncMixin:
         # (RGB alone carries neither for gray/black).
         hsv = None
         if hasattr(self, 'sync_thread') and self.sync_thread.software_mode == 'companion':
-            chsv = getattr(self.sync_thread, 'companion_hsv', None)
+            get_chsv = getattr(self.sync_thread, 'get_companion_hsv', None)
+            if callable(get_chsv):
+                chsv = get_chsv((r, g, b), color_index)
+            else:
+                chsv = getattr(self.sync_thread, 'companion_hsv', None)
             if chsv is not None:
                 hsv = chsv
         native_source = None
@@ -502,13 +516,24 @@ class SyncMixin:
     def _relaunch_as_admin(self):
         """Restart the app elevated via ShellExecute(runas); exit current."""
         import ctypes
+        import subprocess
+        from ctypes import wintypes
+
         exe = sys.executable
-        args = " ".join(
-            f'"{a}"' if " " in a else a for a in sys.argv[1:]
-        )
+        args = subprocess.list2cmdline(sys.argv[1:])
         try:
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", exe, args, os.getcwd(), 1
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            shell32.ShellExecuteW.argtypes = (
+                wintypes.HWND,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+            )
+            shell32.ShellExecuteW.restype = ctypes.c_void_p
+            ret = int(
+                shell32.ShellExecuteW(None, "runas", exe, args, os.getcwd(), 1) or 0
             )
         except Exception as exc:
             from PyQt6.QtWidgets import QMessageBox
@@ -518,7 +543,13 @@ class SyncMixin:
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "提权失败", f"无法以管理员身份启动 (错误码 {ret})")
             return
-        # ShellExecute returned OK — this instance hands over and exits.
+        # ShellExecute returned OK — cleanly stop sync backends before handing over.
+        st = getattr(self, "sync_thread", None)
+        if st is not None and callable(getattr(st, "stop", None)):
+            try:
+                st.stop()
+            except Exception:
+                pass
         os._exit(0)
 
     def _unique_floating_windows_for_qr(self) -> list:
@@ -778,9 +809,47 @@ class SyncMixin:
         if not accepted and hasattr(self, 'settings_sidebar'):
             self.settings_sidebar._refresh_companion_status()
 
+    def set_companion_auto_prompt(self, enabled: bool) -> None:
+        """Persist whether Colorink may auto-prompt the CSP Companion wizard."""
+        flag = bool(enabled)
+        cfg = getattr(self, "cfg", None)
+        if not isinstance(cfg, dict):
+            cfg = {}
+            self.cfg = cfg
+        cfg["companionAutoPrompt"] = flag
+        config.save_hotkey_config(cfg)
+        if not flag:
+            self._companion_reconnect_pending = False
+        sidebar = getattr(self, "settings_sidebar", None)
+        if sidebar is not None:
+            sidebar_cfg = getattr(sidebar, "cfg", None)
+            if isinstance(sidebar_cfg, dict):
+                sidebar_cfg["companionAutoPrompt"] = flag
+            cb = getattr(sidebar, "cb_companion_auto_prompt", None)
+            if cb is not None:
+                try:
+                    cb.blockSignals(True)
+                    cb.setChecked(flag)
+                except RuntimeError:
+                    pass
+                finally:
+                    try:
+                        cb.blockSignals(False)
+                    except RuntimeError:
+                        pass
+
     def _setup_companion_connection(self, reconnect_mode: bool = False, auto_prompt: bool = False):
         if not hasattr(self, 'sync_thread'):
             return
+        if auto_prompt:
+            picker = getattr(self, "picker_overlay", None)
+            if picker is not None and getattr(picker, "is_active", False):
+                if reconnect_mode:
+                    self._companion_reconnect_prompted = False
+                    self._companion_reconnect_pending = True
+                else:
+                    self._csp_companion_prompted = False
+                return
         existing = getattr(self, "_companion_dialog", None)
         if existing is not None:
             try:
@@ -795,10 +864,13 @@ class SyncMixin:
             self._companion_dialog = None
 
         from ui.companion_dialog import create_companion_dialog
+        cfg = getattr(self, "cfg", None) or {}
         dlg = create_companion_dialog(
             None,
             reconnect_mode=reconnect_mode,
             auto_show_without_activating=auto_prompt,
+            auto_prompt_enabled=bool(cfg.get("companionAutoPrompt", True)),
+            on_auto_prompt_changed_cb=self.set_companion_auto_prompt,
             hide_for_scan_cb=self._hide_windows_for_qr_scan,
             restore_after_scan_cb=self._restore_windows_after_qr_scan,
             find_qr_window_cb=find_csp_companion_qr_window,
@@ -826,6 +898,10 @@ class SyncMixin:
         self._companion_prompt_scheduled = False
         if os.environ.get("PYTEST_CURRENT_TEST") or _defer_setup_prompt(self):
             return
+        cfg = getattr(self, "cfg", None) or {}
+        if not bool(cfg.get("companionAutoPrompt", True)):
+            self._companion_reconnect_pending = False
+            return
         if getattr(self, "_companion_reconnect_prompted", False):
             return
         sync_thread = getattr(self, "sync_thread", None)
@@ -849,7 +925,12 @@ class SyncMixin:
             self._companion_reconnect_pending = True
             return
 
-        if bool(getattr(self, "cfg", {}).get("onlyShowInCsp", False)):
+        picker = getattr(self, "picker_overlay", None)
+        if picker is not None and getattr(picker, "is_active", False):
+            self._companion_reconnect_pending = True
+            return
+
+        if bool(cfg.get("onlyShowInCsp", False)):
             if not self._is_csp_or_self_foreground():
                 self._companion_reconnect_pending = True
                 return
@@ -876,10 +957,18 @@ class SyncMixin:
             lambda: self._setup_companion_connection(reconnect_mode=True, auto_prompt=True),
         )
 
-    def maybe_prompt_companion_connection(self):
+    def maybe_prompt_companion_connection(self, *, require_csp_running: bool = False):
         """Automatically prompt the user to connect CSP companion once per session
         when CSP is active/detected and no saved companion session exists."""
         if os.environ.get("PYTEST_CURRENT_TEST") or _defer_setup_prompt(self):
+            return
+        cfg = getattr(self, "cfg", None) or {}
+        if not bool(cfg.get("companionAutoPrompt", True)):
+            return
+        if getattr(self, "_user_hidden", False):
+            return
+        picker = getattr(self, "picker_overlay", None)
+        if picker is not None and getattr(picker, "is_active", False):
             return
         if getattr(self, "_csp_companion_prompted", False):
             return
@@ -894,6 +983,11 @@ class SyncMixin:
         connected = bool(getattr(c, "_connected", False))
         if connected or has_session_val:
             return
+        if require_csp_running:
+            if not is_csp_running():
+                return
+            if bool(cfg.get("onlyShowInCsp", False)) and not self._is_csp_or_self_foreground():
+                return
         self._csp_companion_prompted = True
 
         def _invoke_setup() -> None:
@@ -1000,36 +1094,69 @@ class SyncMixin:
                 self._restart_photocraft_fallback(pc)
 
     def _restart_photocraft_fallback(self, pc):
-        """Gracefully close and relaunch PhotoCraft when settings_sidebar is absent."""
-        import subprocess
-        from PyQt6.QtWidgets import QMessageBox
-        from core.photocraft_color_sync import detect_photocraft_instances, graceful_close_photocraft
+        """Gracefully close and relaunch PhotoCraft off the Qt UI thread."""
+        import threading
 
-        instances = detect_photocraft_instances()
-        if not instances:
+        if getattr(self, "_photocraft_restarting", False):
             return
-        target = instances[0]
-        res = graceful_close_photocraft(target.pid, timeout=8.0)
-        if res == "cancelled_or_timeout":
-            QMessageBox.information(
-                self, i18n.tr("重启 PhotoCraft"),
-                i18n.tr("PhotoCraft 尚未关闭（可能正在等待保存文档）。请保存并手动重启 PhotoCraft，配置已生效。"),
+        self._photocraft_restarting = True
+
+        def _worker():
+            import subprocess
+            from core.photocraft_color_sync import (
+                detect_photocraft_instances,
+                graceful_close_photocraft,
             )
-            return
-        # Re-assert connectAgents = true after clean exit to avoid any shutdown-save race
-        pc.enable_bridge()
-        if target.exe_path:
+
+            status = "done"
+            err_msg = ""
             try:
-                subprocess.Popen([target.exe_path])
-            except OSError as exc:
-                QMessageBox.warning(
-                    self, i18n.tr("重启 PhotoCraft"),
-                    i18n.tr("启动失败：{e}", e=exc),
-                )
-                return
-        st = getattr(self, "sync_thread", None)
-        if st is not None and hasattr(st, "reset_photocraft_reconnect_state"):
-            QTimer.singleShot(2500, st.reset_photocraft_reconnect_state)
+                instances = detect_photocraft_instances()
+                if not instances:
+                    return
+                target = instances[0]
+                res = graceful_close_photocraft(target.pid, timeout=8.0)
+                if res == "cancelled_or_timeout":
+                    status = "timeout"
+                    return
+                # Re-assert connectAgents = true after clean exit to avoid shutdown-save race
+                pc.enable_bridge()
+                if target.exe_path:
+                    try:
+                        subprocess.Popen([target.exe_path])
+                    except OSError as exc:
+                        status = "error"
+                        err_msg = str(exc)
+                        return
+            finally:
+                def _finish(st_code=status, err=err_msg):
+                    self._photocraft_restarting = False
+                    if st_code == "timeout":
+                        from PyQt6.QtWidgets import QMessageBox
+                        QMessageBox.information(
+                            self, i18n.tr("重启 PhotoCraft"),
+                            i18n.tr("PhotoCraft 尚未关闭（可能正在等待保存文档）。请保存并手动重启 PhotoCraft，配置已生效。"),
+                        )
+                        return
+                    if st_code == "error":
+                        from PyQt6.QtWidgets import QMessageBox
+                        QMessageBox.warning(
+                            self, i18n.tr("重启 PhotoCraft"),
+                            i18n.tr("启动失败：{e}", e=err),
+                        )
+                        return
+                    st = getattr(self, "sync_thread", None)
+                    if st is not None and hasattr(st, "reset_photocraft_reconnect_state"):
+                        QTimer.singleShot(2500, st.reset_photocraft_reconnect_state)
+
+                try:
+                    QTimer.singleShot(0, _finish)
+                except Exception:
+                    self._photocraft_restarting = False
+
+        threading.Thread(
+            target=_worker, name="colorink-photocraft-restart", daemon=True
+        ).start()
 
     def _resolve_sync_source(self, software_mode=None):
         """Return coordinates supported by the destination application.

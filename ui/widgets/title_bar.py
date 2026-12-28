@@ -219,6 +219,24 @@ class PanelGripsButton(QPushButton):
         )
 
 
+def _native_start_move(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+    """Invoke ReleaseCapture + SendMessageW with 64-bit-safe ctypes prototypes."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    release_capture = user32.ReleaseCapture
+    release_capture.argtypes = ()
+    release_capture.restype = wt.BOOL
+
+    send_message = user32.SendMessageW
+    send_message.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    send_message.restype = ctypes.c_ssize_t
+
+    release_capture()
+    return int(send_message(int(hwnd), int(msg), int(wparam), int(lparam)))
+
+
 class TitleBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -402,15 +420,33 @@ class TitleBar(QWidget):
     def start_native_drag(self) -> bool:
         """Share the Windows move loop and geometry save with titleless Alt-drag."""
         import sys
+        if self._parent.cfg.get("lockWindowPosition", False):
+            return False
         if sys.platform == "win32":
-            import ctypes
-            user32 = ctypes.windll.user32
-            hwnd = int(self._parent.winId())
-            user32.ReleaseCapture()
-            user32.SendMessageW(hwnd, 0x0112, 0xF012, 0)  # WM_SYSCOMMAND, SC_MOVE + HTCAPTION
+            try:
+                hwnd = int(self._parent.winId())
+            except Exception:
+                return False
+            if not hwnd:
+                return False
+            self._parent._in_native_move = True
+            try:
+                _native_start_move(hwnd, 0x0112, 0xF012, 0)  # WM_SYSCOMMAND, SC_MOVE + HTCAPTION
+            except Exception:
+                return False
+            finally:
+                self._parent._in_native_move = False
+            home_pos_fn = getattr(self._parent, "_popup_home_pos_for", None)
+            home_pos = home_pos_fn(self._parent) if callable(home_pos_fn) else None
+            pos_x = home_pos.x() if home_pos is not None else self._parent.x()
+            pos_y = home_pos.y() if home_pos is not None else self._parent.y()
+            if home_pos is None:
+                guard = getattr(self._parent, "_display_guard", None)
+                if guard is not None:
+                    guard.commit_window("__main__", self._parent, reason="user_drag")
             cfg = config.load_window_config()
-            cfg["x"] = self._parent.x()
-            cfg["y"] = self._parent.y()
+            cfg["x"] = pos_x
+            cfg["y"] = pos_y
             config.save_window_config(cfg)
             if (getattr(self._parent, "_main_workspace_open", False)
                     and getattr(self._parent, "workspace_editor", None) is not None):
@@ -438,9 +474,17 @@ class TitleBar(QWidget):
 
     def mouseReleaseEvent(self, event):
         if self.drag_position is not None:
+            home_pos_fn = getattr(self._parent, "_popup_home_pos_for", None)
+            home_pos = home_pos_fn(self._parent) if callable(home_pos_fn) else None
+            pos_x = home_pos.x() if home_pos is not None else self._parent.x()
+            pos_y = home_pos.y() if home_pos is not None else self._parent.y()
+            if home_pos is None:
+                guard = getattr(self._parent, "_display_guard", None)
+                if guard is not None:
+                    guard.commit_window("__main__", self._parent, reason="user_drag")
             cfg = config.load_window_config()
-            cfg["x"] = self._parent.x()
-            cfg["y"] = self._parent.y()
+            cfg["x"] = pos_x
+            cfg["y"] = pos_y
             config.save_window_config(cfg)
             if (getattr(self._parent, "_main_workspace_open", False)
                     and getattr(self._parent, "workspace_editor", None) is not None):

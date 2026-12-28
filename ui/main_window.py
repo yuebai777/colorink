@@ -262,6 +262,12 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._dpi_transition = False
         self._in_native_move = False
 
+        from ui.window.display_guard import DisplayPlacementGuard
+        self._display_guard = DisplayPlacementGuard()
+        self._display_restore_timer = QTimer(self)
+        self._display_restore_timer.setSingleShot(True)
+        self._display_restore_timer.timeout.connect(self._restore_displaced_windows)
+
         # Fullscreen grayscale:
         # dcomp: DirectComposition 硬件加速 (支持 OKLCh/Luma，延迟 <1ms)
         # mag: Windows 系统级别 Luma 灰度
@@ -353,6 +359,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if app is not None:
             app.installEventFilter(self)
             self._has_app_event_filter = True
+            self._connect_display_signals(app)
         # Deferred background update check → tray notification, not a modal.
         self._startup_update_checked = False
         self._pending_update = None
@@ -398,7 +405,18 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         
         self.resize(w, h)
         if "x" in win_cfg and "y" in win_cfg:
-            self.move(win_cfg["x"], win_cfg["y"])
+            sx, sy = int(win_cfg["x"]), int(win_cfg["y"])
+            from ui.window.display_guard import MAIN_WINDOW_KEY
+            from ui.window.workspace import _clamp_main_window_rect
+            cx, cy, _, _ = _clamp_main_window_rect(sx, sy, w, h)
+            self.move(cx, cy)
+            if (cx, cy) != (sx, sy):
+                self._display_guard.record_offscreen_anchor(MAIN_WINDOW_KEY, (sx, sy, w, h))
+            else:
+                self._display_guard.commit_rect(MAIN_WINDOW_KEY, (sx, sy, w, h), reason="startup")
+        else:
+            from ui.window.display_guard import MAIN_WINDOW_KEY
+            self._display_guard.commit_window(MAIN_WINDOW_KEY, self, reason="startup")
 
         # Central Widget
         self.central = QWidget(self)
@@ -730,6 +748,69 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
                     return
         super().keyPressEvent(event)
 
+    def _connect_display_signals(self, app) -> None:
+        import weakref
+        from PyQt6 import sip
+        from PyQt6.QtCore import QObject
+
+        self._display_signal_slots = []
+        win_ref = weakref.ref(self)
+        app_ref = weakref.ref(app) if app is not None else (lambda: None)
+        slots_ref = self._display_signal_slots
+
+        for sig_name in ("screenAdded", "screenRemoved", "primaryScreenChanged"):
+            sig = getattr(app, sig_name, None)
+            if sig is None:
+                continue
+
+            def _make_slot(name: str, signal_obj):
+                def _slot(*_args) -> None:
+                    win = win_ref()
+                    if win is None or sip.isdeleted(win):
+                        try:
+                            signal_obj.disconnect(_slot)
+                        except Exception:
+                            pass
+                        return
+                    try:
+                        win._on_display_topology_changed(name)
+                    except RuntimeError:
+                        pass
+                return _slot
+
+            slot = _make_slot(sig_name, sig)
+            try:
+                sig.connect(slot)
+                slots_ref.append((sig, slot))
+            except Exception:
+                pass
+
+        def _cleanup_slots(_obj=None, pairs=slots_ref) -> None:
+            app_obj = app_ref()
+            if app_obj is None or (isinstance(app_obj, QObject) and sip.isdeleted(app_obj)):
+                pairs.clear()
+                return
+            for sig, slot in list(pairs):
+                try:
+                    sig.disconnect(slot)
+                except Exception:
+                    pass
+            pairs.clear()
+
+        if hasattr(self, "destroyed"):
+            self.destroyed.connect(_cleanup_slots)
+
+    def _disconnect_display_signals(self) -> None:
+        slots = getattr(self, "_display_signal_slots", None)
+        if not slots:
+            return
+        for sig, slot in list(slots):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        slots.clear()
+
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WinIdChange:
@@ -773,6 +854,22 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
                     if callable(on_resume):
                         on_resume(power_action.split(":", 1)[1])
                     return False, 0
+                if msg.message == 0x007E:  # WM_DISPLAYCHANGE
+                    on_disp = getattr(self, "_on_display_topology_changed", None)
+                    if callable(on_disp):
+                        on_disp("wm_displaychange")
+                    return False, 0
+                if msg.message in (0x0215, 0x001F):  # WM_CAPTURECHANGED / WM_CANCELMODE
+                    reset_fn = getattr(self, "_reset_transient_interactions", None)
+                    if callable(reset_fn):
+                        reset_fn(reason="capture_cancel")
+                    return False, 0
+                if msg.message in (0x0104, 0x0106):  # WM_SYSKEYDOWN / WM_SYSCHAR
+                    handle_sys_space = getattr(self, "_handle_win_sys_space_message", None)
+                    if callable(handle_sys_space) and handle_sys_space(
+                        int(msg.message), int(msg.wParam), int(msg.lParam)
+                    ):
+                        return True, 0
                 if msg.message == 0x0021:  # WM_MOUSEACTIVATE
                     no_focus = bool(getattr(self, "cfg", {}).get("noFocusMode", False))
                     if no_focus:
@@ -789,10 +886,14 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
                     self._in_native_move = False
                     self._schedule_settle()
                 elif msg.message in (0x02E4, 0x02E0):
-                    dpr = (msg.wParam & 0xFFFF) / 96.0
+                    raw_dpi = msg.wParam & 0xFFFF
+                    if raw_dpi >= 48:
+                        dpr = raw_dpi / 96.0
+                    else:
+                        dpr = max(0.5, float(getattr(self, "_last_dpr", None) or 1.0))
                     width, height = self._dpi_logical_size()
-                    physical_w = round(width * dpr)
-                    physical_h = round(height * dpr)
+                    physical_w = max(1, round(width * dpr))
+                    physical_h = max(1, round(height * dpr))
                     if msg.message == 0x02E4:  # WM_GETDPISCALEDSIZE
                         size = ctypes.wintypes.SIZE.from_address(msg.lParam)
                         size.cx, size.cy = physical_w, physical_h

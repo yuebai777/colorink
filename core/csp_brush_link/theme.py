@@ -56,7 +56,7 @@ def get_csp_theme() -> dict[str, str]:
 
     latest = max(found, key=os.path.getmtime)
     try:
-        conn = sqlite3.connect(latest)
+        conn = sqlite3.connect(f"file:{latest}?mode=ro", uri=True)
     except Exception as exc:
         return _theme_fallback(error=str(exc))
     try:
@@ -66,6 +66,8 @@ def get_csp_theme() -> dict[str, str]:
             "ApplicationThemeColorDarkDensity FROM Interface"
         )
         row = cur.fetchone()
+    except Exception as exc:
+        return _theme_fallback(error=str(exc))
     finally:
         conn.close()
 
@@ -127,12 +129,11 @@ def _resolve_is_dark(theme_color: int) -> bool:
         return False
     try:
         import winreg
-        key = winreg.OpenKey(
+        with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-        )
-        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-        winreg.CloseKey(key)
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
         return value == 0
     except Exception:
         return True

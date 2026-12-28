@@ -707,6 +707,158 @@ def test_toggle_fullscreen_grayscale_reentrancy_guard():
     assert host.grayscale_overlay.calls == 2
 
 
+def test_available_screens_follows_native_dcomp_order_when_qt_order_differs(monkeypatch):
+    """Regression: Wacom & DELL swapped when Qt screens() order differs from DXGI EnumOutputs."""
+    import core.dcomp_grayscale as dg
+    from ui.settings.appearance_panel import AppearancePanelMixin
+
+    # Native DXGI reports:
+    #   0: \\.\DISPLAY1 (0, 0, 2560x1600)    -> built-in primary (no EDID friendly name)
+    #   1: \\.\DISPLAY2 (-1440, 0, 1440x2560) -> DELL P2423D (portrait)
+    #   2: \\.\DISPLAY3 (2560, 0, 2560x1600)  -> Wacom DTK168
+    native_outputs = [
+        ("\\\\.\\DISPLAY1", (0, 0, 2560, 1600)),
+        ("\\\\.\\DISPLAY2", (-1440, 0, 1440, 2560)),
+        ("\\\\.\\DISPLAY3", (2560, 0, 2560, 1600)),
+    ]
+
+    class FakeNativeDLL:
+        def __init__(self):
+            self.target = -1
+
+        def dcomp_filter_get_screen_count(self):
+            return len(native_outputs)
+
+        def dcomp_filter_get_screen_info(self, idx, out_rect_ptr, out_name_buf, name_cap):
+            if idx < 0 or idx >= len(native_outputs):
+                return False
+            dev, (x, y, w, h) = native_outputs[idx]
+            if out_rect_ptr is not None:
+                rect = out_rect_ptr._obj
+                rect.x, rect.y, rect.w, rect.h = x, y, w, h
+            if out_name_buf is not None and name_cap > 0:
+                out_name_buf.value = dev[: name_cap - 1]
+            return True
+
+        def dcomp_filter_set_target(self, target):
+            self.target = int(target)
+            return True
+
+    fake_dll = FakeNativeDLL()
+    monkeypatch.setattr(dg, "_get_query_dll", lambda: fake_dll)
+    monkeypatch.setattr(
+        dg,
+        "_query_display_friendly_names",
+        lambda: {
+            "\\\\.\\DISPLAY2": "DELL P2423D",
+            "\\\\.\\DISPLAY3": "Wacom DTK168",
+        },
+    )
+
+    expected = [
+        "all",
+        "0: DISPLAY1 (2560x1600)",
+        "1: DELL P2423D (1440x2560)",
+        "2: Wacom DTK168 (2560x1600)",
+    ]
+    assert dg.DCompGrayscaleController.available_screens() == expected
+    assert AppearancePanelMixin._grayscale_screen_items() == expected
+
+    # Selecting Wacom DTK168 must pass native index 2 (Wacom), NOT 1 (DELL).
+    ctrl = dg.DCompGrayscaleController.__new__(dg.DCompGrayscaleController)
+    ctrl._dll = fake_dll
+    ctrl._target = "all"
+    ctrl._target_index = -1
+    ctrl._session_claimed = False
+    ctrl.last_error = ""
+    ctrl.set_target("2: Wacom DTK168 (2560x1600)")
+    assert ctrl.target == "2"
+    assert fake_dll.target == 2
+
+
+def test_win32_fallback_and_worker_thread_monitor_rects_use_primary_first_canonical_order(monkeypatch):
+    """When DISPLAY2 is primary and DISPLAY1 is secondary, both fallback & worker thread sort DISPLAY2 first."""
+    import sys
+    import threading
+    import types
+    import core.dcomp_grayscale as dg
+    import core.region_grayscale as rg
+
+    # Simulate Win32 EnumDisplayMonitors returning DISPLAY1 (secondary) before DISPLAY2 (primary)
+    win32_rows = [
+        (101, {"Monitor": (3840, -140, 5440, 2420), "Flags": 0, "Device": "\\\\.\\DISPLAY1"}),
+        (102, {"Monitor": (0, 0, 3840, 2160), "Flags": 1, "Device": "\\\\.\\DISPLAY2"}),
+        (103, {"Monitor": (-2560, 558, 0, 1998), "Flags": 0, "Device": "\\\\.\\DISPLAY3"}),
+    ]
+    info_by_hmon = {h: info for h, info in win32_rows}
+
+    fake_win32api = types.ModuleType("win32api")
+    fake_win32api.EnumDisplayMonitors = lambda: [(h, None, info["Monitor"]) for h, info in win32_rows]
+    fake_win32api.GetMonitorInfo = lambda h: dict(info_by_hmon[h])
+    monkeypatch.setitem(sys.modules, "win32api", fake_win32api)
+
+    monkeypatch.setattr(dg, "_get_query_dll", lambda: None)
+    monkeypatch.setattr(
+        dg,
+        "_query_display_friendly_names",
+        lambda: {
+            "\\\\.\\DISPLAY1": "TL160ADMP11-0",
+            "\\\\.\\DISPLAY2": "Mi 27 NU",
+            "\\\\.\\DISPLAY3": "BenQ LCD",
+        },
+    )
+
+    screens = dg.enumerate_native_screens(dll=None)
+    assert [s["device"] for s in screens] == ["\\\\.\\DISPLAY2", "\\\\.\\DISPLAY1", "\\\\.\\DISPLAY3"]
+    assert [s["name"] for s in screens] == ["Mi 27 NU", "TL160ADMP11-0", "BenQ LCD"]
+    assert [s["rect"] for s in screens] == [
+        (0, 0, 3840, 2160),
+        (3840, -140, 1600, 2560),
+        (-2560, 558, 2560, 1440),
+    ]
+
+    # WindowedMagGrayscale calls enumerate_physical_monitor_rects() from a background thread;
+    # its monitor order MUST match canonical primary-first order too.
+    worker_rects: list = []
+
+    def _run():
+        worker_rects.append(rg.enumerate_physical_monitor_rects())
+
+    t = threading.Thread(target=_run)
+    t.start()
+    t.join(timeout=5)
+    assert worker_rects == [[(0, 0, 3840, 2160), (3840, -140, 1600, 2560), (-2560, 558, 2560, 1440)]]
+
+
+def test_live_dcomp_screen_info_matches_available_screens():
+    """Live Windows check: real dcomp_filter.dll screen info aligns 1-to-1 with available_screens()."""
+    import sys
+    import pytest
+    import core.dcomp_grayscale as dg
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only")
+    dll = dg._get_query_dll()
+    if dll is None:
+        pytest.skip("dcomp_filter.dll not built")
+
+    count = int(dll.dcomp_filter_get_screen_count())
+    assert count >= 1
+
+    screens = dg.enumerate_native_screens(dll=dll)
+    assert len(screens) == count
+    # Index 0 must always be the primary display at (0, 0)
+    assert screens[0]["rect"][:2] == (0, 0)
+
+    labels = dg.DCompGrayscaleController.available_screens()
+    assert labels[0] == "all"
+    assert len(labels) == count + 1
+    for i, s in enumerate(screens):
+        _, _, w, h = s["rect"]
+        assert labels[i + 1] == f"{i}: {s['name']} ({w}x{h})"
+
+
+
 
 
 

@@ -1176,7 +1176,7 @@ class PanelHost(QWidget):
         chrome = self._chrome
         if chrome is None:
             return
-        splitter.setStyleSheet("""
+        css = """
             QSplitter {
                 background: transparent;
                 border: none;
@@ -1184,7 +1184,10 @@ class PanelHost(QWidget):
             QSplitter::handle {
                 background: transparent;
             }
-        """)
+        """
+        if getattr(splitter, "_applied_splitter_css", None) != css:
+            splitter._applied_splitter_css = css
+            splitter.setStyleSheet(css)
 
     def _style_tabs(self, tabs: QTabWidget) -> None:
         """Paint the tab strip with the same chrome as the grips/window.

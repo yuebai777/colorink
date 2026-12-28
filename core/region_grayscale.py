@@ -191,9 +191,98 @@ def pseudo_fullscreen_physical_rect(x: int, y: int, w: int, h: int) -> tuple[int
     return (int(x), int(y), max(1, int(w)), max(1, int(h) - margin))
 
 
+def _resolve_qt_screen_physical_rects(
+    screen_infos: list[tuple[int, int, int, int, float, int, int]],
+) -> list[tuple[int, int, int, int]]:
+    """Resolve physical desktop rects from Qt screen geometries when Win32 monitor
+    enumeration is unavailable.
+
+    Handles both Qt6 Windows physical-origin mixed-DPI geometries (where ``geo.x/y``
+    are already physical pixels and only ``width/height`` are logical) and
+    logical-origin mixed-DPI geometries (where adjacent monitors touch at logical
+    edges and must be laid out in physical coordinates).
+    """
+    n = len(screen_infos)
+    if n == 0:
+        return []
+
+    raw_origin_rects = [(gx, gy, pw, ph) for gx, gy, _gw, _gh, _dpr, pw, ph in screen_infos]
+
+    def _rects_intersect(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+        return (
+            a[0] < b[0] + b[2]
+            and a[0] + a[2] > b[0]
+            and a[1] < b[1] + b[3]
+            and a[1] + a[3] > b[1]
+        )
+
+    has_overlap = any(
+        _rects_intersect(raw_origin_rects[i], raw_origin_rects[j])
+        for i in range(n)
+        for j in range(i + 1, n)
+    )
+    if not has_overlap:
+        return raw_origin_rects
+
+    # Raw origins overlap after scaling sizes -> Qt reported logical origins.
+    # Anchor the primary screen at (0, 0) (or screen 0) and place adjacent
+    # monitors in physical coordinates via BFS over shared logical edges.
+    anchor_idx = 0
+    for idx, (gx, gy, _gw, _gh, _dpr, _pw, _ph) in enumerate(screen_infos):
+        if gx == 0 and gy == 0:
+            anchor_idx = idx
+            break
+
+    placed: dict[int, tuple[int, int, int, int]] = {}
+    ax, ay, _aw, _ah, adpr, apw, aph = screen_infos[anchor_idx]
+    placed[anchor_idx] = (int(round(ax * adpr)), int(round(ay * adpr)), apw, aph)
+    queue = [anchor_idx]
+
+    while queue:
+        cur = queue.pop(0)
+        cgx, cgy, cgw, cgh, cdpr, cpw, cph = screen_infos[cur]
+        cpx, cpy, _, _ = placed[cur]
+        for other in range(n):
+            if other in placed:
+                continue
+            ogx, ogy, ogw, ogh, _odpr, opw, oph = screen_infos[other]
+            if abs(ogx - (cgx + cgw)) <= 2:
+                opx = cpx + cpw
+                opy = cpy if abs(ogy - cgy) <= 2 else cpy + int(round((ogy - cgy) * cdpr))
+            elif abs((ogx + ogw) - cgx) <= 2:
+                opx = cpx - opw
+                opy = cpy if abs(ogy - cgy) <= 2 else cpy + int(round((ogy - cgy) * cdpr))
+            elif abs(ogy - (cgy + cgh)) <= 2:
+                opy = cpy + cph
+                opx = cpx if abs(ogx - cgx) <= 2 else cpx + int(round((ogx - cgx) * cdpr))
+            elif abs((ogy + ogh) - cgy) <= 2:
+                opy = cpy - oph
+                opx = cpx if abs(ogx - cgx) <= 2 else cpx + int(round((ogx - cgx) * cdpr))
+            else:
+                continue
+            placed[other] = (opx, opy, opw, oph)
+            queue.append(other)
+
+    apx, apy, _, _ = placed[anchor_idx]
+    for idx in range(n):
+        if idx not in placed:
+            ogx, ogy, _ogw, _ogh, _odpr, opw, oph = screen_infos[idx]
+            placed[idx] = (
+                apx + int(round((ogx - ax) * adpr)),
+                apy + int(round((ogy - ay) * adpr)),
+                opw,
+                oph,
+            )
+
+    return [placed[i] for i in range(n)]
+
+
 def enumerate_physical_monitor_rects(user32=None) -> list[tuple[int, int, int, int]]:
-    """枚举各显示器在物理桌面坐标系中的 (x, y, width, height)，顺序与 Qt screens 一致."""
-    win_monitors: list[tuple[int, int, int, int]] = []
+    """枚举各显示器在物理桌面坐标系中的 (x, y, width, height)，顺序与 native_dcomp 一致."""
+    from core.dcomp_grayscale import _canonical_monitor_sort_key
+
+    win_entries: list[tuple[tuple[int, int, int, int], str, bool]] = []
+    has_device_info = False
     try:
         import win32api
         for hmon, _hdc, _rect in win32api.EnumDisplayMonitors():
@@ -202,18 +291,46 @@ def enumerate_physical_monitor_rects(user32=None) -> list[tuple[int, int, int, i
             if mon and len(mon) == 4:
                 ml, mt, mr, mb = (int(v) for v in mon)
                 if mr > ml and mb > mt:
-                    win_monitors.append((ml, mt, mr - ml, mb - mt))
+                    rect = (ml, mt, mr - ml, mb - mt)
+                    dev = str(info.get("Device") or "").strip()
+                    if dev:
+                        has_device_info = True
+                    flags = int(info.get("Flags", 0))
+                    is_primary = bool(flags & 1) if flags else (ml == 0 and mt == 0)
+                    win_entries.append((rect, dev, is_primary))
     except Exception:
-        win_monitors = []
+        win_entries = []
+
+    if win_entries:
+        win_entries.sort(
+            key=lambda item: _canonical_monitor_sort_key(item[0], item[1], is_primary=item[2])
+        )
+    win_monitors: list[tuple[int, int, int, int]] = [item[0] for item in win_entries]
+    if win_monitors and has_device_info:
+        return win_monitors
 
     try:
+        from PyQt6.QtCore import QThread
         from PyQt6.QtGui import QGuiApplication
+
         app = QGuiApplication.instance()
-        if isinstance(app, QGuiApplication):
+        on_gui_thread = (
+            isinstance(app, QGuiApplication)
+            and QThread.currentThread() == app.thread()
+        )
+        if on_gui_thread:
             screens = list(app.screens())
             if screens:
                 if len(screens) == 1 and len(win_monitors) == 1:
                     return [win_monitors[0]]
+                screen_infos: list[tuple[int, int, int, int, float, int, int]] = []
+                for scr in screens:
+                    geo = scr.geometry()
+                    dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+                    ew = max(1, int(round(geo.width() * dpr)))
+                    eh = max(1, int(round(geo.height() * dpr)))
+                    screen_infos.append((geo.x(), geo.y(), geo.width(), geo.height(), dpr, ew, eh))
+                fallback_rects = _resolve_qt_screen_physical_rects(screen_infos)
                 indexed_screens = sorted(
                     enumerate(screens),
                     key=lambda pair: (pair[1].geometry().x(), pair[1].geometry().y()),
@@ -226,9 +343,7 @@ def enumerate_physical_monitor_rects(user32=None) -> list[tuple[int, int, int, i
                 ordered_by_idx: dict[int, tuple[int, int, int, int]] = {}
                 for scr_idx, scr in indexed_screens:
                     geo = scr.geometry()
-                    dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
-                    ew = max(1, int(round(geo.width() * dpr)))
-                    eh = max(1, int(round(geo.height() * dpr)))
+                    _gx, _gy, _gw, _gh, _dpr, ew, eh = screen_infos[scr_idx]
                     matched = None
                     for w_idx, wrect in sorted_win:
                         if w_idx in used:
@@ -249,14 +364,17 @@ def enumerate_physical_monitor_rects(user32=None) -> list[tuple[int, int, int, i
                                 used.add(w_idx)
                                 break
                     if matched is None:
-                        matched = (int(round(geo.x() * dpr)), int(round(geo.y() * dpr)), ew, eh)
+                        matched = fallback_rects[scr_idx]
                     ordered_by_idx[scr_idx] = matched
                 return [ordered_by_idx[i] for i in range(len(screens))]
     except Exception:
         pass
 
     if win_monitors:
-        return win_monitors
+        return sorted(
+            win_monitors,
+            key=lambda r: (0 if (r[0] == 0 and r[1] == 0) else 1, r[0], r[1]),
+        )
 
     if user32 is not None:
         try:
@@ -281,6 +399,9 @@ class WindowedMagGrayscale:
     - 脱离 Python Qt 主线程定时器，直接跟随 DWM 合成器刷新率（最高可达 240Hz）。
     """
 
+    _MONITOR_CACHE_TTL_S = 1.0
+    _WM_DISPLAYCHANGE = 0x007E
+
     def __init__(self) -> None:
         self._user32 = None
         self._kernel32 = None
@@ -292,6 +413,8 @@ class WindowedMagGrayscale:
         self._target_index = -1
         self._region: tuple[int, int, int, int] | None = None
         self._regions: list[tuple[int, int, int, int]] = []
+        self._cached_monitors: list[tuple[int, int, int, int]] | None = None
+        self._monitors_cache_ts: float = 0.0
         self.last_error = ""
 
         self._cond = threading.Condition()
@@ -431,6 +554,8 @@ class WindowedMagGrayscale:
                 idx = -1
         with self._cond:
             self._target_index = idx
+            self._cached_monitors = None
+            self._monitors_cache_ts = 0.0
             self._cond.notify_all()
 
     def set_region(self, region: tuple[int, int, int, int] | list | dict | None) -> bool:
@@ -460,13 +585,24 @@ class WindowedMagGrayscale:
     def _compute_bounds(self) -> tuple[int, int, int, int]:
         return self._compute_bounds_list()[0]
 
+    def _invalidate_monitor_cache(self) -> None:
+        self._cached_monitors = None
+        self._monitors_cache_ts = 0.0
+
     def _compute_bounds_list(self) -> list[tuple[int, int, int, int]]:
         with self._cond:
             regions = list(self._regions)
             target_idx = self._target_index
         if regions:
             return regions
-        monitors = enumerate_physical_monitor_rects(self._user32)
+        now = time.monotonic()
+        cached = getattr(self, "_cached_monitors", None)
+        cache_ts = getattr(self, "_monitors_cache_ts", 0.0)
+        if cached is None or (now - cache_ts) >= self._MONITOR_CACHE_TTL_S:
+            cached = enumerate_physical_monitor_rects(self._user32)
+            self._cached_monitors = cached
+            self._monitors_cache_ts = now
+        monitors = cached
         if 0 <= target_idx < len(monitors):
             return [pseudo_fullscreen_physical_rect(*monitors[target_idx])]
         return [pseudo_fullscreen_physical_rect(*m) for m in monitors]
@@ -587,6 +723,8 @@ class WindowedMagGrayscale:
 
         while self._running:
             while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_REMOVE):
+                if msg.message == self._WM_DISPLAYCHANGE:
+                    self._invalidate_monitor_cache()
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
 
@@ -677,8 +815,10 @@ class WindowedMagGrayscale:
             self.last_error = "窗口化 Magnifier 不可用"
             return False
         if active:
+            self._invalidate_monitor_cache()
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 self._running = True
+                self._init_ok = False
                 self._ready_event.clear()
                 self._worker_thread = threading.Thread(
                     target=self._worker_loop,
@@ -686,9 +826,15 @@ class WindowedMagGrayscale:
                     name="colorink-region-mag",
                 )
                 self._worker_thread.start()
-                self._ready_event.wait(timeout=1.0)
-                if not self._init_ok:
-                    self._running = False
+                ready = self._ready_event.wait(timeout=1.0)
+                if not ready or not self._init_ok:
+                    with self._cond:
+                        self._running = False
+                        self._cond.notify_all()
+                    if not ready:
+                        self.last_error = "窗口化 Magnifier 工作线程初始化超时"
+                    elif not self.last_error:
+                        self.last_error = "窗口化 Magnifier 初始化失败"
                     return False
             with self._cond:
                 self._is_active = True
@@ -861,6 +1007,24 @@ class RegionGrayscaleController:
         self._mode = mode
         if self._dcomp.is_available:
             self._dcomp.set_mode(mode)
+        dcomp_only = mode not in ("oklch", "luma")
+        if dcomp_only and self._active_engine is self._mag and self._mag.is_active:
+            self._mag.set_active(False)
+            self._active_engine = None
+            msg = "当前检视滤镜模式仅支持 DComp 显存直通后端，Windows Magnifier 仅支持 Luma 灰度。"
+            if self._preferred_backend == "mag":
+                self.last_error = msg
+            elif self._dcomp.is_available:
+                self._dcomp.set_target(self._target)
+                self._sync_engine_regions(self._dcomp)
+                if self._dcomp.set_active(True, mode):
+                    self._active_engine = self._dcomp
+                    self.last_error = ""
+                    return
+                err = self._dcomp.last_error
+                self.last_error = f"{msg} ({err})" if err else msg
+            else:
+                self.last_error = msg
 
     @property
     def present_mode(self) -> str:

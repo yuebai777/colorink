@@ -332,12 +332,14 @@ class ColorWheelInteractionMixin:
         return Color.from_hue_edit(space, values, hue, current=current)
 
     def handle_hue_drag(self, px, py, cx, cy, *, snap_deg: float = 0.0):
-        self._invalidate_slice_caches()
         deg = math.degrees(math.atan2(cy - py, px - cx))
         flip = self.cfg.get("flipColorWheelHorizontally", False)
         hue = (150.0 - deg if flip else deg - 30.0) % 360.0
         if snap_deg > 0.0:
             hue = (round(hue / snap_deg) * snap_deg) % 360.0
+        prev_hue = self._drag_ring_hue
+        if prev_hue is None or abs(((hue - prev_hue + 180.0) % 360.0) - 180.0) > 1e-9:
+            self._invalidate_slice_caches()
         self._drag_ring_hue = hue
         if self.wheel_mode == "oklch-slice":
             hue = hsv_ring_oklch_hue(hue)

@@ -4,9 +4,13 @@ Extracted from ``ui.settings_sidebar``: CSP/SAI/UDM/PS/PhotoCraft/companion vers
 connection-status labels, diagnostics copy and bridge setup UIs.
 """
 
-from PyQt6.QtCore import Qt, QTimer
+import threading
+
+from PyQt6 import sip
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -22,6 +26,12 @@ from ui.settings.settings_helpers import (
     _CSP_VERSION_TIPS,
     NonScrollComboBox,
 )
+
+
+class _PsRestartSignals(QObject):
+    """Worker-to-GUI signal relay for non-blocking Photoshop restart."""
+
+    done = pyqtSignal(str)
 
 
 _SYNC_VERIFIED_VERSIONS = {
@@ -76,6 +86,8 @@ class SyncPanelMixin:
         self.row_udm_widget.setVisible(selected == "udm")
         self.row_ps_widget.setVisible(selected == "ps")
         self.row_companion_widget.setVisible(show_companion)
+        if hasattr(self, "cb_companion_auto_prompt"):
+            self.cb_companion_auto_prompt.setVisible(selected in ("auto", "companion", "csp"))
         self._refresh_csp_mode_tip(selected)
         if show_companion:
             self._refresh_companion_status()
@@ -516,6 +528,8 @@ class SyncPanelMixin:
     def _on_ps_restart(self):
         """Confirm, then restart the selected Photoshop instance so the
         deployed bridge script gets loaded."""
+        if getattr(self, "_ps_restarting", False):
+            return
         ps_sync = self._ps_sync()
         if ps_sync is None:
             return
@@ -534,25 +548,61 @@ class SyncPanelMixin:
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if ret != QMessageBox.StandardButton.Yes:
             return
-        import psutil as _psutil
-        import subprocess as _subprocess
-        try:
-            proc = _psutil.Process(target.pid)
-            proc.terminate()
+        self._ps_restarting = True
+        btn = getattr(self, "btn_ps_bridge_restart", None)
+        if btn is not None:
+            btn.setEnabled(False)
+
+        signals = _PsRestartSignals(self)
+        self._ps_restart_signals = signals
+
+        def _on_done(err_msg: str) -> None:
+            self._ps_restarting = False
+            self._ps_restart_signals = None
+            signals.deleteLater()
+            if sip.isdeleted(self):
+                return
+            b = getattr(self, "btn_ps_bridge_restart", None)
+            if b is not None and not sip.isdeleted(b):
+                b.setEnabled(True)
+            if err_msg:
+                QMessageBox.warning(self, i18n.tr("重启 Photoshop"), i18n.tr("启动失败：{e}", e=err_msg))
+                return
+            # The bridge script reports heartbeats a few seconds after startup.
+            QTimer.singleShot(8000, self._refresh_sync_status)
+
+        signals.done.connect(_on_done)
+        target_pid = target.pid
+        target_exe = target.exe_path
+
+        def _worker() -> None:
+            import psutil as _psutil
+            import subprocess as _subprocess
+
+            err = ""
             try:
-                proc.wait(timeout=8)
-            except _psutil.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
-        except (_psutil.NoSuchProcess, _psutil.AccessDenied):
-            pass
-        try:
-            _subprocess.Popen([target.exe_path])
-        except OSError as exc:
-            QMessageBox.warning(self, i18n.tr("重启 Photoshop"), i18n.tr("启动失败：{e}", e=exc))
-            return
-        # The bridge script reports heartbeats a few seconds after startup.
-        QTimer.singleShot(8000, self._refresh_sync_status)
+                proc = _psutil.Process(target_pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except _psutil.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            except (_psutil.NoSuchProcess, _psutil.AccessDenied):
+                pass
+            except Exception:
+                pass
+            try:
+                _subprocess.Popen([target_exe])
+            except OSError as exc:
+                err = str(exc)
+            try:
+                if not sip.isdeleted(signals):
+                    signals.done.emit(err)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="colorink-ps-restart", daemon=True).start()
 
     def _on_ps_bridge_remove(self):
         """Remove the deployed bridge extension from the green Photoshop.
@@ -591,7 +641,7 @@ class SyncPanelMixin:
                 maybe_pc = getattr(parent, "maybe_prompt_photocraft_bridge", None)
                 if callable(maybe_pc):
                     QTimer.singleShot(400, maybe_pc)
-        elif mode in ("companion", "csp"):
+        elif mode == "companion":
             parent = self._parent
             if parent is not None:
                 maybe_prompt = getattr(parent, "maybe_prompt_companion_connection", None)
@@ -633,7 +683,8 @@ class SyncPanelMixin:
             return
         c = self._parent.sync_thread.companion_sync
         connected = getattr(c, '_connected', False)
-        has_sess = bool(c._has_session()) if hasattr(c, '_has_session') else False
+        has_fn = getattr(c, "has_session", None) or getattr(c, "_has_session", None)
+        has_sess = bool(has_fn()) if callable(has_fn) else False
         needs_fn = getattr(c, "needs_reconnect", None)
         needs_reconn = bool(needs_fn()) if callable(needs_fn) else False
         if connected:
@@ -658,11 +709,14 @@ class SyncPanelMixin:
             self.btn_companion_reconnect.setText(i18n.tr("连接智能手机"))
             self.btn_companion_reconnect.setVisible(True)
             self.btn_companion_disconnect.setVisible(False)
+        if hasattr(self, "btn_companion_forget"):
+            self.btn_companion_forget.setVisible(has_sess)
 
     def _on_companion_reconnect(self):
         if self._parent is not None:
             c = getattr(getattr(self._parent, 'sync_thread', None), 'companion_sync', None)
-            has_sess = bool(c._has_session()) if (c is not None and hasattr(c, '_has_session')) else False
+            has_fn = (getattr(c, "has_session", None) or getattr(c, "_has_session", None)) if c is not None else None
+            has_sess = bool(has_fn()) if callable(has_fn) else False
             try:
                 self._parent._setup_companion_connection(reconnect_mode=has_sess, auto_prompt=False)
             except TypeError:
@@ -674,6 +728,42 @@ class SyncPanelMixin:
             if hasattr(self._parent, 'sync_thread'):
                 self._parent.sync_thread.companion_sync._disconnect()
             self._refresh_companion_status()
+
+    def _on_companion_forget(self):
+        parent = self._parent
+        if parent is None:
+            return
+        sync_thread = getattr(parent, "sync_thread", None)
+        if sync_thread is not None:
+            c = getattr(sync_thread, "companion_sync", None)
+            if c is not None:
+                clear_fn = getattr(c, "clear_session", None)
+                if callable(clear_fn):
+                    clear_fn()
+            reset_fn = getattr(sync_thread, "reset_companion_reconnect_state", None)
+            if callable(reset_fn):
+                reset_fn()
+        if hasattr(parent, "_companion_reconnect_pending"):
+            parent._companion_reconnect_pending = False
+        if hasattr(parent, "_companion_reconnect_prompted"):
+            parent._companion_reconnect_prompted = False
+        selected = (
+            self.combo_software.currentData() or "auto"
+            if hasattr(self, "combo_software")
+            else "auto"
+        )
+        if selected == "auto" and sync_thread is not None:
+            if getattr(sync_thread, "software_mode", None) == "companion":
+                from core.foreground import resolve_auto_sync_mode
+
+                fallback = resolve_auto_sync_mode("csp", has_companion_session=False) or "csp"
+                switch_fn = getattr(parent, "switch_sync_software_mode", None)
+                if callable(switch_fn):
+                    switch_fn(fallback)
+                elif hasattr(sync_thread, "set_software_mode"):
+                    sync_thread.set_software_mode(fallback)
+        self._refresh_companion_status()
+        self._refresh_sync_status()
 
     def _build_sync_page(self, page_sync):
         # ═══════════════════ Page 5: 同步 ═══════════════════
@@ -755,11 +845,28 @@ class SyncPanelMixin:
         self.btn_companion_reconnect.clicked.connect(self._on_companion_reconnect)
         self.btn_companion_disconnect = QPushButton(i18n.tr("断开"))
         self.btn_companion_disconnect.clicked.connect(self._on_companion_disconnect)
+        self.btn_companion_forget = QPushButton(i18n.tr("忘记配对"))
+        self.btn_companion_forget.setToolTip(
+            i18n.tr("清除已保存的 CSP 智能手机配对记录并断开连接")
+        )
+        self.btn_companion_forget.clicked.connect(self._on_companion_forget)
+        self.btn_companion_forget.setVisible(False)
         row_comp.addWidget(self.lbl_companion_status)
         row_comp.addStretch()
         row_comp.addWidget(self.btn_companion_reconnect)
         row_comp.addWidget(self.btn_companion_disconnect)
+        row_comp.addWidget(self.btn_companion_forget)
         cl_sync.addWidget(self.row_companion_widget)
+
+        self.cb_companion_auto_prompt = QCheckBox(i18n.tr("自动弹出 CSP 手机连接向导"))
+        self.cb_companion_auto_prompt.setToolTip(
+            i18n.tr(
+                "关闭后，启动软件或 CSP 手机连接断开时不再自动弹出连接向导；"
+                "需要时仍可在此页面手动点击连接。"
+            )
+        )
+        self.cb_companion_auto_prompt.stateChanged.connect(self.save_settings)
+        cl_sync.addWidget(self.cb_companion_auto_prompt)
 
         # CSP Version Container
         self.row_csp_widget = QWidget()

@@ -49,6 +49,16 @@ class SlotMixin:
             }
         return snapshots
 
+    def _record_resolve_failure(self) -> None:
+        self._resolve_fail_count = getattr(self, "_resolve_fail_count", 0) + 1
+        limit = getattr(self, "_RESOLVE_FAIL_LIMIT", 30)
+        if self._resolve_fail_count >= limit:
+            _log(
+                f"_resolve_space_addresses: {self._resolve_fail_count} consecutive failures "
+                "— dropping dead handle"
+            )
+            self._drop_connection()
+
     def _resolve_space_addresses(self) -> dict[str, tuple[int, ...]] | None:
         """Re-resolve the color slot pointer and build per-space address tuples.
 
@@ -78,6 +88,7 @@ class SlotMixin:
             pass
 
         if self.target is None:
+            self._record_resolve_failure()
             return None
 
         # Validate the cached target is still readable.
@@ -86,8 +97,10 @@ class SlotMixin:
         except Exception as exc:
             _log(f"_resolve_space_addresses: target 0x{self.target:X} unreadable: {exc}")
             self.target = None
+            self._record_resolve_failure()
             return None
 
+        self._resolve_fail_count = 0
         return {
             name: tuple(self.target + off for off in offsets)
             for name, offsets in self.space_offsets.items()
@@ -95,6 +108,8 @@ class SlotMixin:
 
     # ----- public color access -------------------------------------------
     def get_color(self) -> dict[str, int] | None:
+        if getattr(self, "unsupported_reason", ""):
+            return None
         if self.pm is None and not self.connect():
             return None
 
@@ -104,17 +119,23 @@ class SlotMixin:
             return None
 
         snapshots: dict[str, dict[str, Any]] = {}
-        for space_name, addresses in space_addrs.items():
-            raws = tuple(self._read_u32(addr) for addr in addresses)
-            snapshots[space_name] = {
-                "offsets": (
-                    tuple(addr - self.target for addr in addresses)
-                    if self.target is not None
-                    else addresses
-                ),
-                "raws": raws,
-                "values": decode_space_raws(space_name, raws),
-            }
+        try:
+            for space_name, addresses in space_addrs.items():
+                raws = tuple(self._read_u32(addr) for addr in addresses)
+                snapshots[space_name] = {
+                    "offsets": (
+                        tuple(addr - self.target for addr in addresses)
+                        if self.target is not None
+                        else addresses
+                    ),
+                    "raws": raws,
+                    "values": decode_space_raws(space_name, raws),
+                }
+        except Exception as exc:
+            _log(f"get_color: memory read failed: {exc}")
+            self.target = None
+            self._record_resolve_failure()
+            return None
 
         source_space, rgb, source_values = resolve_active_rgb(snapshots)
         if source_space == "hsv":
@@ -147,6 +168,8 @@ class SlotMixin:
 
         *transparent* is unsupported for u16x2_dup builds (4.x/5.0) and skipped.
         """
+        if getattr(self, "unsupported_reason", ""):
+            return False
         if self.pm is None and not self.connect():
             return False
 

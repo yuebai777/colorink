@@ -743,15 +743,41 @@ class ColorMixerWidget(QWidget):
         if cached is not None and cached[0] == key:
             return cached[1]
 
-        img = QImage(width_px, 1, QImage.Format.Format_RGB32)
+        buf = bytearray(width_px * 3)
         denom = max(1, width_px - 1)
+        space = self._color_space
         for px in range(width_px):
-            t = px / denom
-            rf, gf, bf = mix_colors_rgb_float(left_c, right_c, t, self._color_space)
-            img.setPixel(px, 0, QColor(_clamp_byte(rf), _clamp_byte(gf), _clamp_byte(bf)).rgb())
+            rf, gf, bf = mix_colors_rgb_float(left_c, right_c, px / denom, space)
+            off = px * 3
+            buf[off] = _clamp_byte(rf)
+            buf[off + 1] = _clamp_byte(gf)
+            buf[off + 2] = _clamp_byte(bf)
 
+        img = QImage(bytes(buf), width_px, 1, width_px * 3, QImage.Format.Format_RGB888).copy()
         self._bar_cache[row_idx] = (key, img)
         return img
+
+    def _stepped_row_colors(self, row_idx: int) -> list[QColor]:
+        n = self._steps
+        left_c, right_c = self._pairs[row_idx]
+        key = (left_c, right_c, self._color_space, n)
+        cache = getattr(self, "_stepped_cache", None)
+        if cache is None:
+            cache = self._stepped_cache = {}
+        cached = cache.get(row_idx)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        denom = max(1, n - 1)
+        colors = []
+        for k in range(n):
+            rf, gf, bf = mix_colors_rgb_float(left_c, right_c, k / denom, self._color_space)
+            colors.append(QColor(_clamp_byte(rf), _clamp_byte(gf), _clamp_byte(bf)))
+        cache[row_idx] = (key, colors)
+        return colors
+
+    def _row_update_rect(self, row_idx: int) -> QRect:
+        outer, _, _, _ = self._row_rects(row_idx)
+        return outer.adjusted(-2, -2, 2, 2)
 
     # ───────────────────────────── mouse events ─────────────────────────────
 
@@ -776,8 +802,15 @@ class ColorMixerWidget(QWidget):
                 x = pos.x() if hasattr(pos, "x") else float(pos[0])
                 new_hover = (hit[1], self._step_index_at_x(hit[2], x))
         if new_hover != self._hover_step:
+            old_hover = self._hover_step
             self._hover_step = new_hover
-            self.update()
+            rows_to_update: list[int] = []
+            if old_hover is not None and 0 <= old_hover[0] < self._rows:
+                rows_to_update.append(old_hover[0])
+            if new_hover is not None and 0 <= new_hover[0] < self._rows and new_hover[0] not in rows_to_update:
+                rows_to_update.append(new_hover[0])
+            for r_idx in rows_to_update:
+                self.update(self._row_update_rect(r_idx))
 
     def _pick_at(self, row_idx: int, x: float) -> None:
         ring_frac, step_idx, (rf, gf, bf) = self._sample_row_at_x(row_idx, x)
@@ -823,9 +856,19 @@ class ColorMixerWidget(QWidget):
         if self._dragging_row < 0:
             self.unsetCursor()
             if self._hover_step is not None:
+                old_row = self._hover_step[0]
                 self._hover_step = None
-                self.update()
+                if 0 <= old_row < self._rows:
+                    self.update(self._row_update_rect(old_row))
+                else:
+                    self.update()
         super().leaveEvent(event)
+
+    def hideEvent(self, event) -> None:
+        if self._dragging_row >= 0:
+            self._dragging_row = -1
+            self.interactionFinished.emit()
+        super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -933,12 +976,12 @@ class ColorMixerWidget(QWidget):
         if seam_col.alpha() == 0:
             seam_col = _SEAM_COLOR
 
+        colors = self._stepped_row_colors(row_idx)
         painter.setPen(Qt.PenStyle.NoPen)
         for k in range(n):
             cx0, cx1 = edges[k], edges[k + 1]
             cw = max(1, cx1 - cx0)
-            rf, gf, bf = mix_colors_rgb_float(left_c, right_c, k / (n - 1), self._color_space)
-            painter.setBrush(QColor(_clamp_byte(rf), _clamp_byte(gf), _clamp_byte(bf)))
+            painter.setBrush(colors[k])
             painter.drawRect(QRectF(cx0, by0, cw, bh))
             # 1 physical-px vertical separator between adjacent step cells.
             if k < n - 1 and cw >= 2:

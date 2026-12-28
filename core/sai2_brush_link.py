@@ -178,18 +178,19 @@ def _find_process(name: str) -> int | None:
 
     pid: int | None = None
     fallback_pid: int | None = None
-    if _kernel32.Process32First(snapshot, ctypes.byref(pe)):
-        while True:
-            exe_lower = pe.szExeFile.lower()
-            if exe_lower == name_lower:
-                pid = pe.th32ProcessID
-                break
-            if fallback_pid is None and exe_lower.startswith(b"sai2") and exe_lower.endswith(b".exe"):
-                fallback_pid = pe.th32ProcessID
-            if not _kernel32.Process32Next(snapshot, ctypes.byref(pe)):
-                break
-
-    _kernel32.CloseHandle(snapshot)
+    try:
+        if _kernel32.Process32First(snapshot, ctypes.byref(pe)):
+            while True:
+                exe_lower = pe.szExeFile.lower()
+                if exe_lower == name_lower:
+                    pid = pe.th32ProcessID
+                    break
+                if fallback_pid is None and exe_lower.startswith(b"sai2") and exe_lower.endswith(b".exe"):
+                    fallback_pid = pe.th32ProcessID
+                if not _kernel32.Process32Next(snapshot, ctypes.byref(pe)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snapshot)
     return pid if pid is not None else fallback_pid
 
 
@@ -207,21 +208,22 @@ def _get_module_info(pid: int, module_name: str) -> tuple[int | None, int | None
     mod_size: int | None = None
     first_base: int | None = None
     first_size: int | None = None
-    if _kernel32.Module32First(snapshot, ctypes.byref(me)):
-        while True:
-            cand_base = ctypes.cast(me.modBaseAddr, ctypes.c_void_p).value
-            cand_size = me.modBaseSize
-            if first_base is None:
-                first_base, first_size = cand_base, cand_size
-            mod_lower = me.szModule.lower()
-            if mod_lower == name_lower or (mod_lower.startswith(b"sai2") and mod_lower.endswith(b".exe")):
-                base_addr = cand_base
-                mod_size = cand_size
-                break
-            if not _kernel32.Module32Next(snapshot, ctypes.byref(me)):
-                break
-
-    _kernel32.CloseHandle(snapshot)
+    try:
+        if _kernel32.Module32First(snapshot, ctypes.byref(me)):
+            while True:
+                cand_base = ctypes.cast(me.modBaseAddr, ctypes.c_void_p).value
+                cand_size = me.modBaseSize
+                if first_base is None:
+                    first_base, first_size = cand_base, cand_size
+                mod_lower = me.szModule.lower()
+                if mod_lower == name_lower or (mod_lower.startswith(b"sai2") and mod_lower.endswith(b".exe")):
+                    base_addr = cand_base
+                    mod_size = cand_size
+                    break
+                if not _kernel32.Module32Next(snapshot, ctypes.byref(me)):
+                    break
+    finally:
+        _kernel32.CloseHandle(snapshot)
     if base_addr is None and first_base is not None:
         return first_base, first_size
     return base_addr, mod_size
@@ -1065,9 +1067,23 @@ class SAI2Sync:
         if fallback is not None:
             return fallback
 
+        def _plausible_bgra_pair(addr: int) -> bool:
+            raw = _read_memory(handle, addr, 8)
+            if not raw or len(raw) < 3:
+                return False
+            if len(raw) >= 8:
+                # Reject zeroed .bss or non-BGRA machine code: SAI2's BGRA colour
+                # slots carry alpha 0xFF (opaque) or 0x00 (transparent), and at least
+                # one byte in the 8-byte main+sub pair must be non-zero (opaque alpha).
+                if raw == b"\x00" * 8:
+                    return False
+                return raw[3] in (0x00, 0xFF) and raw[7] in (0x00, 0xFF)
+            # Legacy 3-byte stubs (ReadProcessMemory returns either 8 bytes or None on Windows).
+            return len(raw) == 3
+
         if not self._auto_version and self.version in KNOWN_OFFSETS:
             color_addr = base + KNOWN_OFFSETS[self.version]
-            if color_addr not in seen and _read_memory(handle, color_addr, 3):
+            if color_addr not in seen and _plausible_bgra_pair(color_addr):
                 _log(f"Using fixed offset {self.version} -> 0x{color_addr:X}")
                 return color_addr, f"offset:{self.version}"
 
@@ -1076,7 +1092,7 @@ class SAI2Sync:
             if color_addr in seen:
                 continue
             seen.add(color_addr)
-            if _read_memory(handle, color_addr, 3):
+            if _plausible_bgra_pair(color_addr):
                 _log(f"Using fixed offset {name} -> 0x{color_addr:X}")
                 return color_addr, f"offset:{name}"
         return None
@@ -1480,6 +1496,27 @@ class SAI2Sync:
             except Exception:
                 pass
         return ok
+
+    def status_lite(self) -> dict[str, object]:
+        """Non-blocking snapshot safe for UI/diagnostics — never connects or reads memory."""
+        connected = self._handle is not None and self._color_addr is not None
+        layout = self.layout if connected else None
+        return {
+            "connected": connected,
+            "pid": self._pid if connected else None,
+            "colorAddr": f"0x{self._color_addr:X}" if connected and self._color_addr else None,
+            "subAddr": (
+                f"0x{layout.sub_addr:X}"
+                if connected and layout is not None and layout.sub_addr is not None
+                else None
+            ),
+            "capabilities": (
+                layout.capabilities() if connected and layout is not None else []
+            ),
+            "version": self.version,
+            "reason": "ok" if connected else (self.last_error or "unknown"),
+            "resolvedBy": self.resolve_method if connected else None,
+        }
 
     def status(self) -> dict[str, object]:
         if not self._handle or not self._color_addr:

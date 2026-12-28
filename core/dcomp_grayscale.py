@@ -7,9 +7,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 import weakref
 from pathlib import Path
+
+if sys.platform == "win32":
+    from ctypes import wintypes as _wintypes
+else:
+    _wintypes = None
 
 
 class _RegionRect(ctypes.Structure):
@@ -19,6 +25,310 @@ class _RegionRect(ctypes.Structure):
         ("w", ctypes.c_int),
         ("h", ctypes.c_int),
     ]
+
+
+_TRAILING_DIGITS_RE = re.compile(r"(\d+)$")
+_QUERY_DLL_CACHE: object = None
+_QUERY_DLL_CHECKED: bool = False
+
+
+def _natural_display_number(device_name: str) -> int:
+    match = _TRAILING_DIGITS_RE.search((device_name or "").strip())
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            pass
+    return 0xFFFFFFFF
+
+
+def _canonical_monitor_sort_key(
+    rect: tuple[int, int, int, int],
+    device_name: str = "",
+    *,
+    is_primary: bool | None = None,
+) -> tuple[bool, int, str, int, int]:
+    """Canonical display order matching ``native_dcomp::canonical_output_sort_key``."""
+    primary = is_primary if is_primary is not None else (rect[0] == 0 and rect[1] == 0)
+    dev = (device_name or "").strip()
+    return (not primary, _natural_display_number(dev), dev.upper(), int(rect[0]), int(rect[1]))
+
+
+def _query_display_friendly_names() -> dict[str, str]:
+    """Map active Win32 GDI display names (``\\\\.\\DISPLAYx``) to EDID monitor names."""
+    if sys.platform != "win32" or _wintypes is None:
+        return {}
+    try:
+        wt = _wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        QDC_ONLY_ACTIVE_PATHS = 2
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wt.DWORD), ("HighPart", wt.LONG)]
+
+        class _PATH_SOURCE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _LUID),
+                ("id", wt.UINT),
+                ("modeInfoIdx", wt.UINT),
+                ("statusFlags", wt.UINT),
+            ]
+
+        class _RATIONAL(ctypes.Structure):
+            _fields_ = [("Numerator", wt.UINT), ("Denominator", wt.UINT)]
+
+        class _PATH_TARGET_INFO(ctypes.Structure):
+            _fields_ = [
+                ("adapterId", _LUID),
+                ("id", wt.UINT),
+                ("modeInfoIdx", wt.UINT),
+                ("outputTechnology", wt.UINT),
+                ("rotation", wt.UINT),
+                ("scaling", wt.UINT),
+                ("refreshRate", _RATIONAL),
+                ("scanLineOrdering", wt.UINT),
+                ("targetAvailable", wt.BOOL),
+                ("statusFlags", wt.UINT),
+            ]
+
+        class _PATH_INFO(ctypes.Structure):
+            _fields_ = [
+                ("sourceInfo", _PATH_SOURCE_INFO),
+                ("targetInfo", _PATH_TARGET_INFO),
+                ("flags", wt.UINT),
+            ]
+
+        class _MODE_INFO(ctypes.Structure):
+            _fields_ = [
+                ("infoType", wt.UINT),
+                ("id", wt.UINT),
+                ("adapterId", _LUID),
+                ("pad", ctypes.c_byte * 48),
+            ]
+
+        class _DEVICE_INFO_HEADER(ctypes.Structure):
+            _fields_ = [
+                ("type", wt.UINT),
+                ("size", wt.UINT),
+                ("adapterId", _LUID),
+                ("id", wt.UINT),
+            ]
+
+        class _SOURCE_DEVICE_NAME(ctypes.Structure):
+            _fields_ = [
+                ("header", _DEVICE_INFO_HEADER),
+                ("viewGdiDeviceName", wt.WCHAR * 32),
+            ]
+
+        class _TARGET_DEVICE_NAME(ctypes.Structure):
+            _fields_ = [
+                ("header", _DEVICE_INFO_HEADER),
+                ("flags", wt.UINT),
+                ("outputTechnology", wt.UINT),
+                ("edidManufactureId", wt.WORD),
+                ("edidProductCodeId", wt.WORD),
+                ("connectorInstance", wt.UINT),
+                ("monitorFriendlyDeviceName", wt.WCHAR * 64),
+                ("monitorDevicePath", wt.WCHAR * 128),
+            ]
+
+        u32.GetDisplayConfigBufferSizes.argtypes = (
+            wt.UINT, ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.UINT),
+        )
+        u32.GetDisplayConfigBufferSizes.restype = wt.LONG
+        u32.QueryDisplayConfig.argtypes = (
+            wt.UINT,
+            ctypes.POINTER(wt.UINT),
+            ctypes.c_void_p,
+            ctypes.POINTER(wt.UINT),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        )
+        u32.QueryDisplayConfig.restype = wt.LONG
+        u32.DisplayConfigGetDeviceInfo.argtypes = (ctypes.c_void_p,)
+        u32.DisplayConfigGetDeviceInfo.restype = wt.LONG
+
+        num_paths = wt.UINT(0)
+        num_modes = wt.UINT(0)
+        if u32.GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        ) != 0 or num_paths.value == 0:
+            return {}
+
+        paths = (_PATH_INFO * num_paths.value)()
+        modes = (_MODE_INFO * max(1, num_modes.value))()
+        if u32.QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(num_paths),
+            paths,
+            ctypes.byref(num_modes),
+            modes,
+            None,
+        ) != 0:
+            return {}
+
+        mapping: dict[str, str] = {}
+        for i in range(num_paths.value):
+            p = paths[i]
+            src = _SOURCE_DEVICE_NAME()
+            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            src.header.size = ctypes.sizeof(src)
+            src.header.adapterId = p.sourceInfo.adapterId
+            src.header.id = p.sourceInfo.id
+            if u32.DisplayConfigGetDeviceInfo(ctypes.byref(src)) != 0:
+                continue
+            gdi = (src.viewGdiDeviceName or "").strip()
+            if not gdi:
+                continue
+
+            tgt = _TARGET_DEVICE_NAME()
+            tgt.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+            tgt.header.size = ctypes.sizeof(tgt)
+            tgt.header.adapterId = p.targetInfo.adapterId
+            tgt.header.id = p.targetInfo.id
+            if u32.DisplayConfigGetDeviceInfo(ctypes.byref(tgt)) != 0:
+                continue
+            friendly = (tgt.monitorFriendlyDeviceName or "").strip()
+            if friendly and gdi.upper() not in mapping:
+                mapping[gdi.upper()] = friendly
+        return mapping
+    except Exception:
+        return {}
+
+
+def _configure_screen_query_exports(dll) -> None:
+    if hasattr(dll, "dcomp_filter_get_screen_count"):
+        dll.dcomp_filter_get_screen_count.argtypes = []
+        dll.dcomp_filter_get_screen_count.restype = ctypes.c_int
+    if hasattr(dll, "dcomp_filter_get_screen_info"):
+        dll.dcomp_filter_get_screen_info.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(_RegionRect),
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        dll.dcomp_filter_get_screen_info.restype = ctypes.c_bool
+
+
+def _get_query_dll():
+    """Return a lightweight handle to dcomp_filter.dll for read-only screen queries."""
+    global _QUERY_DLL_CACHE, _QUERY_DLL_CHECKED
+    if _QUERY_DLL_CACHE is not None:
+        return _QUERY_DLL_CACHE
+    if _QUERY_DLL_CHECKED:
+        return None
+    _QUERY_DLL_CHECKED = True
+    if sys.platform != "win32":
+        return None
+    dll_path = DCompGrayscaleController._find_dll()
+    if not dll_path:
+        return None
+    try:
+        dll = ctypes.CDLL(dll_path)
+        _configure_screen_query_exports(dll)
+        _QUERY_DLL_CACHE = dll
+        return dll
+    except Exception:
+        return None
+
+
+def _friendly_label_for_device(device_name: str, friendly_map: dict[str, str], index: int) -> str:
+    dev = (device_name or "").strip()
+    if dev:
+        hit = friendly_map.get(dev.upper()) or friendly_map.get(dev)
+        if hit:
+            return hit
+        stripped = dev.replace("\\\\.\\", "").strip()
+        if stripped:
+            return stripped
+    return f"DISPLAY{index + 1}"
+
+
+def _enumerate_win32_screens(friendly_map: dict[str, str]) -> list[dict]:
+    """Enumerate monitors via Win32 in the exact same canonical order as native_dcomp."""
+    if sys.platform != "win32":
+        return []
+    rows: list[tuple[tuple[int, int, int, int], str, bool]] = []
+    try:
+        import win32api
+        for hmon, _hdc, _rect in win32api.EnumDisplayMonitors():
+            info = win32api.GetMonitorInfo(hmon)
+            mon = info.get("Monitor")
+            if not mon or len(mon) != 4:
+                continue
+            ml, mt, mr, mb = (int(v) for v in mon)
+            if mr <= ml or mb <= mt:
+                continue
+            rect = (ml, mt, mr - ml, mb - mt)
+            dev = str(info.get("Device") or "").strip()
+            flags = int(info.get("Flags", 0))
+            is_primary = bool(flags & 1) if flags else (ml == 0 and mt == 0)
+            rows.append((rect, dev, is_primary))
+    except Exception:
+        return []
+
+    if not rows:
+        return []
+    rows.sort(key=lambda item: _canonical_monitor_sort_key(item[0], item[1], is_primary=item[2]))
+    out: list[dict] = []
+    for i, (rect, dev, _primary) in enumerate(rows):
+        out.append({
+            "index": i,
+            "device": dev,
+            "name": _friendly_label_for_device(dev, friendly_map, i),
+            "rect": rect,
+        })
+    return out
+
+
+def enumerate_native_screens(dll=None) -> list[dict]:
+    """Return screens in the exact canonical index order used by ``dcomp_filter_set_target``."""
+    friendly_map = _query_display_friendly_names()
+    target_dll = dll if dll is not None else _get_query_dll()
+    if (
+        target_dll is not None
+        and hasattr(target_dll, "dcomp_filter_get_screen_count")
+        and hasattr(target_dll, "dcomp_filter_get_screen_info")
+    ):
+        try:
+            count = int(target_dll.dcomp_filter_get_screen_count())
+            if count > 0:
+                screens: list[dict] = []
+                for i in range(count):
+                    rect = _RegionRect()
+                    name_buf = ctypes.create_unicode_buffer(64)
+                    if not target_dll.dcomp_filter_get_screen_info(
+                        i, ctypes.byref(rect), name_buf, len(name_buf)
+                    ):
+                        break
+                    dev = (name_buf.value or "").strip()
+                    screens.append({
+                        "index": i,
+                        "device": dev,
+                        "name": _friendly_label_for_device(dev, friendly_map, i),
+                        "rect": (int(rect.x), int(rect.y), int(rect.w), int(rect.h)),
+                    })
+                if screens:
+                    return screens
+        except Exception:
+            pass
+
+    return _enumerate_win32_screens(friendly_map)
+
+
+def _format_qt_screens(app) -> list[str]:
+    screens = ["all"]
+    for i, screen in enumerate(app.screens()):
+        geo = screen.geometry()
+        dpr = screen.devicePixelRatio()
+        name = screen.name().replace("\\\\.\\", "")
+        pw = int(round(geo.width() * dpr))
+        ph = int(round(geo.height() * dpr))
+        screens.append(f"{i}: {name} ({pw}x{ph})")
+    return screens
 
 
 def _parse_region_rect(
@@ -211,6 +521,8 @@ class DCompGrayscaleController:
                 ctypes.c_int,
             ]
             dll.dcomp_filter_set_regions.restype = ctypes.c_bool
+
+        _configure_screen_query_exports(dll)
 
         self._dll = dll
 
@@ -422,10 +734,10 @@ class DCompGrayscaleController:
         """清除所有自定义区域，恢复默认最大化无边框窗口."""
         return self.set_regions([])
 
-    def _sync_region(self) -> bool:
+    def _sync_region(self, *, force: bool = False) -> bool:
         if not self._dll:
             return False
-        if self._is_owned_by_other():
+        if not force and self._is_owned_by_other():
             return True
         regions = self.regions
         try:
@@ -444,24 +756,46 @@ class DCompGrayscaleController:
             self.last_error = f"设置灰度区域失败: {exc}"
             return False
 
+    def _apply_dll_params(self) -> None:
+        """Push this controller's mode, present mode, target, and region to the DLL."""
+        if not self._dll:
+            return
+        mode_code = INSPECTION_MODE_CODES.get(self._mode, 0)
+        self._dll.dcomp_filter_set_mode(mode_code)
+        self._sync_present_mode()
+        self._dll.dcomp_filter_set_target(self._target_index)
+        self._sync_region(force=True)
+
     @staticmethod
     def available_screens() -> list[str]:
-        screens = ["all"]
+        try:
+            from PyQt6.QtGui import QGuiApplication
+            app = QGuiApplication.instance()
+            # Honor synthetic QGuiApplication subclasses injected in unit tests.
+            if (
+                app is not None
+                and isinstance(app, QGuiApplication)
+                and not type(app).__module__.startswith("PyQt6.")
+            ):
+                return _format_qt_screens(app)
+        except Exception:
+            app = None
+
+        native_screens = enumerate_native_screens()
+        if native_screens:
+            return ["all"] + [
+                f"{s['index']}: {s['name']} ({s['rect'][2]}x{s['rect'][3]})"
+                for s in native_screens
+            ]
+
         try:
             from PyQt6.QtGui import QGuiApplication
             app = QGuiApplication.instance()
             if isinstance(app, QGuiApplication):
-                for i, screen in enumerate(app.screens()):
-                    geo = screen.geometry()
-                    dpr = screen.devicePixelRatio()
-                    name = screen.name().replace("\\\\.\\", "")
-                    pw = int(geo.width() * dpr)
-                    ph = int(geo.height() * dpr)
-                    screens.append(f"{i}: {name} ({pw}x{ph})")
-                return screens
+                return _format_qt_screens(app)
         except Exception:
             pass
-        return screens
+        return ["all"]
 
     def set_active(self, active: bool, mode: str | None = None) -> bool:
         if mode is not None:
@@ -473,18 +807,34 @@ class DCompGrayscaleController:
 
         try:
             if active:
-                # Transfer shared-DLL ownership to this controller before pushing parameters
                 prev_ref = DCompGrayscaleController._active_owner
                 prev_owner = prev_ref() if prev_ref is not None else None
-                if prev_owner is not None and prev_owner is not self:
-                    prev_owner._session_claimed = False
-                self._session_claimed = True
-                DCompGrayscaleController._active_owner = weakref.ref(self)
+                prev_owner_live = False
+                if (
+                    prev_owner is not None
+                    and prev_owner is not self
+                    and getattr(prev_owner, "_session_claimed", False)
+                    and prev_owner._dll is not None
+                ):
+                    try:
+                        prev_owner_live = bool(prev_owner._dll.dcomp_filter_is_active())
+                    except Exception:
+                        prev_owner_live = False
 
-                # 激活前确保同步当前模式、屏幕和区域设置
-                mode_code = INSPECTION_MODE_CODES.get(self._mode, 0)
+                def _rollback_failed_activation() -> None:
+                    if prev_owner_live and prev_owner is not None:
+                        try:
+                            prev_owner._apply_dll_params()
+                        except Exception:
+                            pass
+                    else:
+                        self._release_ownership()
+
+                # Only allow destructive cleanup/re-init recovery when no other
+                # controller currently owns a live shared-DLL session.
                 can_recover = (
-                    hasattr(self._dll, "dcomp_filter_cleanup")
+                    not prev_owner_live
+                    and hasattr(self._dll, "dcomp_filter_cleanup")
                     and hasattr(self._dll, "dcomp_filter_init")
                 )
                 import time
@@ -501,14 +851,11 @@ class DCompGrayscaleController:
                         except Exception:
                             pass
                         if not bool(self._dll.dcomp_filter_init()):
-                            self._release_ownership()
+                            _rollback_failed_activation()
                             self.last_error = "DComp 渲染设备恢复初始化失败"
                             return False
 
-                    self._dll.dcomp_filter_set_mode(mode_code)
-                    self._sync_present_mode()
-                    self._dll.dcomp_filter_set_target(self._target_index)
-                    self._sync_region()
+                    self._apply_dll_params()
 
                     initial_stats = self.get_stats()
                     initial_presents = initial_stats.get("present_frames", 0)
@@ -521,14 +868,12 @@ class DCompGrayscaleController:
                         err_code = self.get_last_error_code()
                         if attempt == 0 and can_recover and err_code not in _NON_RETRYABLE_DCOMP_ERRORS:
                             continue
-                        self._release_ownership()
+                        _rollback_failed_activation()
                         self.last_error = _DCOMP_ERROR_MESSAGES.get(
                             err_code, "激活 DComp 灰度滤镜失败"
                         )
                         return False
-                    self._dll.dcomp_filter_set_target(self._target_index)
-                    self._dll.dcomp_filter_set_mode(mode_code)
-                    self._sync_region()
+                    self._apply_dll_params()
 
                     # 快速验证后台抓取与呈现是否健康：避免静态超时或呈现失败被误判为成功
                     t0 = time.monotonic()
@@ -577,9 +922,22 @@ class DCompGrayscaleController:
                                 if unhealthy_early
                                 else "DComp 屏幕捕获异常，已停止滤镜"
                             )
-                        self.set_active(False)
+                        if prev_owner_live and not dll_inactive:
+                            _rollback_failed_activation()
+                        else:
+                            self._release_ownership()
+                            try:
+                                self._dll.dcomp_filter_set_active(False)
+                            except Exception:
+                                pass
                         return False
 
+                    # Activation succeeded and passed health verification — only
+                    # now transfer shared-DLL ownership from the previous owner.
+                    if prev_owner is not None and prev_owner is not self:
+                        prev_owner._session_claimed = False
+                    self._session_claimed = True
+                    DCompGrayscaleController._active_owner = weakref.ref(self)
                     return True
             else:
                 if self._is_owned_by_other():

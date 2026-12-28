@@ -11,6 +11,7 @@
 
 import json
 import os
+import tempfile
 import time
 
 CRASH_MARKER_NAME = "crash-marker.json"
@@ -45,8 +46,21 @@ def write_crash_marker(traceback_text: str, user_data_dir: str | None = None,
         "traceback": traceback_text or "",
         "log_path": log_path,
     }
-    with open(os.path.join(d, CRASH_MARKER_NAME), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    target = os.path.join(d, CRASH_MARKER_NAME)
+    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=CRASH_MARKER_NAME + ".", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
     return data
 
 
@@ -91,5 +105,6 @@ def detect_previous_crash(user_data_dir: str | None = None, now: float | None = 
         return data
     now = time.time() if now is None else float(now)
     if now - ts > max_age_seconds:
+        clear_crash_marker(user_data_dir)
         return None
     return data

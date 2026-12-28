@@ -146,6 +146,13 @@ class UpdatePanelMixin:
         ``flavor`` selects which build to download: ``"installer"``,
         ``"onefile"``, or ``"onedir"``. It defaults to the currently running build.
         """
+        existing = getattr(self, "_download_worker", None)
+        if existing is not None:
+            try:
+                if existing.isRunning():
+                    return
+            except RuntimeError:
+                pass
         flavor = flavor or updater.build_flavor(sys.executable)
         asset = updater.find_installer_asset(result.get("assets", []), flavor=flavor)
         if asset is None:
@@ -284,7 +291,15 @@ class UpdatePanelMixin:
             else:
                 launched = updater.launch_self_replace(path, sys.executable)
             if launched:
+                import logging as _logging
+                for _name in ("colorink", ""):
+                    for _h in list(_logging.getLogger(_name).handlers):
+                        try:
+                            _h.flush()
+                        except Exception:
+                            pass
                 os._exit(0)
+                return
             os.startfile(path)
         elif clicked is folder_btn:
             os.startfile(os.path.dirname(path))

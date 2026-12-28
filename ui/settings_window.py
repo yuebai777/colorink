@@ -210,7 +210,7 @@ class SettingsWindow(QDialog):
 
         from ui.dialog_theme import dialog_qss
 
-        self.setStyleSheet(f"""
+        css = f"""
             SettingsWindow {{
                 background-color: {bar_bg};
             }}
@@ -220,7 +220,10 @@ class SettingsWindow(QDialog):
                 font-size: {font_size}px;
             }}
             {dialog_qss(bg=bg, bar_bg=bar_bg, accent=c["accent"], font_size=max(12, font_size + 1))}
-        """)
+        """
+        if getattr(self, "_applied_window_css", None) != css:
+            self._applied_window_css = css
+            self.setStyleSheet(css)
         self._title_bar.apply_theme(bg, text, border, bar_bg)
 
     # ── Positioning ───────────────────────────────────────────────────────
@@ -254,9 +257,19 @@ class SettingsWindow(QDialog):
         if mw.isVisible():
             target_x, target_y = self._compute_pos_near_main_window()
         else:
-            # Main window hidden — keep current position
+            # Main window hidden — keep current position, clamped to an online screen.
             target_x = self.x()
             target_y = self.y()
+            try:
+                screen = QApplication.screenAt(QPoint(target_x, target_y))
+                if screen is None:
+                    screen = QApplication.primaryScreen()
+            except Exception:
+                screen = QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                target_x = max(avail.left(), min(target_x, avail.right() - self.width()))
+                target_y = max(avail.top(), min(target_y, avail.bottom() - self.height()))
 
         self.move(target_x, target_y)
         self._apply_fixed_size()
@@ -308,7 +321,7 @@ class _TitleBar(QWidget):
     def apply_theme(self, bg: str, text: str, border: str, bar_bg: str):
         tc = QColor(text)
         divider = f"rgba({tc.red()},{tc.green()},{tc.blue()},0.14)"
-        self.setStyleSheet(f"""
+        css = f"""
             _TitleBar {{
                 background-color: {bar_bg};
                 border-bottom: 1px solid {divider};
@@ -332,7 +345,10 @@ class _TitleBar(QWidget):
             QPushButton#SettingsCloseButton:pressed {{
                 background-color: #cc4040;
             }}
-        """)
+        """
+        if getattr(self, "_applied_tb_css", None) != css:
+            self._applied_tb_css = css
+            self.setStyleSheet(css)
 
     def mousePressEvent(self, a0):
         if a0 is None:

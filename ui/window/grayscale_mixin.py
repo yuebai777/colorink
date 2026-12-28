@@ -78,8 +78,7 @@ class GrayscaleMixin:
             if not self.grayscale_overlay.set_active(True):
                 err = getattr(self.grayscale_overlay, "last_error", "")
                 if err:
-                    from PyQt6.QtWidgets import QMessageBox
-                    QMessageBox.warning(self, "灰度滤镜", err)
+                    self._warn_grayscale("灰度滤镜", err)
         region_ctrl = getattr(self, "region_grayscale_overlay", None)
         if region_ctrl is not None:
             from core.region_grayscale import (
@@ -182,13 +181,39 @@ class GrayscaleMixin:
         finally:
             self._grayscale_toggling = False
 
-    def _warn_grayscale(self, title: str, message: str) -> None:
-        from PyQt6.QtWidgets import QMessageBox, QWidget
+    def _is_visible_on_active_screen(self) -> bool:
+        from PyQt6.QtWidgets import QApplication, QWidget
 
-        if isinstance(self, QWidget):
+        if not isinstance(self, QWidget):
+            return False
+        if not self.isVisible() or self.isMinimized():
+            return False
+        screens = QApplication.screens()
+        if screens:
+            rect = self.frameGeometry()
+            if not rect.isValid() or rect.isEmpty():
+                rect = self.geometry()
+            if not any(screen.geometry().intersects(rect) for screen in screens):
+                return False
+        return True
+
+    def _warn_grayscale(self, title: str, message: str) -> None:
+        from PyQt6.QtWidgets import QMessageBox, QSystemTrayIcon
+
+        if self._is_visible_on_active_screen():
             QMessageBox.warning(self, title, message)
-        else:
-            _logger.warning("%s: %s", title, message)
+            return
+        _logger.warning("%s: %s", title, message)
+        tray = getattr(self, "tray_icon", None)
+        show_msg = getattr(tray, "showMessage", None)
+        if callable(show_msg):
+            try:
+                if not isinstance(tray, QSystemTrayIcon) or (
+                    QSystemTrayIcon.isSystemTrayAvailable() and tray.isVisible()
+                ):
+                    show_msg(title, message, QSystemTrayIcon.MessageIcon.Warning, 6000)
+            except Exception:
+                pass
 
     def _sync_sidebar_grayscale_mode_combo(self, scope: str, mode: str) -> None:
         sidebar = getattr(self, "settings_sidebar", None)
@@ -419,13 +444,11 @@ class GrayscaleMixin:
                 region_ctrl.set_regions(active_region_tuples(entries))
             ok = region_ctrl.toggle()
             if not ok and region_ctrl.last_error:
-                from PyQt6.QtWidgets import QMessageBox
-                QMessageBox.warning(self, "区域灰度滤镜", region_ctrl.last_error)
+                self._warn_grayscale("区域灰度滤镜", region_ctrl.last_error)
             self._sync_sidebar_grayscale_ui()
             return ok
         except Exception as exc:
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "区域灰度滤镜", f"切换区域灰度失败: {exc}")
+            self._warn_grayscale("区域灰度滤镜", f"切换区域灰度失败: {exc}")
             self._sync_sidebar_grayscale_ui()
             return False
         finally:
@@ -456,8 +479,7 @@ class GrayscaleMixin:
                 if not region_ctrl.set_active(True):
                     err = getattr(region_ctrl, "last_error", "")
                     if err:
-                        from PyQt6.QtWidgets import QMessageBox
-                        QMessageBox.warning(self, "区域灰度滤镜", err)
+                        self._warn_grayscale("区域灰度滤镜", err)
         elif activate_region is None:
             if resume == "region":
                 region_ctrl = getattr(self, "region_grayscale_overlay", None)
@@ -465,8 +487,7 @@ class GrayscaleMixin:
                     if not region_ctrl.set_active(True):
                         err = getattr(region_ctrl, "last_error", "")
                         if err:
-                            from PyQt6.QtWidgets import QMessageBox
-                            QMessageBox.warning(self, "区域灰度滤镜", err)
+                            self._warn_grayscale("区域灰度滤镜", err)
             elif resume == "fullscreen":
                 fs_ctrl = getattr(self, "grayscale_overlay", None)
                 if fs_ctrl is not None and not fs_ctrl.is_active:

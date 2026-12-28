@@ -87,6 +87,8 @@ def test_release_rejects_missing_or_stale_helper(tmp_path, monkeypatch, flavor, 
         monkeypatch.setattr(verify_bundle, "ONEDIR_DIR", tmp_path)
         write(tmp_path / "Colorink.exe", b"stub")
         write(tmp_path / "LICENSE", b"license")
+        for plugin in verify_bundle.REQUIRED_IMAGEFORMAT_PLUGINS:
+            write(tmp_path / "_internal" / "PyQt6" / "Qt6" / "plugins" / "imageformats" / plugin, b"qt-plugin")
         for name, data in files.items():
             write(tmp_path / "_internal" / name, data)
         verify_bundle.check_onedir([])
@@ -95,6 +97,10 @@ def test_release_rejects_missing_or_stale_helper(tmp_path, monkeypatch, flavor, 
         exe = tmp_path / "Colorink.exe"
         monkeypatch.setattr(verify_bundle, "ONEFILE_EXE", exe)
         entries = []
+        for plugin in verify_bundle.REQUIRED_IMAGEFORMAT_PLUGINS:
+            rel = f"PyQt6/Qt6/plugins/imageformats/{plugin}"
+            write(tmp_path / rel, b"qt-plugin")
+            entries.append((rel, str(tmp_path / rel), True, "x"))
         for name, data in files.items():
             write(tmp_path / name, data)
             entries.append((name, str(tmp_path / name), True, "x"))

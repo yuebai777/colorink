@@ -25,12 +25,15 @@ with MemorySyncThread.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import ipaddress
 import json
 import os
 import select
 import socket
 import sys
+import tempfile
+import threading
 import time
 from typing import Callable, NotRequired, TypedDict
 from urllib.parse import parse_qs, urlparse
@@ -61,6 +64,52 @@ _HEADER_PREAMBLE = b"$tcp_remote_command_protocol_version=1.0"
 
 # Reconnection
 _RECONNECT_MARKER = b"{{(([[reconnection request marker]]))}}\r\n"
+
+# Maximum buffered TCP payload before treating the stream as corrupt/unbounded
+_MAX_RECV_BUF = 256 * 1024
+
+_QR_WIN32_LIBS = None
+
+
+def _get_qr_win32_libs():
+    """Return private (user32, gdi32) WinDLLs with explicit 64-bit GDI/User32 prototypes."""
+    global _QR_WIN32_LIBS
+    if _QR_WIN32_LIBS is None:
+        wt = ctypes.wintypes
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        g32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+        u32.IsWindow.argtypes = (wt.HWND,)
+        u32.IsWindow.restype = wt.BOOL
+        u32.IsWindowVisible.argtypes = (wt.HWND,)
+        u32.IsWindowVisible.restype = wt.BOOL
+        u32.GetWindowRect.argtypes = (wt.HWND, ctypes.c_void_p)
+        u32.GetWindowRect.restype = wt.BOOL
+        u32.GetWindowDC.argtypes = (wt.HWND,)
+        u32.GetWindowDC.restype = wt.HDC
+        u32.ReleaseDC.argtypes = (wt.HWND, wt.HDC)
+        u32.ReleaseDC.restype = ctypes.c_int
+        u32.PrintWindow.argtypes = (wt.HWND, wt.HDC, wt.UINT)
+        u32.PrintWindow.restype = wt.BOOL
+
+        g32.CreateCompatibleDC.argtypes = (wt.HDC,)
+        g32.CreateCompatibleDC.restype = wt.HDC
+        g32.CreateCompatibleBitmap.argtypes = (wt.HDC, ctypes.c_int, ctypes.c_int)
+        g32.CreateCompatibleBitmap.restype = wt.HBITMAP
+        g32.SelectObject.argtypes = (wt.HDC, wt.HGDIOBJ)
+        g32.SelectObject.restype = wt.HGDIOBJ
+        g32.GetDIBits.argtypes = (
+            wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT,
+            ctypes.c_void_p, ctypes.c_void_p, wt.UINT,
+        )
+        g32.GetDIBits.restype = ctypes.c_int
+        g32.DeleteObject.argtypes = (wt.HGDIOBJ,)
+        g32.DeleteObject.restype = wt.BOOL
+        g32.DeleteDC.argtypes = (wt.HDC,)
+        g32.DeleteDC.restype = wt.BOOL
+
+        _QR_WIN32_LIBS = (u32, g32)
+    return _QR_WIN32_LIBS
 
 # U32 scaling
 _MAX_U32 = 4294967295
@@ -445,6 +494,7 @@ class CSPCompanionSync:
     """
 
     def __init__(self) -> None:
+        self._sock_lock = threading.RLock()
         self._sock: socket.socket | None = None
         self._recv_buf: bytes = b""
         self._serial: int = 0
@@ -507,17 +557,59 @@ class CSPCompanionSync:
 
     def _save_session(self) -> None:
         path = self._session_path()
+        tmp_path: str | None = None
         try:
-            with open(path, "w", encoding="utf-8") as f:
+            parent = os.path.dirname(path) or "."
+            os.makedirs(parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=parent,
+                prefix=".csp_companion_session_",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
                 json.dump({
                     "host": self._host,
                     "port": self._port,
                     "password": self._password,
                     "generation": self._generation,
                 }, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, path)
+            tmp_path = None
             _log("Session saved.")
         except Exception as exc:
             _log(f"Session save failed: {exc}")
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def clear_session(self) -> bool:
+        """Disconnect and erase both in-memory and persisted Companion pairing."""
+        self._disconnect()
+        self._host = ""
+        self._port = 0
+        self._password = ""
+        self._candidate_hosts = []
+        self.consecutive_failures = 0
+        self.ever_connected = False
+        self.last_error = ""
+        path = self._session_path()
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                _log(f"Session clear failed: {exc}")
+        _log("Session cleared.")
+        return True
 
     # ------------------------------------------------------------------
     # QR code scanning (optional — requires pyzbar + Pillow)
@@ -606,8 +698,7 @@ class CSPCompanionSync:
         except ImportError:
             return None
 
-        user32 = ctypes.windll.user32
-        gdi32 = ctypes.windll.gdi32
+        user32, gdi32 = _get_qr_win32_libs()
         if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
             return None
 
@@ -818,7 +909,15 @@ class CSPCompanionSync:
                     return False
                 _log(f"Connecting to {cand_host}:{self._port}...")
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                self._sock = s
+                with self._sock_lock:
+                    if getattr(self, "_aborting", False):
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+                        self._disconnect()
+                        return False
+                    self._sock = s
                 s.settimeout(per_host_timeout)
                 try:
                     s.connect((cand_host, self._port))
@@ -831,8 +930,9 @@ class CSPCompanionSync:
                         s.close()
                     except Exception:
                         pass
-                    if self._sock is s:
-                        self._sock = None
+                    with self._sock_lock:
+                        if self._sock is s:
+                            self._sock = None
                     continue
 
             if sock is None:
@@ -880,17 +980,22 @@ class CSPCompanionSync:
 
     def abort(self) -> None:
         """Abort any in-flight blocking socket operation immediately (thread-safe)."""
-        self._aborting = True
-        self._disconnect()
+        with self._sock_lock:
+            self._aborting = True
+            self._disconnect()
 
     def reset_abort(self) -> None:
         """Clear the abort flag so future connections can proceed."""
-        self._aborting = False
+        with self._sock_lock:
+            self._aborting = False
 
     def _disconnect(self) -> None:
-        self._connected = False
-        sock = self._sock
-        self._sock = None
+        with self._sock_lock:
+            self._connected = False
+            sock = self._sock
+            self._sock = None
+            self._recv_buf = b""
+            self._current_color = {}
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -900,8 +1005,6 @@ class CSPCompanionSync:
                 sock.close()
             except Exception:
                 pass
-        self._recv_buf = b""
-        self._current_color = {}
 
     def _try_reconnect(self) -> bool:
         """Attempt reconnection with the saved session marker.
@@ -1081,9 +1184,14 @@ class CSPCompanionSync:
             return []
         # Always drain any additional fragments, then parse whatever we have.
         chunk = chunk or b""
+        eof_seen = False
         try:
             if chunk:
                 self._recv_buf += chunk
+                if len(self._recv_buf) > _MAX_RECV_BUF:
+                    _log(f"recv: buffer exceeded {_MAX_RECV_BUF} bytes — disconnecting")
+                    self._disconnect()
+                    return []
             # Collect any remaining fragmented TCP data non-blockingly without stalling
             while True:
                 sock = self._sock
@@ -1094,24 +1202,28 @@ class CSPCompanionSync:
                     break
                 more = sock.recv(65536)
                 if not more:
+                    _log("recv: peer closed the connection during drain (EOF)")
+                    eof_seen = True
                     break
                 self._recv_buf += more
+                if len(self._recv_buf) > _MAX_RECV_BUF:
+                    _log(f"recv: buffer exceeded {_MAX_RECV_BUF} bytes — disconnecting")
+                    self._disconnect()
+                    return []
         except Exception:
             pass  # Best-effort drain; parse what we already have
 
-        # Always parse buffered data — even if recv() timed out.
-        msgs = _parse_messages(self._recv_buf)
-        # Remove parsed bytes from buffer (up to last TERM)
-        if msgs:
-            last_term_idx = 0
-            for _ in msgs:
-                idx = self._recv_buf.find(_TERM, last_term_idx)
-                if idx >= 0:
-                    last_term_idx = idx + 1
-            if last_term_idx > 0 and last_term_idx < len(self._recv_buf):
-                self._recv_buf = self._recv_buf[last_term_idx:]
-            elif last_term_idx > 0:
-                self._recv_buf = b""
+        # Parse only complete TERM-delimited frames; preserve any trailing partial
+        # fragment for the next recv() and handle leading/consecutive empty TERMs.
+        last_term = self._recv_buf.rfind(_TERM)
+        if last_term >= 0:
+            complete = self._recv_buf[:last_term + 1]
+            self._recv_buf = self._recv_buf[last_term + 1:]
+            msgs = _parse_messages(complete)
+        else:
+            msgs = []
+        if eof_seen:
+            self._disconnect()
         return msgs
 
     # ------------------------------------------------------------------
@@ -1177,6 +1289,16 @@ class CSPCompanionSync:
 
             if hsv:
                 _log(f"get_color_hsv: H={hsv['h']:.1f} S={hsv['s']:.1f} V={hsv['v']:.1f} → RGB=[{hsv['r']}, {hsv['g']}, {hsv['b']}]")
+                # Keep the per-slot write-dedup cache synchronized with CSP's
+                # externally polled color so re-writing a previously sent color
+                # after an external pick is never silently dropped.
+                idx = int(hsv.get("index", 0))
+                self._current_color[idx] = {
+                    "r": int(hsv["r"]),
+                    "g": int(hsv["g"]),
+                    "b": int(hsv["b"]),
+                    "transparent": int(bool(hsv.get("transparent", False))),
+                }
                 # Update hue/sat memory so zero-saturation writes preserve the
                 # current hue (set_color falls back to _last_hue_u32 for gray).
                 if hsv["s"] > 0.5:
@@ -1217,20 +1339,20 @@ class CSPCompanionSync:
     def _parse_hsv_response(self, d: _CSPColorState, idx: int) -> ColorHSV | None:
         """Parse HSV-color-model response from CSP."""
         if idx == 0:
-            h_u32 = d.get("HSVColorMainH", d.get("HSVColorH", 0))
-            s_u32 = d.get("HSVColorMainS", d.get("HSVColorS", 0))
-            v_u32 = d.get("HSVColorMainV", d.get("HSVColorV", 0))
+            primary_keys = ("HSVColorMainH", "HSVColorMainS", "HSVColorMainV")
         else:
-            h_u32 = d.get("HSVColorSubH", d.get("HSVColorH", 0))
-            s_u32 = d.get("HSVColorSubS", d.get("HSVColorS", 0))
-            v_u32 = d.get("HSVColorSubV", d.get("HSVColorV", 0))
-        if h_u32 == 0 and s_u32 == 0 and v_u32 == 0:
+            primary_keys = ("HSVColorSubH", "HSVColorSubS", "HSVColorSubV")
+        fallback_keys = ("HSVColorH", "HSVColorS", "HSVColorV")
+        if not any(k in d for k in primary_keys) and not any(k in d for k in fallback_keys):
+            return None
+        if any(k in d for k in primary_keys):
+            h_u32 = d.get(primary_keys[0], d.get("HSVColorH", 0))
+            s_u32 = d.get(primary_keys[1], d.get("HSVColorS", 0))
+            v_u32 = d.get(primary_keys[2], d.get("HSVColorV", 0))
+        else:
             h_u32 = d.get("HSVColorH", 0)
             s_u32 = d.get("HSVColorS", 0)
             v_u32 = d.get("HSVColorV", 0)
-        # Skip truly empty responses (not pure black)
-        if h_u32 == 0 and s_u32 == 0 and v_u32 == 0 and d in ({}, None, {"CurrentColorIndex": 0}):
-            return None
         h_deg = (h_u32 / _MAX_U32) * 360.0
         s_pct = (s_u32 / _MAX_U32) * 100.0
         v_pct = (v_u32 / _MAX_U32) * 100.0
@@ -1458,6 +1580,8 @@ class CSPCompanionSync:
         *,
         reconnect_mode: bool = False,
         auto_show_without_activating: bool = False,
+        auto_prompt_enabled: bool = True,
+        on_auto_prompt_changed_cb: Callable[[bool], None] | None = None,
         hide_for_scan_cb: Callable | None = None,
         restore_after_scan_cb: Callable | None = None,
         find_qr_window_cb: Callable[[], tuple[int, tuple[int, int, int, int]] | None] | None = None,
@@ -1472,6 +1596,8 @@ class CSPCompanionSync:
             parent,
             reconnect_mode=reconnect_mode,
             auto_show_without_activating=auto_show_without_activating,
+            auto_prompt_enabled=auto_prompt_enabled,
+            on_auto_prompt_changed_cb=on_auto_prompt_changed_cb,
             hide_for_scan_cb=hide_for_scan_cb,
             restore_after_scan_cb=restore_after_scan_cb,
             find_qr_window_cb=find_qr_window_cb,

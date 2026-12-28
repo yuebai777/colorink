@@ -1,3 +1,5 @@
+import sys
+
 import keyboard
 import mouse as _mouse
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -45,6 +47,7 @@ def get_hotkey_signals() -> HotkeySignals:
 
 
 _bound_hotkeys = {}
+_bound_hotkey_removers = {}  # hotkey_type -> remover handle returned by keyboard.add_hotkey
 
 # Canonical mouse-button hotkey names (ui.hotkey_button) → mouse-lib button names.
 _MOUSE_BUTTON_NAMES = {
@@ -97,13 +100,28 @@ def _zone_gate_active():
     except Exception:
         return False
 
-def _to_keyboard_hotkey(normalized: str) -> str:
-    """Translate literal ',' key to 'comma' for the ``keyboard`` library,
-    which splits raw ',' as a multi-step sequence delimiter."""
+_WIN_BACKTICK_SCAN_CODE = 41  # Physical key left of '1' (0x29 / VK_OEM_3 on US/CN)
+
+
+def _to_keyboard_hotkey(normalized: str):
+    """Translate keys that ``keyboard.parse_hotkey`` cannot resolve directly.
+
+    * Literal ',' is a multi-step sequence delimiter in ``keyboard``, so
+      translate it to 'comma'.
+    * Backtick ('`') can be missing from ``keyboard``'s name table on dead-key
+      / non-US Windows layouts; fall back to scan code 41 (0x29) when direct
+      lookup raises ValueError.
+    """
     if normalized == ",":
         return "comma"
     if normalized.endswith("+,"):
         return normalized[:-1] + "comma"
+    if sys.platform == "win32":
+        if normalized == "`":
+            return _WIN_BACKTICK_SCAN_CODE
+        if normalized.endswith("+`"):
+            parts = [p.strip() for p in normalized[:-2].split("+") if p.strip()]
+            return (*parts, _WIN_BACKTICK_SCAN_CODE)
     return normalized
 
 
@@ -129,28 +147,50 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
                             hotkey_type, normalized, other_type)
 
     old_key = _bound_hotkeys.get(hotkey_type)
+    old_remover = _bound_hotkey_removers.get(hotkey_type)
 
     def callback():
         get_hotkey_signals().triggered.emit(hotkey_type)
 
     # 先注册新键、成功后再移除旧键：新组合非法/失败时用户原来的
     # 可用热键不会被先删掉（旧实现先 remove 再 add，失败即丢失）。
+    registered_key = normalized
     try:
-        keyboard.add_hotkey(normalized, callback, suppress=False)
+        remover = keyboard.add_hotkey(normalized, callback, suppress=False)
     except ValueError as e:
         kb_key = _to_keyboard_hotkey(normalized)
         if kb_key == normalized:
             _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e)
             return
         try:
-            keyboard.add_hotkey(kb_key, callback, suppress=False)
+            registered_key = kb_key
+            remover = keyboard.add_hotkey(kb_key, callback, suppress=False)
         except Exception as e2:
             _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e2)
             return
     except Exception as e:
         _logger.warning("Failed to bind global hotkey %s (%s): %s", hotkey_type, hotkey_str, e)
         return
-    if old_key and old_key != normalized:
+
+    if old_remover is not None:
+        try:
+            keyboard.remove_hotkey(old_remover)
+        except KeyError:
+            # keyboard.add_hotkey's remover unhooks the step handler before
+            # deleting _hotkeys[hotkey], which raises KeyError if an earlier
+            # same-key rebind already popped that string key.
+            pass
+        except Exception:
+            if callable(old_remover):
+                try:
+                    old_remover()
+                except Exception:
+                    pass
+        if old_key == normalized:
+            kb_hotkeys = getattr(keyboard, "_hotkeys", None)
+            if isinstance(kb_hotkeys, dict) and registered_key not in kb_hotkeys:
+                kb_hotkeys[registered_key] = remover
+    elif old_key and old_key != normalized:
         try:
             keyboard.remove_hotkey(old_key)
         except Exception:
@@ -159,6 +199,7 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
             except Exception:
                 pass
     _bound_hotkeys[hotkey_type] = normalized
+    _bound_hotkey_removers[hotkey_type] = remover
     _win_hooks.ensure_hooks_alive(check_keyboard=True, check_mouse=False)
     _logger.debug("Bound global hotkey: %s -> %s", hotkey_type, normalized)
 
@@ -339,5 +380,6 @@ def unbind_all():
     _bound_mouse_hotkeys.clear()
     _bound_mouse_names.clear()
     _bound_hotkeys.clear()
+    _bound_hotkey_removers.clear()
     _win_hooks.reset_input_state()
     _logger.debug("Unbound all global hotkeys")

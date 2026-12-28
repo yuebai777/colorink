@@ -1,7 +1,7 @@
 """Window-scoped workspace editing. No cloned live panels or global layout swaps."""
 from copy import deepcopy
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication, QLabel
 
@@ -330,7 +330,8 @@ class FloatWorkspaceMixin:
         hint.setMinimumHeight(110)
         window.body.layout().insertWidget(0, hint)
         window.resize(288, 160)
-        screen = self.screen().availableGeometry()
+        scr = self.screen() or QApplication.primaryScreen()
+        screen = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
         pos = self.frameGeometry().topRight()
         x = pos.x() + 12 if pos.x() + 700 < screen.right() else self.x() - 300
         from ui.workspace_editor import free_position

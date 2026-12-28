@@ -452,7 +452,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             (self.cb_lock_position, "lockWindowPosition", False),
             (self.cb_only_drawing, "onlyShowInCsp", True),
             (self.cb_hide_on_menu, "hideOnPopupMenu", False),
-            (self.cb_no_focus, "noFocusMode", True)
+            (self.cb_no_focus, "noFocusMode", True),
+            (self.cb_companion_auto_prompt, "companionAutoPrompt", True),
         ]:
             cb.blockSignals(True)
             cb.setChecked(self.cfg.get(key, default))
@@ -923,6 +924,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cfg["noFocusMode"] = self.cb_no_focus.isChecked()
         
         self.cfg["syncSoftware"] = self.combo_software.currentData() or "auto"
+        if hasattr(self, "cb_companion_auto_prompt"):
+            self.cfg["companionAutoPrompt"] = self.cb_companion_auto_prompt.isChecked()
         
         self.cfg["cspVersion"] = self.combo_csp.currentData() or "auto"
         self.cfg["sai2Version"] = self.combo_sai.currentText()

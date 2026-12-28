@@ -58,6 +58,27 @@ class _LogContext(ct.Structure):
     ]
 
 
+@lru_cache(maxsize=1)
+def _private_user32():
+    """Return a private user32 WinDLL with explicit 64-bit prototypes."""
+    u32 = ct.WinDLL('user32', use_last_error=True)
+    u32.GetGUIThreadInfo.argtypes = (wt.DWORD, ct.POINTER(_GUITHREADINFO))
+    u32.GetGUIThreadInfo.restype = wt.BOOL
+    return u32
+
+
+def _user32():
+    """Return the private WinDLL in production, or honor test stubs replacing ct.windll."""
+    windll = getattr(ct, 'windll', None)
+    if windll is not None:
+        if not isinstance(windll, ct.LibraryLoader):
+            return windll.user32
+        u32 = windll.__dict__.get('user32')
+        if u32 is not None and not isinstance(u32, ct.WinDLL):
+            return u32
+    return _private_user32()
+
+
 def _foreground():
     import win32gui
     import win32process
@@ -71,7 +92,7 @@ def _foreground():
     info.cbSize = ct.sizeof(info)
     # 按下时仅容许 PS 焦点窗口自身暂留捕获。其他窗口持有捕获、菜单或
     # 移动窗口都可能是用户正在操作别的控件，不能替它调整输入顺序。
-    if (not ct.windll.user32.GetGUIThreadInfo(tid, ct.byref(info))
+    if (not _user32().GetGUIThreadInfo(tid, ct.byref(info))
             or info.hwndActive != hwnd or not info.hwndFocus
             or (info.hwndCapture and info.hwndCapture != info.hwndFocus)
             or info.flags & _GUI_MENU_FLAGS or info.hwndMenuOwner or info.hwndMoveSize

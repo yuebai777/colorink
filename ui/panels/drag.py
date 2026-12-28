@@ -197,8 +197,8 @@ class PanelTitleBar(QWidget):
         if self.moves_window:
             self.btn_panels.setAccessibleName(i18n.tr("编辑工作区"))
             self.btn_panels.setToolTip(i18n.tr("编辑工作区：添加模块、拖动布局或切换预设"))
-            hint = ("Menu at left; drag to move, double-click to dock" if en
-                    else "左上角菜单；拖动移动窗口，双击收回")
+            hint = ("Menu at left; drag to move, pin toggles always-on-top, double-click to dock" if en
+                    else "左上角菜单；拖动移动窗口，图钉仅切换置顶，双击收回")
         else:
             hint = ("Drag to reorder, right-click for options" if en
                     else "拖动可重新排列，右键有更多操作")
@@ -459,10 +459,16 @@ class PanelTitleBar(QWidget):
         if was_moving:
             self.dropped_at.emit(event.globalPosition().toPoint())
 
-    def hideEvent(self, event):
+    def cancel_drag(self) -> None:
+        """Abort any in-progress title-bar drag without emitting drop signals."""
+        self._press = None
+        self._window_offset = None
         if self._window_move_tracked:
             self._window_move_tracked = False
             _end_panel_drag()
+
+    def hideEvent(self, event):
+        self.cancel_drag()
         super().hideEvent(event)
 
     def contextMenuEvent(self, event):

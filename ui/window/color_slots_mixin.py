@@ -970,7 +970,7 @@ class ColorSlotsMixin:
         if source == "sync":
             decision = ctrl.note_external_color_changed(getattr(self, "current_rgb", None))
             self._apply_history_commit_decision(decision)
-        if ctrl.should_record_immediately():
+        if source == "picker_continuous" or ctrl.should_record_immediately():
             self._record_color_history()
             return
         self._sync_history_selection_in_place()

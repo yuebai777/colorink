@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from core.sync_backends.base import (
     BackendCapabilities,
     BaseSyncBackend,
@@ -171,9 +173,25 @@ class Sai2Backend(BaseSyncBackend):
             set_slot_fn(target_slot)
             owner._last_active_slot = target_slot
 
+    def on_stop(self) -> None:
+        client = self._client()
+        reset_cache = getattr(client, "_reset_cache", None)
+        if callable(reset_cache):
+            reset_cache(close_handle=True)
+
     def poll_state(self) -> PollResult:
         owner = self._owner
         client = self._client()
+        if not getattr(client, "_handle", None) or not getattr(client, "_color_addr", None):
+            now = time.monotonic()
+            last_try = getattr(self, "_last_connect_try", 0.0)
+            if now - last_try < 1.5:
+                return PollResult(connected=False, colors=[])
+            self._last_connect_try = now
+            connect_fn = getattr(client, "_connect", None)
+            if callable(connect_fn) and not connect_fn():
+                return PollResult(connected=False, colors=[])
+        self._last_connect_try = 0.0
         colors = []
         transparent_updates: list[tuple[int, bool]] = []
         active_slot_changed_to = None
@@ -216,8 +234,15 @@ class Sai2Backend(BaseSyncBackend):
                 colors = [color]
                 owner._note_sai_observation(color)
 
-        status = client.status()
-        connected = bool(status.get("connected", False))
+        if colors:
+            connected = True
+        else:
+            lite_fn = getattr(client, "status_lite", None)
+            if callable(lite_fn):
+                connected = bool(lite_fn().get("connected", False))
+            else:
+                status = client.status()
+                connected = bool(status.get("connected", False))
         tick_fn = getattr(client, "tick_ui_refresh", None)
         if callable(tick_fn):
             tick_fn()
