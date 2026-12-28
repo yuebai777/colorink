@@ -5,6 +5,7 @@ Each test here pins one concrete defect that the suite previously let through.
 """
 
 import socket
+import threading
 from typing import Any, cast
 
 import pytest
@@ -267,6 +268,7 @@ class TestRecvEofIsADisconnect:
 
     def _sync(self):
         sync = CSPCompanionSync.__new__(CSPCompanionSync)
+        sync._sock_lock = threading.RLock()
         sync._connected = True
         sync._recv_buf = b""
         sync._current_color = {0: {"r": 1, "g": 2, "b": 3, "transparent": 0}}
@@ -334,10 +336,13 @@ class TestDownloadCompletenessUsesResolvedTotal:
         self._patch_urlopen(monkeypatch, b"1234", content_length=99)
 
         result = updater.download_release(
-            "https://example.invalid/a.exe", str(dest), total_size=None,
+            "https://github.com/yuebai777/colorink/releases/download/v1.0.0/Colorink.exe",
+            str(dest),
+            total_size=None,
         )
 
         assert "error" in result, "truncated download passed verification"
+        assert "不受信任" not in str(result.get("error_detail", ""))
         assert not dest.exists()
         assert not (tmp_path / "Colorink.exe.part").exists()
 
@@ -348,7 +353,9 @@ class TestDownloadCompletenessUsesResolvedTotal:
         self._patch_urlopen(monkeypatch, b"1234", content_length=4)
 
         result = updater.download_release(
-            "https://example.invalid/a.exe", str(dest), total_size=None,
+            "https://github.com/yuebai777/colorink/releases/download/v1.0.0/Colorink.exe",
+            str(dest),
+            total_size=None,
         )
 
         assert result.get("bytes") == 4
