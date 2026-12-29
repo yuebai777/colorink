@@ -206,7 +206,8 @@ def test_registry_tree_and_default_visibility():
 
 
 def test_dynamic_single_group_panel_and_library_cards():
-    _app()
+    app = _app()
+    from PyQt6.QtCore import QEvent
     from ui.color_group_panel import ColorGroupPanel
     from ui.workspace_library import ModuleLibrary
 
@@ -216,6 +217,7 @@ def test_dynamic_single_group_panel_and_library_cards():
     store.add_color(g1["id"], {"rgb": [243, 210, 193], "s": "oklch", "v": [0.878, 0.044, 52.1]})
     store.set_group_option(g1["id"], cols=10, rows=3, showTitle=False)
     registry.register_color_groups(store.groups)
+    p1 = p2 = lib = None
     try:
         p1 = ColorGroupPanel(store, g1["id"])
         p2 = ColorGroupPanel(store, g2["id"])
@@ -249,6 +251,11 @@ def test_dynamic_single_group_panel_and_library_cards():
         assert pid2 not in lib._cards
         assert pid1 in lib._cards
     finally:
+        for widget in (lib, p1, p2):
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         registry.register_color_groups([])
 
 
