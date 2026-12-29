@@ -269,13 +269,18 @@ end;
 
 procedure CleanupAutostartIfPointingHere();
 var
-  RegVal: String;
+  RawVal, RegVal, ExeLower, WatcherLower: String;
 begin
-  if RegQueryStringValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME, RegVal) then
+  if RegQueryStringValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME, RawVal) then
   begin
-    RegVal := StripQuotesAndLower(RegVal);
-    if (RegVal = LowerCase(ExpandConstant('{app}\{#MyAppExeName}'))) or
-       (RegVal = LowerCase(ExpandConstant('{app}\{#WatcherExe}'))) then
+    RawVal := LowerCase(Trim(RawVal));
+    RegVal := StripQuotesAndLower(RawVal);
+    ExeLower := LowerCase(ExpandConstant('{app}\{#MyAppExeName}'));
+    WatcherLower := LowerCase(ExpandConstant('{app}\{#WatcherExe}'));
+    if (RegVal = ExeLower) or
+       (RawVal = '"' + ExeLower + '" --autostart') or
+       (RawVal = ExeLower + ' --autostart') or
+       (RegVal = WatcherLower) then
     begin
       if RegDeleteValue(HKEY_CURRENT_USER, RUN_KEY_PATH, AUTOSTART_VALUE_NAME) then
         RegDeleteValue(HKEY_CURRENT_USER, STARTUP_APPROVED_PATH, AUTOSTART_VALUE_NAME);

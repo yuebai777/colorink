@@ -13,10 +13,14 @@ from core import config
 from core.color_modules import (
     BAR_ELEMENTS,
     PICKER_OPTIONS,
+    SLIDER_CHANNELS,
+    SLIDER_CHANNELS_KEY,
     clean_bar_elements,
     clean_picker_options,
+    clean_slider_channels,
     normalize_lab_visualizer_order,
     normalize_sv_lock_space,
+    slider_panel_group,
 )
 from ui.lab_harmony import HARMONY_MODE_OFFSETS
 from ui.panels import flip, registry, store, tree, wheel_elements
@@ -67,7 +71,7 @@ _ORDERS = {"wheelModuleOrder": registry.WHEEL_MODULES, "wheelModuleTabs": regist
            "labVisualizerOrder": _MODES["visualizerMode"],
            "labVisualizerTabs": _MODES["visualizerMode"]}
 _KEYS = (*_FLAGS, *_RANGES, *_MODES, *_ORDERS, store.FLOATING_KEY, "floatingWheelPageOptions", BAR_ELEMENTS)
-_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS, WINDOW_RECT_KEY)
+_OPTIONAL = (store.CONFIG_KEY, "pickerDocks", flip.KEY, flip.FLOATS, wheel_elements.KEY, PICKER_OPTIONS, SLIDER_CHANNELS_KEY, WINDOW_RECT_KEY)
 # Keys added after v1 presets shipped stay optional on import so older presets keep loading.
 _COMPAT_OPTIONAL = frozenset({
     "labVisualizerTabs",
@@ -98,6 +102,12 @@ def capture(cfg: dict) -> dict:
         if mode in _MODES["visualizerMode"] and mode not in result["labVisualizerTabs"]:
             result["labVisualizerTabs"] = [mode]
     result.update({key: cfg[key] for key in _OPTIONAL if cfg.get(key)})
+    if SLIDER_CHANNELS_KEY in result:
+        cleaned = clean_slider_channels(result[SLIDER_CHANNELS_KEY])
+        if cleaned:
+            result[SLIDER_CHANNELS_KEY] = cleaned
+        else:
+            result.pop(SLIDER_CHANNELS_KEY, None)
     # A dedicated shortcut belongs to its group, not to a preset row number.
     snapshot = deepcopy(result)
     flip.clean_group_options(snapshot.get(flip.KEY))
@@ -203,6 +213,25 @@ def _valid_wheel_elements(snapshot, members=None):
     return True
 
 
+def _valid_slider_channels(snapshot, members=None):
+    if SLIDER_CHANNELS_KEY not in snapshot:
+        return True
+    channels = snapshot[SLIDER_CHANNELS_KEY]
+    if not isinstance(channels, dict) or not channels:
+        return False
+    for pid, overrides in channels.items():
+        group = slider_panel_group(pid)
+        if group is None or pid != f"sliders.{group.lower()}" or (members is not None and pid not in members):
+            return False
+        allowed = SLIDER_CHANNELS[group]
+        if (not isinstance(overrides, dict) or not overrides
+                or any(key not in allowed or value is not False for key, value in overrides.items())):
+            return False
+        if len(overrides) >= len(allowed):
+            return False
+    return True
+
+
 def _valid_float_options(options, members):
     step = options.get("sliderScrollStep", 1)
     groups = options["groups"]
@@ -216,7 +245,7 @@ def _valid_float_options(options, members):
 def valid_float_snapshot(s, *, allow_empty=False):
     """Only the private editor draft may use the canonical empty column."""
     if (not isinstance(s, dict)
-            or s.keys() - {"sliderScrollStep", wheel_elements.KEY} != _FLOAT_OPTIONS | {"tree", "onTop"}
+            or s.keys() - {"sliderScrollStep", wheel_elements.KEY, SLIDER_CHANNELS_KEY} != _FLOAT_OPTIONS | {"tree", "onTop"}
             or type(s["onTop"]) is not bool):
         return False
     if allow_empty and s["tree"] == tree.Split(tree.VERTICAL, ()).to_json():
@@ -226,7 +255,9 @@ def valid_float_snapshot(s, *, allow_empty=False):
         if node is None:
             return False
         members = node.panels()
-    return _valid_float_options(s, members) and _valid_wheel_elements(s, members)
+    return (_valid_float_options(s, members)
+            and _valid_wheel_elements(s, members)
+            and _valid_slider_channels(s, members))
 
 
 def _valid_workspaces(workspaces, states):
@@ -290,7 +321,7 @@ def valid_snapshot(s):
     bar = s.get(BAR_ELEMENTS, {})
     if bar != clean_bar_elements(bar):
         return False
-    if not _valid_wheel_elements(s):
+    if not _valid_wheel_elements(s) or not _valid_slider_channels(s):
         return False
     if any(type(s[k]) is not bool for k in _FLAGS if k in s):
         return False

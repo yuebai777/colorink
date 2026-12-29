@@ -20,11 +20,13 @@ from core.color_modules import (
     BAR_ELEMENTS,
     DEFAULT_SV_LOCK_SPACE,
     PICKER_OPTIONS,
+    SLIDER_CHANNELS_KEY,
     SLIDER_SPACES,
     WHEEL_ELEMENTS,
     WHEEL_ORDER,
     clean_bar_elements,
     clean_picker_options,
+    clean_slider_channels,
     clean_wheel_elements,
     normalize_lab_visualizer_order,
     normalize_sv_lock_space,
@@ -795,6 +797,10 @@ def _sanitize_types(cfg: dict) -> dict:
         overrides = clean_wheel_elements(cfg.pop(WHEEL_ELEMENTS))
         if overrides:
             cfg[WHEEL_ELEMENTS] = overrides
+    if SLIDER_CHANNELS_KEY in cfg:
+        channels = clean_slider_channels(cfg.pop(SLIDER_CHANNELS_KEY))
+        if channels:
+            cfg[SLIDER_CHANNELS_KEY] = channels
     for key in _BOOL_KEYS:
         value = cfg.get(key)
         if isinstance(value, bool):

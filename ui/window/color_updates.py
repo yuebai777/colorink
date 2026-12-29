@@ -36,6 +36,11 @@ from ui.color_conversions import (
 )
 from core import config
 from core.color_groups import ColorGroupsStore
+from core.color_modules import (
+    SLIDER_CHANNELS,
+    slider_channel_visibility,
+    slider_panel_group,
+)
 from ui.color_history import ColorHistoryWidget
 from ui.panels import registry as _panel_registry
 from ui.color_mixer import ColorMixerWidget
@@ -92,6 +97,41 @@ def _sample_channel_stops(color_fn, start: float, end: float, count: int) -> lis
             ),
         ))
     return stops
+
+
+def _dirty_slider_channels(owner) -> set[str]:
+    dirty = getattr(owner, "_dirty_slider_gradient_channels", None)
+    if dirty is None:
+        dirty = set()
+        owner._dirty_slider_gradient_channels = dirty
+    return dirty
+
+
+def _dirty_l_gamut_channels(owner) -> set[str]:
+    dirty = getattr(owner, "_dirty_l_gamut_channels_set", None)
+    if dirty is None:
+        dirty = set()
+        owner._dirty_l_gamut_channels_set = dirty
+    return dirty
+
+
+def _is_slider_channel_visible(owner, chan: str) -> bool:
+    widgets = getattr(owner, "slider_widgets", None)
+    if isinstance(widgets, dict) and chan in widgets:
+        slider = widgets[chan][0]
+        is_hidden = getattr(slider, "isHidden", None)
+        if callable(is_hidden):
+            return not is_hidden()
+    return True
+
+
+def _should_update_slider_channel(owner, chan: str, force: bool = False) -> bool:
+    dirty = _dirty_slider_channels(owner)
+    if not force and not _is_slider_channel_visible(owner, chan):
+        dirty.add(chan)
+        return False
+    dirty.discard(chan)
+    return True
 
 
 class _SliderGroupContainer(QWidget):
@@ -222,6 +262,7 @@ class ColorUpdatesMixin:
     def setup_sliders(self):
         # Create standard RGB, HSV, HSL, LAB groups
         self.slider_widgets = {}
+        self.slider_rows = {}
         self.slider_containers = {}
         # Per-row spacer items that give the cursor room to overhang the
         # groove's ends; sized by `apply_theme` (see create_group_sliders).
@@ -283,6 +324,7 @@ class ColorUpdatesMixin:
         oklch_lay.setSpacing(same_space_base)
         self.create_group_sliders("OKLCh", ["L_oklch", "C_oklch", "h_oklch"], oklch_lay)
         self.sliders_layout.addWidget(self.slider_containers["OKLCh"])
+        self.apply_slider_channel_visibility(refresh_gradients=False)
 
         # 7. Color History — shares the sliders_layout's order mechanism so it
         # can be reordered among the slider groups via the settings sidebar.
@@ -450,6 +492,9 @@ class ColorUpdatesMixin:
         self._sync_color_group_panels(refresh_layout=False)
 
     def create_group_sliders(self, group, channels, layout):
+        slider_rows = getattr(self, "slider_rows", None)
+        if slider_rows is None:
+            slider_rows = self.slider_rows = {}
         for chan in channels:
             row = QHBoxLayout()
             row.setSpacing(1)
@@ -508,6 +553,7 @@ class ColorUpdatesMixin:
             val_label.unit_label.hide()
             row.addWidget(val_label.unit_label)
             layout.addLayout(row)
+            slider_rows[chan] = row
 
             bleed_spacers = getattr(self, "slider_bleed_spacers", None)
             if bleed_spacers is None:
@@ -884,7 +930,7 @@ class ColorUpdatesMixin:
         label.setText(_chroma_text(slider_readout_value("C_oklch", slider)))
         self._update_oklch_slider_gradients()
 
-    def _update_oklch_slider_gradients(self):
+    def _update_oklch_slider_gradients(self, *, force_hidden: bool = False):
         """更新 OKLCh 三个滑块的背景渐变。
 
         - L 条: 固定 C 和 H，显示 L 从 0→100 的渐变
@@ -894,47 +940,61 @@ class ColorUpdatesMixin:
         current = self.color_state.current
         if current is None:
             return
-        if (not getattr(self, "_force_slider_gradients", False)
-                and not self._is_slider_group_visible("OKLCh")):
+        force_group = force_hidden or bool(getattr(self, "_force_slider_gradients", False))
+        if not force_group and not self._is_slider_group_visible("OKLCh"):
             self._dirty_slider_groups().add("OKLCh")
             return
         L_cur, C_cur, h_cur = current.oklch
-        max_c = find_max_oklch_c(L_cur, h_cur)
+        need_l = _should_update_slider_channel(self, "L_oklch", force_hidden)
+        need_c = _should_update_slider_channel(self, "C_oklch", force_hidden)
+        need_h = _should_update_slider_channel(self, "h_oklch", force_hidden)
+        if not (need_l or need_c or need_h):
+            return
+        max_c = find_max_oklch_c(L_cur, h_cur) if need_c else 0.0
 
         # L slider — fixed C/h, L varies 0→1 (each step gamut-maps C)
-        c0 = min(C_cur, find_max_oklch_c(0.0, h_cur))
-        cm = min(C_cur, find_max_oklch_c(0.5, h_cur))
-        c1 = min(C_cur, find_max_oklch_c(1.0, h_cur))
-        okcl0_r, okcl0_g, okcl0_b = oklch_to_rgb(0.0, c0, h_cur)
-        okcl_mid_r, okcl_mid_g, okcl_mid_b = oklch_to_rgb(0.5, cm, h_cur)
-        okcl1_r, okcl1_g, okcl1_b = oklch_to_rgb(1.0, c1, h_cur)
-        self.slider_widgets["L_oklch"][0].set_gradient([
-            (0.0, QColor(int(max(0, min(255, okcl0_r))), int(max(0, min(255, okcl0_g))), int(max(0, min(255, okcl0_b))))),
-            (0.5, QColor(int(max(0, min(255, okcl_mid_r))), int(max(0, min(255, okcl_mid_g))), int(max(0, min(255, okcl_mid_b))))),
-            (1.0, QColor(int(max(0, min(255, okcl1_r))), int(max(0, min(255, okcl1_g))), int(max(0, min(255, okcl1_b))))),
-        ])
+        if need_l:
+            c0 = min(C_cur, find_max_oklch_c(0.0, h_cur))
+            cm = min(C_cur, find_max_oklch_c(0.5, h_cur))
+            c1 = min(C_cur, find_max_oklch_c(1.0, h_cur))
+            okcl0_r, okcl0_g, okcl0_b = oklch_to_rgb(0.0, c0, h_cur)
+            okcl_mid_r, okcl_mid_g, okcl_mid_b = oklch_to_rgb(0.5, cm, h_cur)
+            okcl1_r, okcl1_g, okcl1_b = oklch_to_rgb(1.0, c1, h_cur)
+            self.slider_widgets["L_oklch"][0].set_gradient([
+                (0.0, QColor(int(max(0, min(255, okcl0_r))), int(max(0, min(255, okcl0_g))), int(max(0, min(255, okcl0_b))))),
+                (0.5, QColor(int(max(0, min(255, okcl_mid_r))), int(max(0, min(255, okcl_mid_g))), int(max(0, min(255, okcl_mid_b))))),
+                (1.0, QColor(int(max(0, min(255, okcl1_r))), int(max(0, min(255, okcl1_g))), int(max(0, min(255, okcl1_b))))),
+            ])
 
         # Without a lock, the entire C track spans the current lightness row.
-        c_slider = self.slider_widgets["C_oklch"][0]
-        if self.sv_lock.enabled:
-            frac_max = min(1.0, max_c * _C_SCALE / _C_SLIDER_MAX)
-            c_slider.set_in_gamut_range(0, round(max_c * _C_SCALE))
-        else:
-            frac_max = 1.0
-            c_slider.clear_in_gamut_range()
-        okcc0_r, okcc0_g, okcc0_b = oklch_to_rgb(L_cur, 0.0, h_cur)
-        okcc1_r, okcc1_g, okcc1_b = oklch_to_rgb(L_cur, max_c, h_cur)
-        c_slider.set_gradient([
-            (0.0, QColor(int(max(0, min(255, okcc0_r))), int(max(0, min(255, okcc0_g))), int(max(0, min(255, okcc0_b))))),
-            (frac_max, QColor(int(max(0, min(255, okcc1_r))), int(max(0, min(255, okcc1_g))), int(max(0, min(255, okcc1_b))))),
-        ])
+        if need_c:
+            c_slider = self.slider_widgets["C_oklch"][0]
+            if self.sv_lock.enabled:
+                frac_max = min(1.0, max_c * _C_SCALE / _C_SLIDER_MAX)
+                c_slider.set_in_gamut_range(0, round(max_c * _C_SCALE))
+            else:
+                frac_max = 1.0
+                c_slider.clear_in_gamut_range()
+            okcc0_r, okcc0_g, okcc0_b = oklch_to_rgb(L_cur, 0.0, h_cur)
+            okcc1_r, okcc1_g, okcc1_b = oklch_to_rgb(L_cur, max_c, h_cur)
+            c_slider.set_gradient([
+                (0.0, QColor(int(max(0, min(255, okcc0_r))), int(max(0, min(255, okcc0_g))), int(max(0, min(255, okcc0_b))))),
+                (frac_max, QColor(int(max(0, min(255, okcc1_r))), int(max(0, min(255, okcc1_g))), int(max(0, min(255, okcc1_b))))),
+            ])
 
-        self._update_oklch_hue_gradient()
+        if need_h:
+            self._update_oklch_hue_gradient(force_hidden=force_hidden)
 
-    def _update_oklch_hue_gradient(self):
+    def _update_oklch_hue_gradient(self, *, force_hidden: bool = False):
         """Preview the same relative position or lock target as the hue gesture."""
         current = getattr(getattr(self, "color_state", None), "current", None)
         if current is None or "h_oklch" not in self.slider_widgets:
+            return
+        force_group = force_hidden or bool(getattr(self, "_force_slider_gradients", False))
+        if not force_group and not self._is_slider_group_visible("OKLCh"):
+            self._dirty_slider_groups().add("OKLCh")
+            return
+        if not _should_update_slider_channel(self, "h_oklch", force_hidden):
             return
         lock = getattr(self, "sv_lock", None)
         locked = lock is not None and lock.enabled
@@ -971,17 +1031,20 @@ class ColorUpdatesMixin:
 
         self._set_oklab_gradients(L_cur, a_val, b_val)
 
-    def _set_oklab_gradients(self, lightness, a, b):
+    def _set_oklab_gradients(self, lightness, a, b, *, force: bool = False):
         """Sample multi-stop perceptual gradients for OKLab sliders."""
-        self.slider_widgets["L_oklab"][0].set_gradient(
-            _sample_channel_stops(lambda level: oklab_to_rgb(level, a, b, snap_gray=False), 0.0, 1.0, 5)
-        )
-        self.slider_widgets["a_oklab"][0].set_gradient(
-            _sample_channel_stops(lambda val: oklab_to_rgb(lightness, val, b, snap_gray=False), -0.4, 0.4, 9)
-        )
-        self.slider_widgets["b_oklab"][0].set_gradient(
-            _sample_channel_stops(lambda val: oklab_to_rgb(lightness, a, val, snap_gray=False), -0.4, 0.4, 9)
-        )
+        if _should_update_slider_channel(self, "L_oklab", force):
+            self.slider_widgets["L_oklab"][0].set_gradient(
+                _sample_channel_stops(lambda level: oklab_to_rgb(level, a, b, snap_gray=False), 0.0, 1.0, 5)
+            )
+        if _should_update_slider_channel(self, "a_oklab", force):
+            self.slider_widgets["a_oklab"][0].set_gradient(
+                _sample_channel_stops(lambda val: oklab_to_rgb(lightness, val, b, snap_gray=False), -0.4, 0.4, 9)
+            )
+        if _should_update_slider_channel(self, "b_oklab", force):
+            self.slider_widgets["b_oklab"][0].set_gradient(
+                _sample_channel_stops(lambda val: oklab_to_rgb(lightness, a, val, snap_gray=False), -0.4, 0.4, 9)
+            )
 
     def _on_lab_lightness_changed(self, lightness):
         """Update LAB state and keep the existing low-quality drag path."""
@@ -1077,16 +1140,14 @@ class ColorUpdatesMixin:
         # slider handle / wheel indicator could paint first and stay glued
         # to the cursor.
         self._deferred_color_timer.stop()
+        self._deferred_color_pending = None
         rf, gf, bf = getattr(self, "_current_rgb_float", (float(r), float(g), float(b)))
         self._force_slider_gradients = True
         try:
             self.update_slider_gradients(rf, gf, bf)
         finally:
             self._force_slider_gradients = False
-        if self._deferred_dynamic_gradients_pending:
-            self._update_oklab_slider_gradients()
-            self._update_oklch_slider_gradients()
-            self._deferred_dynamic_gradients_pending = False
+        self._deferred_dynamic_gradients_pending = False
         # An L-only release must keep the chromaticity snapshots from before
         # the drag. Recomputing them from the quantized RGB would turn a
         # chromatic OKLCh color into a different (often gray) mask on release.
@@ -1172,10 +1233,7 @@ class ColorUpdatesMixin:
             r, g, b = pending
             rgb_float = (float(r), float(g), float(b))
         self.update_slider_gradients(*rgb_float)
-        if self._deferred_dynamic_gradients_pending:
-            self._update_oklab_slider_gradients()
-            self._update_oklch_slider_gradients()
-            self._deferred_dynamic_gradients_pending = False
+        self._deferred_dynamic_gradients_pending = False
         self._update_all_L_gamut_ranges()
 
     def _dirty_slider_groups(self) -> set[str]:
@@ -1184,6 +1242,125 @@ class ColorUpdatesMixin:
             dirty = set()
             self._dirty_slider_gradient_groups = dirty
         return dirty
+
+    def _dirty_slider_channels(self) -> set[str]:
+        return _dirty_slider_channels(self)
+
+    def _is_slider_channel_visible(self, chan: str) -> bool:
+        return _is_slider_channel_visible(self, chan)
+
+    def _should_update_slider_channel(self, chan: str, force: bool = False) -> bool:
+        return _should_update_slider_channel(self, chan, force)
+
+    def apply_slider_channel_visibility(self, groups=None, *, refresh_gradients: bool = True) -> bool:
+        """Show or hide individual channel rows from ``self.cfg['sliderChannels']``.
+
+        All slider widgets stay instantiated and value-synced so sibling reads
+        and Sun-lock projection keep working when 1 or 2 channels are hidden.
+        """
+        widgets = getattr(self, "slider_widgets", None)
+        if not isinstance(widgets, dict) or not widgets:
+            return False
+        if groups is None:
+            target_groups = tuple(SLIDER_CHANNELS)
+        elif isinstance(groups, str):
+            resolved = slider_panel_group(groups)
+            target_groups = (resolved,) if resolved is not None else ()
+        else:
+            seen = []
+            for item in groups:
+                resolved = slider_panel_group(item)
+                if resolved is not None and resolved not in seen:
+                    seen.append(resolved)
+            target_groups = tuple(seen)
+
+        cfg = getattr(self, "cfg", None)
+        labels = getattr(self, "slider_labels", {})
+        rows = getattr(self, "slider_rows", {})
+        show_units = getattr(self, "_slider_readout_style", "") == "ps"
+        dirty_channels = self._dirty_slider_channels()
+        dirty_l_gamut = _dirty_l_gamut_channels(self)
+        containers = getattr(self, "slider_containers", {})
+        host = getattr(self, "panel_host", None)
+        changed = False
+        shown_groups: set[str] = set()
+        shown_c_oklch = False
+        shown_l_channel = False
+
+        for group in target_groups:
+            vis = slider_channel_visibility(cfg, group)
+            group_changed = False
+            for chan, should_show in vis.items():
+                pair = widgets.get(chan)
+                if pair is None:
+                    continue
+                slider, val_label = pair
+                label = labels.get(chan)
+                unit = getattr(val_label, "unit_label", None)
+                was_hidden = slider.isHidden()
+                if was_hidden == should_show:
+                    if label is not None:
+                        label.setVisible(should_show)
+                    slider.setVisible(should_show)
+                    val_label.setVisible(should_show)
+                    if unit is not None:
+                        unit.setVisible(should_show and show_units)
+                    row = rows.get(chan)
+                    if row is not None and callable(getattr(row, "invalidate", None)):
+                        row.invalidate()
+                    group_changed = True
+                    if should_show:
+                        shown_groups.add(group)
+                        if chan == "C_oklch":
+                            shown_c_oklch = True
+                        elif chan in ("L_lab", "L_oklab", "L_oklch"):
+                            shown_l_channel = True
+                else:
+                    # Keep PS unit label aligned even if style changed while hidden/shown.
+                    want_unit = should_show and show_units
+                    if unit is not None and unit.isHidden() == want_unit:
+                        unit.setVisible(want_unit)
+                        group_changed = True
+                    if should_show and chan in dirty_channels:
+                        shown_groups.add(group)
+                    if should_show and chan in dirty_l_gamut:
+                        shown_l_channel = True
+            if group_changed:
+                changed = True
+                container = containers.get(group)
+                if container is not None:
+                    lay = container.layout()
+                    if lay is not None:
+                        lay.invalidate()
+                        lay.activate()
+                    container.updateGeometry()
+                    parent = container.parentWidget()
+                    while parent is not None and parent is not self:
+                        play = parent.layout()
+                        if play is not None:
+                            play.invalidate()
+                        parent.updateGeometry()
+                        if host is not None and parent is host:
+                            break
+                        parent = parent.parentWidget()
+
+        if refresh_gradients:
+            if shown_c_oklch and "C_oklch" in widgets:
+                color = getattr(getattr(self, "color_state", None), "current", None)
+                project_chroma = getattr(self, "_project_chroma_slider", None)
+                if color is not None and callable(project_chroma):
+                    project_chroma(color.oklch)
+                    c_slider, c_label = widgets["C_oklch"]
+                    c_label.setText(_chroma_text(slider_readout_value("C_oklch", c_slider)))
+            if shown_groups:
+                rgb = getattr(self, "current_rgb", (0, 0, 0))
+                rf, gf, bf = getattr(
+                    self, "_current_rgb_float", (float(rgb[0]), float(rgb[1]), float(rgb[2]))
+                )
+                self.update_slider_gradients(rf, gf, bf, groups=shown_groups)
+            if shown_l_channel and callable(getattr(self, "_update_all_L_gamut_ranges", None)):
+                self._update_all_L_gamut_ranges()
+        return changed
 
     def _is_slider_group_visible(self, group: str) -> bool:
         container = getattr(self, "slider_containers", {}).get(group)
@@ -1195,7 +1372,13 @@ class ColorUpdatesMixin:
 
     def _on_slider_group_shown(self, group: str) -> None:
         dirty = self._dirty_slider_groups()
-        if group not in dirty:
+        dirty_channels = self._dirty_slider_channels()
+        group_channels = SLIDER_CHANNELS.get(group, ())
+        has_dirty_channel = any(
+            chan in dirty_channels and self._is_slider_channel_visible(chan)
+            for chan in group_channels
+        )
+        if group not in dirty and not has_dirty_channel:
             return
         dirty.discard(group)
         rgb = getattr(self, "current_rgb", (0, 0, 0))
@@ -1215,94 +1398,120 @@ class ColorUpdatesMixin:
         self, r, g, b, *, groups: set[str] | None = None, force_hidden: bool = False,
     ):
         dirty = self._dirty_slider_groups()
-        force = force_hidden or bool(getattr(self, "_force_slider_gradients", False))
+        force_group = force_hidden or bool(getattr(self, "_force_slider_gradients", False))
+        force = force_hidden
         wanted = set(groups) if groups is not None else {"RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh"}
 
         def should_update(name: str) -> bool:
             if name not in wanted:
                 return False
-            if not force and not self._is_slider_group_visible(name):
+            if not force_group and not self._is_slider_group_visible(name):
                 dirty.add(name)
                 return False
             dirty.discard(name)
             return True
 
         current = getattr(getattr(self, "color_state", None), "current", None)
-        if current is not None and current.rgb_float == (r, g, b):
-            h_hsv, s_hsv, v_hsv = display_hsv(self, current)
-            h_vhsv, s_vhsv, v_vhsv = current.vhsv
-            h_hsl, l_hsl, s_hsl = h_hsv / 360, current.hls[1] / 100, current.hls[2] / 100
-        else:
-            h_hsv, s_hsv, v_hsv = rgb_to_hsv(r, g, b)
-            h_vhsv, s_vhsv, v_vhsv = rgb_to_vhsv(r, g, b)
-            h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+        matches_current = current is not None and current.rgb_float == (r, g, b)
+        cached_hsv = None
 
-        ri = int(round(max(0.0, min(255.0, r))))
-        gi = int(round(max(0.0, min(255.0, g))))
-        bi = int(round(max(0.0, min(255.0, b))))
-        hue_stops = _hue_rainbow_stops()
+        def _get_hsv():
+            nonlocal cached_hsv
+            if cached_hsv is None:
+                cached_hsv = display_hsv(self, current) if matches_current else rgb_to_hsv(r, g, b)
+            return cached_hsv
 
         # 1) RGB Sliders
         if should_update("RGB"):
-            self.slider_widgets["R"][0].set_gradient([
-                (0.0, QColor(0, gi, bi)),
-                (1.0, QColor(255, gi, bi)),
-            ])
-            self.slider_widgets["G"][0].set_gradient([
-                (0.0, QColor(ri, 0, bi)),
-                (1.0, QColor(ri, 255, bi)),
-            ])
-            self.slider_widgets["B"][0].set_gradient([
-                (0.0, QColor(ri, gi, 0)),
-                (1.0, QColor(ri, gi, 255)),
-            ])
+            ri = int(round(max(0.0, min(255.0, r))))
+            gi = int(round(max(0.0, min(255.0, g))))
+            bi = int(round(max(0.0, min(255.0, b))))
+            if _should_update_slider_channel(self, "R", force):
+                self.slider_widgets["R"][0].set_gradient([
+                    (0.0, QColor(0, gi, bi)),
+                    (1.0, QColor(255, gi, bi)),
+                ])
+            if _should_update_slider_channel(self, "G", force):
+                self.slider_widgets["G"][0].set_gradient([
+                    (0.0, QColor(ri, 0, bi)),
+                    (1.0, QColor(ri, 255, bi)),
+                ])
+            if _should_update_slider_channel(self, "B", force):
+                self.slider_widgets["B"][0].set_gradient([
+                    (0.0, QColor(ri, gi, 0)),
+                    (1.0, QColor(ri, gi, 255)),
+                ])
 
         # 2) HSV Sliders
         if should_update("HSV"):
-            self.slider_widgets["H_hsv"][0].set_gradient(hue_stops)
-            r0, g0, b0 = hsv_to_rgb(h_hsv, 0.0, v_hsv)
-            r1, g1, b1 = hsv_to_rgb(h_hsv, 100.0, v_hsv)
-            self.slider_widgets["S_hsv"][0].set_gradient([
-                (0.0, QColor(int(r0), int(g0), int(b0))),
-                (1.0, QColor(int(r1), int(g1), int(b1))),
-            ])
-            rv0, gv0, bv0 = hsv_to_rgb(h_hsv, s_hsv, 0.0)
-            rv1, gv1, bv1 = hsv_to_rgb(h_hsv, s_hsv, 100.0)
-            self.slider_widgets["V_hsv"][0].set_gradient([
-                (0.0, QColor(int(rv0), int(gv0), int(bv0))),
-                (1.0, QColor(int(rv1), int(gv1), int(bv1))),
-            ])
+            need_h = _should_update_slider_channel(self, "H_hsv", force)
+            need_s = _should_update_slider_channel(self, "S_hsv", force)
+            need_v = _should_update_slider_channel(self, "V_hsv", force)
+            if need_h:
+                self.slider_widgets["H_hsv"][0].set_gradient(_hue_rainbow_stops())
+            if need_s or need_v:
+                h_hsv, s_hsv, v_hsv = _get_hsv()
+                if need_s:
+                    r0, g0, b0 = hsv_to_rgb(h_hsv, 0.0, v_hsv)
+                    r1, g1, b1 = hsv_to_rgb(h_hsv, 100.0, v_hsv)
+                    self.slider_widgets["S_hsv"][0].set_gradient([
+                        (0.0, QColor(int(r0), int(g0), int(b0))),
+                        (1.0, QColor(int(r1), int(g1), int(b1))),
+                    ])
+                if need_v:
+                    rv0, gv0, bv0 = hsv_to_rgb(h_hsv, s_hsv, 0.0)
+                    rv1, gv1, bv1 = hsv_to_rgb(h_hsv, s_hsv, 100.0)
+                    self.slider_widgets["V_hsv"][0].set_gradient([
+                        (0.0, QColor(int(rv0), int(gv0), int(bv0))),
+                        (1.0, QColor(int(rv1), int(gv1), int(bv1))),
+                    ])
 
         # 3) VHSV Sliders
         if should_update("VHSV"):
-            if "H_vhsv" in self.slider_widgets:
-                self.slider_widgets["H_vhsv"][0].set_gradient(hue_stops)
-            if "S_vhsv" in self.slider_widgets:
-                self.slider_widgets["S_vhsv"][0].set_gradient(
-                    _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, val, v_vhsv), 0.0, 100.0, 17)
-                )
-            if "V_vhsv" in self.slider_widgets:
-                self.slider_widgets["V_vhsv"][0].set_gradient(
-                    _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, s_vhsv, val), 0.0, 100.0, 17)
-                )
+            need_h = "H_vhsv" in self.slider_widgets and _should_update_slider_channel(self, "H_vhsv", force)
+            need_s = "S_vhsv" in self.slider_widgets and _should_update_slider_channel(self, "S_vhsv", force)
+            need_v = "V_vhsv" in self.slider_widgets and _should_update_slider_channel(self, "V_vhsv", force)
+            if need_h:
+                self.slider_widgets["H_vhsv"][0].set_gradient(_hue_rainbow_stops())
+            if need_s or need_v:
+                h_vhsv, s_vhsv, v_vhsv = current.vhsv if matches_current else rgb_to_vhsv(r, g, b)
+                if need_s:
+                    self.slider_widgets["S_vhsv"][0].set_gradient(
+                        _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, val, v_vhsv), 0.0, 100.0, 17)
+                    )
+                if need_v:
+                    self.slider_widgets["V_vhsv"][0].set_gradient(
+                        _sample_channel_stops(lambda val: vhsv_to_rgb(h_vhsv, s_vhsv, val), 0.0, 100.0, 17)
+                    )
 
         # 4) HSL Sliders
         if should_update("HSL"):
-            self.slider_widgets["H_hsl"][0].set_gradient(hue_stops)
-            rl0, gl0, bl0 = colorsys.hls_to_rgb(h_hsl, 0.0, s_hsl)
-            rl05, gl05, bl05 = colorsys.hls_to_rgb(h_hsl, 0.5, s_hsl)
-            rl1, gl1, bl1 = colorsys.hls_to_rgb(h_hsl, 1.0, s_hsl)
-            self.slider_widgets["L_hsl"][0].set_gradient([
-                (0.0, QColor(int(rl0 * 255), int(gl0 * 255), int(bl0 * 255))),
-                (0.5, QColor(int(rl05 * 255), int(gl05 * 255), int(bl05 * 255))),
-                (1.0, QColor(int(rl1 * 255), int(gl1 * 255), int(bl1 * 255))),
-            ])
-            rs0, gs0, bs0 = colorsys.hls_to_rgb(h_hsl, l_hsl, 0.0)
-            rs1, gs1, bs1 = colorsys.hls_to_rgb(h_hsl, l_hsl, 1.0)
-            self.slider_widgets["S_hsl"][0].set_gradient([
-                (0.0, QColor(int(rs0 * 255), int(gs0 * 255), int(bs0 * 255))),
-                (1.0, QColor(int(rs1 * 255), int(gs1 * 255), int(bs1 * 255))),
-            ])
+            need_h = _should_update_slider_channel(self, "H_hsl", force)
+            need_l = _should_update_slider_channel(self, "L_hsl", force)
+            need_s = _should_update_slider_channel(self, "S_hsl", force)
+            if need_h:
+                self.slider_widgets["H_hsl"][0].set_gradient(_hue_rainbow_stops())
+            if need_l or need_s:
+                if matches_current:
+                    h_hsl, l_hsl, s_hsl = _get_hsv()[0] / 360, current.hls[1] / 100, current.hls[2] / 100
+                else:
+                    h_hsl, l_hsl, s_hsl = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+                if need_l:
+                    rl0, gl0, bl0 = colorsys.hls_to_rgb(h_hsl, 0.0, s_hsl)
+                    rl05, gl05, bl05 = colorsys.hls_to_rgb(h_hsl, 0.5, s_hsl)
+                    rl1, gl1, bl1 = colorsys.hls_to_rgb(h_hsl, 1.0, s_hsl)
+                    self.slider_widgets["L_hsl"][0].set_gradient([
+                        (0.0, QColor(int(rl0 * 255), int(gl0 * 255), int(bl0 * 255))),
+                        (0.5, QColor(int(rl05 * 255), int(gl05 * 255), int(bl05 * 255))),
+                        (1.0, QColor(int(rl1 * 255), int(gl1 * 255), int(bl1 * 255))),
+                    ])
+                if need_s:
+                    rs0, gs0, bs0 = colorsys.hls_to_rgb(h_hsl, l_hsl, 0.0)
+                    rs1, gs1, bs1 = colorsys.hls_to_rgb(h_hsl, l_hsl, 1.0)
+                    self.slider_widgets["S_hsl"][0].set_gradient([
+                        (0.0, QColor(int(rs0 * 255), int(gs0 * 255), int(bs0 * 255))),
+                        (1.0, QColor(int(rs1 * 255), int(gs1 * 255), int(bs1 * 255))),
+                    ])
 
         # 5) LAB Sliders (multi-stop perceptual sampling avoids muddy mid-gray ramps)
         if should_update("LAB"):
@@ -1312,15 +1521,18 @@ class ColorUpdatesMixin:
                 b_lab = float(self.slider_widgets["b_lab"][0].value())
             else:
                 l_lab, a_lab, b_lab = rgb_to_lab(r, g, b)
-            self.slider_widgets["L_lab"][0].set_gradient(
-                _sample_channel_stops(lambda val: lab_to_rgb(val, a_lab, b_lab), 0.0, 100.0, 5)
-            )
-            self.slider_widgets["a_lab"][0].set_gradient(
-                _sample_channel_stops(lambda val: lab_to_rgb(l_lab, val, b_lab), -128.0, 127.0, 9)
-            )
-            self.slider_widgets["b_lab"][0].set_gradient(
-                _sample_channel_stops(lambda val: lab_to_rgb(l_lab, a_lab, val), -128.0, 127.0, 9)
-            )
+            if _should_update_slider_channel(self, "L_lab", force):
+                self.slider_widgets["L_lab"][0].set_gradient(
+                    _sample_channel_stops(lambda val: lab_to_rgb(val, a_lab, b_lab), 0.0, 100.0, 5)
+                )
+            if _should_update_slider_channel(self, "a_lab", force):
+                self.slider_widgets["a_lab"][0].set_gradient(
+                    _sample_channel_stops(lambda val: lab_to_rgb(l_lab, val, b_lab), -128.0, 127.0, 9)
+                )
+            if _should_update_slider_channel(self, "b_lab", force):
+                self.slider_widgets["b_lab"][0].set_gradient(
+                    _sample_channel_stops(lambda val: lab_to_rgb(l_lab, a_lab, val), -128.0, 127.0, 9)
+                )
 
         # 6) OKLab Sliders
         if should_update("OKLab"):
@@ -1330,11 +1542,11 @@ class ColorUpdatesMixin:
                 b_oklab = self.slider_widgets["b_oklab"][0].value() / 100.0
             else:
                 L_oklab, a_oklab, b_oklab = rgb_to_oklab(r, g, b)
-            self._set_oklab_gradients(L_oklab, a_oklab, b_oklab)
+            self._set_oklab_gradients(L_oklab, a_oklab, b_oklab, force=force)
 
         # 7) OKLCh Sliders
         if should_update("OKLCh"):
-            self._update_oklch_slider_gradients()
+            self._update_oklch_slider_gradients(force_hidden=force)
 
     def _compute_lab_L_gamut_range(self, include_current=False):
         """Return (min_L, max_L) for L_lab at the snapshot LAB chromaticity."""
@@ -1480,26 +1692,39 @@ class ColorUpdatesMixin:
             except (RuntimeError, AttributeError):
                 continue
 
-    def _update_all_L_gamut_ranges(self):
-        """Update out-of-gamut visual marking on all L sliders."""
+    def _update_all_L_gamut_ranges(self, *, force: bool = False):
+        """Update out-of-gamut visual marking on all visible L sliders."""
         if not hasattr(self, 'slider_widgets'):
             return
         source = getattr(self, "_last_update_source", "")
+        dirty_l = _dirty_l_gamut_channels(self)
         # L_lab
         if "L_lab" in self.slider_widgets:
-            mn, mx = self._compute_lab_L_gamut_range(
-                include_current=(source == "sliders_lab_L"))
-            self.slider_widgets["L_lab"][0].set_in_gamut_range(mn, mx)
+            if not force and not _is_slider_channel_visible(self, "L_lab"):
+                dirty_l.add("L_lab")
+            else:
+                dirty_l.discard("L_lab")
+                mn, mx = self._compute_lab_L_gamut_range(
+                    include_current=(source == "sliders_lab_L"))
+                self.slider_widgets["L_lab"][0].set_in_gamut_range(mn, mx)
         # L_oklab
         if "L_oklab" in self.slider_widgets:
-            mn, mx = self._compute_oklab_L_gamut_range(
-                include_current=(source == "sliders_oklab_L"))
-            self.slider_widgets["L_oklab"][0].set_in_gamut_range(mn, mx)
+            if not force and not _is_slider_channel_visible(self, "L_oklab"):
+                dirty_l.add("L_oklab")
+            else:
+                dirty_l.discard("L_oklab")
+                mn, mx = self._compute_oklab_L_gamut_range(
+                    include_current=(source == "sliders_oklab_L"))
+                self.slider_widgets["L_oklab"][0].set_in_gamut_range(mn, mx)
         # L_oklch
         if "L_oklch" in self.slider_widgets:
-            mn, mx = self._compute_oklch_L_gamut_range(
-                include_current=(source == "sliders_oklch_L"))
-            self.slider_widgets["L_oklch"][0].set_in_gamut_range(mn, mx)
+            if not force and not _is_slider_channel_visible(self, "L_oklch"):
+                dirty_l.add("L_oklch")
+            else:
+                dirty_l.discard("L_oklch")
+                mn, mx = self._compute_oklch_L_gamut_range(
+                    include_current=(source == "sliders_oklch_L"))
+                self.slider_widgets["L_oklch"][0].set_in_gamut_range(mn, mx)
         # Vertical LabSlider
         self._update_lab_slider_gamut_range(
             include_current=(source in ("sliders_lab_L", "sliders_oklab_L")))

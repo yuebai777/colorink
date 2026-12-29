@@ -91,7 +91,9 @@ class FloatSliderProperties(QWidget):
     def __init__(self, main):
         super().__init__()
         self._main = main
-        box = _page_layout(self)
+        self._pid = None
+        self.slider_preview = None
+        box = self._box = _page_layout(self)
         self._hint = QLabel()
         self._hint.setObjectName('hint')
         self._hint.setWordWrap(True)
@@ -108,17 +110,34 @@ class FloatSliderProperties(QWidget):
         box.addStretch()
         self.refresh()
 
+    def set_panel(self, pid):
+        self._pid = pid
+        refreshed_preview = False
+        if pid:
+            if self.slider_preview is None:
+                from ui.workspace_sliders import SliderChannelsEditor
+                self.slider_preview = SliderChannelsEditor(self._main, pid, self)
+                self._box.insertWidget(0, self.slider_preview)
+            else:
+                self.slider_preview.set_panel(pid)
+            refreshed_preview = True
+        self.refresh(refresh_preview=not refreshed_preview)
+
     def _set_step(self, value):
         if self._main._workspace_window is not None:
             self._main.workspace_float_layout('sliderScrollStep', int(value))
 
-    def refresh(self):
+    def refresh(self, *, refresh_preview: bool = True):
         _style(self, self._main)
         window = self._main._workspace_window
         options = getattr(window, '_workspace_options', None) or {}
         self.setEnabled(window is not None)
-        self._hint.setText(_tr('仅调整当前浮窗中的滑块。', 'Changes affect only sliders in this window.')
-                           if window is not None else _tr('当前浮窗不可用。', 'No floating window selected.'))
+        if refresh_preview and self.slider_preview is not None and self._pid:
+            self.slider_preview.refresh(getattr(self._main, 'cfg', {}))
+        self._hint.setText(_tr('滑块滚轮步长仅作用于当前浮窗。', 'Scroll step affects only sliders in this window.')
+                           if (window is not None and self.slider_preview is not None) else
+                           (_tr('仅调整当前浮窗中的滑块。', 'Changes affect only sliders in this window.')
+                            if window is not None else _tr('当前浮窗不可用。', 'No floating window selected.')))
         self._label.setText(_tr('滑块滚轮步长', 'Slider scroll step'))
         self._step.setAccessibleName(self._label.text())
         with QSignalBlocker(self._step):

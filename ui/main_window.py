@@ -243,12 +243,15 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         
         # Dragging state (mouse click-through toggle override)
         self.follow_mouse_active = self.cfg.get("followMouseEnabled", False)
-        self.auto_hidden = False
-        # True after the user explicitly hides via hotkey/tray/close-to-tray.
-        # The foreground tracker must not immediately re-show the window.
-        self._user_hidden = False
+        app_inst = QApplication.instance()
+        started_at_login = bool(getattr(app_inst, "started_at_login", False))
+        self.auto_hidden = bool(started_at_login and self.cfg.get("onlyShowInCsp", False))
+        # True after the user explicitly hides via hotkey/tray/close-to-tray, or
+        # when launched at Windows login with "onlyShowInCsp" off (start in tray).
+        self._user_hidden = bool(started_at_login and not self.cfg.get("onlyShowInCsp", False))
 
         self.slider_row_layouts = []
+        self.slider_rows = {}
         self.slider_labels = {}
         self.resizing = False
         self.resize_dir = None
@@ -344,12 +347,23 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self.picker_overlay.activated.connect(self._on_picker_activated)
         self.picker_overlay.deactivated.connect(self._on_picker_deactivated)
 
-        self.init_ui()
-        self.init_hotkeys()
-        self.init_memory_sync()
-        self.init_foreground_tracker()
-        self.apply_theme()
-        self.init_tray()
+        # Park restored floating panels during construction so they never flash
+        # or steal focus before init_foreground_tracker() checks the real
+        # foreground app and before login background startup settles.
+        self._suppress_initial_float_reveal = True
+        try:
+            self.init_ui()
+            self.init_hotkeys()
+            self.init_memory_sync()
+            self.init_foreground_tracker()
+            self.apply_theme()
+            self.init_tray()
+        finally:
+            self._suppress_initial_float_reveal = False
+        if (not started_at_login
+                and not getattr(self, "auto_hidden", False)
+                and not getattr(self, "_user_hidden", False)):
+            self.set_floating_foreground_visible(True)
         # Timestamp of the last consumed local view-shortcut press (wheel ⇄
         # LAB or next tab), used to deduplicate the tablet + synthetic-mouse
         # event pair.

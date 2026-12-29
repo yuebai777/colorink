@@ -197,12 +197,20 @@ class WorkspaceEditor(QWidget):
                 bottom = self.title.geometry().bottom() + self.layout().spacing() // 2
                 painter.fillRect(0, 0, self.width(), bottom + 1, QColor(self._chrome.bar_bg))
 
+    def _current_slider_style(self):
+        eff_fn = getattr(self.main, 'effective_appearance', None)
+        eff = eff_fn() if callable(eff_fn) else None
+        return getattr(eff, 'slider_style', None)
+
     def _sync_theme(self):
         if not self._settle.isActive():
             return
         c = workspace_theme(self.main)
-        if c == self._theme and self._chrome == self.main._floating_chrome:
+        slider_style = self._current_slider_style()
+        if (c == self._theme and self._chrome == self.main._floating_chrome
+                and slider_style == getattr(self, '_slider_style', None)):
             return
+        self._slider_style = slider_style
         self._style(c)
         # Hidden pages refresh on selection. Don't reselect the active page
         # or route appearance changes through workspace undo history.
@@ -217,6 +225,7 @@ class WorkspaceEditor(QWidget):
     def _style(self, theme=None):
         c = theme or workspace_theme(self.main)
         self._theme = c
+        self._slider_style = self._current_slider_style()
         if getattr(self._target, '_workspace_draft', False):
             self._target.apply_chrome(self.main._floating_chrome)
             self._target._draft_hint.setStyleSheet(f"color: {c['muted']}; font-size: 11px;")
@@ -584,7 +593,7 @@ class WorkspaceEditor(QWidget):
         local = self._target is not None
         picker = registry.is_wheel_panel(pid) or registry.is_lab_panel(pid) or pid == registry.PICKER
         if local and pid.startswith(registry.SLIDER_PREFIX):
-            self._float_slider.refresh()
+            self._float_slider.set_panel(pid)
             self.pages.setCurrentWidget(self._float_slider)
         elif local and registry.is_lab_panel(pid):
             self._float_picker.set_panel(pid)

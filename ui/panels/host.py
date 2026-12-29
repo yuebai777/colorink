@@ -38,6 +38,38 @@ _ORIENTATION = {
 }
 
 
+class _TopAlignHolder(QWidget):
+    """Wraps a raw non-fill panel to keep it tightly sized and top-aligned."""
+
+    def __init__(self, widget: QWidget, parent: QWidget | None = None, *, mirror_hidden: bool = False):
+        super().__init__(parent)
+        self._content = widget
+        self._mirror_hidden = mirror_hidden
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        box.setAlignment(Qt.AlignmentFlag.AlignTop)
+        box.addWidget(widget, 0)
+        box.addStretch(1)
+        if mirror_hidden:
+            widget.installEventFilter(self)
+
+    def follow_content_visibility(self) -> None:
+        if self._mirror_hidden and self._content is not None and self._content.parentWidget() is self:
+            self.setVisible(not self._content.isHidden())
+
+    def eventFilter(self, obj, event):
+        if obj is self._content and self._mirror_hidden:
+            etype = event.type()
+            if etype in (QEvent.Type.HideToParent, QEvent.Type.ShowToParent):
+                if obj.parentWidget() is self:
+                    self.setVisible(not obj.isHidden())
+            elif etype == QEvent.Type.ParentChange and obj.parentWidget() is not self:
+                obj.removeEventFilter(self)
+                self._content = None
+        return super().eventFilter(obj, event)
+
+
 class PanelTabWidget(QTabWidget):
     """QTabWidget whose size hints account for styled pane margin-top."""
 
@@ -309,6 +341,10 @@ class PanelHost(QWidget):
                 # The grip follows its content: a hidden group must not keep a
                 # strip of dead handles above nothing.
                 frame.follow_content_visibility()
+            else:
+                parent = widget.parentWidget()
+                if isinstance(parent, _TopAlignHolder):
+                    parent.follow_content_visibility()
 
     def _detach_mounted(self) -> None:
         """Take panel widgets out of the old tree so it can be deleted.
@@ -500,6 +536,7 @@ class PanelHost(QWidget):
         titles = []
         built = []
         page_entries = []
+        single_flags = []
         for page in node.pages:
             page_active = tuple(pid for pid in page
                                 if not self._is_excluded(pid)
@@ -508,9 +545,9 @@ class PanelHost(QWidget):
                 continue
             first_id = page_active[0]
             spec = registry.panel(first_id)
-            if len(page_active) == 1:
+            is_single = len(page_active) == 1
+            if is_single:
                 widget = self._mount(first_id)
-                self._top_align_panel(widget)
                 names = [spec.title if spec else first_id]
             else:
                 col = Split(VERTICAL,
@@ -524,13 +561,19 @@ class PanelHost(QWidget):
             built.append(widget)
             page_entries.append(page)
             titles.append("/".join(names))
+            single_flags.append(is_single)
         if not built:
             return None
         if len(built) == 1:
             return built[0]
         tabs = PanelTabWidget(self)
         tabs.setDocumentMode(True)
-        for index, (widget, title) in enumerate(zip(built, titles)):
+        for index, (widget, title, is_single) in enumerate(zip(built, titles, single_flags)):
+            if is_single:
+                if not isinstance(widget, PanelFrame) and not self._widget_fills_holder(widget):
+                    widget = self._wrap_top_aligned(widget)
+                else:
+                    self._top_align_panel(widget)
             tabs.addTab(widget, title)
             tabs.setTabToolTip(index, title)
         prev_page = getattr(self, "_prev_active_page", None)
@@ -735,6 +778,10 @@ class PanelHost(QWidget):
         self._show_current_tab_page(tabs)
         return True
 
+    def _wrap_top_aligned(self, widget: QWidget, *, mirror_hidden: bool = False) -> QWidget:
+        """Keep a raw non-fill panel tightly sized and top-aligned in a taller slot."""
+        return _TopAlignHolder(widget, self, mirror_hidden=mirror_hidden)
+
     def _top_align_panel(self, widget) -> None:
         """Keep a single-panel tab page's content glued to the tab strip.
 
@@ -788,8 +835,15 @@ class PanelHost(QWidget):
         splitter = QSplitter(
             _ORIENTATION.get(node.orientation, Qt.Orientation.Vertical), self)
         splitter.setChildrenCollapsible(False)
-        for i, child in enumerate(children):
-            splitter.addWidget(child)
+        horizontal_split = node.orientation == HORIZONTAL
+        mounted_ids = {id(w) for w in self._mounted.values()} if horizontal_split else ()
+        for i, (_, child) in enumerate(mounted):
+            display = child
+            if (horizontal_split and id(child) in mounted_ids
+                    and not isinstance(child, PanelFrame)
+                    and not self._widget_fills_holder(child)):
+                display = self._wrap_top_aligned(child, mirror_hidden=True)
+            splitter.addWidget(display)
             splitter.setStretchFactor(
                 i, 1 if self._widget_fills_holder(child) else 0,
             )
@@ -965,7 +1019,10 @@ class PanelHost(QWidget):
             # dead handles) and, because the container was already hidden,
             # nothing later hid it again.
             stretch = 1 if equal_row or self._widget_fills_holder(child) else 0
-            box.addWidget(child, stretch)
+            if node.orientation == HORIZONTAL and not self._widget_fills_holder(child):
+                box.addWidget(child, stretch, Qt.AlignmentFlag.AlignTop)
+            else:
+                box.addWidget(child, stretch)
         if any_fills:
             container.setSizePolicy(QSizePolicy.Policy.Preferred,
                                     QSizePolicy.Policy.Expanding)

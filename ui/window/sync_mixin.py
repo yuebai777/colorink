@@ -34,7 +34,9 @@ def _preserve_picker_coordinates(space):
 
 def _defer_setup_prompt(window) -> bool:
     """Leave sync status visible, but keep dialogs out of an automatic launch."""
-    if not getattr(QApplication.instance(), "started_from_drawing_app", False):
+    app = QApplication.instance()
+    if not (getattr(app, "started_automatically", False)
+            or getattr(app, "started_from_drawing_app", False)):
         return False
     settings = getattr(window, "settings_sidebar", None)
     return settings is None or not settings.isVisible()

@@ -6,6 +6,153 @@
 # default + adjustable" policy).
 SLIDER_SPACES = ("RGB", "HSV", "VHSV", "HSL", "LAB", "OKLab", "OKLCh")
 
+# Canonical channel identifiers per slider space, in display order.
+SLIDER_CHANNELS = {
+    "RGB": ("R", "G", "B"),
+    "HSV": ("H_hsv", "S_hsv", "V_hsv"),
+    "VHSV": ("H_vhsv", "S_vhsv", "V_vhsv"),
+    "HSL": ("H_hsl", "L_hsl", "S_hsl"),
+    "LAB": ("L_lab", "a_lab", "b_lab"),
+    "OKLab": ("L_oklab", "a_oklab", "b_oklab"),
+    "OKLCh": ("L_oklch", "C_oklch", "h_oklch"),
+}
+SLIDER_CHANNEL_PANELS = {f"sliders.{group.lower()}": group for group in SLIDER_SPACES}
+SLIDER_CHANNELS_KEY = "sliderChannels"
+
+
+def slider_panel_group(group_or_pid: object) -> str | None:
+    """Resolve a slider group name ('HSV') or panel id ('sliders.hsv') to canonical group."""
+    if not isinstance(group_or_pid, str):
+        return None
+    if group_or_pid in SLIDER_CHANNELS:
+        return group_or_pid
+    if group_or_pid in SLIDER_CHANNEL_PANELS:
+        return SLIDER_CHANNEL_PANELS[group_or_pid]
+    lower = group_or_pid.lower()
+    if lower in SLIDER_CHANNEL_PANELS:
+        return SLIDER_CHANNEL_PANELS[lower]
+    return SLIDER_CHANNEL_PANELS.get(f"sliders.{lower}")
+
+
+def _clean_group_channels(group: str, raw) -> dict[str, bool]:
+    if not isinstance(raw, dict):
+        return {}
+    channels = SLIDER_CHANNELS[group]
+    hidden = {
+        chan: False
+        for chan in channels
+        if chan in raw and type(raw[chan]) is bool and not raw[chan]
+    }
+    # Never allow hiding all channels of a slider group.
+    if len(hidden) >= len(channels):
+        return {}
+    return hidden
+
+
+def clean_slider_channels(raw) -> dict[str, dict[str, bool]]:
+    """Sanitize sparse per-slider-group channel visibility overrides.
+
+    Only explicit ``False`` flags are retained, and every group is guaranteed
+    at least one visible channel.
+    """
+    result = {}
+    if isinstance(raw, dict):
+        for pid, group in SLIDER_CHANNEL_PANELS.items():
+            page = raw.get(pid)
+            if not isinstance(page, dict):
+                continue
+            cleaned = _clean_group_channels(group, page)
+            if cleaned:
+                result[pid] = cleaned
+    return result
+
+
+def slider_channel_visibility(cfg, group_or_pid: str) -> dict[str, bool]:
+    """Return effective ``{channel: visible}`` for a slider group (>= 1 True)."""
+    group = slider_panel_group(group_or_pid)
+    if group is None:
+        return {}
+    channels = SLIDER_CHANNELS[group]
+    pid = f"sliders.{group.lower()}"
+    stored = cfg.get(SLIDER_CHANNELS_KEY) if isinstance(cfg, dict) else None
+    page = stored.get(pid) if isinstance(stored, dict) else None
+    hidden = _clean_group_channels(group, page)
+    return {chan: chan not in hidden for chan in channels}
+
+
+def set_slider_channel_visible(cfg: dict, group_or_pid: str, channel: str, visible: bool) -> bool:
+    """Toggle one channel's visibility in *cfg*; refuses to hide the last visible channel."""
+    if not isinstance(cfg, dict) or type(visible) is not bool:
+        return False
+    group = slider_panel_group(group_or_pid)
+    if group is None:
+        return False
+    channels = SLIDER_CHANNELS[group]
+    if channel not in channels:
+        return False
+    current = slider_channel_visibility(cfg, group)
+    if current[channel] is visible:
+        return False
+    if not visible and sum(1 for shown in current.values() if shown) <= 1:
+        return False
+
+    pid = f"sliders.{group.lower()}"
+    updated = dict(current)
+    updated[channel] = visible
+    page = {chan: False for chan in channels if not updated[chan]}
+
+    existing = cfg.get(SLIDER_CHANNELS_KEY)
+    result = clean_slider_channels(existing)
+    if page:
+        result[pid] = page
+    else:
+        result.pop(pid, None)
+    if result:
+        cfg[SLIDER_CHANNELS_KEY] = result
+    else:
+        cfg.pop(SLIDER_CHANNELS_KEY, None)
+    return True
+
+
+def snapshot_slider_channels(cfg, pids) -> dict[str, dict[str, bool]]:
+    """Capture sparse channel overrides for the given slider panel ids.
+
+    Empty dicts represent 'all channels visible' so restore() can clear edits;
+    panel ids absent from *pids* are left untouched.
+    """
+    current = clean_slider_channels(cfg.get(SLIDER_CHANNELS_KEY) if isinstance(cfg, dict) else None)
+    result = {}
+    for pid in pids:
+        if pid in SLIDER_CHANNEL_PANELS:
+            result[pid] = dict(current.get(pid, {}))
+    return result
+
+
+def restore_slider_channels(cfg: dict, pages: dict) -> set[str]:
+    """Apply channel visibility overrides only for slider panels present in *pages*."""
+    if not isinstance(cfg, dict) or not isinstance(pages, dict):
+        return set()
+    current = clean_slider_channels(cfg.get(SLIDER_CHANNELS_KEY))
+    changed = set()
+    result = dict(current)
+    for pid, raw in pages.items():
+        group = SLIDER_CHANNEL_PANELS.get(pid)
+        if group is None:
+            continue
+        cleaned = _clean_group_channels(group, raw)
+        if current.get(pid, {}) != cleaned:
+            changed.add(pid)
+            if cleaned:
+                result[pid] = cleaned
+            else:
+                result.pop(pid, None)
+    if changed:
+        if result:
+            cfg[SLIDER_CHANNELS_KEY] = result
+        else:
+            cfg.pop(SLIDER_CHANNELS_KEY, None)
+    return changed
+
 # Keep the historical "lch" setting for CIELAB expressed as L*, C*, h°.
 SV_LOCK_SPACES = ("oklch", "lch")
 DEFAULT_SV_LOCK_SPACE = "oklch"

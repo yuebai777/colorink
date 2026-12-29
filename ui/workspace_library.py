@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import i18n
+from core.color_modules import SLIDER_CHANNELS, slider_channel_visibility
 from ui import color_conversions as colors
 from ui.lab_prewarm import LabPrewarmRequest, render_lab_plane
 from ui.panels import flip, registry
@@ -62,9 +63,9 @@ _SLIDERS = {
     "HSV": ((214, 76, 95), ((0, 360), (0, 100), (0, 100)), colors.hsv_to_rgb),
     "VHSV": ((164, 60, 82), ((0, 360), (0, 100), (0, 100)), colors.vhsv_to_rgb),
     "HSL": (
-        (324, 78, 59),
+        (324, 59, 78),
         ((0, 360), (0, 100), (0, 100)),
-        lambda h, s, l: colors.hsl_to_rgb(h, l, s),
+        colors.hsl_to_rgb,
     ),
     "LAB": ((72, 17, 52), ((0, 100), (-128, 127), (-128, 127)), colors.lab_to_rgb),
     "OKLab": ((0.69, -0.10, -0.06), ((0, 1), (-0.4, 0.4), (-0.4, 0.4)), colors.oklab_to_rgb),
@@ -73,17 +74,30 @@ _SLIDERS = {
 
 
 @cache
-def _ramps(group):
+def slider_channel_stops(group):
+    """Coordinate-independent gradient stops and reference marker position per channel."""
     values, limits, convert = _SLIDERS[group]
     rows = []
     for i, (low, high) in enumerate(limits):
-        ramp = QLinearGradient(4, 0, 124, 0)
+        stops = []
         sample = list(values)
         for step in range(37):
-            sample[i] = low + (high - low) * step / 36
+            frac = step / 36
+            sample[i] = low + (high - low) * frac
             rgb = convert(*sample)
-            ramp.setColorAt(step / 36, QColor(*(max(0, min(255, round(c))) for c in rgb)))
-        rows.append((ramp, (values[i] - low) / (high - low)))
+            stops.append((frac, QColor(*(max(0, min(255, round(c))) for c in rgb))))
+        rows.append((tuple(stops), (values[i] - low) / (high - low)))
+    return tuple(rows)
+
+
+@cache
+def _ramps(group):
+    rows = []
+    for stops, pos in slider_channel_stops(group):
+        ramp = QLinearGradient(4, 0, 124, 0)
+        for frac, color in stops:
+            ramp.setColorAt(frac, color)
+        rows.append((ramp, pos))
     return rows
 
 
@@ -125,7 +139,7 @@ def _marker(p, x, y):
         p.drawEllipse(QPointF(x, y), 3.3, 3.3)
 
 
-def _preview(p, pid, ink, edge):
+def _preview(p, pid, ink, edge, cfg=None):
     """Draw in the same 128 × 72 space for library cards and face-board icons."""
     p.setPen(Qt.PenStyle.NoPen)
     if pid == registry.PICKER or registry.is_wheel_panel(pid):
@@ -221,12 +235,28 @@ def _preview(p, pid, ink, edge):
             p.drawRect(QRectF(cx - 5, cy - 5, 10, 10))
         _marker(p, 64, 34)
     else:
-        for row, (ramp, pos) in enumerate(_ramps(registry.group_of(pid))):
+        group = registry.group_of(pid)
+        vis = slider_channel_visibility(cfg, group) if cfg is not None else {}
+        channels = SLIDER_CHANNELS.get(group, ())
+        for row, (ramp, pos) in enumerate(_ramps(group)):
             y = 16 + row * 20
-            p.setPen(QPen(edge, 1))
-            p.setBrush(ramp)
-            p.drawRoundedRect(QRectF(4, y - 7, 120, 14), 4, 4)
-            _marker(p, 4 + pos * 120, y)
+            chan = channels[row] if row < len(channels) else None
+            shown = vis.get(chan, True) if chan is not None else True
+            rect = QRectF(4, y - 7, 120, 14)
+            if shown:
+                p.setPen(QPen(edge, 1))
+                p.setBrush(ramp)
+                p.drawRoundedRect(rect, 4, 4)
+                _marker(p, 4 + pos * 120, y)
+            else:
+                p.save()
+                p.setOpacity(0.26)
+                pen = QPen(edge, 1)
+                pen.setStyle(Qt.PenStyle.DashLine)
+                p.setPen(pen)
+                p.setBrush(ramp)
+                p.drawRoundedRect(rect, 4, 4)
+                p.restore()
 
 
 class _Filter(QToolButton):
@@ -532,7 +562,7 @@ class _Card(QAbstractButton):
             store = self.library._color_groups_store()
             _preview_color_group(p, store, registry.color_group_id(self.pid), ink, edge)
         else:
-            _preview(p, self.pid, ink, edge)
+            _preview(p, self.pid, ink, edge, cfg=getattr(self.library._main, "cfg", None))
         p.restore()
 
         if self.face:

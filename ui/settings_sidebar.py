@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from core import autostart as autostart  # Compatibility for callers patching the old API.
 from core import config, drawing_startup, i18n
+from core.color_modules import SLIDER_CHANNELS_KEY, clean_slider_channels
 from ui.chrome_opacity import (
     CHROME_OPACITY_KEY,
     clamp_chrome_opacity,
@@ -1083,6 +1084,12 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         if "slidersTabs" in changes:
             from ui.window.panels_mixin import set_slider_tabs
             set_slider_tabs(latest, changes.pop("slidersTabs"))
+        if SLIDER_CHANNELS_KEY in changes:
+            cleaned_ch = clean_slider_channels(changes.pop(SLIDER_CHANNELS_KEY))
+            if cleaned_ch:
+                latest[SLIDER_CHANNELS_KEY] = cleaned_ch
+            else:
+                latest.pop(SLIDER_CHANNELS_KEY, None)
         latest.update(changes)
 
         picker_drop = getattr(window, "picker_drop", None) if reset_layout else None

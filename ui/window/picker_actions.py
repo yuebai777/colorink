@@ -1277,6 +1277,9 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
 
     def _run_panel_refresh(self):
         self._panel_refresh_pending = False
+        apply_vis = getattr(self, "apply_slider_channel_visibility", None)
+        if callable(apply_vis):
+            apply_vis()
         # Take the blocks out of whatever holds them; the panel host mounts
         # them again below (they were added by hand before the host existed).
         for group in config.SLIDER_GROUPS:
@@ -1568,7 +1571,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         # software connection dialogs just to flip a module or preview a preset.
         # Apply color-space module (overrides legacy colorWheelMode/wheelMode)
         module = self.cfg.get("colorSpaceModule", self._current_module)
-        if module != self._current_module:
+        module_changed = module != self._current_module
+        if module_changed:
             self._apply_module(module)
         else:
             # Even if module didn't change, re-apply slider visibility in case
@@ -1631,6 +1635,10 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             self._update_sv_lock_button()
             if sv_lock.enabled and previous_space != sv_lock.space:
                 self._update_oklch_hue_gradient()
+        if module_changed:
+            apply_vis = getattr(self, "apply_slider_channel_visibility", None)
+            if callable(apply_vis):
+                apply_vis()
 
         sync_hist = getattr(self, "_sync_history_commit_mode", None)
         if callable(sync_hist):

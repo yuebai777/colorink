@@ -201,6 +201,16 @@ def _measured_sliders_height(win) -> tuple[int, bool]:
 
 def _activate_slider_layouts(win) -> None:
     """Invalidate and activate panel/slider layouts so size hints are fresh."""
+    containers = getattr(win, "slider_containers", None)
+    if isinstance(containers, dict):
+        for container in containers.values():
+            if container is None:
+                continue
+            clay = container.layout()
+            if clay is not None:
+                clay.invalidate()
+                clay.activate()
+            container.updateGeometry()
     host = getattr(win, "panel_host", None)
     if host is not None:
         hl = host.layout()

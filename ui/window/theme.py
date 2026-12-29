@@ -424,7 +424,7 @@ def _apply_slider_and_label_styles(owner, tokens: dict[str, Any]) -> None:
     brightness_label = getattr(owner, "slider_labels", {}).get("V_hsv")
     if brightness_label is not None:
         brightness_label.setText("B" if eff.slider_style == "ps" else "V")
-    for chan, (_, val_label) in owner.slider_widgets.items():
+    for chan, (slider, val_label) in owner.slider_widgets.items():
         val_label.setAlignment(val_align)
         if hasattr(val_label, "set_stepper_style"):
             val_label.set_stepper_style(
@@ -438,7 +438,7 @@ def _apply_slider_and_label_styles(owner, tokens: dict[str, Any]) -> None:
         if unit is not None:
             unit.setText(slider_unit(chan))
             unit.setFixedWidth(ceil(10 * font_factor))
-            unit.setVisible(eff.slider_style == "ps")
+            unit.setVisible(eff.slider_style == "ps" and not slider.isHidden())
         _set_css(val_label, f"""
             background-color: {value_bg_css};
             border: {value_border_css};

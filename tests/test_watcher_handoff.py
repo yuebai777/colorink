@@ -144,6 +144,33 @@ def test_restored_windows_and_main_show_without_activation_only_on_auto_start(
         floating.hide()
 
 
+def test_login_autostart_flag_uses_silent_startup_guards_and_skips_show(entry, monkeypatch):
+    from ui.onboarding import OnboardingDialog
+    from ui.window.sync_mixin import _defer_setup_prompt
+
+    entry.sys.argv[:] = ["Colorink.exe", "--autostart"]
+    monkeypatch.setattr(entry, "_acquire_instance_lock", Mock(return_value=object()))
+    main_panel = QWidget()
+    main_panel.auto_hidden = False
+    entry.MainWindow.return_value = main_panel
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            entry.main()
+        assert stopped.value.code == 0
+        app = entry.QApplication.return_value
+        assert app.started_at_login is True
+        assert app.started_automatically is True
+        assert app.started_from_drawing_app is False
+        assert entry.sys.argv == ["Colorink.exe"]
+        assert not main_panel.isVisible()
+        OnboardingDialog.assert_not_called()
+        crash_report.detect_previous_crash.assert_not_called()
+        monkeypatch.setattr("ui.window.sync_mixin.QApplication.instance", lambda: app)
+        assert _defer_setup_prompt(SimpleNamespace(settings_sidebar=None)) is True
+    finally:
+        main_panel.hide()
+
+
 @pytest.fixture
 def events(monkeypatch):
     if sys.platform != "win32":

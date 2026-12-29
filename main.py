@@ -321,15 +321,23 @@ def main():
         except Exception:
             pass
 
-    # Consume the one-shot argument before Qt or an elevated restart can
-    # forward it. In particular, a manual restart should activate normally.
-    automatic = "--from-drawing-app" in sys.argv[1:]
+    # Consume one-shot launch arguments before Qt or an elevated restart can
+    # forward them. In particular, a manual restart should activate normally.
+    from core.autostart import LOGIN_AUTOSTART_ARG
+    from_drawing_app = "--from-drawing-app" in sys.argv[1:]
+    login_autostart = LOGIN_AUTOSTART_ARG in sys.argv[1:]
+    automatic = from_drawing_app or login_autostart
     if automatic:
-        sys.argv[1:] = [arg for arg in sys.argv[1:] if arg != "--from-drawing-app"]
+        sys.argv[1:] = [
+            arg for arg in sys.argv[1:]
+            if arg not in ("--from-drawing-app", LOGIN_AUTOSTART_ARG)
+        ]
 
     # Initialize QApplication (needed before QSharedMemory)
     app = QApplication(sys.argv)
-    app.started_from_drawing_app = automatic
+    app.started_from_drawing_app = from_drawing_app
+    app.started_at_login = login_autostart
+    app.started_automatically = automatic
     app.setApplicationName("Colorink")
     app.setQuitOnLastWindowClosed(False)
 
@@ -410,7 +418,9 @@ def main():
         app.installEventFilter(guard)
     try:
         window = MainWindow()
-        if not getattr(window, "auto_hidden", False):
+        if (not login_autostart
+                and not getattr(window, "auto_hidden", False)
+                and getattr(window, "_user_hidden", False) is not True):
             window.show()
     finally:
         if guard:

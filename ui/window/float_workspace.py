@@ -5,7 +5,14 @@ from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication, QLabel
 
-from core.color_modules import BAR_ELEMENTS
+from core.color_modules import (
+    BAR_ELEMENTS,
+    SLIDER_CHANNEL_PANELS,
+    SLIDER_CHANNELS_KEY,
+    restore_slider_channels,
+    set_slider_channel_visible,
+    snapshot_slider_channels,
+)
 from ui.lab_float import LAB_SWATCH_KEYS
 from ui.panels import flip, layout_codec, rearrange, registry, tree, wheel_elements
 from ui.window.placements import library_state, off_main_panels
@@ -81,7 +88,11 @@ class FloatScope:
 
     @property
     def cfg(self):
-        return {flip.KEY: self.owner._window_faces(self.window)}
+        data = {flip.KEY: self.owner._window_faces(self.window)}
+        channels = self.owner.cfg.get(SLIDER_CHANNELS_KEY)
+        if channels:
+            data[SLIDER_CHANNELS_KEY] = channels
+        return data
 
     def library_state(self):
         return library_state(self.owner, self.window)
@@ -188,6 +199,7 @@ class FloatSession:
             for key in float_settings(added):
                 extras['settings'][key] = deepcopy(self.cfg.get(key))
             extras['options'].update(wheel_elements.snapshot(self.cfg, added))
+            extras.setdefault('slider_channels', {}).update(snapshot_slider_channels(self.cfg, added))
 
     def _workspace_changed(self):
         self.owner._workspace_changed(source=self)
@@ -214,6 +226,18 @@ class FloatSession:
         self._workspace_changed()
         return True
 
+    def workspace_set_slider_channel(self, pid, channel, visible):
+        window = self._workspace_window
+        editor = self.owner.editor_for(window)
+        if editor is None or editor.session is not self or self.owner.floating_windows().get(pid) is not window:
+            return False
+        if not set_slider_channel_visible(self.cfg, pid, channel, visible):
+            return False
+        self.owner.apply_slider_channel_visibility(pid)
+        window.adjust_size_for_content(shrink=True)
+        self._workspace_changed()
+        return True
+
     def workspace_float_snapshot(self):
         window = self._workspace_window
         if not self.owner._float_alive(window):
@@ -226,6 +250,9 @@ class FloatSession:
         owned = wheel_elements.snapshot(self.cfg, window.panel_ids)
         if owned:
             snapshot[wheel_elements.KEY] = owned
+        channels = {p: v for p, v in snapshot_slider_channels(self.cfg, window.panel_ids).items() if v}
+        if channels:
+            snapshot[SLIDER_CHANNELS_KEY] = channels
         return snapshot
 
     def _workspace_state(self):
@@ -241,6 +268,7 @@ class FloatSession:
                  if registry.is_lab_panel(p)}
         extras = {'settings': deepcopy({k: self.cfg.get(k) for k in keys}), 'pages': pages,
                   'options': wheel_elements.snapshot(self.cfg, self.claimed),
+                  'slider_channels': snapshot_slider_channels(self.cfg, self.claimed),
                   'presets': deepcopy(self.cfg.get(PRESETS_KEY, {})),
                   'local': local_options(self.cfg, window) is not None}
         return snap, extras, None
@@ -266,6 +294,7 @@ class FloatSession:
             # Include temporarily removed members: Cancel must restore their
             # overrides even when no live widget remains in this window.
             self.owner._restore_wheel_elements(window, extras['options'])
+            self.owner._restore_slider_channels(window, extras.get('slider_channels', {}))
             for pid, page_state in extras['pages'].items():
                 restore_picker(window.panel(pid), page_state)
             if not extras['local']:
@@ -412,6 +441,7 @@ class FloatWorkspaceMixin:
             if getattr(window, '_workspace_draft', False):
                 snap = self.editor_for(window).session.workspace_float_snapshot()
                 snap.pop(wheel_elements.KEY, None)
+                snap.pop(SLIDER_CHANNELS_KEY, None)
                 snap.update(tree=tree.Split(tree.VERTICAL, ()).to_json(), groups=_keep_members(snap['groups'], ()))
                 self.editor_for(window).session.workspace_float_apply(snap)
                 return
@@ -433,6 +463,11 @@ class FloatWorkspaceMixin:
         snap = editor.session.workspace_float_snapshot()
         node = rearrange.remove_panel(node, pid)
         snap.get(wheel_elements.KEY, {}).pop(pid, None)
+        channels = snap.get(SLIDER_CHANNELS_KEY)
+        if isinstance(channels, dict):
+            channels.pop(pid, None)
+            if not channels:
+                snap.pop(SLIDER_CHANNELS_KEY, None)
         snap.update(tree=node.to_json(), groups=_keep_members(snap['groups'], node.panels()))
         editor.session.workspace_float_apply(snap)
 
@@ -455,6 +490,9 @@ class FloatWorkspaceMixin:
         snap['tree'] = node.to_json()
         if len(node.panels()) > 1:
             snap['tabs'] = isinstance(node, tree.Tabs)
+        existing_ch = snapshot_slider_channels(self.cfg, (pid,)).get(pid)
+        if existing_ch:
+            snap.setdefault(SLIDER_CHANNELS_KEY, {})[pid] = existing_ch
 
     def _set_float_members(self, window, old, ids):
         windows = self.floating_windows()
@@ -498,6 +536,13 @@ class FloatWorkspaceMixin:
                 window.panel(pid).apply_visibility_defaults()
             self._sync_wheel_compare()
 
+    def _restore_slider_channels(self, window, channels):
+        changed = restore_slider_channels(self.cfg, channels)
+        if changed:
+            self.apply_slider_channel_visibility(changed)
+            if window is not None and self._float_alive(window) and window.panel_ids:
+                window.adjust_size_for_content(shrink=True)
+
     def _apply_float(self, window, node, snapshot, *, select=None):
         opts = {k: deepcopy(snapshot[k]) for k in ('groups', 'spacing', 'tabs', 'sliderScrollStep') if k in snapshot}
         opts['groups'] = _keep_members(opts['groups'], node.panels())
@@ -515,6 +560,13 @@ class FloatWorkspaceMixin:
             if members_changed:
                 self._set_float_members(window, old, node.panels())
             self._restore_wheel_elements(window, snapshot.get(wheel_elements.KEY, {}))
+            snap_channels = snapshot.get(SLIDER_CHANNELS_KEY, {})
+            target_channels = {
+                pid: dict(snap_channels.get(pid, {}))
+                for pid in node.panels()
+                if pid in SLIDER_CHANNEL_PANELS
+            }
+            self._restore_slider_channels(window, target_channels)
             if getattr(window, '_workspace_draft', False):
                 window._draft_hint.setVisible(not node.panels())
                 if not node.panels():

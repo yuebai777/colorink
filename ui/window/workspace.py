@@ -12,10 +12,12 @@ from PyQt6.QtWidgets import QApplication, QFrame
 
 from core import config
 from core.color_modules import (
+    SLIDER_CHANNELS_KEY,
     enable_lab_tab,
     enable_wheel_tab,
     normalize_lab_visualizer_tabs,
     normalize_wheel_module_tabs,
+    set_slider_channel_visible,
 )
 from ui.panels import drag as grip
 from ui.panels import flip, layout_codec, rearrange, registry, store, tree, wheel_elements
@@ -229,7 +231,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         if not ids:
             return
         states = [self._main_edit.initial, *self.workspace_editor.history_states()]
-        for key in ('floatingPanels', 'floatingWheelPageOptions', wheel_elements.KEY, flip.FLOATS):
+        for key in ('floatingPanels', 'floatingWheelPageOptions', wheel_elements.KEY, SLIDER_CHANNELS_KEY, flip.FLOATS):
             live = self.cfg.get(key, {})
             for snapshot, _, _ in states:
                 values = snapshot.get(key, {})
@@ -238,7 +240,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                         values.pop(pid, None)
                     elif values.get(pid) != live[pid]:
                         values[pid] = deepcopy(live[pid])
-                if values or key not in (flip.FLOATS, wheel_elements.KEY):
+                if values or key not in (flip.FLOATS, wheel_elements.KEY, SLIDER_CHANNELS_KEY):
                     snapshot[key] = values
                 else:
                     snapshot.pop(key, None)
@@ -947,6 +949,17 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         self._workspace_changed()
         return True
 
+    def workspace_set_slider_channel(self, pid, channel, visible):
+        if (pid in self.floating_windows() or self._reserved_elsewhere(pid)
+                or not set_slider_channel_visible(self.cfg, pid, channel, visible)):
+            return False
+        self.apply_slider_channel_visibility(pid)
+        self._manual_height_override = False
+        self.update_geometries()
+        self._adjust_content_height()
+        self._workspace_changed()
+        return True
+
     def workspace_set_option(self, key, value, *, source=None):
         before = self._is_wheel_enabled(), self._is_lab_enabled()
         if key == 'slidersTabs':
@@ -1036,6 +1049,16 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                         self.finish_workspace(window)
                 for pid in tuple(self.floating_windows()):
                     self.dock_panel(pid, refresh=False)
+            elif self._float_editors:
+                live_ch = self.cfg.get(SLIDER_CHANNELS_KEY, {})
+                snap_ch = snapshot.get(SLIDER_CHANNELS_KEY, {})
+                for window in tuple(self._float_editors):
+                    editor = self._float_editors.get(window)
+                    if editor is None:
+                        continue
+                    owned = set(window.panel_ids) | set(editor.session.claimed)
+                    if any(live_ch.get(pid) != snap_ch.get(pid) for pid in owned):
+                        self.finish_workspace(window)
             if rebuild:
                 self.picker_drop.begin_workspace_replace()
                 self.panel_host.set_tree(tree.Split(tree.VERTICAL, ()))

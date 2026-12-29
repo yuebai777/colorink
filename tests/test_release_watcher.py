@@ -186,10 +186,12 @@ function InitializeSetup(): Boolean;
 begin
   Result := False;
   Check(' "C:\Program Files\Colorink\Colorink.exe" ');
+  Check('"C:\Program Files\Colorink\Colorink.exe" --autostart');
   Check('"C:\PROGRAM FILES\Colorink\_internal\watcher\ColorinkWatcher.exe"');
   Check('C:\Program Files\Colorink2\_internal\watcher\ColorinkWatcher.exe');
   Check('"C:\Program Files\Colorink\Colorink.watcher\ColorinkWatcher.exe"');
   Check('"C:\Program Files\Colorink\_internal\watcher\ColorinkWatcher.exe" --extra');
+  Check('"C:\Program Files\Colorink\Colorink.exe" --extra');
   Check('C:\Program Files\Colorink\Colorink.exe.old');
 end;
 """
@@ -197,7 +199,7 @@ end;
     cleanup = cleanup.replace("{app}", r"C:\Program Files\Colorink")
     result = run_inno_decision(tmp_path, definitions + "\n" + constants + harness.replace("@cleanup@", cleanup))
     assert result == [
-        "RA.", "RA.", ".", ".", ".", ".",
+        "RA.", "RA.", "RA.", ".", ".", ".", ".", ".",
     ]
 
 

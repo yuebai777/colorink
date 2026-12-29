@@ -43,9 +43,10 @@ def _sidecar() -> Path:
     return Path(sys.executable).parent / "Colorink.watcher" / _WATCHER
 
 
-def _check_run_length(exe: Path) -> None:
-    # HKCU Run allows 260 UTF-16 code units, including quotes.
-    if len(f'"{exe}"'.encode("utf-16-le")) > 520:
+def _check_run_length(exe: Path, *, login_arg: bool = False) -> None:
+    # HKCU Run allows 260 UTF-16 code units, including quotes and fixed args.
+    cmd = autostart.format_run_command(str(exe), login_arg=login_arg)
+    if len(cmd.encode("utf-16-le")) > 520:
         raise StartupError("long")
 
 
@@ -209,7 +210,7 @@ def _prepare(mode: str, undo: ExitStack) -> Path | None:
         _prepare_sidecar(data, undo)
         return watcher_path()
     if mode == "login":
-        _check_run_length(Path(sys.executable))
+        _check_run_length(Path(sys.executable), login_arg=True)
     return None
 
 

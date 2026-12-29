@@ -6,8 +6,15 @@ _STARTUP_APPROVED_KEY_PATH = (
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 )
 _VALUE_NAME = "Colorink"
+LOGIN_AUTOSTART_ARG = "--autostart"
 # Bit 0 of the first byte of StartupApproved\Run means disabled.
 _STARTUP_APPROVED_ENABLED = b"\x02" + b"\x00" * 11
+
+
+def format_run_command(executable: str, *, login_arg: bool = False) -> str:
+    """Format the quoted HKCU Run command, optionally with the fixed login flag."""
+    cmd = f'"{executable}"'
+    return f"{cmd} {LOGIN_AUTOSTART_ARG}" if login_arg else cmd
 
 
 class RegistryRollbackError(Exception):
@@ -67,9 +74,9 @@ def is_autostart_blocked_by_windows() -> bool:
 
 def apply_autostart(enabled: bool, *, clear_disabled_approval: bool = True,
                     watcher_path: str | None = None) -> bool:
-    """Apply a single quoted program path, with no caller-supplied arguments.
+    """Apply a quoted program path (plus fixed ``--autostart`` for login mode).
 
-    Keep the normal one-argument login toggle API. Ordinary startup and target
+    Never accepts caller-supplied arguments. Ordinary startup and target
     edits leave Windows' disabled marker alone. Report incomplete rollback
     separately so the UI can offer repair instead of showing a false success.
     """
@@ -86,7 +93,10 @@ def apply_autostart(enabled: bool, *, clear_disabled_approval: bool = True,
             executable = watcher_path or sys.executable
             if '"' in executable or "\0" in executable:
                 return False
-            desired_run = (f'"{executable}"', winreg.REG_SZ)
+            desired_run = (
+                format_run_command(executable, login_arg=watcher_path is None),
+                winreg.REG_SZ,
+            )
             desired_approval = approval
             if clear_disabled_approval and approval and _is_approval_disabled(approval[0]):
                 desired_approval = (_STARTUP_APPROVED_ENABLED, winreg.REG_BINARY)

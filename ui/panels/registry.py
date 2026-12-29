@@ -87,7 +87,7 @@ def _slider_panels() -> dict[str, PanelSpec]:
         slider_panel_id(group): PanelSpec(
             id=slider_panel_id(group),
             title=group,
-            min_size=(180, 40),
+            min_size=(180, 20),
         )
         for group in SLIDER_GROUPS
     }

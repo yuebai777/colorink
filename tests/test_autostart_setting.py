@@ -293,7 +293,7 @@ class TestAutostartRegistryAndStartupApproved:
         assert autostart.is_autostart_blocked_by_windows() is True
         assert autostart.apply_autostart(True) is True
         assert store[autostart._RUN_KEY_PATH][autostart._VALUE_NAME] == (
-            '"D:\\app\\Colorink.exe"',
+            '"D:\\app\\Colorink.exe" --autostart',
             fake_winreg.REG_SZ,
         )
         assert store[autostart._STARTUP_APPROVED_KEY_PATH][autostart._VALUE_NAME] == (
@@ -318,7 +318,7 @@ class TestAutostartRegistryAndStartupApproved:
 
         assert autostart.apply_autostart(True, clear_disabled_approval=False) is True
         assert store[autostart._RUN_KEY_PATH][autostart._VALUE_NAME][0] == (
-            '"D:\\moved\\Colorink.exe"'
+            '"D:\\moved\\Colorink.exe" --autostart'
         )
         assert (
             store[autostart._STARTUP_APPROVED_KEY_PATH][autostart._VALUE_NAME][0]
@@ -450,7 +450,7 @@ def test_onefile_switches_modes_preserves_workspace_and_cleans_owned_files(packa
     keep.write_text("mine")
     cfg = p.api.set_startup(open_at_login=True, paths=[])
     assert p.api.startup_mode(cfg) == "login" and cfg["drawingStartupPaths"] == []
-    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}" --autostart', 1)
     assert not p.app.exists() and keep.read_text() == "mine"
     cfg = p.api.reset_config()
     assert p.api.startup_mode(cfg) == "manual" and "Colorink" not in p.store[RUN]
@@ -682,7 +682,7 @@ def test_import_login_never_overrides_windows_disable(packaged):
     p = packaged
     p.store[APPROVAL] = {"Colorink": DISABLED}
     p.api.import_config({"openAtLogin": True})
-    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}" --autostart', 1)
     assert p.store[APPROVAL]["Colorink"] == DISABLED
 
 
@@ -701,7 +701,7 @@ def test_repair_never_registers_a_stale_settings_snapshot(packaged):
     p.api.set_startup(open_at_login=True, paths=[])
     p.store[APPROVAL] = {"Colorink": DISABLED}
     p.api.repair_startup(stale)
-    assert p.store[RUN]["Colorink"] == (f'"{p.exe}"', 1)
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}" --autostart', 1)
     assert not p.app.exists() and not autostart.is_autostart_blocked_by_windows()
 
 
@@ -783,3 +783,196 @@ def test_picker_to_onefile_registration_and_tray(sidebar, packaged, monkeypatch)
     TrayMixin._refresh_tray_quit_actions(owner)
     assert not owner.tray_full_quit_action.isVisible()
     assert not p.app.exists() and "Colorink" not in p.store[RUN]
+
+
+def test_login_sync_upgrades_legacy_run_entry_without_clearing_windows_disable(packaged):
+    p = packaged
+    cfg = p.api.set_startup(open_at_login=True, paths=[])
+    p.store[RUN]["Colorink"] = (f'"{p.exe}"', 1)
+    p.store[APPROVAL] = {"Colorink": DISABLED}
+    p.api.sync_startup(cfg)
+    assert p.store[RUN]["Colorink"] == (f'"{p.exe}" --autostart', 1)
+    assert p.store[APPROVAL]["Colorink"] == DISABLED
+
+
+def test_login_run_length_accounts_for_autostart_flag(packaged, monkeypatch):
+    p = packaged
+    # Fits bare quoted exe (<= 260 UTF-16 units) but exceeds 260 once " --autostart" is added.
+    exe_path = "D:\\" + "a" * 240 + "\\Colorink.exe"
+    assert len(f'"{exe_path}"'.encode("utf-16-le")) <= 520
+    assert len(f'"{exe_path}" --autostart'.encode("utf-16-le")) > 520
+    monkeypatch.setattr(sys, "executable", exe_path)
+    with pytest.raises(p.api.StartupError, match="long"):
+        p.api.set_startup(open_at_login=True, paths=[])
+    assert not p.store
+
+
+def test_login_autostart_starts_hidden_in_background_even_with_only_show_in_csp_off(tmp_path):
+    """Gap 1 & Gap 2: --autostart keeps main + floating windows in tray even when onlyShowInCsp=False."""
+    import subprocess
+    from pathlib import Path
+
+    script = r'''
+from unittest.mock import patch
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QTimer
+from core import config
+from ui.panels import store
+from ui.main_window import MainWindow
+
+app = QApplication([])
+app.started_at_login = True
+app.started_automatically = True
+cfg = config.default_hotkey_config()
+cfg.update(
+    onlyShowInCsp=False,
+    hideOnPopupMenu=True,
+    noFocusMode=False,
+    panelDrag=False,
+    showSlidersHSV=True,
+    floatingPanels={'sliders.hsv': {'rect': [120, 120, 260, 120], 'onTop': True}},
+)
+config.save_hotkey_config(cfg)
+
+with patch('core.memory_sync.MemorySyncThread.start'), \
+     patch('core.global_hotkeys.bind_hotkey'), \
+     patch('core.global_hotkeys.bind_mouse_hotkey'), \
+     patch('core.global_hotkeys.unbind_all'):
+    w = MainWindow()
+    app.processEvents()
+    floats = w.floating_windows()
+    assert 'sliders.hsv' in floats
+    fwin = floats['sliders.hsv']
+    assert w._user_hidden is True
+    assert not w.isVisible()
+    assert not fwin.isVisible()
+    assert fwin._foreground_hidden is True
+
+    # Foreground tracker ticks must NOT pop up main or float while started hidden in tray.
+    w.check_foreground_window()
+    app.processEvents()
+    assert not w.isVisible()
+    assert not fwin.isVisible()
+
+    # Clicking tray toggle reveals both main window and floating panel cleanly.
+    w.toggle_visibility()
+    app.processEvents()
+    assert w._user_hidden is False
+    assert w.isVisible()
+    assert fwin.isVisible()
+
+    for timer in w.findChildren(QTimer):
+        timer.stop()
+    w.hide()
+    fwin.hide()
+    w.deleteLater()
+    app.processEvents()
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen", APPDATA=str(tmp_path), PYTHONIOENCODING="utf-8"),
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr[-3200:]
+
+
+def test_startup_defers_floating_reveal_until_foreground_check_and_reveals_for_drawing_app(tmp_path):
+    """Gap 2: restored floating panels never reveal/steal focus before init_foreground_tracker()."""
+    import subprocess
+    from pathlib import Path
+
+    script = r'''
+from unittest.mock import patch
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QTimer
+from core import config
+from ui.panels.floating import FloatingPanelWindow
+from ui.main_window import MainWindow
+
+app = QApplication([])
+app.started_at_login = True
+app.started_automatically = True
+cfg = config.default_hotkey_config()
+cfg.update(
+    onlyShowInCsp=True,
+    noFocusMode=False,
+    panelDrag=False,
+    showSlidersHSV=True,
+    floatingPanels={'sliders.hsv': {'rect': [120, 120, 260, 120], 'onTop': True}},
+)
+config.save_hotkey_config(cfg)
+
+shown_during_init = []
+orig_show = FloatingPanelWindow.show
+def spy_show(self):
+    shown_during_init.append(True)
+    return orig_show(self)
+
+active_app = [None]
+class _FakeWin32Gui:
+    @staticmethod
+    def GetForegroundWindow():
+        return 12345
+    @staticmethod
+    def GetWindowText(hwnd):
+        return "CLIP STUDIO PAINT" if active_app[0] else "Desktop"
+    @staticmethod
+    def GetClassName(hwnd):
+        return "742DEA58-ED6B-4402-BC11-20DFC6D08040" if active_app[0] else "Progman"
+
+class _FakeWin32Process:
+    @staticmethod
+    def GetWindowThreadProcessId(hwnd):
+        return (1, 99999)
+
+with patch('core.memory_sync.MemorySyncThread.start'), \
+     patch('core.global_hotkeys.bind_hotkey'), \
+     patch('core.global_hotkeys.bind_mouse_hotkey'), \
+     patch('core.global_hotkeys.unbind_all'), \
+     patch.object(FloatingPanelWindow, 'show', spy_show), \
+     patch('ui.window.foreground_mixin._win32_modules', return_value=(_FakeWin32Gui, _FakeWin32Process)), \
+     patch('ui.window.foreground_mixin._resolve_process_exe', side_effect=lambda pid: 'CLIPStudioPaint.exe' if active_app[0] else 'explorer.exe'), \
+     patch('ui.window.foreground_mixin.identify_drawing_app', side_effect=lambda **kw: active_app[0]):
+    w = MainWindow()
+    app.processEvents()
+    fwin = w.floating_windows()['sliders.hsv']
+    # Floating window was NEVER shown during MainWindow.__init__!
+    assert shown_during_init == []
+    assert w.auto_hidden is True
+    assert w._user_hidden is False
+    assert not w.isVisible()
+    assert not fwin.isVisible()
+
+    # Once a drawing app enters foreground, both main window and floating panel appear automatically.
+    active_app[0] = 'csp'
+    w.check_foreground_window()
+    app.processEvents()
+    assert w.auto_hidden is False
+    assert w.isVisible()
+    assert fwin.isVisible()
+
+    for timer in w.findChildren(QTimer):
+        timer.stop()
+    w.hide()
+    fwin.hide()
+    w.deleteLater()
+    app.processEvents()
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        env=dict(os.environ, QT_QPA_PLATFORM="offscreen", APPDATA=str(tmp_path), PYTHONIOENCODING="utf-8"),
+        cwd=Path(__file__).resolve().parents[1],
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr[-3200:]

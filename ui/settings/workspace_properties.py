@@ -79,6 +79,8 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
             self.color_groups_preview.apply_theme()
         elif registry.is_color_group_panel(self.pid) and hasattr(self, "cg_prop_widget"):
             self.cg_prop_widget.apply_theme()
+        elif self.pid.startswith(registry.SLIDER_PREFIX) and hasattr(self, "slider_preview"):
+            self.slider_preview.apply_theme()
 
     def rebuild(self):
         """Replace the translated content, preserving the editor's page handle."""
@@ -107,8 +109,7 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         elif registry.is_color_group_panel(self.pid):
             self._single_color_group(registry.color_group_id(self.pid))
         elif self.pid.startswith(registry.SLIDER_PREFIX):
-            self._step(self._card("色彩滑块"), "滑块滚轮步长", "scroll", "scroll_step",
-                       "sliderScrollStep", 1, 10)
+            self._slider_group()
         elif self.pid in builders:
             builders[self.pid]()
         self._body.addStretch(1)
@@ -185,6 +186,14 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         from ui.workspace_swatch_bar import SwatchBarEditor
         self.bar_preview = SwatchBarEditor(self.sidebar)
         self._card("外观").addWidget(self.bar_preview)
+
+    def _slider_group(self):
+        from ui.workspace_sliders import SliderChannelsEditor
+        card = self._card("色彩滑块")
+        self.slider_preview = SliderChannelsEditor(self.sidebar, self.pid, self)
+        card.addWidget(self.slider_preview)
+        self._step(card, "滑块滚轮步长", "scroll", "scroll_step",
+                   "sliderScrollStep", 1, 10)
 
     def _lock_space(self):
         from ui.sv_lock import sun_lock_hint
@@ -403,6 +412,8 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
             self.color_groups_manager.apply_theme()
         elif registry.is_color_group_panel(self.pid) and hasattr(self, "cg_prop_widget"):
             self.cg_prop_widget.refresh()
+        elif self.pid.startswith(registry.SLIDER_PREFIX) and hasattr(self, "slider_preview"):
+            self.slider_preview.refresh(cfg)
         for key, combo in self._combos.items():
             with QSignalBlocker(combo):
                 combo.setCurrentIndex(max(0, combo.findData(cfg.get(key))))

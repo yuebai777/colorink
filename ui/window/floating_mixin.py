@@ -316,10 +316,16 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
     def _present_torn_window(self, window, handoff, fallback_snap,
                              no_focus: bool) -> None:
         """Show the permanent floating window smoothly from preview or ghost."""
+        if getattr(window, "_foreground_hidden", False):
+            if handoff is not None and handoff.preview is not None:
+                try:
+                    handoff.preview.dismiss_immediate()
+                except RuntimeError:
+                    pass
+            return
         if handoff is not None and handoff.has_visible_preview():
-            if not getattr(window, "_foreground_hidden", False):
-                window.setWindowOpacity(1.0)
-                window.show_without_stealing_focus()
+            window.setWindowOpacity(1.0)
+            window.show_without_stealing_focus()
         else:
             window.reveal_animated()
         finish_tear_reveal(
@@ -542,6 +548,8 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         chrome = getattr(self, "_floating_chrome", None)
         if chrome is not None:
             window.apply_chrome(chrome)
+        if getattr(self, "_suppress_initial_float_reveal", False):
+            window.set_foreground_hidden(True)
 
     def _refresh_after_wheel_float(self) -> None:
         """The wheel tab strip changed shape: re-sync tabs/height."""

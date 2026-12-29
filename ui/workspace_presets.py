@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import config, i18n
+from core.color_modules import SLIDER_CHANNELS, slider_channel_visibility
 from core.color_modules import normalize_lab_visualizer_tabs, picker_config
 from ui.panels import flip, layout_codec, registry, store, wheel_elements
 from ui.theme_contrast import blend_colors, readable_ink
@@ -261,13 +262,23 @@ def _thumbnail(s, theme):
             for i in range(n):
                 p.fillRect(30 + i * 60 // n, y, 60 // n - 1, 6, QColor.fromHsv((195 + 39 * i) % 360, 126, 220))
         else:
+            channels = SLIDER_CHANNELS.get(group, ())
+            vis = slider_channel_visibility(s, group) if channels else {}
             for i in range(3):
+                chan = channels[i] if i < len(channels) else None
+                shown = vis.get(chan, True) if chan is not None else True
                 ramp = QLinearGradient(30, 0, 90, 0)
                 ramp.setColorAt(0, QColor.fromHsv(205 + i * 40, 140, 218) if group == "Mixer" else edge)
                 ramp.setColorAt(1, QColor.fromHsv(i * 105 + 15, 172, 234))
-                p.fillRect(30, y + i * 2, 60, 2, ramp)
-                if group != "Mixer":
-                    p.fillRect(47 + (i * 17 + len(group) * 3) % 33, y + i * 2, 3, 2, QColor(ink))
+                if shown:
+                    p.fillRect(30, y + i * 2, 60, 2, ramp)
+                    if group != "Mixer":
+                        p.fillRect(47 + (i * 17 + len(group) * 3) % 33, y + i * 2, 3, 2, QColor(ink))
+                else:
+                    p.save()
+                    p.setOpacity(0.26)
+                    p.fillRect(30, y + i * 2, 60, 2, ramp)
+                    p.restore()
         y += 9
     if s.get("pickerDocks"):
         p.fillRect(18, 7, 5, 55, accent)

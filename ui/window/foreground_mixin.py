@@ -375,7 +375,10 @@ class ForegroundMixin:
 
             if should_be_visible:
                 # 用户手动隐藏后不强制显示；再次手动显示时清除 _user_hidden。
-                if not self.isVisible() and not getattr(self, "_user_hidden", False):
+                # 开机静默启动初始化阶段尚未完成 apply_theme/init_tray，不提前抢显。
+                if (not self.isVisible()
+                        and not getattr(self, "_user_hidden", False)
+                        and not getattr(self, "_suppress_initial_float_reveal", False)):
                     # Preserve drawing-app focus when auto-restoring the palette
                     has_attr_api = hasattr(self, "testAttribute") and hasattr(self, "setAttribute")
                     prev_no_activate = (
@@ -419,8 +422,11 @@ class ForegroundMixin:
                         self._suppress_floating_visibility_mirror = False
                 self.auto_hidden = True
 
-            palette_visible = bool(should_be_visible
-                                   and not getattr(self, "_user_hidden", False))
+            palette_visible = bool(
+                should_be_visible
+                and not getattr(self, "_user_hidden", False)
+                and not getattr(self, "_suppress_initial_float_reveal", False)
+            )
             sync_floating = getattr(self, "set_floating_foreground_visible", None)
             if callable(sync_floating):
                 sync_floating(palette_visible)
