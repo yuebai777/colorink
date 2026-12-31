@@ -86,6 +86,10 @@ def pixel(widget, x, y):
 with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkeys.bind_hotkey'), \
      patch('core.global_hotkeys.bind_mouse_hotkey'), patch('core.global_hotkeys.unbind_all'):
     w = MainWindow()
+    # Isolate from real painting apps running on the developer desktop.
+    if getattr(w, 'sync_thread', None) is not None:
+        w.sync_thread.software_mode = None
+    w._active_theme_app = None
     w.show()
     w.open_workspace()
     app.processEvents()

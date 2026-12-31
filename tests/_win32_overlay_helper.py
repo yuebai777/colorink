@@ -45,6 +45,14 @@ try:
 except Exception:
     pass
 
+try:
+    imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+    imm32.ImmDisableIME.argtypes = [wt.DWORD]
+    imm32.ImmDisableIME.restype = wt.BOOL
+    imm32.ImmDisableIME(0)
+except Exception:
+    pass
+
 WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 class WNDCLASSW(ctypes.Structure):

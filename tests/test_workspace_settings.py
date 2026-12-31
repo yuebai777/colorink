@@ -74,7 +74,8 @@ def test_embedded_pages_fit_and_have_no_visibility_switches(sidebar, host, qapp,
         assert page.verticalScrollBar().maximum() > 0
     allowed = {getattr(page, name, None) for name in (
         'cb_history_record_on_stroke', 'cb_mixer_stepped', 'cb_sliders_tabs',
-        'cb_flip_wheel', 'cb_hide_wheel_affects_floating', 'cb_lab_switch', 'cb_picker_tabs')}
+        'cb_flip_wheel', 'cb_hide_wheel_affects_floating', 'cb_lab_switch', 'cb_picker_tabs',
+        'cb_oklch_fixed_chroma', 'cb_oklch_chroma_clip')}
     if pid == registry.PICKER:
         assert not page.findChildren(QPushButton, 'WheelTabChoice')
         allowed.add(page.ringless_settings.enabled_checkbox)

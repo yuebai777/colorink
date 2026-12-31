@@ -589,6 +589,7 @@ def _drop_controller(*, wheel_enabled=True, lab_enabled=True, hidden=True):
         _picker_bounds_in_owner=lambda **kwargs: QRect(0, 0, 100, 100),
         _can_drop_onto_picker=lambda *args, **kwargs: True,
         center_shows_picker=lambda: True,
+        window_edge_drop_at=lambda *args, **kwargs: None,
     )
     return controller
 
