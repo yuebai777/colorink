@@ -22,8 +22,10 @@ from PyQt6.QtWidgets import (
 
 from ui.color_conversions import (
     OklchPosition,
+    clamp_rgb,
     find_max_oklch_c,
     lab_to_rgb,
+    map_oklch_to_gamut,
     oklab_to_rgb,
     oklch_lightness_range,
     oklch_to_rgb,
@@ -626,12 +628,14 @@ class ColorUpdatesMixin:
             self._project_sv_locked_color(color, source)
             return
 
-        # Use the unrounded color throughout the gesture.
+        # Keep absolute (L, C) constant throughout unlocked OKLCh hue edits;
+        # narrow-gamut hues clamp output C via gamut mapping without shifting L
+        # or mutating the gesture's target C.
         if current is not None and space == "oklch":
-            position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
+            lc = getattr(self, "_slider_hue_position", None) or current.oklch[:2]
             if self.slider_widgets["h_oklch"][0].isSliderDown():
-                self._slider_hue_position = position
-            values = position.at_hue(hue)
+                self._slider_hue_position = lc
+            values = (lc[0], lc[1], hue)
         color = Color.from_hue_edit(space, values, hue, current=current)
         self.color_state.remember_hue_edit(color)
         self._project_color(color, source=source)
@@ -852,10 +856,10 @@ class ColorUpdatesMixin:
             slider = self.slider_widgets["C_oklch"][0]
             if current is not None and channel == "C_oklch":
                 L, _, h = current.oklch
-            if lock_active:
-                C = slider.value() / _C_SCALE
-            else:
+            if self._oklch_chroma_clipped():
                 C = (slider.value() / slider.maximum()) * find_max_oklch_c(L, h)
+            else:
+                C = slider.value() / _C_SCALE
             if edit_kind == "hue":
                 self._apply_slider_hue("oklch", h, (L, C, h), "sliders_oklch_h")
                 self._deferred_dynamic_gradients_pending = True
@@ -899,17 +903,19 @@ class ColorUpdatesMixin:
     def on_oklch_slider_changed(self):
         self._on_channel_slider_changed("OKLCh", self._sender_channel_for(("L_oklch", "C_oklch", "h_oklch")))
 
+    def _oklch_chroma_clipped(self) -> bool:
+        """Whether the OKLCh C track clips out-of-gamut chroma (0..max_c)."""
+        cfg = getattr(self, "cfg", None)
+        if isinstance(cfg, dict):
+            return bool(cfg.get("oklchChromaClipGamut", True))
+        return True
+
     def _project_chroma_slider(self, oklch):
         """Keep Qt hit testing, cursor position and readout on the same scale."""
         slider = self.slider_widgets["C_oklch"][0]
         light, chroma, hue = oklch
         with QSignalBlocker(slider):
-            if self.sv_lock.enabled:
-                slider.absolute_chroma = None
-                slider.setMaximum(_C_SLIDER_MAX)
-                slider.setSingleStep(1)
-                slider.setValue(round(chroma * _C_SCALE))
-            else:
+            if self._oklch_chroma_clipped():
                 position = OklchPosition.from_values(light, chroma, hue)
                 maximum = find_max_oklch_c(light, hue)
                 slider.setMaximum(_C_FRACTION_STEPS)
@@ -920,6 +926,11 @@ class ColorUpdatesMixin:
                 # Repeated division can wobble either side of a half tick.
                 ticks = round(position.fraction * _C_FRACTION_STEPS, 9)
                 slider.setValue(round(ticks))
+            else:
+                slider.absolute_chroma = None
+                slider.setMaximum(_C_SLIDER_MAX)
+                slider.setSingleStep(1)
+                slider.setValue(round(chroma * _C_SCALE))
 
     def _refresh_oklch_lock_mode(self):
         color = self.color_state.current
@@ -966,15 +977,16 @@ class ColorUpdatesMixin:
                 (1.0, QColor(int(max(0, min(255, okcl1_r))), int(max(0, min(255, okcl1_g))), int(max(0, min(255, okcl1_b))))),
             ])
 
-        # Without a lock, the entire C track spans the current lightness row.
+        # Either clip the C track to the current lightness row or show the full
+        # absolute range (0.._C_SLIDER_MAX) with an out-of-gamut mask.
         if need_c:
             c_slider = self.slider_widgets["C_oklch"][0]
-            if self.sv_lock.enabled:
-                frac_max = min(1.0, max_c * _C_SCALE / _C_SLIDER_MAX)
-                c_slider.set_in_gamut_range(0, round(max_c * _C_SCALE))
-            else:
+            if self._oklch_chroma_clipped():
                 frac_max = 1.0
                 c_slider.clear_in_gamut_range()
+            else:
+                frac_max = min(1.0, max_c * _C_SCALE / _C_SLIDER_MAX)
+                c_slider.set_in_gamut_range(0, round(max_c * _C_SCALE))
             okcc0_r, okcc0_g, okcc0_b = oklch_to_rgb(L_cur, 0.0, h_cur)
             okcc1_r, okcc1_g, okcc1_b = oklch_to_rgb(L_cur, max_c, h_cur)
             c_slider.set_gradient([
@@ -986,7 +998,7 @@ class ColorUpdatesMixin:
             self._update_oklch_hue_gradient(force_hidden=force_hidden)
 
     def _update_oklch_hue_gradient(self, *, force_hidden: bool = False):
-        """Preview the same relative position or lock target as the hue gesture."""
+        """Preview the same absolute OKLCh (L, C) or lock target as the hue gesture."""
         current = getattr(getattr(self, "color_state", None), "current", None)
         if current is None or "h_oklch" not in self.slider_widgets:
             return
@@ -999,14 +1011,15 @@ class ColorUpdatesMixin:
         lock = getattr(self, "sv_lock", None)
         locked = lock is not None and lock.enabled
         if not locked:
-            position = getattr(self, "_slider_hue_position", None) or OklchPosition.from_values(*current.oklch)
+            lc = getattr(self, "_slider_hue_position", None) or current.oklch[:2]
         stops = []
         for i in range(13):
             hue = (i % 12) * 30.0
             if locked:
                 rgb = lock.apply_hue(hue, "oklch", fallback_color=current).rgb
             else:
-                rgb = (round(v) for v in oklch_to_rgb(*position.at_hue(hue)))
+                L_m, C_m, h_m = map_oklch_to_gamut(lc[0], lc[1], hue)
+                rgb = tuple(int(round(v)) for v in clamp_rgb(*oklch_to_rgb(L_m, C_m, h_m)))
             stops.append((i / 12, QColor(*rgb)))
         self.slider_widgets["h_oklch"][0].set_gradient(stops)
 
@@ -2052,7 +2065,7 @@ class ColorUpdatesMixin:
             self.slider_widgets["L_oklch"][0].setValue(round(coords[0] * 100))
             if source != "sliders_oklch_h":
                 _set_hue_slider(self.slider_widgets["h_oklch"][0], coords[2])
-        if not editing_lc or not self.sv_lock.enabled:
+        if source != "sliders_oklch_C" or self._oklch_chroma_clipped():
             self._project_chroma_slider(coords)
 
         for chan in all_chans:

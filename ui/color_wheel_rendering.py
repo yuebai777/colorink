@@ -519,7 +519,7 @@ class ColorWheelRenderingMixin:
     def draw_oklch_slice(self, painter, cx, cy, r):
         hue = self._oklch_hue_for_ring()
         width = self._oklch_slice_box_width(r)
-        shape = oklch_slice(cx, r, hue, width)
+        shape = oklch_slice(cx, r, hue, width, self._oklch_fixed_chroma())
         entry = self._irregular_slice("oklch-slice", cx, cy, r, width)
         path = QPainterPath()
         path.moveTo(*shape.point(cy, *shape.boundary[0]))
@@ -531,7 +531,9 @@ class ColorWheelRenderingMixin:
 
     def draw_oklch_indicator(self, painter, cx, cy, r):
         oklch_h = self._oklch_hue_for_ring()
-        shape = oklch_slice(cx, r, oklch_h, self._oklch_slice_box_width(r))
+        shape = oklch_slice(
+            cx, r, oklch_h, self._oklch_slice_box_width(r), self._oklch_fixed_chroma()
+        )
 
         if (getattr(self, '_drag_slice', '') == "oklch"
                 and hasattr(self, '_drag_C') and self._drag_C is not None

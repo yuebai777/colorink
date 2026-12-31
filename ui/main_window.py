@@ -117,8 +117,19 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         goes through.
         """
         pdrop = getattr(self, "picker_drop", None)
+        claimed_from_edge = False
         if pdrop is not None:
-            QTimer.singleShot(0, lambda: pdrop.deduplicate_hosts(self.panel_host))
+            moved_ids = tuple(tree.panels())
+            claimed_from_edge = any(
+                not set(moved_ids).isdisjoint(ehost.layout_ids())
+                for ehost in pdrop.edge_hosts()
+            )
+            QTimer.singleShot(
+                0,
+                lambda ids=moved_ids: pdrop.deduplicate_hosts(
+                    self.panel_host, panel_ids=ids
+                ),
+            )
             # A direct grip drop onto the slider column bypasses the picker
             # drop controller, so release the detached LAB modes here too.
             mounted = getattr(self.panel_host, "mounted_panels", None)
@@ -130,8 +141,13 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if groups := flip.groups(self.cfg):
             self.cfg[flip.KEY] = flip.follow_order(groups, tree.panels())
         self.save_panel_layout(tree)
-        config.save_hotkey_config(self.cfg)
-        self.refresh_slider_visibility_and_order()
+        # When a panel arrives from an edge dock, defer column rebuild until
+        # deduplicate_hosts() prunes the source edge host after QDrag unwinds;
+        # rebuilding immediately would see the stale pickerDocks claim and
+        # evict the just-dropped panel back out of panel_host.
+        if not claimed_from_edge:
+            config.save_hotkey_config(self.cfg)
+            self.refresh_slider_visibility_and_order()
 
     def _on_panel_split_resized(self, tree):
         record = getattr(self, "save_panel_layout", None)

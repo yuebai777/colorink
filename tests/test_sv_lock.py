@@ -364,6 +364,76 @@ def test_mainwindow_sv_lock_wheel_sliders_and_settings(qapp, monkeypatch):
             assert win.btn_sv_lock.isChecked() is win.sv_lock.enabled
             win.workspace_set_option("showSvLockButton", False)
             assert fpage.sv_lock_btn.isHidden() is True
+
+            # 8) OKLCh slider workspace properties expose the chroma-clip toggle
+            #    only for sliders.oklch and immediately update C_oklch track mode.
+            hsv_props = win.settings_sidebar.workspace_properties("sliders.hsv", win.settings_sidebar)
+            assert not hasattr(hsv_props, "cb_oklch_chroma_clip")
+            oklch_props = win.settings_sidebar.workspace_properties("sliders.oklch", win.settings_sidebar)
+            assert oklch_props.cb_oklch_chroma_clip.isChecked() is True
+            c_slider = win.slider_widgets["C_oklch"][0]
+            assert c_slider._gamut_max is None
+            oklch_props.cb_oklch_chroma_clip.click()
+            assert win.cfg["oklchChromaClipGamut"] is False
+            assert c_slider._gamut_max is not None
+            oklch_props.cb_oklch_chroma_clip.click()
+            assert win.cfg["oklchChromaClipGamut"] is True
+            assert c_slider._gamut_max is None
+
+            # 9) Float workspace editor Undo/Redo/Cancel & dual-editor isolation
+            win.workspace_toggle("sliders.oklch")
+            fwin = win.create_floating_workspace()
+            f_editor = win.editor_for(fwin)
+            f_editor.library._cards["sliders.oklch"].edit.click()
+            qapp.processEvents()
+            f_cb = f_editor._float_slider._oklch_clip
+            assert f_cb.isHidden() is False and f_cb.isChecked() is True
+            f_cb.click()
+            qapp.processEvents()
+            assert win.cfg["oklchChromaClipGamut"] is False
+            f_editor.undo.click()
+            qapp.processEvents()
+            assert win.cfg["oklchChromaClipGamut"] is True and f_cb.isChecked() is True
+            f_editor.redo.click()
+            qapp.processEvents()
+            assert win.cfg["oklchChromaClipGamut"] is False and f_cb.isChecked() is False
+            f_editor.cancel.click()
+            qapp.processEvents()
+            assert win.cfg["oklchChromaClipGamut"] is True
+
+            # 10) OKLCh fixed-chroma X-axis option appears in Layout properties
+            #     and in wheel.lch ElementsEditor (both synced + overlap-free).
+            layout_props = win.settings_sidebar.workspace_properties("layout", win.settings_sidebar)
+            assert layout_props.cb_oklch_fixed_chroma.isChecked() is False
+            lch_wheel = win.wheel_panels["lch"].wheel
+            assert lch_wheel._oklch_fixed_chroma() is False
+            layout_props.cb_oklch_fixed_chroma.click()
+            assert win.cfg["oklchFixedChromaScale"] is True
+            assert lch_wheel._oklch_fixed_chroma() is True
+
+            from PyQt6.QtWidgets import QAbstractButton
+            from ui.workspace_elements import ElementsEditor
+            el = ElementsEditor(win, parent=win, pid="wheel.hsv")
+            try:
+                el.resize(310, el.sizeHint().height())
+                assert el._choices["oklchFixedChromaScale"][True].isHidden() is True
+                el.set_panel("wheel.lch")
+                el.resize(310, el.sizeHint().height())
+                btn_auto = el._choices["oklchFixedChromaScale"][False]
+                btn_true = el._choices["oklchFixedChromaScale"][True]
+                assert btn_auto.isHidden() is False and btn_true.isChecked() is True
+                assert el._wheel._oklch_fixed_chroma() is True
+                # No visible button/choice overlap in wheel.lch ElementsEditor
+                visible_btns = [b for b in el.findChildren(QAbstractButton) if not b.isHidden()]
+                for i, a in enumerate(visible_btns):
+                    for b in visible_btns[i + 1:]:
+                        assert not a.geometry().intersects(b.geometry()), (a.objectName(), b.objectName())
+                btn_auto.click()
+                assert win.cfg["oklchFixedChromaScale"] is False
+                assert lch_wheel._oklch_fixed_chroma() is False
+            finally:
+                el.hide()
+                el.deleteLater()
         finally:
             _dispose_main_window(qapp, win)
 
@@ -373,6 +443,10 @@ def test_new_i18n_strings_have_english_translations():
     try:
         for text in (
             "太阳锁模式",
+            "裁剪色度条超色域区",
+            "开启时铺满当前可用色域；关闭时显示完整绝对范围与不可选灰区",
+            "OKLCh 色图按实际色度显示 X 轴",
+            "开启后所有色相共用统一色度比例（有环与无环均生效）；关闭时按当前色相自动撑满",
             "点亮太阳按钮后，换色相时尽量保持明暗和鲜艳程度不变。",
             "换色相时尽量保持明度和色度不变。",
             "换色相时保持亮度和饱和度不变。",
@@ -565,5 +639,104 @@ def test_mainwindow_full_slider_matrix_and_sync_anchor_protection(qapp, monkeypa
             win.slider_widgets["H_hsv"][0].setValue(215)
             assert win.slider_widgets["H_vhsv"][0].value() == pytest.approx(215, abs=1)
             assert win.slider_widgets["H_hsl"][0].value() == pytest.approx(215, abs=1)
+
+            # 7) HSV/VHSV/HSL hue slider release does not snap back under sun lock
+            win.sv_lock.set_space("oklch", seed)
+            win._project_color(seed, source="init")
+            for h_chan in ("H_hsv", "H_vhsv", "H_hsl"):
+                slider = win.slider_widgets[h_chan][0]
+                for target_h in (240, 255):
+                    slider.setSliderDown(True)
+                    slider.setValue(target_h)
+                    slider.setSliderDown(False)
+                    win._settle_color_slider(slider)
+                    assert slider.value() == target_h, (
+                        f"{h_chan} snapped from {target_h} to {slider.value()} on release"
+                    )
         finally:
             _dispose_main_window(qapp, win)
+
+
+@pytest.mark.parametrize("lock_space", SV_LOCK_SPACES)
+@pytest.mark.parametrize("hue_space", ("hsv", "vhsv", "hls"))
+def test_hsv_family_hue_sweep_keeps_exact_hue_and_locked_lc(lock_space, hue_space):
+    from ui.sv_lock import chroma_of, lightness_of
+
+    start = Color.from_rgb(200, 90, 90)
+    lock = SvLockState(enabled=True, space=lock_space)
+    lock.capture(start)
+    target_L = lightness_of(start, lock_space)
+    target_C = chroma_of(start, lock_space)
+    l_tol = 1e-4 if lock_space == "oklch" else 0.05
+    c_tol = 1e-4 if lock_space == "oklch" else 0.05
+
+    # Clicking the current colour's own HSV hue must reproduce the exact colour
+    same = lock.apply_hue(start.hsv[0], hue_space, fallback_color=start)
+    assert same.rgb == start.rgb
+    assert same.hsv[0] == pytest.approx(start.hsv[0], abs=1e-4)
+
+    for target_h in (0.0, 60.0, 120.0, 180.0, 210.0, 240.0, 255.0, 270.0, 315.0):
+        out = lock.apply_hue(target_h, hue_space, fallback_color=start)
+        assert out.hsv[0] == pytest.approx(target_h, abs=1e-4)
+        assert out.vhsv[0] == pytest.approx(target_h, abs=1e-4)
+        assert out.hls[0] == pytest.approx(target_h, abs=1e-4)
+        assert lightness_of(out, lock_space) == pytest.approx(target_L, abs=l_tol)
+        assert chroma_of(out, lock_space) <= target_C + c_tol
+        assert lock.anchor[1:] == pytest.approx((target_L, target_C))
+
+    # Sweeping back after clamping at cyan restores full target chroma
+    back = lock.apply_hue(0.0, hue_space, fallback_color=start)
+    assert chroma_of(back, lock_space) == pytest.approx(target_C, abs=c_tol)
+
+
+@pytest.mark.parametrize("lock_space", SV_LOCK_SPACES)
+@pytest.mark.parametrize("wheel_mode", ("triangle", "hsv-square", "vhsv-square", "hls-triangle", "rgb-slice"))
+def test_wheel_outer_ring_release_and_wheel_nudge_do_not_jump_under_sv_lock(qapp, lock_space, wheel_mode):
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QWheelEvent
+    from ui.color_wheel import ColorWheel
+    from ui.sv_lock import lightness_of
+
+    wheel = ColorWheel()
+    wheel.cfg["flipColorWheelHorizontally"] = False
+    wheel.resize(320, 320)
+    wheel.set_wheel_mode(wheel_mode)
+    seed = Color.from_rgb(200, 90, 90)
+    wheel.set_hsv(*seed.hsv)
+    lock = SvLockState(enabled=True, space=lock_space)
+    lock.capture(seed)
+    wheel.sv_lock = lock
+    target_L = lightness_of(seed, lock_space)
+    l_tol = 1e-3 if lock_space == "oklch" else 0.1
+
+    cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+    ring_r = (outer + inner) / 2.0
+
+    for target_h in (240.0, 255.0):
+        angle = math.radians(30.0 + target_h)
+        px = cx + ring_r * math.cos(angle)
+        py = cy - ring_r * math.sin(angle)
+        wheel.dragging = "hue"
+        wheel.handle_hue_drag(px, py, cx, cy)
+        dragged_hue = wheel._drag_ring_hue
+        wheel.end_drag()
+        assert wheel._drag_ring_hue is None
+        assert wheel.h == pytest.approx(dragged_hue, abs=1e-3)
+        assert lightness_of(Color.from_space("hsv", (wheel.h, wheel.s, wheel.v)), lock_space) == pytest.approx(
+            target_L, abs=l_tol
+        )
+
+    # Scrolling forward +5 deg from 240 deg must advance monotonically, never jump backward
+    angle_240 = math.radians(30.0 + 240.0)
+    pt_240 = QPointF(cx + ring_r * math.cos(angle_240), cy - ring_r * math.sin(angle_240))
+    wheel.dragging = "hue"
+    wheel.handle_hue_drag(pt_240.x(), pt_240.y(), cx, cy)
+    wheel.end_drag()
+    for expected_h in (245.0, 250.0, 255.0):
+        ev = QWheelEvent(
+            pt_240, pt_240, pt_240.toPoint(), pt_240.toPoint().__class__(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        wheel.wheelEvent(ev)
+        assert wheel.h == pytest.approx(expected_h, abs=0.2)

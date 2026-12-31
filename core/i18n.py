@@ -1114,6 +1114,16 @@ _EN: dict[str, str] = {
         "Show a bottom-right crescent of the previous color while adjusting; hover for ↺ and click to revert"
     ),
     "太阳锁模式": "Sun lock mode",
+    "裁剪色度条超色域区": "Clip out-of-gamut chroma",
+    "开启时铺满当前可用色域；关闭时显示完整绝对范围与不可选灰区": (
+        "Fill the reachable sRGB chroma range when on; "
+        "show the full absolute range with a gray out-of-gamut region when off"
+    ),
+    "OKLCh 色图按实际色度显示 X 轴": "Use true numeric chroma on OKLCh X-axis",
+    "开启后所有色相共用统一色度比例（有环与无环均生效）；关闭时按当前色相自动撑满": (
+        "Share one fixed chroma-to-pixel scale across all hues in both ringed and ringless modes; "
+        "auto-fit each hue to fill the view when off"
+    ),
     "点亮太阳按钮后，换色相时尽量保持明暗和鲜艳程度不变。": (
         "Turn on the sun button to keep brightness and vividness steady as you change hue."
     ),

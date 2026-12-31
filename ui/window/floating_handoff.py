@@ -89,6 +89,7 @@ class FloatingHandoffMixin:
             if host is not None:
                 host.clear_drop_hint()
             if pdrop is not None:
+                pdrop.set_floating_drag_guides(False)
                 pdrop.hide_drop_hint(immediate=True)
                 for edge_host in pdrop.edge_hosts():
                     edge_host.clear_drop_hint()
@@ -110,12 +111,17 @@ class FloatingHandoffMixin:
         edge_hit = None
         picker_hit = None
         if target_win is None and pdrop is not None:
+            pdrop.set_floating_drag_guides(
+                self._is_over_main_window(global_pos),
+                panel_ids=source_pids,
+            )
             edge_hit = pdrop.edge_host_point_at(global_pos, source_pids, from_floating=True)
             if edge_hit is None:
                 picker_hit = pdrop.show_drop_hint(global_pos, source_pids, from_floating=True)
             else:
                 pdrop.hide_drop_hint(immediate=True)
         elif pdrop is not None:
+            pdrop.set_floating_drag_guides(False)
             pdrop.hide_drop_hint(immediate=True)
 
         main_point = (
@@ -172,6 +178,7 @@ class FloatingHandoffMixin:
             host.clear_drop_hint()
         pdrop = getattr(self, "picker_drop", None)
         if pdrop is not None:
+            pdrop.set_floating_drag_guides(False)
             pdrop.hide_drop_hint(immediate=True)
             for edge_host in pdrop.edge_hosts():
                 edge_host.clear_drop_hint()

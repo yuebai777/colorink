@@ -50,23 +50,36 @@ class OklchSlice:
                 cy + self.half_height * (1.0 - 2.0 * lightness))
 
 
-@lru_cache(maxsize=32)
-def oklch_slice(cx, radius, hue, ringless_width=None):
+# Global sRGB OKLCh gamut bounds across all hues for fixed-chroma X-axis mode:
+# - Peak sRGB chroma is pure magenta #FF00FF (C ≈ 0.322491, h ≈ 328.36°).
+# - Tightest inner-circle clearance ratio is pure green #00FF00 (L ≈ 0.86644,
+#   C ≈ 0.294827, h ≈ 142.50°, avail/C ≈ 4.316986).
+_OKLCH_FIXED_MAX_C = 0.3225
+_OKLCH_FIXED_RING_RATIO = 4.3169
+
+
+@lru_cache(maxsize=64)
+def oklch_slice(cx, radius, hue, ringless_width=None, fixed_chroma=False):
     """One linear L/C transform for painting, background renders and picking."""
     points = oklch_boundary(hue)
     peak_c = max(points)[0]
     if ringless_width is not None:
+        scale = ringless_width / (_OKLCH_FIXED_MAX_C if fixed_chroma else peak_c)
+        width = peak_c * scale if fixed_chroma else ringless_width
         return OklchSlice(math.floor(cx - ringless_width / 2), radius * 0.866,
-                          ringless_width, ringless_width / peak_c, points)
+                          width, scale, points)
 
     # The neutral endpoints lie at ±120° on the HSV corner circle.
     # Each row can extend to the right-hand intersection with that circle.
-    # Use the largest *single* C scale that fits all rows so the tip touches
-    # the same circle while preserving the hue's actual lightness profile.
+    # Auto-fit uses the largest single C scale for this hue; fixed_chroma uses
+    # one global scale across all hues so X reflects real numeric C.
     limit = math.sqrt(2) * square_half(radius)
     hy = math.sqrt(3) * limit / 2
-    scale = min((limit / 2 + math.sqrt(limit**2 - (hy * (1 - 2 * light))**2)) / c
-                for c, light in points if c > 0)
+    if fixed_chroma:
+        scale = limit * _OKLCH_FIXED_RING_RATIO
+    else:
+        scale = min((limit / 2 + math.sqrt(limit**2 - (hy * (1 - 2 * light))**2)) / c
+                    for c, light in points if c > 0)
     return OklchSlice(cx - limit / 2, hy, peak_c * scale, scale, points)
 
 
@@ -222,6 +235,11 @@ class ColorWheelGeometryMixin:
         if self._is_ringless():
             return max(1.0, float(self.width() - 2 * self._ringless_layout.margin))
         return None
+
+    def _oklch_fixed_chroma(self) -> bool:
+        """Whether the OKLCh slice uses one fixed numeric C→pixel X scale."""
+        cfg = getattr(self, "cfg", None)
+        return bool(cfg.get("oklchFixedChromaScale", False)) if isinstance(cfg, dict) else False
 
     def get_wheel_geometry(self):
         """Ring geometry for the current widget size.

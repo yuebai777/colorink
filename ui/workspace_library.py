@@ -764,12 +764,10 @@ class ModuleLibrary(QWidget):
         return self._cards[pid].grab()
 
     def _filter_cards(self):
-        sections = {}
+        raw_sections = {}
         show_cg_actions = self._category in ("all", registry.COLOR_GROUP_CATEGORY)
         for btn in self._cg_actions:
             btn.setVisible(show_cg_actions)
-        if show_cg_actions:
-            sections[registry.COLOR_GROUP_CATEGORY] = list(self._cg_actions)
         for card in self._cards.values():
             category = card.category
             shown = self._category in ("all", category) or (
@@ -779,7 +777,17 @@ class ModuleLibrary(QWidget):
             if shown:
                 # Added is one continuous grid, even for sparse mixed categories.
                 key = "added" if self._category == "added" else category
-                sections.setdefault(key, []).append(card)
+                raw_sections.setdefault(key, []).append(card)
+        if show_cg_actions:
+            cg_cards = raw_sections.get(registry.COLOR_GROUP_CATEGORY, [])
+            raw_sections[registry.COLOR_GROUP_CATEGORY] = [*self._cg_actions, *cg_cards]
+
+        # Preserve canonical tab order (Pickers -> Sliders -> Tools -> Groups).
+        order = (*registry.MODULE_CATEGORIES, "added")
+        sections = {key: raw_sections[key] for key in order if key in raw_sections}
+        for key, cards in raw_sections.items():
+            if key not in sections:
+                sections[key] = cards
 
         if sections == self._layout_sections:
             return

@@ -40,6 +40,14 @@ ZONES = (LEFT, RIGHT, TOP, BOTTOM, CENTER)
 #: dragged panel merges into that page instead of making a new one.
 MERGE_PAGE = "merge_page"
 
+#: Outer top edge of MainWindow when side columns exist and window_top_host is
+#: hidden: places into the full-width top band above all columns.
+WINDOW_TOP = "window_top"
+
+#: Outer bottom edge of MainWindow when side columns exist and panel_host is
+#: hidden: places into the full-width primary bottom band (panel_host).
+WINDOW_BOTTOM = "window_bottom"
+
 #: How much of a panel counts as its border band, per side.
 EDGE_FRACTION = 0.25
 

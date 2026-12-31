@@ -97,3 +97,84 @@ def test_drag_outside_tip_and_neutral_endpoints_snaps_to_drawn_corners(qapp):  #
         assert math.hypot(pos.x() - cx, pos.y() - cy) == pytest.approx(target, abs=0.2)
         assert wheel._drag_C >= peak - 1e-5
         wheel.end_drag()
+
+
+def test_fixed_chroma_scale_uses_one_x_scale_and_fits_ringed_and_ringless(qapp, monkeypatch):  # noqa: F811
+    from ui import picker_renderer
+    from ui.color_wheel_geometry import oklch_slice
+    from .test_ringless_support import canonical_layout
+
+    monkeypatch.setattr(picker_renderer, "renderer", picker_renderer.PickerRenderer())
+    hues = (29.23, 109.77, 142.50, 194.77, 264.05, 328.36)
+
+    # 1) Ringed mode: constant X for constant C, zero overflow past inner circle,
+    #    cyan genuinely narrower than magenta, and live == prewarm byte-for-byte.
+    wheel = make_wheel(450, 480)
+    wheel.cfg["oklchFixedChromaScale"] = True
+    wheel.set_wheel_mode("oklch-slice")
+    cx, cy, _, _, _, r = wheel.get_wheel_geometry()
+    target = math.sqrt(2) * (int(r / 1.414) - 2)
+    positions = []
+    wheel.draw_indicator_ring = lambda painter, pos: positions.append(pos)
+
+    xs_at_c08 = []
+    widths = {}
+    for hue in hues:
+        wheel.set_oklch(0.65, 0.08, hue)
+        pixels = _render(wheel, cx, cy, r)
+        y, x = np.nonzero(pixels[:, :, 3] > 20)
+        radial = np.hypot(x + 0.5 - cx, y + 0.5 - cy)
+        assert radial.max() < target + 1.6, hue
+        widths[hue] = x.max() - x.min()
+        wheel.draw_oklch_indicator(None, cx, cy, r)
+        pos = positions[-1]
+        xs_at_c08.append(pos.x())
+        # Clicking at indicator picks back the exact (L, C, hue).
+        wheel.handle_oklch_slice_drag(pos.x(), pos.y(), cx, cy, r)
+        assert wheel.native_color_values()[1] == pytest.approx((0.65, 0.08, hue), abs=1e-4)
+        wheel.end_drag()
+        # Live render matches CPU prewarm with fixed_chroma=True.
+        live = _render(wheel, cx, cy, r)
+        req = SlicePrewarmRequest(
+            wheel._prewarm_generation, "oklch-slice", hue, cx, cy, r,
+            wheel.devicePixelRatio(), fixed_chroma=True,
+        )
+        wheel._on_slice_prewarm_finished(render_slice(req))
+        wheel._cached_oklch_key = None
+        warm = _render(wheel, cx, cy, r)
+        assert np.array_equal(live, warm)
+
+    assert max(xs_at_c08) - min(xs_at_c08) < 1e-6
+    assert widths[194.77] < widths[328.36] * 0.55
+
+    # 2) Ringless mode: constant X for constant C, strictly within box, and
+    #    clicking in the empty space right of cyan snaps cleanly to cyan's tip.
+    rwheel = make_wheel(360, 360, canonical_layout())
+    rwheel.cfg["oklchFixedChromaScale"] = True
+    rwheel.set_wheel_mode("oklch-slice")
+    sg = rwheel.get_slice_geometry()
+    box_w = rwheel._oklch_slice_box_width(sg.radius)
+    r_positions = []
+    rwheel.draw_indicator_ring = lambda painter, pos: r_positions.append(pos)
+
+    r_xs = []
+    r_widths = {}
+    for hue in hues:
+        shape = oklch_slice(sg.center_x, sg.radius, hue, box_w, fixed_chroma=True)
+        assert shape.width <= box_w + 1e-6
+        r_widths[hue] = shape.width
+        rwheel.set_oklch(0.65, 0.08, hue)
+        pixels = _render(rwheel, sg.center_x, sg.center_y, sg.radius)
+        _, px = np.nonzero(pixels[:, :, 3] > 20)
+        assert px.min() >= math.floor(shape.left) - 1
+        assert px.max() <= math.ceil(shape.left + box_w) + 1
+        rwheel.draw_oklch_indicator(None, sg.center_x, sg.center_y, sg.radius)
+        r_xs.append(r_positions[-1].x())
+
+    assert max(r_xs) - min(r_xs) < 1e-6
+    assert r_widths[194.77] < r_widths[328.36] * 0.55
+    # Drag past cyan's narrow tip inside the ringless box snaps to cyan boundary.
+    rwheel.set_oklch(0.65, 0.08, 194.77)
+    rwheel.handle_oklch_slice_drag(sg.center_x + box_w * 0.48, sg.center_y, sg.center_x, sg.center_y, sg.radius)
+    assert rwheel.native_color_values()[1][1] == pytest.approx(find_max_oklch_c(rwheel.native_color_values()[1][0], 194.77), abs=1e-3)
+    rwheel.end_drag()

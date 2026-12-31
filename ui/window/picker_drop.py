@@ -9,14 +9,22 @@ a full drop target alongside ``panel_host``:
 * Executes those drops compatibly:
   - ``CENTER`` returns ``wheel.*`` panels cleanly into ``PickerTabBar``, or
     tab-stacks slider/history panels alongside "色图" via ``center_host``.
-  - ``BOTTOM`` inserts at the top of ``MainWindow.panel_host``.
-  - ``TOP`` / ``LEFT`` / ``RIGHT`` mount into lightweight optional
-    ``PanelHost`` edge slots that stay hidden (0px) until occupied.
+  - ``TOP`` / ``BOTTOM`` mount into ``top_host`` / ``bottom_host`` directly
+    above/below the picker inside ``picker_column`` (order-independent: panels
+    stay attached to the picker column when side docks are added later).
+  - ``WINDOW_TOP`` / ``WINDOW_BOTTOM`` (outer top/bottom rims of the window
+    when side docks exist and the corresponding full-width band is empty)
+    mount into ``window_top_host`` / ``MainWindow.panel_host`` spanning the
+    full window width above/below all columns.
+  - ``LEFT`` / ``RIGHT`` mount into lightweight optional ``PanelHost``
+    side columns that stay hidden (0px) until occupied.
 """
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
+from PyQt6 import sip
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QSizePolicy,
@@ -30,7 +38,14 @@ from core import config
 from core.color_modules import normalize_lab_visualizer_tabs
 from ui.panels import rearrange, registry, store
 from ui.panels import tree as dock
-from ui.panels.drag import PANEL_MIME, DropIndicator, LibraryDrag, active_library_drag
+from ui.panels.drag import (
+    PANEL_MIME,
+    DropIndicator,
+    LibraryDrag,
+    active_library_drag,
+    active_panel_qdrag,
+    on_panel_drag_change,
+)
 from ui.panels.host import PanelHost
 from ui.panels.transitions import (
     animate_panel_landing,
@@ -50,7 +65,7 @@ from ui.window.placements import (
 )
 
 DOCK_SLOTS = store.DOCK_SLOTS
-SLOT_TOP, SLOT_LEFT, SLOT_RIGHT, SLOT_CENTER = DOCK_SLOTS
+SLOT_WINDOW_TOP, SLOT_TOP, SLOT_BOTTOM, SLOT_LEFT, SLOT_RIGHT, SLOT_CENTER = DOCK_SLOTS
 
 
 def load_picker_docks_config(cfg: dict | None) -> dict[str, dock.Node]:
@@ -66,6 +81,78 @@ def picker_dock_panel_ids(cfg: dict | None) -> set[str]:
     return ids
 
 
+class _CurrentPageStackedWidget(QStackedWidget):
+    """QStackedWidget sized by its active page only, never a hidden sibling."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        page = self.currentWidget()
+        if page is None or page.isHidden():
+            return QSize(0, 0)
+        return page.sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        page = self.currentWidget()
+        if page is None or page.isHidden():
+            return QSize(0, 0)
+        return page.minimumSizeHint()
+
+
+class _EdgeGuideRail(QWidget):
+    """Subtle dashed full-width guide rail shown only while dragging panels."""
+
+    def __init__(self, parent: QWidget, *, is_top: bool) -> None:
+        super().__init__(parent)
+        self._is_top = is_top
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.hide()
+
+    def _label_text(self) -> str:
+        from core import i18n
+
+        if i18n.get_language() == i18n.LANG_EN:
+            return "Full-width top" if self._is_top else "Full-width bottom"
+        return "顶部全宽" if self._is_top else "底部全宽"
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        accent = self.palette().color(QPalette.ColorRole.Highlight)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = min(6.0, rect.height() / 2.0)
+
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 34))
+        painter.setPen(
+            QPen(QColor(accent.red(), accent.green(), accent.blue(), 170), 1.0, Qt.PenStyle.DashLine)
+        )
+        painter.drawRoundedRect(rect, radius, radius)
+
+        label = self._label_text()
+        font = QFont(self.font())
+        base_pt = font.pointSizeF() if font.pointSizeF() > 0 else 9.0
+        font.setPointSizeF(max(7.5, min(9.0, base_pt - 0.5)))
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(label)
+        if rect.width() >= tw + 16 and rect.height() >= 14:
+            pill_w = tw + 14
+            pill_h = min(rect.height() - 2.0, fm.height() + 2.0)
+            pill = QRectF(
+                rect.center().x() - pill_w / 2.0,
+                rect.center().y() - pill_h / 2.0,
+                pill_w,
+                pill_h,
+            )
+            painter.setPen(Qt.PenStyle.NoPen)
+            dark = accent.darker(140)
+            painter.setBrush(QColor(dark.red(), dark.green(), dark.blue(), 190))
+            painter.drawRoundedRect(pill, pill_h / 2.0, pill_h / 2.0)
+            painter.setPen(QColor(255, 255, 255, 240))
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+        painter.end()
+
+
 class PickerDropController(QObject):
     """Coordinates Color Map drop preview, edge/stack hosts, and persistence."""
 
@@ -75,6 +162,12 @@ class PickerDropController(QObject):
         self._hosts: dict[str, PanelHost] = {}
         self._containers: dict[str, QWidget] = {}
         self._indicator: DropIndicator | None = None
+        self._indicator_zone: str = ""
+        self._top_guide: _EdgeGuideRail | None = None
+        self._bottom_guide: _EdgeGuideRail | None = None
+        self._floating_guides_active = False
+        self._floating_guides_pids: tuple[str, ...] = ()
+        self._side_margin = 0
         self._leave_timer = QTimer(self)
         self._leave_timer.setSingleShot(True)
         self._leave_timer.setInterval(20)
@@ -88,6 +181,7 @@ class PickerDropController(QObject):
 
         self._build_workspace()
         self._install_drop_filters()
+        on_panel_drag_change(self._on_panel_drag_change)
 
     # ── UI Construction ──────────────────────────────────────────────────
 
@@ -103,6 +197,7 @@ class PickerDropController(QObject):
         host.mount_changed.connect(lambda s=slot: self._on_host_mount_changed(s))
         host.float_requested.connect(self._on_dock_float_requested)
         host.menu_requested.connect(self.owner.show_panel_menu)
+        host.installEventFilter(self)
         return host
 
     def _build_workspace(self) -> None:
@@ -113,23 +208,26 @@ class PickerDropController(QObject):
         if stack_idx < 0:
             stack_idx = main_layout.count()
 
-        # 1. Top edge dock (above the color map), hidden until populated
-        self.top_container = QWidget(owner.centralWidget())
-        top_layout = QVBoxLayout(self.top_container)
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(0)
-        self.top_host = self._build_host(SLOT_TOP)
-        top_layout.addWidget(self.top_host)
-        self.top_container.hide()
-        main_layout.insertWidget(stack_idx, self.top_container)
-        self.top_dock_gap = QWidget(owner.centralWidget())
-        self.top_dock_gap.setFixedHeight(4)
-        self.top_dock_gap.hide()
-        main_layout.insertWidget(stack_idx + 1, self.top_dock_gap)
+        # 0. Full-width top band (above middle_row), hidden (0px) until populated
+        self.window_top_container = QWidget(owner.centralWidget())
+        wtop_layout = QVBoxLayout(self.window_top_container)
+        wtop_layout.setContentsMargins(0, 0, 0, 0)
+        wtop_layout.setSpacing(0)
+        self.window_top_host = self._build_host(SLOT_WINDOW_TOP)
+        wtop_layout.addWidget(self.window_top_host)
+        self.window_top_container.hide()
+        main_layout.insertWidget(stack_idx, self.window_top_container)
+        self.window_top_dock_gap = QWidget(owner.centralWidget())
+        self.window_top_dock_gap.setFixedHeight(4)
+        self.window_top_dock_gap.hide()
+        main_layout.insertWidget(stack_idx + 1, self.window_top_dock_gap)
 
-        # 2. Middle row: [left_dock | picker_column | right_dock], stays hidden
-        #    until at least one edge/center dock is visible so owner.stack
-        #    remains a direct child of centralWidget() by default.
+        # Middle row: [left_dock | picker_column | right_dock], stays hidden
+        # until at least one edge/center dock is visible so owner.stack
+        # remains a direct child of centralWidget() by default.
+        # Top and bottom picker docks live *inside* picker_column so panels
+        # dropped above or below the picker stay stacked in the same column
+        # instead of spanning full width across unrelated side columns.
         self.middle_row = QWidget(owner.centralWidget())
         mid_layout = QHBoxLayout(self.middle_row)
         mid_layout.setContentsMargins(0, 0, 0, 0)
@@ -147,7 +245,22 @@ class PickerDropController(QObject):
         self.picker_column = QWidget(self.middle_row)
         col_layout = QVBoxLayout(self.picker_column)
         col_layout.setContentsMargins(0, 0, 0, 0)
-        col_layout.setSpacing(2)
+        col_layout.setSpacing(0)
+
+        # 1. Top dock directly above the color map inside picker_column
+        self.top_container = QWidget(self.picker_column)
+        top_layout = QVBoxLayout(self.top_container)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
+        self.top_host = self._build_host(SLOT_TOP)
+        top_layout.addWidget(self.top_host)
+        self.top_container.hide()
+        self._col_idx_top = col_layout.count()
+        col_layout.addWidget(self.top_container)
+        self.top_dock_gap = QWidget(self.picker_column)
+        self.top_dock_gap.setFixedHeight(4)
+        self.top_dock_gap.hide()
+        col_layout.addWidget(self.top_dock_gap)
 
         self.center_tab_bar = QTabBar(self.picker_column)
         self.center_tab_bar.setObjectName("PickerDockTabBar")
@@ -160,8 +273,12 @@ class PickerDropController(QObject):
         self.center_tab_bar.currentChanged.connect(self._on_center_tab_changed)
         self.center_tab_bar.hide()
         col_layout.addWidget(self.center_tab_bar)
+        self.center_tab_gap = QWidget(self.picker_column)
+        self.center_tab_gap.setFixedHeight(2)
+        self.center_tab_gap.hide()
+        col_layout.addWidget(self.center_tab_gap)
 
-        self.picker_inner_stack = QStackedWidget(self.picker_column)
+        self.picker_inner_stack = _CurrentPageStackedWidget(self.picker_column)
         self.picker_home = QWidget(self.picker_inner_stack)
         home_layout = QVBoxLayout(self.picker_home)
         home_layout.setContentsMargins(0, 0, 0, 0)
@@ -176,7 +293,27 @@ class PickerDropController(QObject):
         center_layout.addWidget(self.center_host)
         self.picker_inner_stack.addWidget(self.center_container)
 
+        self._col_idx_picker = col_layout.count()
         col_layout.addWidget(self.picker_inner_stack, 1)
+
+        # 2. Bottom dock directly below the color map inside picker_column
+        self.bottom_dock_gap = QWidget(self.picker_column)
+        self.bottom_dock_gap.setFixedHeight(4)
+        self.bottom_dock_gap.hide()
+        col_layout.addWidget(self.bottom_dock_gap)
+        self.bottom_container = QWidget(self.picker_column)
+        bottom_layout = QVBoxLayout(self.bottom_container)
+        bottom_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_layout.setSpacing(0)
+        self.bottom_host = self._build_host(SLOT_BOTTOM)
+        bottom_layout.addWidget(self.bottom_host)
+        self.bottom_container.hide()
+        self._col_idx_bottom = col_layout.count()
+        col_layout.addWidget(self.bottom_container)
+
+        self._col_idx_spacer = col_layout.count()
+        col_layout.addStretch(0)
+
         mid_layout.addWidget(self.picker_column, 1)
 
         self.right_container = QWidget(self.middle_row)
@@ -193,13 +330,17 @@ class PickerDropController(QObject):
         main_layout.insertWidget(after_stack, self.middle_row, 1)
 
         self._hosts = {
+            SLOT_WINDOW_TOP: self.window_top_host,
             SLOT_TOP: self.top_host,
+            SLOT_BOTTOM: self.bottom_host,
             SLOT_LEFT: self.left_host,
             SLOT_RIGHT: self.right_host,
             SLOT_CENTER: self.center_host,
         }
         self._containers = {
+            SLOT_WINDOW_TOP: self.window_top_container,
             SLOT_TOP: self.top_container,
+            SLOT_BOTTOM: self.bottom_container,
             SLOT_LEFT: self.left_container,
             SLOT_RIGHT: self.right_container,
             SLOT_CENTER: self.center_container,
@@ -219,6 +360,14 @@ class PickerDropController(QObject):
         for target in self._drop_targets():
             target.setAcceptDrops(True)
             target.installEventFilter(self)
+        for outer in (
+            self.middle_row,
+            self.owner.centralWidget(),
+            getattr(self.owner, "title_bar", None),
+        ):
+            if outer is not None:
+                outer.setAcceptDrops(True)
+                outer.installEventFilter(self)
         tab_bar = getattr(self.owner, "picker_tab_bar", None)
         if tab_bar is not None and hasattr(tab_bar, "set_drop_controller"):
             tab_bar.set_drop_controller(self)
@@ -266,6 +415,8 @@ class PickerDropController(QObject):
         drag_mode = bool(getattr(self.owner, "cfg", {}).get("panelDrag", False))
         if from_floating and not drag_mode:
             return None
+        if self.window_edge_drop_at(global_pos, panel_ids, from_floating=from_floating) is not None:
+            return None
         for slot in DOCK_SLOTS:
             host = self._hosts[slot]
             if host is self.center_host and self.center_shows_picker():
@@ -286,15 +437,372 @@ class PickerDropController(QObject):
             return max(0, int(self.owner._band_spacing()))
         return max(0, int(self.owner.main_layout.spacing()))
 
-    def extra_top_height(self) -> int:
+    def extra_window_top_height(self) -> int:
+        if not self.window_top_container.isVisible():
+            return 0
+        hint = max(
+            self.window_top_host.column_hint(),
+            self.window_top_container.sizeHint().height(),
+        )
+        if hint <= 0:
+            return 0
+        gap = self._band_spacing() if not self.window_top_dock_gap.isHidden() else 0
+        return hint + gap
+
+    def extra_column_top_height(self) -> int:
         extra = 0
         if self.top_container.isVisible():
             hint = max(self.top_host.column_hint(), self.top_container.sizeHint().height())
             if hint > 0:
-                extra += hint + self._band_spacing()
+                gap = self._band_spacing() if not self.top_dock_gap.isHidden() else 0
+                extra += hint + gap
         if self.center_tab_bar.isVisible():
-            extra += self.center_tab_bar.sizeHint().height() + 2
+            tab_gap = self.center_tab_gap.height() if not self.center_tab_gap.isHidden() else 0
+            extra += self.center_tab_bar.sizeHint().height() + tab_gap
         return extra
+
+    def extra_top_height(self) -> int:
+        return self.extra_window_top_height() + self.extra_column_top_height()
+
+    def extra_bottom_height(self) -> int:
+        if not self.bottom_container.isVisible():
+            return 0
+        hint = max(self.bottom_host.column_hint(), self.bottom_container.sizeHint().height())
+        if hint <= 0:
+            return 0
+        gap = self._band_spacing() if not self.bottom_dock_gap.isHidden() else 0
+        return hint + gap
+
+    def side_columns_height(self, *, picker_visible: bool = True) -> int:
+        """Height required by visible side columns (excluding single side wheels when picker shows)."""
+        tallest = 0
+        for container, host in ((self.left_container, self.left_host),
+                                (self.right_container, self.right_host)):
+            if not container.isVisible():
+                continue
+            vis = host.visible_panels()
+            if not vis:
+                continue
+            if picker_visible and len(vis) == 1 and registry.is_wheel_panel(vis[0]):
+                continue
+            h = max(host.column_hint(), container.minimumSizeHint().height())
+            if not picker_visible:
+                h = max(h, container.sizeHint().height())
+            if h > tallest:
+                tallest = h
+        return tallest
+
+    def _host_has_active_panels(self, host: PanelHost) -> bool:
+        if host.visible_panels():
+            return True
+        ids = host.layout_ids()
+        if not ids:
+            return False
+        layout = workspace_layout(self.owner)
+        return any(
+            pid in layout.main and pid not in layout.floating and pid not in layout.reserved
+            for pid in ids
+        )
+
+    def _has_side_docks(self) -> bool:
+        return any(
+            self._host_has_active_panels(self._hosts[s])
+            for s in (SLOT_LEFT, SLOT_RIGHT)
+        )
+
+    def sync_side_margins(self, side: int | None = None) -> None:
+        """Align single-column top/bottom and full-width top margins with panel_host."""
+        if side is not None:
+            self._side_margin = max(0, int(side))
+        elif self._side_margin == 0:
+            sl = getattr(self.owner, "sliders_layout", None)
+            if sl is not None:
+                self._side_margin = max(0, int(sl.contentsMargins().left()))
+        margin = self._side_margin
+        col_margin = 0 if self._has_side_docks() else margin
+        self.window_top_host.set_non_picker_side_margin(margin)
+        self.top_host.set_non_picker_side_margin(col_margin)
+        self.bottom_host.set_non_picker_side_margin(col_margin)
+
+    def _window_edge_drag_allowed(
+        self,
+        panel_ids: tuple[str, ...],
+        *,
+        from_floating: bool,
+    ) -> bool:
+        if not panel_ids or not self._has_side_docks():
+            return False
+        if from_floating and any(map(registry.is_lab_panel, panel_ids)):
+            return False
+        owner = self.owner
+        if not self.middle_row.isVisible():
+            return False
+        if not bool(getattr(owner, "cfg", {}).get("panelDrag", False)):
+            return False
+        if not self._can_drop_onto_picker(panel_ids, from_floating=from_floating):
+            return False
+        main_host = getattr(owner, "panel_host", None)
+        if (
+            len(panel_ids) == 1
+            and registry.is_wheel_panel(panel_ids[0])
+            and not from_floating
+            and not self.owns_panel(panel_ids[0])
+            and (main_host is None or panel_ids[0] not in main_host.tree().panels())
+        ):
+            visible_wheels = (
+                list(owner._wheel_visible_keys())
+                if hasattr(owner, "_wheel_visible_keys")
+                else []
+            )
+            if (
+                len(visible_wheels) <= 1
+                and registry.wheel_panel_key(panel_ids[0]) in visible_wheels
+            ):
+                return False
+        return True
+
+    def _adaptive_inner_lip(self, local_pos: QPoint, *, is_top: bool) -> int:
+        """Inner edge band thickness, capped to 1/3 of any short edge panel underneath."""
+        owner = self.owner
+        scale = float(getattr(owner, "cfg", {}).get("uiScale", 100) or 100) / 100.0
+        lip = max(8, int(round(10 * scale)))
+        for slot in (SLOT_LEFT, SLOT_RIGHT, SLOT_TOP, SLOT_BOTTOM):
+            host = self._hosts[slot]
+            if not host.isVisible():
+                continue
+            host_tl = host.mapTo(owner, QPoint(0, 0))
+            host_rect = QRect(host_tl, host.size())
+            if not (host_rect.left() <= local_pos.x() <= host_rect.right()):
+                continue
+            for pid in host.visible_panels():
+                box = host.frame_for(pid) or host.widget_for(pid)
+                if box is None or not box.isVisible():
+                    continue
+                b_rect = QRect(box.mapTo(owner, QPoint(0, 0)), box.size())
+                if not (b_rect.left() <= local_pos.x() <= b_rect.right()):
+                    continue
+                if is_top and abs(b_rect.top() - host_rect.top()) <= 2:
+                    if b_rect.height() > 0:
+                        lip = min(lip, max(6, b_rect.height() // 3))
+                elif not is_top and abs(b_rect.bottom() - host_rect.bottom()) <= 2:
+                    if b_rect.height() > 0:
+                        lip = min(lip, max(6, b_rect.height() // 3))
+        return lip
+
+    def window_top_drop_rect(
+        self,
+        global_pos: QPoint,
+        panel_ids: tuple[str, ...],
+        *,
+        from_floating: bool = False,
+    ) -> QRect | None:
+        """Full-width top drop target along TitleBar / top outer rim of middle_row."""
+        if bool(self.window_top_host.visible_panels()):
+            return None
+        if not self._window_edge_drag_allowed(panel_ids, from_floating=from_floating):
+            return None
+        owner = self.owner
+        # Never hijack drops aimed directly at a visible picker/center tab strip.
+        for bar in (getattr(owner, "picker_tab_bar", None), self.center_tab_bar):
+            if bar is not None and bar.isVisible() and bar.rect().contains(bar.mapFromGlobal(global_pos)):
+                return None
+        local_pos = owner.mapFromGlobal(global_pos)
+        mid_tl = self.middle_row.mapTo(owner, QPoint(0, 0))
+        mid_rect = QRect(mid_tl, self.middle_row.size())
+        if not mid_rect.isValid() or mid_rect.width() <= 0 or mid_rect.height() <= 0:
+            return None
+        inner_lip = self._adaptive_inner_lip(local_pos, is_top=True)
+        strip_bottom = min(mid_rect.bottom(), mid_rect.top() + inner_lip - 1)
+        hit_rect = QRect(mid_rect.left(), 0, mid_rect.width(), max(1, strip_bottom + 1))
+        if not hit_rect.contains(local_pos):
+            return None
+        preview_h = max(40, min(68, mid_rect.height() // 4))
+        return QRect(mid_rect.left(), mid_rect.top(), mid_rect.width(), preview_h)
+
+    def window_bottom_drop_rect(
+        self,
+        global_pos: QPoint,
+        panel_ids: tuple[str, ...],
+        *,
+        from_floating: bool = False,
+    ) -> QRect | None:
+        """Full-width bottom drop target along the window's bottom outer rim."""
+        owner = self.owner
+        main_host = getattr(owner, "panel_host", None)
+        if main_host is None or bool(main_host.visible_panels()):
+            return None
+        if not self._window_edge_drag_allowed(panel_ids, from_floating=from_floating):
+            return None
+        local_pos = owner.mapFromGlobal(global_pos)
+        mid_tl = self.middle_row.mapTo(owner, QPoint(0, 0))
+        mid_rect = QRect(mid_tl, self.middle_row.size())
+        if not mid_rect.isValid() or mid_rect.width() <= 0 or mid_rect.height() <= 0:
+            return None
+        inner_lip = self._adaptive_inner_lip(local_pos, is_top=False)
+        strip_top = max(mid_rect.top(), mid_rect.bottom() - inner_lip + 1)
+        hit_rect = QRect(
+            mid_rect.left(),
+            strip_top,
+            mid_rect.width(),
+            max(inner_lip, owner.height() - strip_top),
+        )
+        if not hit_rect.contains(local_pos):
+            return None
+        preview_h = max(40, min(68, mid_rect.height() // 4))
+        return QRect(
+            mid_rect.left(),
+            mid_rect.bottom() - preview_h + 1,
+            mid_rect.width(),
+            preview_h,
+        )
+
+    def window_edge_drop_at(
+        self,
+        global_pos: QPoint,
+        panel_ids: tuple[str, ...],
+        *,
+        from_floating: bool = False,
+    ) -> tuple[str, QRect] | None:
+        top_rect = self.window_top_drop_rect(global_pos, panel_ids, from_floating=from_floating)
+        if top_rect is not None:
+            return (rearrange.WINDOW_TOP, top_rect)
+        bot_rect = self.window_bottom_drop_rect(global_pos, panel_ids, from_floating=from_floating)
+        if bot_rect is not None:
+            return (rearrange.WINDOW_BOTTOM, bot_rect)
+        return None
+
+    def _has_open_window_edge_slot(self) -> bool:
+        if not self._has_side_docks() or not self.middle_row.isVisible():
+            return False
+        main_host = getattr(self.owner, "panel_host", None)
+        need_top = not bool(self.window_top_host.visible_panels())
+        need_bot = main_host is not None and not bool(main_host.visible_panels())
+        return need_top or need_bot
+
+    # ── Drag-Time Full-Width Guide Rails ─────────────────────────────────
+
+    def _on_panel_drag_change(self, active: bool) -> None:
+        if sip.isdeleted(self) or sip.isdeleted(self.owner):
+            return
+        if not active:
+            self._floating_guides_active = False
+            self._floating_guides_pids = ()
+            self.hide_drag_guides()
+            return
+        self._refresh_drag_guides()
+
+    def set_floating_drag_guides(
+        self,
+        active: bool,
+        *,
+        panel_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Show/hide full-width guide rails while a floating window hovers over MainWindow."""
+        if sip.isdeleted(self) or sip.isdeleted(self.owner):
+            return
+        self._floating_guides_active = bool(active)
+        self._floating_guides_pids = tuple(panel_ids) if active else ()
+        if active:
+            self._refresh_drag_guides()
+        else:
+            self.hide_drag_guides()
+
+    def hide_drag_guides(self) -> None:
+        if sip.isdeleted(self):
+            return
+        for rail in (self._top_guide, self._bottom_guide):
+            if rail is not None and not sip.isdeleted(rail):
+                rail.hide()
+
+    def _refresh_drag_guides(self) -> None:
+        if sip.isdeleted(self) or sip.isdeleted(self.owner):
+            return
+        owner = self.owner
+        if (
+            not owner.isVisible()
+            or not self.middle_row.isVisible()
+            or not self._has_side_docks()
+            or not bool(getattr(owner, "cfg", {}).get("panelDrag", False))
+        ):
+            self.hide_drag_guides()
+            return
+        qdrag_pid = active_panel_qdrag()
+        if qdrag_pid:
+            pending = active_library_drag()
+            if pending is not None and getattr(owner, "panel_host", None) not in pending.hosts:
+                self.hide_drag_guides()
+                return
+            if not self._window_edge_drag_allowed((qdrag_pid,), from_floating=False):
+                self.hide_drag_guides()
+                return
+        elif self._floating_guides_active:
+            if self._floating_guides_pids and not self._window_edge_drag_allowed(
+                self._floating_guides_pids, from_floating=True
+            ):
+                self.hide_drag_guides()
+                return
+        else:
+            self.hide_drag_guides()
+            return
+        mid_tl = self.middle_row.mapTo(owner, QPoint(0, 0))
+        mid_rect = QRect(mid_tl, self.middle_row.size())
+        if not mid_rect.isValid() or mid_rect.width() < 80 or mid_rect.height() < 60:
+            self.hide_drag_guides()
+            return
+        scale = float(getattr(owner, "cfg", {}).get("uiScale", 100) or 100) / 100.0
+        rail_h = max(16, int(round(18 * scale)))
+        base_lip = max(8, int(round(10 * scale)))
+        inset_x = max(4, int(round(6 * scale)))
+        ind_visible = self._indicator is not None and not sip.isdeleted(self._indicator) and self._indicator.isVisible()
+        active_zone = self._indicator_zone if ind_visible else ""
+
+        show_top = (
+            not bool(self.window_top_host.visible_panels())
+            and active_zone != rearrange.WINDOW_TOP
+        )
+        main_host = getattr(owner, "panel_host", None)
+        show_bot = (
+            main_host is not None
+            and not bool(main_host.visible_panels())
+            and active_zone != rearrange.WINDOW_BOTTOM
+        )
+
+        if show_top:
+            if self._top_guide is None or sip.isdeleted(self._top_guide):
+                self._top_guide = _EdgeGuideRail(owner, is_top=True)
+            tbar = getattr(owner, "title_bar", None)
+            if tbar is not None and tbar.isVisible():
+                top_y = max(2, mid_rect.top() - rail_h // 2)
+            else:
+                top_y = max(2, mid_rect.top() - 2)
+            self._top_guide.setGeometry(
+                QRect(mid_rect.left() + inset_x, top_y, max(20, mid_rect.width() - 2 * inset_x), rail_h)
+            )
+            self._top_guide.show()
+            self._top_guide.raise_()
+        elif self._top_guide is not None and not sip.isdeleted(self._top_guide):
+            self._top_guide.hide()
+
+        if show_bot:
+            if self._bottom_guide is None or sip.isdeleted(self._bottom_guide):
+                self._bottom_guide = _EdgeGuideRail(owner, is_top=False)
+            bot_y = min(owner.height() - rail_h - 2, mid_rect.bottom() - base_lip + 1)
+            bot_y = max(mid_rect.top(), bot_y)
+            self._bottom_guide.setGeometry(
+                QRect(
+                    mid_rect.left() + inset_x,
+                    bot_y,
+                    max(20, mid_rect.width() - 2 * inset_x),
+                    rail_h,
+                )
+            )
+            self._bottom_guide.show()
+            self._bottom_guide.raise_()
+        elif self._bottom_guide is not None and not sip.isdeleted(self._bottom_guide):
+            self._bottom_guide.hide()
+
+        if ind_visible and self._indicator is not None:
+            self._indicator.raise_()
 
     def _column_metrics(self) -> tuple[int, int, int]:
         """Count restored columns even before the main window is shown."""
@@ -322,13 +830,23 @@ class PickerDropController(QObject):
 
     def update_side_geometry(self) -> None:
         """Align the side canvases below the centre tabs, accounting for edit grips."""
+        self._sync_column_layout()
         width = self.owner.width()
         self._side_width_extra = width - self.centre_width_for_window(width)
+        if (
+            (self._top_guide is not None and not sip.isdeleted(self._top_guide) and self._top_guide.isVisible())
+            or (self._bottom_guide is not None and not sip.isdeleted(self._bottom_guide) and self._bottom_guide.isVisible())
+        ):
+            self._refresh_drag_guides()
         if not self._side_width_extra:
             return
-        header = visible_picker_chrome_height(self.owner) if self.center_shows_picker() else 0
-        if not self.center_tab_bar.isHidden():
-            header += self.center_tab_bar.sizeHint().height() + self.picker_column.layout().spacing()
+        header = (
+            visible_picker_chrome_height(self.owner)
+            if (self.center_shows_picker() and self.top_container.isHidden())
+            else 0
+        )
+        if self.top_container.isHidden() and not self.center_tab_bar.isHidden():
+            header += self.center_tab_bar.sizeHint().height() + self.center_tab_gap.height()
         for container, host in ((self.left_container, self.left_host),
                                 (self.right_container, self.right_host)):
             if container.isHidden():
@@ -342,6 +860,64 @@ class PickerDropController(QObject):
             box = container.layout()
             if box.contentsMargins().top() != inset:
                 box.setContentsMargins(0, inset, 0, 0)
+
+    def _sync_column_layout(self) -> None:
+        """Keep picker_column gaps and vertical stretch policy deterministic."""
+        owner = self.owner
+        stack = getattr(owner, "stack", None)
+        ptc = getattr(owner, "picker_tab_container", None)
+        stack_shown = stack is not None and not stack.isHidden()
+        ptc_shown = ptc is not None and not ptc.isHidden()
+        center_page_shown = (
+            not self.center_shows_picker()
+            and bool(self.center_host.visible_panels())
+        )
+        picker_body_shown = stack_shown or ptc_shown or center_page_shown
+
+        gap = self._band_spacing()
+        wtop_vis = not self.window_top_container.isHidden()
+        top_vis = not self.top_container.isHidden()
+        bot_vis = not self.bottom_container.isHidden()
+        ctab_vis = not self.center_tab_bar.isHidden()
+        left_vis = not self.left_container.isHidden()
+        right_vis = not self.right_container.isHidden()
+        sliders_cont = getattr(owner, "sliders_container", None)
+        sliders_vis = sliders_cont is not None and not sliders_cont.isHidden()
+        below_wtop_shown = (
+            picker_body_shown or top_vis or bot_vis or ctab_vis
+            or left_vis or right_vis or sliders_vis
+        )
+
+        self.window_top_dock_gap.setFixedHeight(gap)
+        self.window_top_dock_gap.setVisible(wtop_vis and below_wtop_shown)
+        self.top_dock_gap.setFixedHeight(gap)
+        self.top_dock_gap.setVisible(top_vis and (ctab_vis or picker_body_shown or bot_vis))
+        self.center_tab_gap.setVisible(ctab_vis and picker_body_shown)
+        self.bottom_dock_gap.setFixedHeight(gap)
+        self.bottom_dock_gap.setVisible(bot_vis and (picker_body_shown or ctab_vis))
+        self.picker_inner_stack.updateGeometry()
+
+        cfg = getattr(owner, "cfg", None)
+        ringless = False
+        if isinstance(cfg, dict):
+            if callable(getattr(stack, "currentIndex", None)):
+                from ui.window.picker_elements import primary_config
+                ringless = bool(primary_config(owner).get("hideHueRing", False))
+            else:
+                ringless = bool(cfg.get("hideHueRing", False))
+
+        picker_expands = picker_body_shown and (
+            (self.center_shows_picker() and stack_shown and ringless)
+            or (not self.center_shows_picker() and self.center_host.has_fill_holder())
+        )
+        # Never stretch top_container or bottom_container past their sizeHint():
+        # expanding top_container would push stack below window_layout()'s
+        # predicted extra_top_height() and shift preview_box off the wheel.
+        col_layout = self.picker_column.layout()
+        col_layout.setStretch(self._col_idx_top, 0)
+        col_layout.setStretch(self._col_idx_picker, 1 if picker_expands else 0)
+        col_layout.setStretch(self._col_idx_bottom, 0)
+        col_layout.setStretch(self._col_idx_spacer, 0 if picker_expands else 1)
 
     def _sync_row_minimum(self) -> None:
         # Equal stretch alone lets a long tab strip or slider squeeze its
@@ -447,6 +1023,11 @@ class PickerDropController(QObject):
     ) -> tuple[str, QRect] | None:
         if not self._can_drop_onto_picker(panel_ids, from_floating=from_floating):
             return None
+        edge_hit = self.window_edge_drop_at(
+            global_pos, panel_ids, from_floating=from_floating
+        )
+        if edge_hit is not None:
+            return edge_hit
         owner = self.owner
         local_pos = owner.mapFromGlobal(global_pos)
         lab = registry.is_lab_panel(panel_ids[0])
@@ -558,6 +1139,13 @@ class PickerDropController(QObject):
         rx, ry, rw, rh = rearrange.drop_rect(target_area.width(), target_area.height(), zone)
         return (zone, QRect(target_area.x() + rx, target_area.y() + ry, rw, rh))
 
+    def _show_indicator(self, rect: QRect, zone: str) -> None:
+        if self._indicator is None:
+            self._indicator = DropIndicator(self.owner)
+        self._indicator_zone = str(zone or "")
+        self._indicator.show_drop(rect, zone=zone)
+        self._refresh_drag_guides()
+
     def show_drop_hint(
         self,
         global_pos: QPoint,
@@ -571,9 +1159,7 @@ class PickerDropController(QObject):
             self._clear_indicator_now()
             return None
         zone, rect = hit
-        if self._indicator is None:
-            self._indicator = DropIndicator(self.owner)
-        self._indicator.show_drop(rect, zone=zone)
+        self._show_indicator(rect, zone)
         return hit
 
     def hide_drop_hint(self, *, immediate: bool = False) -> None:
@@ -584,10 +1170,32 @@ class PickerDropController(QObject):
             self._leave_timer.start()
 
     def _clear_indicator_now(self) -> None:
+        self._indicator_zone = ""
         if self._indicator is not None:
             self._indicator.hide()
+        self._refresh_drag_guides()
 
     # ── Event Filter for Native QDrag over Main Color Map ────────────────
+
+    def _valid_library_drag(self, pending: LibraryDrag | None, panel_id: str, event) -> bool:
+        if pending is None:
+            return True
+        return (
+            panel_id == pending.panel_id
+            and getattr(self.owner, "panel_host", None) in pending.hosts
+            and (pending.member_source is None or event.source() is pending.member_source)
+        )
+
+    def _commit_drop_zone(self, panel_id: str, zone: str, pending: LibraryDrag | None) -> None:
+        if (
+            pending is not None
+            and panel_id == pending.panel_id
+            and getattr(self.owner, "panel_host", None) in pending.hosts
+        ):
+            pending.picker_zone = zone
+            return
+        # Defer widget reparenting cleanly past QDrag.exec() unwind!
+        self.defer_panel_drop(panel_id, zone)
 
     def eventFilter(self, obj, event):
         etype = event.type()
@@ -600,7 +1208,94 @@ class PickerDropController(QObject):
             return super().eventFilter(obj, event)
 
         pending = active_library_drag()
-        # Leave ordinary tab reorders to PickerTabBar itself.
+
+        # 1. Intercept the outer full-width top/bottom rims across docked edge hosts.
+        if obj in self._hosts.values():
+            if etype == QEvent.Type.DragLeave:
+                self.hide_drop_hint(immediate=False)
+                return False
+            panel_id = self._dragged_panel_from_mime(event.mimeData())
+            if not panel_id or not self._valid_library_drag(pending, panel_id, event):
+                return False
+            global_pt = obj.mapToGlobal(event.position().toPoint())
+            edge_hit = self.window_edge_drop_at(global_pt, (panel_id,), from_floating=False)
+            if edge_hit is None:
+                self.hide_drop_hint(immediate=True)
+                return False
+            edge_zone, edge_rect = edge_hit
+            obj.clear_drop_hint()
+            if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+                self._leave_timer.stop()
+                self._show_indicator(edge_rect, edge_zone)
+                event.acceptProposedAction()
+                return True
+            if etype == QEvent.Type.Drop:
+                self.hide_drop_hint(immediate=True)
+                event.acceptProposedAction()
+                self._commit_drop_zone(panel_id, edge_zone, pending)
+                return True
+            return False
+
+        # 2. Outer containers (middle_row / centralWidget / title_bar) catch full-width top/bottom rims.
+        title_bar = getattr(self.owner, "title_bar", None)
+        outer_targets = (
+            self.middle_row,
+            self.owner.centralWidget(),
+            title_bar,
+        )
+        if obj in outer_targets:
+            if not self._has_open_window_edge_slot():
+                return False
+            if obj is title_bar and bool(self.window_top_host.visible_panels()):
+                event.ignore()
+                return True
+            if etype == QEvent.Type.DragLeave:
+                self.hide_drop_hint(immediate=False)
+                return False
+            panel_id = self._dragged_panel_from_mime(event.mimeData())
+            if not panel_id or not self._valid_library_drag(pending, panel_id, event):
+                return False
+            if not self._can_drop_onto_picker((panel_id,), from_floating=False):
+                return False
+            global_pt = obj.mapToGlobal(event.position().toPoint())
+            if (
+                obj is self.owner.centralWidget()
+                and title_bar is not None
+                and title_bar.isVisible()
+                and bool(self.window_top_host.visible_panels())
+                and title_bar.rect().contains(title_bar.mapFromGlobal(global_pt))
+            ):
+                event.ignore()
+                return True
+            edge_hit = self.window_edge_drop_at(global_pt, (panel_id,), from_floating=False)
+            if etype == QEvent.Type.DragEnter:
+                if edge_hit is not None:
+                    self._leave_timer.stop()
+                    self._show_indicator(edge_hit[1], edge_hit[0])
+                # Accept DragEnter so Qt keeps sending DragMove as the cursor
+                # moves toward the top/bottom outer rim.
+                event.acceptProposedAction()
+                return True
+            if etype == QEvent.Type.DragMove:
+                if edge_hit is not None:
+                    self._leave_timer.stop()
+                    self._show_indicator(edge_hit[1], edge_hit[0])
+                    event.acceptProposedAction()
+                    return True
+                self.hide_drop_hint(immediate=True)
+                event.ignore()
+                return True
+            if etype == QEvent.Type.Drop:
+                self.hide_drop_hint(immediate=True)
+                if edge_hit is None:
+                    event.ignore()
+                    return True
+                event.acceptProposedAction()
+                self._commit_drop_zone(panel_id, edge_hit[0], pending)
+                return True
+            return False
+
+        # 3. Leave ordinary tab reorders to PickerTabBar itself.
         if obj not in self._drop_targets() and not (
             pending is not None and obj is self.owner.picker_tab_bar
         ):
@@ -614,8 +1309,7 @@ class PickerDropController(QObject):
         if not panel_id:
             return False
 
-        if pending is not None and (panel_id != pending.panel_id or self.owner.panel_host not in pending.hosts
-                                    or (pending.member_source is not None and event.source() is not pending.member_source)):
+        if not self._valid_library_drag(pending, panel_id, event):
             event.ignore()
             return True
 
@@ -639,12 +1333,7 @@ class PickerDropController(QObject):
                 return True
             zone, _ = hit
             event.acceptProposedAction()
-            if (pending is not None and panel_id == pending.panel_id
-                    and self.owner.panel_host in pending.hosts):
-                pending.picker_zone = zone
-                return True
-            # Defer widget reparenting cleanly past QDrag.exec() unwind!
-            self.defer_panel_drop(panel_id, zone)
+            self._commit_drop_zone(panel_id, zone, pending)
             return True
 
         return False
@@ -772,7 +1461,7 @@ class PickerDropController(QObject):
             if target not in existing.panels() or target == pid:
                 return False
             moved = rearrange.drop_panels(existing, (pid,), target, zone, stack_column=False)
-        elif pending.picker_zone not in rearrange.ZONES:
+        elif pending.picker_zone not in (*rearrange.ZONES, rearrange.WINDOW_TOP, rearrange.WINDOW_BOTTOM):
             return False
 
         elif (pending.picker_zone == rearrange.CENTER and registry.is_wheel_panel(pid)
@@ -822,7 +1511,8 @@ class PickerDropController(QObject):
 
     def apply_panel_drop(self, panel_ids: tuple[str, ...], zone: str) -> bool:
         """Move docked panel(s) into *zone* around or stacked onto Color Map."""
-        if zone not in rearrange.ZONES or not workspace_layout(self.owner).accepts_main_drop(panel_ids):
+        if (zone not in (*rearrange.ZONES, rearrange.WINDOW_TOP, rearrange.WINDOW_BOTTOM)
+                or not workspace_layout(self.owner).accepts_main_drop(panel_ids)):
             return False
         if any(map(registry.is_lab_panel, panel_ids)):
             if len(panel_ids) != 1:
@@ -880,7 +1570,9 @@ class PickerDropController(QObject):
             updated = rearrange.drop_panels(existing, pids, *drop_target, as_tabs=tabs)
         else:
             group = rearrange.node_for_panels(pids, as_page=tabs)
-            updated = rearrange.insert_subtree(existing, group, prepend=slot == SLOT_TOP)
+            updated = rearrange.insert_subtree(
+                existing, group, prepend=slot in (SLOT_WINDOW_TOP, SLOT_TOP)
+            )
         # A stale hit must not tear down the floating source without a destination.
         if updated is None or not set(pids).issubset(updated.panels()):
             return False
@@ -1005,7 +1697,7 @@ class PickerDropController(QObject):
         if not all_dockable:
             return None
 
-        if zone == rearrange.BOTTOM:
+        if zone == rearrange.WINDOW_BOTTOM:
             main_host = owner.panel_host
             merged = rearrange.drop_panels(main_host.tree(), all_dockable, prepend=True)
             main_host.set_tree(merged)
@@ -1013,7 +1705,9 @@ class PickerDropController(QObject):
             return main_host
 
         slot_map = {
+            rearrange.WINDOW_TOP: SLOT_WINDOW_TOP,
             rearrange.TOP: SLOT_TOP,
+            rearrange.BOTTOM: SLOT_BOTTOM,
             rearrange.LEFT: SLOT_LEFT,
             rearrange.RIGHT: SLOT_RIGHT,
         }
@@ -1023,8 +1717,11 @@ class PickerDropController(QObject):
         as_tabs = bool(not wheel_pids and not any(map(registry.is_lab_panel, pids))
                        and getattr(owner, "cfg", {}).get("slidersTabs", False)
                        and existing.panels())
-        merged = rearrange.drop_panels(existing, all_dockable, prepend=slot == SLOT_TOP,
-                                       as_tabs=as_tabs)
+        merged = rearrange.drop_panels(
+            existing, all_dockable,
+            prepend=slot in (SLOT_WINDOW_TOP, SLOT_TOP, SLOT_BOTTOM),
+            as_tabs=as_tabs,
+        )
         target_host.set_tree(merged)
         return self._containers[slot]
 
@@ -1046,15 +1743,28 @@ class PickerDropController(QObject):
 
     # ── Inter-Host Synchronization & Visibility ──────────────────────────
 
-    def deduplicate_hosts(self, winner_host: PanelHost) -> None:
+    def deduplicate_hosts(
+        self,
+        winner_host: PanelHost,
+        *,
+        panel_ids: tuple[str, ...] | None = None,
+    ) -> None:
         """Ensure panels mounted in *winner_host* no longer live in another host."""
-        if self._suppress_dedup:
+        if (
+            self._suppress_dedup
+            or sip.isdeleted(self)
+            or sip.isdeleted(self.owner)
+            or sip.isdeleted(winner_host)
+        ):
             return
+        ids = tuple(panel_ids) if panel_ids is not None else tuple(winner_host.layout_ids())
         self._suppress_dedup = True
         try:
             others = (h for h in self.all_docked_hosts() if h is not winner_host)
-            if self._prune_hosts(others, winner_host.layout_ids()):
-                self._finalize_arrangement(touched_wheel=False)
+            if self._prune_hosts(others, ids):
+                self._finalize_arrangement(
+                    touched_wheel=any(registry.is_wheel_panel(p) for p in ids)
+                )
         finally:
             self._suppress_dedup = False
 
@@ -1106,9 +1816,11 @@ class PickerDropController(QObject):
             cont = self._containers[slot]
             if slot != SLOT_CENTER:
                 cont.setVisible(bool(vis))
-                if slot == SLOT_TOP and hasattr(self, "top_dock_gap"):
-                    self.top_dock_gap.setFixedHeight(self._band_spacing())
-                    self.top_dock_gap.setVisible(bool(vis))
+                if slot in (SLOT_WINDOW_TOP, SLOT_TOP, SLOT_BOTTOM):
+                    host.setSizePolicy(
+                        QSizePolicy.Policy.Preferred,
+                        QSizePolicy.Policy.Maximum,
+                    )
                 if slot in (SLOT_LEFT, SLOT_RIGHT):
                     # A wheel's size hint can fall back to its startup size
                     # on wide displays. Let the row determine its height.
@@ -1116,9 +1828,15 @@ class PickerDropController(QObject):
                     host.setSizePolicy(QSizePolicy.Policy.Preferred,
                                        QSizePolicy.Policy.Expanding if single_wheel
                                        else QSizePolicy.Policy.Maximum)
+                    cont.layout().setAlignment(
+                        host,
+                        Qt.AlignmentFlag(0) if single_wheel else Qt.AlignmentFlag.AlignTop,
+                    )
 
         self._sync_picker_parent()
         self._sync_center_tabs()
+        self._sync_column_layout()
+        self.sync_side_margins()
         self._sync_row_minimum()
         self._sync_side_window_width(centre_width)
         self.save_into_config()
@@ -1216,8 +1934,10 @@ class PickerDropController(QObject):
                 self.center_tab_bar.removeTab(0)
             self.center_tab_bar.blockSignals(False)
             self.center_tab_bar.hide()
+            self.center_tab_gap.hide()
             self.picker_inner_stack.setCurrentIndex(0)
             self._sync_picker_preview_visibility()
+            self._sync_column_layout()
             return
 
         def _title_of(pid: str) -> str:
@@ -1266,6 +1986,7 @@ class PickerDropController(QObject):
         self.center_tab_bar.blockSignals(False)
         self.center_tab_bar.setVisible(self.center_tab_bar.count() > 1 or self._center_has_picker_tab)
         self._apply_center_tab_index(target_idx)
+        self._sync_column_layout()
 
     def _apply_center_tab_index(self, idx: int) -> None:
         has_picker_tab = getattr(self, "_center_has_picker_tab", True)
@@ -1279,6 +2000,7 @@ class PickerDropController(QObject):
                     tab_widget.setCurrentIndex(page_idx)
                     break
         self._sync_picker_preview_visibility()
+        self._sync_column_layout()
 
     def _on_center_tab_changed(self, idx: int) -> None:
         self._apply_center_tab_index(idx)
@@ -1332,6 +2054,7 @@ class PickerDropController(QObject):
         scale = float(getattr(chrome, "scale", 1.0) or 1.0)
         sp = max(2, int(4 * scale))
         self.middle_row.layout().setSpacing(sp)
+        self._sync_column_layout()
         css = (
             f"QTabBar#PickerDockTabBar::tab {{"
             f" background: transparent; color: {chrome.text};"

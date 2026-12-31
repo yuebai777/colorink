@@ -14,7 +14,7 @@ from ui.panels import tree as dock
 CONFIG_KEY = "panelLayout"
 FLOATING_KEY = "floatingPanels"
 LAYOUT_VERSION = 1
-DOCK_SLOTS = ("top", "left", "right", "center")
+DOCK_SLOTS = ("window_top", "top", "bottom", "left", "right", "center")
 _DOCK_MODULES = frozenset(flip.FLOAT_MODULES)
 _PICKER_DOCK_MODULES = _DOCK_MODULES.union(registry.satellites_of(registry.PICKER))
 _EMPTY_COLUMN_JSON = dock.Split(dock.VERTICAL, ()).to_json()

@@ -107,6 +107,11 @@ class FloatSliderProperties(QWidget):
         self._step.setFixedSize(72, 20)
         self._step.valueChanged.connect(self._set_step)
         row.addWidget(self._step)
+        self._oklch_clip = QCheckBox()
+        self._oklch_clip.setObjectName('oklchChromaClipGamut')
+        self._oklch_clip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._oklch_clip.clicked.connect(self._set_oklch_clip)
+        box.addWidget(self._oklch_clip)
         box.addStretch()
         self.refresh()
 
@@ -127,6 +132,11 @@ class FloatSliderProperties(QWidget):
         if self._main._workspace_window is not None:
             self._main.workspace_float_layout('sliderScrollStep', int(value))
 
+    def _set_oklch_clip(self, checked):
+        setter = getattr(self._main, 'workspace_set_option', None)
+        if callable(setter):
+            setter('oklchChromaClipGamut', bool(checked))
+
     def refresh(self, *, refresh_preview: bool = True):
         _style(self, self._main)
         window = self._main._workspace_window
@@ -142,3 +152,12 @@ class FloatSliderProperties(QWidget):
         self._step.setAccessibleName(self._label.text())
         with QSignalBlocker(self._step):
             self._step.setValue(options.get('sliderScrollStep', self._main.cfg.get('sliderScrollStep', 1)))
+        is_oklch = isinstance(self._pid, str) and self._pid.lower() == 'sliders.oklch'
+        self._oklch_clip.setVisible(is_oklch)
+        self._oklch_clip.setText(_tr('裁剪色度条超色域区', 'Clip out-of-gamut chroma'))
+        self._oklch_clip.setToolTip(_tr(
+            '开启时铺满当前可用色域；关闭时显示完整绝对范围与不可选灰区',
+            'Fill the reachable sRGB chroma range when on; show the full absolute range with a gray out-of-gamut region when off',
+        ))
+        with QSignalBlocker(self._oklch_clip):
+            self._oklch_clip.setChecked(bool(getattr(self._main, 'cfg', {}).get('oklchChromaClipGamut', True)))

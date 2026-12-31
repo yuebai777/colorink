@@ -71,6 +71,7 @@ _CHOICES = {
     'ringlessControlBarPosition': (('控制栏', 'Bar'), {'top': ('上方', 'Top'), 'bottom': ('下方', 'Bottom')}),
     'hideHueRing': (('色环', 'Ring'), {False: ('显示', 'Show'), True: ('隐藏', 'Hide')}),
     'flipColorWheelHorizontally': (('', ''), {True: ('水平翻转', 'Flip horizontally')}),
+    'oklchFixedChromaScale': (('色度轴', 'Chroma axis'), {False: ('自适应撑满', 'Auto fit'), True: ('按实际色度', 'True C scale')}),
     'labViewShape': (('形状', 'Shape'), {'square': ('方形', 'Square'), 'disc': ('圆形', 'Disc')}),
     'labHarmonyMode': (('调和', 'Harmony'), dict.fromkeys(HARMONY_MODE_NAMES)),
 }
@@ -300,16 +301,18 @@ class ElementsEditor(PreviewWithSunLock):
         self.set_panel(pid)
 
     def sizeHint(self):
-        return QSize(310, 400 + (0 if self._lab else self.LOCK_HEIGHT))
+        lch_row = 28 if self._pid == registry.wheel_panel_id('lch') else 0
+        return QSize(310, 400 + (0 if self._lab else self.LOCK_HEIGHT) + lch_row)
 
     def set_panel(self, pid):
         self._pid = pid
         self._lab = registry.is_lab_panel(pid)
-        self.setMinimumHeight(350 if self._lab else 400)
+        lch_row = 28 if pid == registry.wheel_panel_id('lch') else 0
+        self.setMinimumHeight(350 if self._lab else 400 + lch_row)
         self.refresh()
 
     def set_option(self, key, value):
-        if key == 'svLockSpace':
+        if key in ('svLockSpace', 'oklchFixedChromaScale'):
             self.session.workspace_set_option(key, value)
         elif registry.is_wheel_panel(self._pid) and key in wheel_elements.KEYS:
             self.session.workspace_set_wheel_option(self._pid, key, value)
@@ -443,12 +446,15 @@ class ElementsEditor(PreviewWithSunLock):
                     visible.add('hideHueRing')
                 if not self._ring.enabled:
                     visible.add('flipColorWheelHorizontally')
+        if self._pid == registry.wheel_panel_id('lch'):
+            visible.add('oklchFixedChromaScale')
         current = {
             'labViewShape': self._plane.shape, 'labHarmonyMode': self._plane.harmony_mode,
             'previewBoxPosition': 'bottom-left' if self._bottom else 'top-left',
             'hideHueRing': self._ring.enabled, 'ringlessControlsSide': self._ring.controls_side,
             'ringlessControlBarPosition': self._ring.control_bar_position,
             'flipColorWheelHorizontally': cfg.get('flipColorWheelHorizontally', True),
+            'oklchFixedChromaScale': bool(cfg.get('oklchFixedChromaScale', False)),
         }
         for key, buttons in self._choices.items():
             title, names = _CHOICES[key]
@@ -503,7 +509,7 @@ class ElementsEditor(PreviewWithSunLock):
             if key and key not in self._tabs:
                 self._tabs = [key]
             self._active = active if active in self._tabs else self._tabs[0]
-            self._wheel.cfg = cfg
+            self._wheel.reload_config(cfg)
             self._wheel.set_wheel_mode(_MODULE_DEFS[self._active]['wheel'])
             self._wheel.set_ringless_layout(resolve_ringless_layout(self._ring, True, 1.0))
             self._wheel.set_hsv(*self._color.hsv)
@@ -580,7 +586,9 @@ class ElementsEditor(PreviewWithSunLock):
     def _place(self):
         w = self.width()
         # Let a short sidebar scroll, but use extra space for a larger plane.
-        extra = 0 if self._floating else 32
+        top_choices = 0 if self._floating else 32
+        lch_row = 28 if self._pid == registry.wheel_panel_id('lch') else 0
+        extra = top_choices + lch_row
         footer = 0 if self._lab else self.LOCK_HEIGHT
         base = min(self.height() - 42 - extra - footer, w + 80)
         self._help.setGeometry(4, base + extra + 4, w - 8, 38)
@@ -603,6 +611,8 @@ class ElementsEditor(PreviewWithSunLock):
         right_keys = ('labHarmonyMode',) if self._lab else ('flipColorWheelHorizontally', 'ringlessControlBarPosition')
         for key in right_keys:
             self._place_choices(key, split + 14, base + 8, w - split - 18)
+        if lch_row:
+            self._place_choices('oklchFixedChromaScale', 4, base + top_choices + 6, w - 8)
         spots = self._spots
         start, end = 4, w - 4
         spots['showModuleSwitchButton'].setGeometry(start, top, end - start, _BUTTON)

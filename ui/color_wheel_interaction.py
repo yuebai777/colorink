@@ -10,7 +10,6 @@ from PyQt6.QtCore import Qt
 
 from core import photoshop_wintab
 from ui.color_conversions import (
-    OklchPosition,
     find_max_lab_c,
     find_max_oklch_c,
     hsv_ring_oklch_hue,
@@ -239,8 +238,14 @@ class ColorWheelInteractionMixin:
         new_hue = (float(cur_hue) + direction * step_deg) % 360.0
         self._invalidate_slice_caches()
         self.interactionStarted.emit()
-        color = self.resolve_hue_color(new_hue)
-        self._emit_drag_color(color)
+        # Mark the nudge as a hue edit so MainWindow preserves the Sun lock
+        # anchor and updates gray hue memory just like a ring drag.
+        self.dragging = "hue"
+        try:
+            color = self.resolve_hue_color(new_hue)
+            self._emit_drag_color(color)
+        finally:
+            self.dragging = None
         self._clear_drag_anchor()
         self.interactionFinished.emit()
         event.accept()
@@ -319,14 +324,22 @@ class ColorWheelInteractionMixin:
         oklch = self.wheel_mode == "oklch-slice"
         current = getattr(self.color_state, "current", None)
         if self.sv_lock is not None and self.sv_lock.enabled:
-            return self.sv_lock.apply_hue(hue, "oklch" if oklch else "hsv", fallback_color=current)
+            hue_space = (
+                "oklch" if oklch
+                else "vhsv" if self.wheel_mode == "vhsv-square"
+                else "hls" if self.wheel_mode in ("hls-triangle", "hsl-square")
+                else "hsv"
+            )
+            return self.sv_lock.apply_hue(hue, hue_space, fallback_color=current)
         if oklch:
             if self._drag_oklch_position is None:
-                values = (self._oklch_L, self._oklch_C, self._oklch_h)
-                if None in values:
-                    values = rgb_to_oklch(*self.get_color())
-                self._drag_oklch_position = OklchPosition.from_values(*values)
-            return Color.from_hue_edit("oklch", self._drag_oklch_position.at_hue(hue), hue, current=current)
+                if self._oklch_L is not None and self._oklch_C is not None:
+                    self._drag_oklch_position = (float(self._oklch_L), float(self._oklch_C))
+                else:
+                    L, C, _ = rgb_to_oklch(*self.get_color())
+                    self._drag_oklch_position = (float(L), float(C))
+            L, C = self._drag_oklch_position
+            return Color.from_hue_edit("oklch", (L, C, hue), hue, current=current)
         self.h = hue
         space, values = self.native_color_values()
         return Color.from_hue_edit(space, values, hue, current=current)
@@ -510,7 +523,9 @@ class ColorWheelInteractionMixin:
     def handle_oklch_slice_drag(self, px, py, cx, cy, r):
         oklch_h = self._oklch_hue_for_ring()
         self._drag_oklch_h = oklch_h
-        shape = oklch_slice(cx, r, oklch_h, self._oklch_slice_box_width(r))
+        shape = oklch_slice(
+            cx, r, oklch_h, self._oklch_slice_box_width(r), self._oklch_fixed_chroma()
+        )
         min_x, hy, scale = shape.left, shape.half_height, shape.scale
         self._drag_scale = scale
 

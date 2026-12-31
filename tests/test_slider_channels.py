@@ -360,12 +360,12 @@ def test_hidden_channel_preserves_color_math_and_flushes_gradients_on_reshow(tmp
     assert r_stops[0][1] == QColor(0, 80, 40)
     assert r_stops[-1][1] == QColor(255, 80, 40)
 
-    # OKLCh: hide C_oklch, toggle Sun lock, re-show C_oklch -> gamut range & gradient refresh.
+    # OKLCh: hide C_oklch, switch to absolute C range, re-show C_oklch -> gamut range & gradient refresh.
     assert w.workspace_set_slider_channel('sliders.oklch', 'C_oklch', False)
     settle()
-    w.toggle_sv_lock()
+    w.workspace_set_option('oklchChromaClipGamut', False)
     settle()
-    assert w.sv_lock.enabled
+    assert w.cfg['oklchChromaClipGamut'] is False
     assert w.workspace_set_slider_channel('sliders.oklch', 'C_oklch', True)
     settle()
     c_slider = w.slider_widgets['C_oklch'][0]

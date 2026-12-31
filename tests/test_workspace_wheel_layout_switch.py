@@ -41,7 +41,7 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     w.show()
     app.processEvents()
     wheels = ('wheel.rgb', 'wheel.lch')
-    assert w.picker_drop.apply_panel_drop(wheels, rearrange.BOTTOM)
+    assert w.picker_drop.apply_panel_drop(wheels, rearrange.WINDOW_BOTTOM)
     assert w.picker_drop.apply_panel_drop(('wheel.hls',), rearrange.RIGHT)
     editor = w.open_workspace()
     editor.select(1)

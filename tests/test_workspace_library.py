@@ -156,7 +156,7 @@ def test_lab_face_icons_differ_without_labels_or_badges(app):
 
 def test_filters_reflow_and_refresh_uses_host_state(library):
     page, visible, floating, _ = library
-    assert headings(page) == ["颜色组", "取色", "滑块", "工具"]
+    assert headings(page) == ["取色", "滑块", "工具", "颜色组"]
     scroll = page._scroll.verticalScrollBar()
     scroll.setValue(scroll.maximum())
     page.refresh()
@@ -193,7 +193,7 @@ def test_filters_reflow_and_refresh_uses_host_state(library):
     assert not page._empty.isVisible()
     assert "浮出" in card(page, registry.MIXER).accessibleDescription()
     assert select(page, "all") == ALL
-    assert headings(page) == ["颜色组", "取色", "滑块", "工具"]
+    assert headings(page) == ["取色", "滑块", "工具", "颜色组"]
     assert_two_columns(page, PICKERS)
 
 
@@ -342,7 +342,7 @@ def test_translation_theme_and_distinct_previews(library, monkeypatch):
     assert "wheel" in picker.accessibleName().lower()
     assert card(page, registry.LAB_FLOAT_ID).text() == "LAB view"
     assert card(page, registry.OKLAB_FLOAT_ID).edit.accessibleName() == "Customize OKLab view"
-    assert headings(page) == ["Groups", "Pickers", "Sliders", "Tools"]
+    assert headings(page) == ["Pickers", "Sliders", "Tools", "Groups"]
     assert page._scroll.verticalScrollBar().maximum() > 0
     assert page._scroll.horizontalScrollBar().maximum() == 0
     assert_two_columns(page, PICKERS)

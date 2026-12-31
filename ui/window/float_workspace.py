@@ -161,6 +161,8 @@ _SETTINGS = {
     registry.SHADING_RAMP: ('shadingRampSteps', 'shadingRampPreset', 'shadingRampHueShift',
                             'shadingRampLightnessSpan', 'shadingRampChromaCurve'),
     registry.MIXING_PAD: ('mixingPadColorSpace', 'mixingPadStepped', 'mixingPadGridSize'),
+    registry.slider_panel_id("OKLCh"): ('oklchChromaClipGamut',),
+    registry.wheel_panel_id("lch"): ('oklchFixedChromaScale',),
     **{pid: (key,) for pid, key in LAB_SWATCH_KEYS.items()},
 }
 
@@ -211,7 +213,15 @@ class FloatSession:
         return self.owner.reset_workspace_edits(self._workspace_window)
 
     def workspace_set_option(self, key, value):
-        if key == 'svLockSpace' and self.owner.editor_for(self._workspace_window) is not None:
+        if self.owner.editor_for(self._workspace_window) is None:
+            return
+        if key == 'svLockSpace' or (
+            key == 'oklchChromaClipGamut'
+            and registry.slider_panel_id("OKLCh") in self._workspace_window.panel_ids
+        ) or (
+            key == 'oklchFixedChromaScale'
+            and registry.wheel_panel_id("lch") in self._workspace_window.panel_ids
+        ):
             self.owner.workspace_set_option(key, value, source=self)
 
     def workspace_set_wheel_option(self, pid, key, value):

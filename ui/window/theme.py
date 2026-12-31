@@ -969,6 +969,10 @@ class ThemeMixin:
             self.sliders_layout.setContentsMargins(
                 side, top_margin, side, top_gap,
             )
+        pdrop = getattr(self, "picker_drop", None)
+        sync_margins = getattr(pdrop, "sync_side_margins", None) if pdrop is not None else None
+        if callable(sync_margins):
+            sync_margins(side)
 
     def _device_ratio(self):
         ratio = self.devicePixelRatio() if hasattr(self, "devicePixelRatio") else 1.0

@@ -40,6 +40,7 @@ class SlicePrewarmRequest:
     # the returned image to the logical size for interactive paints.
     subsample: int = 1
     live: bool = False  # Live Qt clips the opaque texture. Thumbnails need raster alpha.
+    fixed_chroma: bool = False  # Use global numeric C scale across all OKLCh hues.
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,7 +292,9 @@ def _render_rgb_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
 
 
 def _render_oklch_slice(request: SlicePrewarmRequest) -> SlicePrewarmResult:
-    shape = oklch_slice(request.center_x, request.radius, request.hue, request.width)
+    shape = oklch_slice(
+        request.center_x, request.radius, request.hue, request.width, request.fixed_chroma
+    )
     hy = shape.half_height
     min_x = int(np.floor(shape.left))
     max_x = int(np.ceil(shape.left + shape.width))

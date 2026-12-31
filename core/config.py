@@ -217,6 +217,8 @@ def default_hotkey_config():
         "showColorCompare": True,         # 显示/隐藏调色时的上一色对比月牙
         "svLockEnabled": False,           # 太阳锁开关状态
         "svLockSpace": DEFAULT_SV_LOCK_SPACE,  # OKLCh / CIELAB
+        "oklchChromaClipGamut": True,     # OKLCh 色度滑块裁剪超色域不可选区
+        "oklchFixedChromaScale": False,   # OKLCh 色图 X 轴按实际色度比例显示
         "showLabCheckerboard": True,      # 显示/隐藏 LAB 视图灰白网格背景
         # 正交的取色器显隐开关：主窗口色轮 / LAB 视图 / 浮窗范围 / 色块。
         "showColorWheel": True,
@@ -761,7 +763,8 @@ _BOOL_KEYS = frozenset({
     "slidersTabs", "panelDrag",
     "flipColorWheelHorizontally", "hideHueRing", "showModuleSwitchButton",
     "showLabToggleButton", "showLabShapeButton", "showLabHarmonyButton",
-    "showSvLockButton", "showColorCompare", "svLockEnabled",
+    "showSvLockButton", "showColorCompare", "svLockEnabled", "oklchChromaClipGamut",
+    "oklchFixedChromaScale",
     "showLabCheckerboard", "floatingWheelShowSwatches", "floatingWheelShowButtons",
     "showColorValueReadout", "pickerShowShortcutsHint",
     "perAppAppearanceEnabled",

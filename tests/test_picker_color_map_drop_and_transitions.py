@@ -300,8 +300,12 @@ with patch('core.config.load_hotkey_config', side_effect=lambda: copy.deepcopy(b
     win.apply_theme()
     app.processEvents()
 
-    # 3. Real QDragEnter/QDragMove/QDrop onto Color Map zones: TOP, LEFT, RIGHT, CENTER, BOTTOM
+    # 3. Real QDragEnter/QDragMove/QDrop onto Color Map zones:
+    # Single-column BOTTOM -> bottom_host (symmetric with TOP, order-independent!)
     w, h = win.stack.width(), win.stack.height()
+    _send_panel_drag_and_drop(win.stack, QPoint(w // 2, h - 10), 'sliders.lab', lambda: pdrop._indicator)
+    assert 'sliders.lab' in pdrop.bottom_host.tree().panels(), pdrop.bottom_host.tree().panels()
+    assert 'sliders.lab' not in win.panel_host.tree().panels()
 
     # TOP edge
     _send_panel_drag_and_drop(win.stack, QPoint(w // 2, 12), 'sliders.oklab', lambda: pdrop._indicator)
@@ -337,15 +341,27 @@ with patch('core.config.load_hotkey_config', side_effect=lambda: copy.deepcopy(b
     app.processEvents()
     assert pdrop.center_shows_picker()
 
-    # BOTTOM -> top of primary slider column (win.panel_host)
+    # BOTTOM with active side columns stays in bottom_host inside picker_column
     _send_panel_drag_and_drop(win.stack, QPoint(win.stack.width() // 2, win.stack.height() - 10), 'sliders.lab', lambda: pdrop._indicator)
-    assert win.panel_host.tree().panels()[0] == 'sliders.lab', win.panel_host.tree().panels()
+    assert 'sliders.lab' in pdrop.bottom_host.tree().panels(), pdrop.bottom_host.tree().panels()
+    assert 'sliders.lab' not in win.panel_host.tree().panels(), win.panel_host.tree().panels()
+    assert pdrop.bottom_container.isVisible()
+    bot_pos = pdrop.bottom_container.mapTo(win, QPoint(0, 0))
+    stack_pos = win.stack.mapTo(win, QPoint(0, 0))
+    assert abs(bot_pos.x() - stack_pos.x()) <= 2 and abs(pdrop.bottom_container.width() - win.stack.width()) <= 2
+    assert bot_pos.y() >= stack_pos.y() + win.stack.height()
+
+    # WINDOW_TOP via TitleBar drop -> window_top_host spanning full width above middle_row
+    _send_panel_drag_and_drop(win.title_bar, QPoint(win.title_bar.width() // 2, win.title_bar.height() // 2), 'mixer', lambda: pdrop._indicator)
+    assert 'mixer' in pdrop.window_top_host.tree().panels(), pdrop.window_top_host.tree().panels()
+    assert 'mixer' not in win.panel_host.tree().panels()
+    assert pdrop.window_top_container.isVisible()
 
     # 4. Floating window dragged onto Color Map TOP merges into top_host
     assert win.float_panel('sliders.oklch')
     app.processEvents()
     oklch_win = win.floating_windows()['sliders.oklch']
-    top_drop_g = win.stack.mapToGlobal(QPoint(win.stack.width() // 2, 12))
+    top_drop_g = win.stack.mapToGlobal(QPoint(win.stack.width() // 2, 24))
     win._floating_moving('sliders.oklch', top_drop_g)
     assert pdrop._indicator.isVisible()
     assert oklch_win._drag_dimmed is True
@@ -357,7 +373,7 @@ with patch('core.config.load_hotkey_config', side_effect=lambda: copy.deepcopy(b
     # 5. Persistence across restart: pickerDocks restores identically without duplicating into panel_host
     persisted_cfg = copy.deepcopy(win.cfg)
     assert 'pickerDocks' in persisted_cfg
-    assert set(persisted_cfg['pickerDocks'].keys()) == {'top', 'left', 'right', 'center'}
+    assert set(persisted_cfg['pickerDocks'].keys()) == {'window_top', 'top', 'bottom', 'left', 'right', 'center'}
 
     win.close()
     win2_cfg = persisted_cfg
@@ -366,12 +382,21 @@ with patch('core.config.load_hotkey_config', side_effect=lambda: copy.deepcopy(b
         win2.show()
         app.processEvents()
         pdrop2 = win2.picker_drop
+        assert 'mixer' in pdrop2.window_top_host.tree().panels()
         assert 'sliders.oklab' in pdrop2.top_host.tree().panels()
         assert 'sliders.oklch' in pdrop2.top_host.tree().panels()
+        assert 'sliders.lab' in pdrop2.bottom_host.tree().panels()
         assert 'sliders.hsv' in pdrop2.left_host.tree().panels()
         assert 'sliders.hsl' in pdrop2.right_host.tree().panels()
         assert 'sliders.rgb' in pdrop2.center_host.tree().panels()
-        docked_set = set(pdrop2.top_host.tree().panels()) | set(pdrop2.left_host.tree().panels()) | set(pdrop2.right_host.tree().panels()) | set(pdrop2.center_host.tree().panels())
+        docked_set = (
+            set(pdrop2.window_top_host.tree().panels())
+            | set(pdrop2.top_host.tree().panels())
+            | set(pdrop2.bottom_host.tree().panels())
+            | set(pdrop2.left_host.tree().panels())
+            | set(pdrop2.right_host.tree().panels())
+            | set(pdrop2.center_host.tree().panels())
+        )
         assert not (docked_set & set(win2.panel_host.tree().panels())), "No duplicate panels across hosts after restart"
 
         # 6. Clearing all Color Map docks detaches workspace back cleanly to win2.central

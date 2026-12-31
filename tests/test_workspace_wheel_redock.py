@@ -59,7 +59,11 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     page = w.wheel_panels['rgb']
     assert bar.tab_keys() == enabled and w.wheel_stack.currentWidget() is page
     destination = sys.argv[1]
-    host = w.picker_drop.right_host if destination == 'right' else w.panel_host
+    host = {
+        'right': w.picker_drop.right_host,
+        'bottom': w.picker_drop.bottom_host,
+        'column': w.panel_host,
+    }[destination]
     if destination == 'column':
         # Direct host drops mask an enabled tab, unlike the picker's edge zones.
         frame = host.frame_for('sliders.hsv')

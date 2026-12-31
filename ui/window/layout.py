@@ -219,6 +219,18 @@ def _activate_slider_layouts(win) -> None:
         host.updateGeometry()
         if hl is not None:
             hl.activate()
+    pdrop = getattr(win, "picker_drop", None)
+    edge_hosts_fn = getattr(pdrop, "edge_hosts", None) if pdrop is not None else None
+    if callable(edge_hosts_fn):
+        for ehost in edge_hosts_fn():
+            if ehost is None or ehost.isHidden():
+                continue
+            ehl = ehost.layout()
+            if ehl is not None:
+                ehl.invalidate()
+            ehost.updateGeometry()
+            if ehl is not None:
+                ehl.activate()
     sc = getattr(win, "sliders_container", None)
     if sc is not None:
         sc.updateGeometry()
@@ -240,6 +252,7 @@ def _available_picker_height(
     window_height: int | None = None,
     margins=None,
     top_chrome_h: int | None = None,
+    extra_bottom: int | None = None,
     band_sp: int | None = None,
     top_sp: int | None = None,
 ) -> int | None:
@@ -290,10 +303,19 @@ def _available_picker_height(
     else:
         bottom_band_sp = max(0, int(band_sp))
 
+    if extra_bottom is None:
+        pdrop = getattr(win, "picker_drop", None)
+        extra_bottom = (
+            pdrop.extra_bottom_height()
+            if (pdrop is not None and callable(getattr(pdrop, "extra_bottom_height", None)))
+            else 0
+        )
+
     consumed = (
         margins.top() + margins.bottom()
         + int(top_chrome_h)
         + effective_top_sp
+        + max(0, int(extra_bottom))
         + bottom_band_sp
         + sliders_h
     )
@@ -367,8 +389,24 @@ def _compute_content_height_state(win):
     )
     pdrop = getattr(win, "picker_drop", None)
     extra_top = pdrop.extra_top_height() if pdrop is not None else 0
+    extra_window_top = (
+        pdrop.extra_window_top_height()
+        if (pdrop is not None and callable(getattr(pdrop, "extra_window_top_height", None)))
+        else 0
+    )
+    extra_col_top = (
+        pdrop.extra_column_top_height()
+        if (pdrop is not None and callable(getattr(pdrop, "extra_column_top_height", None)))
+        else max(0, extra_top - extra_window_top)
+    )
+    extra_bottom = (
+        pdrop.extra_bottom_height()
+        if (pdrop is not None and callable(getattr(pdrop, "extra_bottom_height", None)))
+        else 0
+    )
     extra_side = pdrop.extra_side_width() if pdrop is not None else 0
     eff_width = max(160, win.width() - extra_side)
+    side_h_fn = getattr(pdrop, "side_columns_height", None) if pdrop is not None else None
 
     if not stack_visible:
         visualizer_h = 0
@@ -376,7 +414,7 @@ def _compute_content_height_state(win):
         # band, so their height must keep the content height from collapsing
         # them to zero.
         has_docks_fn = getattr(pdrop, "has_any_docks", None) if pdrop is not None else None
-        if callable(has_docks_fn) and has_docks_fn():
+        if callable(has_docks_fn) and has_docks_fn() and not callable(side_h_fn):
             for _attr in ("left_container", "right_container", "center_container"):
                 cont = getattr(pdrop, _attr, None)
                 if cont is None:
@@ -424,14 +462,15 @@ def _compute_content_height_state(win):
         band_sp = band_fn() if callable(band_fn) else win.main_layout.spacing()
         top_fn = getattr(win, "_top_stack_spacing", None)
         top_sp = top_fn() if callable(top_fn) else band_sp
-    top_chrome_h = (
-        _visible_title_bar_height(win.title_bar)
-        + visible_picker_chrome_height(win)
-        + extra_top
-    )
+    tb_h = _visible_title_bar_height(win.title_bar)
+    picker_chrome_h = visible_picker_chrome_height(win)
+    top_chrome_h = tb_h + picker_chrome_h + extra_top
+    side_h = side_h_fn(picker_visible=stack_visible) if callable(side_h_fn) else 0
+    picker_col_h = picker_chrome_h + extra_col_top + visualizer_h + extra_bottom
+    middle_h = max(picker_col_h, side_h)
     required = win._required_content_height(
-        top_chrome_h,
-        visualizer_h,
+        tb_h + extra_window_top,
+        middle_h,
         hint,
         margins.top(),
         margins.bottom(),
@@ -442,6 +481,7 @@ def _compute_content_height_state(win):
     avail_kwargs = {
         "margins": margins,
         "top_chrome_h": top_chrome_h,
+        "extra_bottom": extra_bottom,
         "band_sp": band_sp,
         "top_sp": top_sp,
     }
@@ -517,7 +557,9 @@ class LayoutMixin:
         pdrop = getattr(self, "picker_drop", None)
         if pdrop is not None:
             for container_attr, host_attr in (
+                ("window_top_container", "window_top_host"),
                 ("top_container", "top_host"),
+                ("bottom_container", "bottom_host"),
                 ("left_container", "left_host"),
                 ("right_container", "right_host"),
                 ("center_container", "center_host"),
@@ -912,6 +954,7 @@ class LayoutMixin:
                 self.title_bar, getattr(self, "main_layout", None)
             )
             + visible_picker_chrome_height(self)
+            + (docks.extra_top_height() if docks is not None else 0)
         )
         was_ringless_preview = isinstance(
             getattr(self.preview_box, "_ringless_layout", None), RinglessLayout
@@ -1002,6 +1045,11 @@ class LayoutMixin:
             sliders_height = container.sizeHint().height()
         pdrop = getattr(self, "picker_drop", None)
         extra_top = pdrop.extra_top_height() if pdrop is not None else 0
+        extra_bottom = (
+            pdrop.extra_bottom_height()
+            if (pdrop is not None and callable(getattr(pdrop, "extra_bottom_height", None)))
+            else 0
+        )
         extra_side = pdrop.extra_side_width() if pdrop is not None else 0
         left_offset = pdrop.left_side_offset() if pdrop is not None else 0
         res = window_layout.resolve_window_layout(
@@ -1014,7 +1062,7 @@ class LayoutMixin:
                 + visible_picker_chrome_height(self)
                 + extra_top
             ),
-            sliders_height=sliders_height,
+            sliders_height=sliders_height + extra_bottom,
             spacing=self._band_spacing(scale),
             ui_scale=scale,
             picker_minimum=self.stack.minimumSizeHint().height(),
@@ -1126,8 +1174,25 @@ class LayoutMixin:
         self._clamp_preview_box(preview)
         self._place_sv_lock_button(layout=layout, circles=circles, bounds=bounds)
 
+    def _picker_bottom_floor_y(self) -> int | None:
+        """Top Y (in window coords) of the highest visible dock below the picker."""
+        floors = []
+        pdrop = getattr(self, "picker_drop", None)
+        if pdrop is not None:
+            bot = getattr(pdrop, "bottom_container", None)
+            if bot is not None and bot.height() > 0 and bot.isVisible():
+                y = bot.mapTo(self, QPoint(0, 0)).y()
+                if y > 0:
+                    floors.append(y)
+        container = getattr(self, "sliders_container", None)
+        if container is not None and container.height() > 0 and container.isVisible():
+            y = container.mapTo(self, QPoint(0, 0)).y()
+            if y > 0:
+                floors.append(y)
+        return min(floors) if floors else None
+
     def _clamp_preview_box(self, preview) -> None:
-        """Keep the swatch cluster out of the sliders area / tab strip.
+        """Keep the swatch cluster out of the sliders / bottom-dock area / tab strip.
 
         sliders_h passed into the fit comes from a sizeHint that can lag a
         grip-toggle re-mount (measured 182 vs the real 192), and this method
@@ -1142,20 +1207,14 @@ class LayoutMixin:
         """
         if primary_config(self).get("hideHueRing", False):
             return
-        container = getattr(self, "sliders_container", None)
-        if container is None or container.height() <= 0:
-            return
-        if not container.isVisible():
-            return
-        sliders_top = container.mapTo(self, QPoint(0, 0)).y()
-        if sliders_top <= 0:
-            # Defensive: a top edge at 0 is not a floor, it is the title bar.
+        floor_y = self._picker_bottom_floor_y()
+        if floor_y is None:
             return
         scale = self.cfg.get("uiScale", 100) / 100.0
         clearance = max(4, int(6 * scale))
-        if preview.y() + preview.height() > sliders_top - clearance:
+        if preview.y() + preview.height() > floor_y - clearance:
             preview.move(preview.x(),
-                         max(0, sliders_top - preview.height() - clearance))
+                         max(0, floor_y - preview.height() - clearance))
 
     def _place_sv_lock_button(self, layout=None, circles=None, bounds=None) -> None:
         """Place the SV-lock sun button beside the preview transparent capsule in legacy mode."""
@@ -1181,11 +1240,9 @@ class LayoutMixin:
         if bounds is None and layout is not None:
             bounds = layout.picker_bounds
         max_bottom = None
-        container = getattr(self, "sliders_container", None)
-        if container is not None and container.height() > 0 and container.isVisible():
-            sliders_top = container.mapTo(self, QPoint(0, 0)).y()
-            if sliders_top > 0:
-                max_bottom = sliders_top - max(4, int(6 * scale))
+        floor_y = self._picker_bottom_floor_y()
+        if floor_y is not None:
+            max_bottom = floor_y - max(4, int(6 * scale))
         preview_clearance.place_sv_lock_beside_preview(
             btn,
             preview,
@@ -1436,10 +1493,18 @@ class LayoutMixin:
         
         pdrop = getattr(self, "picker_drop", None)
         extra_top = pdrop.extra_top_height() if pdrop is not None else 0
+        extra_bottom = (
+            pdrop.extra_bottom_height()
+            if (pdrop is not None and callable(getattr(pdrop, "extra_bottom_height", None)))
+            else 0
+        )
         extra_side = pdrop.extra_side_width() if pdrop is not None else 0
         picker_tab_h = visible_picker_chrome_height(self) + extra_top
         title_offset = _title_bar_content_offset(self.title_bar, self.main_layout) + picker_tab_h
-        sliders_h = self.sliders_container.sizeHint().height()
+        sliders_h = (
+            (self.sliders_container.sizeHint().height() if self.sliders_container.isVisible() else 0)
+            + extra_bottom
+        )
         margins = self.main_layout.contentsMargins()
         
         # Calculate visualizer wheel size from the width, but never taller
@@ -1478,6 +1543,7 @@ class LayoutMixin:
             self,
             margins=margins,
             top_chrome_h=tb_h + picker_tab_h,
+            extra_bottom=extra_bottom,
         )
         _apply_stack_height_bounds(
             self,

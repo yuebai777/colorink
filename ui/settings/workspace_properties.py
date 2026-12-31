@@ -192,6 +192,13 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         card = self._card("色彩滑块")
         self.slider_preview = SliderChannelsEditor(self.sidebar, self.pid, self)
         card.addWidget(self.slider_preview)
+        if self.pid == registry.slider_panel_id("OKLCh"):
+            self.cb_oklch_chroma_clip = self._check(
+                card,
+                "裁剪色度条超色域区",
+                "开启时铺满当前可用色域；关闭时显示完整绝对范围与不可选灰区",
+                "oklchChromaClipGamut",
+            )
         self._step(card, "滑块滚轮步长", "scroll", "scroll_step",
                    "sliderScrollStep", 1, 10)
 
@@ -205,6 +212,12 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
         hint = QLabel(i18n.tr(_WORKSPACE_TOOLTIPS["combo_sv_lock_space"]))
         hint.setObjectName("RowSubtitle")
         card.addWidget(hint)
+        self.cb_oklch_fixed_chroma = self._check(
+            card,
+            "OKLCh 色图按实际色度显示 X 轴",
+            "开启后所有色相共用统一色度比例（有环与无环均生效）；关闭时按当前色相自动撑满",
+            "oklchFixedChromaScale",
+        )
 
     def _lab(self):
         lab = self._card("LAB 视图与调和")
@@ -419,7 +432,8 @@ class WorkspaceProperties(SettingsHelpersMixin, QScrollArea):
                 combo.setCurrentIndex(max(0, combo.findData(cfg.get(key))))
         for key, check in self._checks.items():
             with QSignalBlocker(check):
-                check.setChecked(bool(cfg.get(key)))
+                default = True if key == "oklchChromaClipGamut" else False
+                check.setChecked(bool(cfg.get(key, default)))
         for key, spin in self._spins.items():
             with QSignalBlocker(spin):
                 spin.setValue(max(spin.minimum(), min(spin.maximum(), int(cfg.get(key, spin.value())))))

@@ -472,13 +472,19 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 stack.show()
                 stack.setMaximumHeight(16777215)
             if preview is not None:
-                preview.setVisible(primary_elements(self)["showPickerSwatches"])
+                pdrop = getattr(self, "picker_drop", None)
+                center_ok = pdrop is None or pdrop.center_shows_picker()
+                preview.setVisible(center_ok and primary_elements(self)["showPickerSwatches"])
             if container is not None:
                 has_chrome = ((tab_bar is not None and not tab_bar.isHidden())
                               or (grip is not None and not grip.isHidden())
                               or (getattr(self, "picker_top_gap", None) is not None
                                   and not self.picker_top_gap.isHidden()))
                 container.setVisible(has_chrome)
+        pdrop = getattr(self, "picker_drop", None)
+        sync_col = getattr(pdrop, "_sync_column_layout", None) if pdrop is not None else None
+        if callable(sync_col):
+            sync_col()
         sync_margins = getattr(self, "_sync_sliders_margins", None)
         if callable(sync_margins):
             sync_margins()
@@ -1635,6 +1641,9 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             self._update_sv_lock_button()
             if sv_lock.enabled and previous_space != sv_lock.space:
                 self._update_oklch_hue_gradient()
+        refresh_oklch = getattr(self, "_refresh_oklch_lock_mode", None)
+        if callable(refresh_oklch):
+            refresh_oklch()
         if module_changed:
             apply_vis = getattr(self, "apply_slider_channel_visibility", None)
             if callable(apply_vis):

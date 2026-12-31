@@ -139,6 +139,10 @@ class ColorWheel(
         # Invalidate the ring cache so it gets redrawn with the new settings
         if hasattr(self, "_cached_ring_key"):
             delattr(self, "_cached_ring_key")
+        fixed = self._oklch_fixed_chroma()
+        if getattr(self, "_last_oklch_fixed_chroma", None) != fixed:
+            self._last_oklch_fixed_chroma = fixed
+            self._invalidate_slice_caches()
         self.update()
 
     def set_visual_theme(

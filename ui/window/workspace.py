@@ -263,31 +263,77 @@ class WorkspaceMixin(FloatWorkspaceMixin):
     def _edit_grip_height_overhead(self) -> int:
         if not self.cfg.get('panelDrag', False):
             return 0
-        overhead = 0
+        picker_overhead = 0
         wheel_grip = getattr(self, 'wheel_grip_bar', None)
         pdrop = getattr(self, 'picker_drop', None)
         for attr in ('wheel_grip_bar', 'picker_top_gap'):
             widget = getattr(self, attr, None)
             if widget is not None and not widget.isHidden():
-                overhead += max(int(widget.height()), int(widget.sizeHint().height()))
+                picker_overhead += max(int(widget.height()), int(widget.sizeHint().height()))
         tab_bar = getattr(self, 'picker_tab_bar', None)
         if (wheel_grip is not None and not wheel_grip.isHidden()
                 and tab_bar is not None and not tab_bar.isHidden()
                 and not (pdrop is not None and pdrop.has_any_docks())
                 and callable(getattr(self, '_band_spacing', None))):
-            overhead += max(0, int(self._band_spacing()))
+            picker_overhead += max(0, int(self._band_spacing()))
         host = getattr(self, 'panel_host', None)
+        panel_overhead = 0
         if host is not None and hasattr(host, 'column_hint'):
-            overhead += max(0, host.column_hint() - host.column_hint(include_grips=False))
+            panel_overhead = max(0, host.column_hint() - host.column_hint(include_grips=False))
+        window_top_overhead = 0
         if pdrop is not None:
-            top_cont = getattr(pdrop, 'top_container', None)
-            top_host = getattr(pdrop, 'top_host', None)
-            if top_cont is not None and top_cont.isVisible() and top_host is not None:
-                overhead += max(0, top_host.column_hint() - top_host.column_hint(include_grips=False))
+            wtop_cont = getattr(pdrop, 'window_top_container', None)
+            wtop_host = getattr(pdrop, 'window_top_host', None)
+            if wtop_cont is not None and wtop_cont.isVisible() and wtop_host is not None:
+                window_top_overhead = max(0, wtop_host.column_hint() - wtop_host.column_hint(include_grips=False))
+            for cont_attr, host_attr in (('top_container', 'top_host'),
+                                         ('bottom_container', 'bottom_host')):
+                cont = getattr(pdrop, cont_attr, None)
+                dhost = getattr(pdrop, host_attr, None)
+                if cont is not None and cont.isVisible() and dhost is not None:
+                    picker_overhead += max(0, dhost.column_hint() - dhost.column_hint(include_grips=False))
             center_host = getattr(pdrop, 'center_host', None)
             if center_host is not None and not pdrop.center_shows_picker():
-                overhead += max(0, center_host.column_hint() - center_host.column_hint(include_grips=False))
-        return overhead
+                picker_overhead += max(0, center_host.column_hint() - center_host.column_hint(include_grips=False))
+            side_with_max = 0
+            side_without_max = 0
+            stack = getattr(self, 'stack', None)
+            stack_visible = stack is not None and stack.isVisible()
+            for cont_attr, host_attr in (('left_container', 'left_host'),
+                                         ('right_container', 'right_host')):
+                cont = getattr(pdrop, cont_attr, None)
+                shost = getattr(pdrop, host_attr, None)
+                if cont is None or not cont.isVisible() or shost is None:
+                    continue
+                vis = shost.visible_panels()
+                if not vis:
+                    continue
+                if stack_visible and len(vis) == 1 and registry.is_wheel_panel(vis[0]):
+                    continue
+                side_with_max = max(side_with_max, shost.column_hint())
+                side_without_max = max(side_without_max, shost.column_hint(include_grips=False))
+            if side_with_max > 0:
+                from ui.picker_panes import visible_picker_chrome_height
+                body_h = 0
+                if not pdrop.center_shows_picker() and center_host is not None:
+                    body_h = max(center_host.column_hint(), pdrop.center_container.sizeHint().height())
+                elif stack_visible:
+                    body_h = max(int(stack.height()), int(stack.minimumHeight()))
+                col_top_fn = getattr(pdrop, 'extra_column_top_height', None)
+                col_top_h = col_top_fn() if callable(col_top_fn) else pdrop.extra_top_height()
+                picker_with = (
+                    visible_picker_chrome_height(self)
+                    + col_top_h
+                    + body_h
+                    + pdrop.extra_bottom_height()
+                )
+                picker_without = max(0, picker_with - picker_overhead)
+                middle_overhead = max(
+                    0,
+                    max(picker_with, side_with_max) - max(picker_without, side_without_max),
+                )
+                return panel_overhead + window_top_overhead + middle_overhead
+        return panel_overhead + window_top_overhead + picker_overhead
 
     def main_window_rect(self) -> list[int]:
         home_pos_fn = getattr(self, '_popup_home_pos_for', None)
@@ -988,20 +1034,29 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self._refresh_editor_libraries()
 
     def _sync_lock_mode_history(self, source):
-        """Only the window that changed the shared mode should undo it."""
-        mode = self.cfg.get('svLockSpace')
-        if source is not None and self._main_workspace_open:
-            states = [self._main_edit.initial, *self.workspace_editor.history_states()]
-            if states[-1][0].get('svLockSpace') != mode:
-                for snapshot, _, _ in states:
-                    snapshot['svLockSpace'] = mode
-        for editor in self._float_editors.values():
-            if editor.session is source:
-                continue
-            states = [editor.session.initial, *editor.history_states()]
-            if states[-1][1]['settings'].get('svLockSpace') != mode:
-                for _, extras, _ in states:
-                    extras['settings']['svLockSpace'] = mode
+        """Only the window that changed a cross-editor option should undo it."""
+        if self._workspace_restoring:
+            return
+        if source is None and any(
+            getattr(ed.session, '_workspace_restoring', False)
+            for ed in self._float_editors.values()
+        ):
+            return
+        for key in ('svLockSpace', 'oklchChromaClipGamut', 'oklchFixedChromaScale'):
+            val = self.cfg.get(key)
+            if source is not None and self._main_workspace_open:
+                states = [self._main_edit.initial, *self.workspace_editor.history_states()]
+                if states[-1][0].get(key) != val:
+                    for snapshot, _, _ in states:
+                        snapshot[key] = val
+            for editor in self._float_editors.values():
+                if editor.session is source or getattr(editor.session, '_workspace_restoring', False):
+                    continue
+                states = [editor.session.initial, *editor.history_states()]
+                if key in states[-1][1]['settings'] and states[-1][1]['settings'].get(key) != val:
+                    for _, extras, _ in states:
+                        if key in extras['settings']:
+                            extras['settings'][key] = val
 
     def _sync_float_presets(self, source):
         # A shared library, but Undo/Cancel only owns names edited here.

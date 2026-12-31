@@ -1555,6 +1555,10 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         torn-off windows with it. The tracker calls the same path explicitly;
         this covers the user-initiated hide/show toggles."""
         super().hideEvent(event)
+        pdrop = getattr(self, "picker_drop", None)
+        if pdrop is not None:
+            pdrop.set_floating_drag_guides(False)
+            pdrop.hide_drop_hint(immediate=True)
         if getattr(self, "_suppress_floating_visibility_mirror", False):
             return
         self.set_floating_foreground_visible(False)

@@ -44,6 +44,7 @@ _FLAGS = (
     "showPickerSwatches", "showLabToggleButton", "showLabShapeButton",
     "showLabHarmonyButton", "showLabCheckerboard", "showLabLightnessSlider",
     "showSvLockButton", "showColorCompare", "showColorValueReadout", "swatchBarWideForeground",
+    "oklchChromaClipGamut", "oklchFixedChromaScale",
     "showModuleSwitchButton", "flipColorWheelHorizontally", "hideHueRing",
     "floatingWheelShowSwatches", "floatingWheelShowButtons", "slidersTabs",
     "mixerStepped", "mixingPadStepped", *(f"showSliders{g}" for g in config.SLIDER_GROUPS),
@@ -89,6 +90,8 @@ _COMPAT_OPTIONAL = frozenset({
     "mixingPadColorSpace",
     "mixingPadStepped",
     "mixingPadGridSize",
+    "oklchChromaClipGamut",
+    "oklchFixedChromaScale",
 })
 
 

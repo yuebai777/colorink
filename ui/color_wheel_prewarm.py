@@ -54,12 +54,15 @@ class ColorWheelPrewarmMixin:
 
     def _slice_cache_key(self, mode: str, center_x: float, center_y: float, radius: float,
                          width: float | None = None, hue: float | None = None,
-                         pixel_ratio: float | None = None) -> tuple[object, ...]:
+                         pixel_ratio: float | None = None,
+                         fixed_chroma: bool | None = None) -> tuple[object, ...]:
         if hue is None:
             hue = self._slice_hue(mode)
         if pixel_ratio is None:
             pixel_ratio = max(1.0, self.devicePixelRatioF())
-        return (mode, hue, radius, center_x, center_y, width, pixel_ratio)
+        if fixed_chroma is None:
+            fixed_chroma = self._oklch_fixed_chroma() if mode == "oklch-slice" else False
+        return (mode, hue, radius, center_x, center_y, width, pixel_ratio, fixed_chroma)
 
     def _invalidate_slice_caches(self) -> None:
         self._prewarm_generation += 1
@@ -98,8 +101,9 @@ class ColorWheelPrewarmMixin:
             geometry = self.get_slice_geometry(mode)
             hue = self._slice_hue(mode)
             box_w = self._oklch_slice_box_width(geometry.radius) if mode == "oklch-slice" else None
+            fixed_c = self._oklch_fixed_chroma() if mode == "oklch-slice" else False
             key = self._slice_cache_key(mode, geometry.center_x, geometry.center_y,
-                                        geometry.radius, box_w, hue, pixel_ratio)
+                                        geometry.radius, box_w, hue, pixel_ratio, fixed_c)
             tag = "img" if mode.endswith("-square") else mode.split("-", 1)[0]
             if (getattr(self, f"_cached_{tag}_key", None) == (key, 1)
                     or self._prewarmed_slices.get(mode, {}).get("key") == key):
@@ -108,7 +112,7 @@ class ColorWheelPrewarmMixin:
                 generation=generation, mode=mode, hue=hue,
                 center_x=geometry.center_x, center_y=geometry.center_y,
                 radius=geometry.radius, pixel_ratio=pixel_ratio,
-                width=box_w,
+                width=box_w, fixed_chroma=fixed_c,
             )
             self._prewarm_pool.submit(request, render_slice)
 
@@ -126,7 +130,7 @@ class ColorWheelPrewarmMixin:
         return {
             "key": self._slice_cache_key(
                 request.mode, request.center_x, request.center_y, request.radius,
-                request.width, request.hue, request.pixel_ratio,
+                request.width, request.hue, request.pixel_ratio, request.fixed_chroma,
             ),
             "image": image,
             "min_x": result.min_x,
@@ -178,11 +182,12 @@ class ColorWheelPrewarmMixin:
         sampled directly into their exact logical rectangle under a clip.
         """
         ratio = max(1.0, self.devicePixelRatioF())
+        fixed_c = self._oklch_fixed_chroma() if mode == "oklch-slice" else False
         request = SlicePrewarmRequest(
             generation=0, mode=mode, hue=hue,
             center_x=center_x, center_y=center_y, radius=radius,
             pixel_ratio=ratio, width=width, scale=scale,
-            subsample=subsample, live=True,
+            subsample=subsample, live=True, fixed_chroma=fixed_c,
         )
         result = render_slice(request)
         image = _wheel_texture(result)

@@ -211,6 +211,230 @@ def convert_hue(hue_deg: float, from_space: str, to_space: str) -> float:
     return float(cc.rgb_to_lch(*ref_rgb)[2]) % 360.0
 
 
+def _oklch_lc(r: float, g: float, b: float) -> tuple[float, float]:
+    L, C, _ = cc.rgb_to_oklch(r, g, b)
+    return float(L), float(C)
+
+
+def _lch_lc(r: float, g: float, b: float) -> tuple[float, float]:
+    L, C, _ = cc.rgb_to_lch(r, g, b)
+    return float(L), float(C)
+
+
+def _solve_monotone(
+    fn,
+    lo: float,
+    hi: float,
+    y_lo: float,
+    y_hi: float,
+    target: float,
+    tol: float,
+    max_iter: int,
+) -> float:
+    """Find *x* in ``[lo, hi]`` with ``fn(x) == target`` for a monotone *fn*.
+
+    Supports both increasing and decreasing functions via bracketed secant
+    steps interleaved with bisection for fast, guaranteed convergence.
+    """
+    increasing = y_hi >= y_lo
+    if increasing:
+        if target <= y_lo:
+            return lo
+        if target >= y_hi:
+            return hi
+    else:
+        if target >= y_lo:
+            return lo
+        if target <= y_hi:
+            return hi
+
+    a, b = lo, hi
+    fa, fb = y_lo, y_hi
+    for it in range(max_iter):
+        if abs(b - a) <= 1e-12:
+            break
+        if it % 3 != 2 and abs(fb - fa) > 1e-12:
+            mid = a + (b - a) * (target - fa) / (fb - fa)
+            margin = 0.05 * (b - a)
+            if mid < a + margin or mid > b - margin:
+                mid = 0.5 * (a + b)
+        else:
+            mid = 0.5 * (a + b)
+        fm = fn(mid)
+        if abs(fm - target) <= tol:
+            return mid
+        if (fm < target) if increasing else (fm > target):
+            a, fa = mid, fm
+        else:
+            b, fb = mid, fm
+    return 0.5 * (a + b)
+
+
+def _solve_hsv_hue_in_lock_space(
+    h_hsv: float,
+    lock_space: str,
+    lightness: float,
+    chroma: float,
+) -> tuple[float, float]:
+    """Solve ``(s_hsv, v_hsv)`` on the constant-HSV-hue slice *h_hsv*.
+
+    Finds the unique in-gamut point whose HSV/VHSV/HSL hue equals *h_hsv*,
+    whose perceived lightness in *lock_space* (``oklch`` or ``lch``) equals
+    *lightness*, and whose chroma equals ``min(chroma, max_chroma_on_slice)``.
+    """
+    if lock_space == "oklch":
+        lc_of = _oklch_lc
+        l_max = 1.0
+        eps_l = 1e-7
+        eps_c = 1e-7
+        gray_eps = _CHROMA_EPS_OKLCH
+    else:  # lch
+        lc_of = _lch_lc
+        l_max = 100.0
+        eps_l = 1e-5
+        eps_c = 1e-5
+        gray_eps = _CHROMA_EPS_LCH
+
+    lt = max(0.0, min(l_max, float(lightness)))
+    if lt <= eps_l:
+        return 0.0, 0.0
+    if lt >= l_max - eps_l:
+        return 0.0, 100.0
+
+    ct = max(0.0, float(chroma))
+    if ct <= gray_eps:
+        lo_gray = _solve_monotone(
+            lambda m: lc_of(m * 255.0, m * 255.0, m * 255.0)[0],
+            0.0,
+            1.0,
+            0.0,
+            l_max,
+            lt,
+            eps_l,
+            24,
+        )
+        return 0.0, lo_gray * 100.0
+
+    pr255, pg255, pb255 = cc.hsv_to_rgb(h_hsv, 100.0, 100.0)
+    l_pure = lc_of(pr255, pg255, pb255)[0]
+
+    # Constant-L contour reaches the triangle boundary on the S=100% edge
+    # (lo=0) when lt <= l_pure, or on the V=100% edge (lo=1-d) otherwise.
+    if lt <= l_pure:
+        d_max = _solve_monotone(
+            lambda d: lc_of(d * pr255, d * pg255, d * pb255)[0],
+            0.0,
+            1.0,
+            0.0,
+            l_pure,
+            lt,
+            eps_l,
+            24,
+        )
+        lo_max = 0.0
+    else:
+        d_max = _solve_monotone(
+            lambda d: lc_of(
+                (1.0 - d) * 255.0 + d * pr255,
+                (1.0 - d) * 255.0 + d * pg255,
+                (1.0 - d) * 255.0 + d * pb255,
+            )[0],
+            0.0,
+            1.0,
+            l_max,
+            l_pure,
+            lt,
+            eps_l,
+            24,
+        )
+        lo_max = 1.0 - d_max
+
+    c_max = lc_of(
+        lo_max * 255.0 + d_max * pr255,
+        lo_max * 255.0 + d_max * pg255,
+        lo_max * 255.0 + d_max * pb255,
+    )[1]
+    if ct >= c_max:
+        lo_sol, d_sol = lo_max, d_max
+    else:
+        def solve_lo(d: float) -> float:
+            lo_hi = 1.0 - d
+            if lo_hi <= 1e-12:
+                return 0.0
+            la = lc_of(d * pr255, d * pg255, d * pb255)[0]
+            lb = lc_of(
+                lo_hi * 255.0 + d * pr255,
+                lo_hi * 255.0 + d * pg255,
+                lo_hi * 255.0 + d * pb255,
+            )[0]
+            return _solve_monotone(
+                lambda m: lc_of(
+                    m * 255.0 + d * pr255,
+                    m * 255.0 + d * pg255,
+                    m * 255.0 + d * pb255,
+                )[0],
+                0.0,
+                lo_hi,
+                la,
+                lb,
+                lt,
+                eps_l,
+                20,
+            )
+
+        def chroma_at_d(d: float) -> float:
+            lo_m = solve_lo(d)
+            return lc_of(
+                lo_m * 255.0 + d * pr255,
+                lo_m * 255.0 + d * pg255,
+                lo_m * 255.0 + d * pb255,
+            )[1]
+
+        d_sol = _solve_monotone(chroma_at_d, 0.0, d_max, 0.0, c_max, ct, eps_c, 22)
+        lo_sol = solve_lo(d_sol)
+
+    v01 = max(0.0, min(1.0, lo_sol + d_sol))
+    if d_sol <= 1e-6 or v01 <= 1e-12:
+        return 0.0, v01 * 100.0
+    s01 = max(0.0, min(1.0, d_sol / v01))
+    return s01 * 100.0, v01 * 100.0
+
+
+def _build_color_on_hsv_hue_slice(
+    src_space: str,
+    lock_space: str,
+    h_hsv: float,
+    lightness: float,
+    chroma: float,
+    *,
+    hue_oklch: float | None = None,
+) -> Color:
+    """Construct an in-gamut :class:`Color` at exact HSV/VHSV/HSL hue *h_hsv*
+    with locked perceived *(lightness, chroma)* in *lock_space*."""
+    h = float(h_hsv) % 360.0
+    s_hsv, v_hsv = _solve_hsv_hue_in_lock_space(h, lock_space, lightness, chroma)
+    resolved_oklch = (
+        float(hue_oklch) % 360.0
+        if hue_oklch is not None
+        else convert_hue(h, "hsv", "oklch")
+    )
+    if src_space == "vhsv":
+        if s_hsv <= 0.0 or v_hsv <= 0.0:
+            values = (h, 0.0, v_hsv)
+        else:
+            _, s_v, v_v = cc.rgb_to_vhsv(*cc.hsv_to_rgb(h, s_hsv, v_hsv))
+            values = (h, s_v, v_v)
+        return Color.from_space("vhsv", values, hue_hsv=h, hue_oklch=resolved_oklch)
+    if src_space == "hls":
+        if s_hsv <= 0.0 or v_hsv <= 0.0:
+            values = (h, v_hsv, 0.0)
+        else:
+            _, l_h, s_h = cc.hsv_to_hsl(h, s_hsv, v_hsv)
+            values = (h, l_h, s_h)
+        return Color.from_space("hls", values, hue_hsv=h, hue_oklch=resolved_oklch)
+    return Color.from_space("hsv", (h, s_hsv, v_hsv), hue_hsv=h, hue_oklch=resolved_oklch)
+
+
 def _build_color_in_space(
     space: str,
     target_h: float,
@@ -427,7 +651,6 @@ class SvLockState:
         c1, c2 = self._ensure_anchor(fallback_color)
         src = _source_space(hue_space)
         h_in = float(hue_deg) % 360.0
-        target_h = convert_hue(h_in, src, self.space)
 
         # Always derive fresh hue memory from the user's dragged hue rather
         # than stale pre-drag hue_hsv/hue_oklch (fixes gray hue-slider freeze).
@@ -436,6 +659,21 @@ class SvLockState:
         if fallback_color is not None and fallback_color.has_endpoint_saturation:
             return fallback_color.with_endpoint_hue(resolved_hsv, resolved_oklch)
 
+        # HSV/VHSV/HSL rings and hue sliders live on constant-HSV-hue planes.
+        # Solving directly on that plane keeps the selected ring/slider hue
+        # exact on release (no 10-25 deg perceptual hue-curve snap-back) while
+        # still locking perceived lightness and anchored chroma in self.space.
+        if src in _HSV_FAMILY:
+            return _build_color_on_hsv_hue_slice(
+                src,
+                self.space,
+                h_in,
+                c1,
+                c2,
+                hue_oklch=resolved_oklch,
+            )
+
+        target_h = convert_hue(h_in, src, self.space)
         return _build_color_in_space(
             self.space,
             target_h,

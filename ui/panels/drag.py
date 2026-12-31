@@ -15,6 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+import weakref
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -55,16 +56,60 @@ PANEL_MIME = "application/x-colorink-panel"
 # color history) never mistake a grip reorder or floating-window move for
 # a brush stroke when released over the drawing canvas.
 _ACTIVE_PANEL_DRAG_COUNT = 0
+_ACTIVE_PANEL_QDRAG_STACK: list[str] = []
+_DRAG_CHANGE_LISTENERS: list[weakref.ref] = []
 
 
-def _begin_panel_drag() -> None:
+def on_panel_drag_change(callback) -> None:
+    """Subscribe to panel QDrag start/end transitions (weakly held, auto-pruned)."""
+    ref = (
+        weakref.WeakMethod(callback)
+        if getattr(callback, "__self__", None) is not None
+        else weakref.ref(callback)
+    )
+    _DRAG_CHANGE_LISTENERS.append(ref)
+
+
+def active_panel_qdrag() -> str | None:
+    """Panel id currently carried by a native panel/library QDrag, or None."""
+    return _ACTIVE_PANEL_QDRAG_STACK[-1] if _ACTIVE_PANEL_QDRAG_STACK else None
+
+
+def _notify_panel_drag_change(active: bool) -> None:
+    alive: list[weakref.ref] = []
+    for ref in list(_DRAG_CHANGE_LISTENERS):
+        cb = ref()
+        if cb is None:
+            continue
+        alive.append(ref)
+        try:
+            cb(active)
+        except RuntimeError:
+            pass
+    _DRAG_CHANGE_LISTENERS[:] = alive
+
+
+def _begin_panel_drag(panel_id: str | None = None) -> None:
     global _ACTIVE_PANEL_DRAG_COUNT
     _ACTIVE_PANEL_DRAG_COUNT += 1
+    if panel_id:
+        _ACTIVE_PANEL_QDRAG_STACK.append(str(panel_id))
+        _notify_panel_drag_change(True)
 
 
-def _end_panel_drag() -> None:
+def _end_panel_drag(panel_id: str | None = None) -> None:
     global _ACTIVE_PANEL_DRAG_COUNT
     _ACTIVE_PANEL_DRAG_COUNT = max(0, _ACTIVE_PANEL_DRAG_COUNT - 1)
+    if panel_id:
+        pid = str(panel_id)
+        for i in range(len(_ACTIVE_PANEL_QDRAG_STACK) - 1, -1, -1):
+            if _ACTIVE_PANEL_QDRAG_STACK[i] == pid:
+                _ACTIVE_PANEL_QDRAG_STACK.pop(i)
+                break
+        _notify_panel_drag_change(bool(_ACTIVE_PANEL_QDRAG_STACK))
+    elif _ACTIVE_PANEL_DRAG_COUNT == 0 and _ACTIVE_PANEL_QDRAG_STACK:
+        _ACTIVE_PANEL_QDRAG_STACK.clear()
+        _notify_panel_drag_change(False)
 
 
 def is_panel_drag_active() -> bool:
@@ -97,12 +142,12 @@ def library_drag(panel_id: str, hosts: tuple[PanelHost, ...]):
     global _library_drag
     previous = _library_drag
     _library_drag = LibraryDrag(panel_id, hosts)
-    _begin_panel_drag()
+    _begin_panel_drag(panel_id=panel_id)
     try:
         yield _library_drag
     finally:
         _library_drag = previous
-        _end_panel_drag()
+        _end_panel_drag(panel_id=panel_id)
         for host in hosts:
             host.clear_drop_hint()
 
@@ -432,11 +477,12 @@ class PanelTitleBar(QWidget):
 
         # The target owns the move. It can also retire the source grip during
         # exec(), so don't address the grip or schedule a callback afterwards.
-        _begin_panel_drag()
+        drag_pid = self.panel_id
+        _begin_panel_drag(panel_id=drag_pid)
         try:
             drag.exec(Qt.DropAction.MoveAction)
         finally:
-            _end_panel_drag()
+            _end_panel_drag(panel_id=drag_pid)
 
     def _dress_drag(self, drag, grab: QPoint) -> None:
         """Suppress Qt's opaque drag box; hosts show the drop indicators."""

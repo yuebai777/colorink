@@ -87,7 +87,7 @@ Enable harmony on the LAB disc to display live color-theory skeletons:
 
 Click the sun on the wheel or swatch bar, then drag the hue ring or hue slider. Sun lock keeps brightness and vividness as steady as possible. Click the sun again to turn it off.
 
-With Sun lock off, dragging the OKLCh ring or hue slider leaves both the L and C slider handles in place. Lightness stays fixed. The right end of the C track represents the maximum chroma at the current lightness and hue. Chroma stays at the same fraction of that maximum, and the readout shows the actual chroma. The point inside the triangle can move horizontally along the same lightness row.
+With Sun lock off, each color space follows its native hue rule: dragging the OKLCh ring or hue slider keeps both L and C fixed (clamping cleanly to the sRGB boundary on narrow-gamut hues and restoring C when sweeping back within the drag), while HSV / VHSV / HSL follow their native coordinates. The OKLCh C slider clips out-of-gamut chroma by default so the full track spans the reachable range (while the readout still shows absolute C); you can toggle **Clip out-of-gamut chroma** under **Edit workspace → Modules → OKLCh sliders** to show the full absolute range with a gray out-of-gamut overlay instead.
 
 In **Edit workspace → Modules**, click the adjustment icon on any wheel card or the swatch bar card. Choose **Sun lock mode** below the preview or under **Layout → Picking assists**. All wheels and the swatch bar share this setting. Changing the mode or hiding the button leaves the lock in its current state.
 

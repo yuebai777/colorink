@@ -87,3 +87,25 @@ def test_slider_step_ignores_wheel_events_from_the_editor_scroll(app):
     assert spin.value() == 7
     assert not event.isAccepted()
     main.workspace_float_layout.assert_not_called()
+
+
+def test_float_slider_properties_shows_oklch_chroma_clip_only_for_oklch(app):
+    from PyQt6.QtWidgets import QCheckBox
+
+    first = SimpleNamespace(_workspace_options={'sliderScrollStep': 3})
+    main = SimpleNamespace(
+        cfg={'sliderScrollStep': 3, 'oklchChromaClipGamut': True},
+        _workspace_window=first,
+        workspace_float_layout=Mock(),
+        workspace_set_option=Mock(),
+    )
+    page = FloatSliderProperties(main)
+    cb = page.findChild(QCheckBox, 'oklchChromaClipGamut')
+    assert cb is not None
+    page.set_panel('sliders.hsv')
+    assert cb.isHidden() is True
+    page.set_panel('sliders.oklch')
+    assert cb.isHidden() is False
+    assert cb.isChecked() is True
+    cb.click()
+    main.workspace_set_option.assert_called_once_with('oklchChromaClipGamut', False)

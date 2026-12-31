@@ -282,7 +282,7 @@ def test_side_wheels_match_the_main_ring_through_resize(w, app):
     assert check_row() < original
 
 
-@pytest.mark.parametrize('key, zone', [('hls', rearrange.RIGHT), ('lch', rearrange.BOTTOM)])
+@pytest.mark.parametrize('key, zone', [('hls', rearrange.RIGHT), ('lch', rearrange.BOTTOM), ('rgb', rearrange.WINDOW_BOTTOM)])
 def test_drop_reveals_current_colour_immediately(w, key, zone):
     panel = w.wheel_panels[key]
     wheel = panel.wheel
@@ -293,7 +293,12 @@ def test_drop_reveals_current_colour_immediately(w, key, zone):
     pid = f'wheel.{key}'
     assert w.picker_drop.apply_panel_drop((pid,), zone)
     host = w.picker_drop.host_owning(pid)
-    assert (host is w.panel_host) == (zone == rearrange.BOTTOM)
+    expected_host = {
+        rearrange.RIGHT: w.picker_drop.right_host,
+        rearrange.BOTTOM: w.picker_drop.bottom_host,
+        rearrange.WINDOW_BOTTOM: w.panel_host,
+    }[zone]
+    assert host is expected_host
     assert host.widget_for(pid) is panel and wheel.isVisible()
     assert (wheel.h, wheel.s, wheel.v) == colour.hsv
     if key == 'lch':
@@ -588,7 +593,7 @@ def test_direct_float_and_return_keep_one_wheel_and_follow_the_new_host_defaults
     w.cfg.update(hideHueRing=True, floatingWheelShowButtons=False, floatingWheelShowSwatches=False)
     w.cfg['wheelElements'] = {pid: {'showColorValueReadout': False}}
     w._sync_ringless_mode()
-    assert w.picker_drop.apply_panel_drop((pid,), rearrange.BOTTOM)
+    assert w.picker_drop.apply_panel_drop((pid,), rearrange.WINDOW_BOTTOM)
     panel = w.wheel_panels['rgb']
     page, = w._iter_docked_wheel_elements()
     assert _visible_elements(page) == ([page.preview], [page.sv_lock_btn], [])

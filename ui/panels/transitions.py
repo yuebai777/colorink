@@ -55,6 +55,8 @@ ZONE_LABELS: dict[str, str] = {
     "merge_page": "合并标签页",
     "top": "放在上方",
     "bottom": "放在下方",
+    "window_top": "放在顶部全宽",
+    "window_bottom": "放在底部全宽",
     "left": "放在左侧",
     "right": "放在右侧",
 }
@@ -64,6 +66,8 @@ _ZONE_LABELS_EN: dict[str, str] = {
     "merge_page": "Merge tab",
     "top": "Place above",
     "bottom": "Place below",
+    "window_top": "Place full-width top",
+    "window_bottom": "Place full-width bottom",
     "left": "Place left",
     "right": "Place right",
 }

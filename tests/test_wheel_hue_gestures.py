@@ -39,14 +39,10 @@ def _peak(hue):
     return max(oklch_slice(100, 90, hue).boundary)
 
 
-def _assert_green_position(color, locked):
+def _assert_green_position(color, locked=True):
     light, chroma, hue = color.oklch
-    if locked:
-        assert light == pytest.approx(0.78)
-        assert chroma == pytest.approx(0.114, abs=0.003)
-    else:
-        assert light == pytest.approx(0.78)
-        assert chroma / find_max_oklch_c(light, hue) == pytest.approx(0.23 / find_max_oklch_c(light, 145))
+    assert light == pytest.approx(0.78)
+    assert chroma == pytest.approx(min(0.23, find_max_oklch_c(light, hue)), abs=0.003)
 
 
 def _green(w):
@@ -176,7 +172,7 @@ def test_each_wheel_queues_one_wintab_check_after_commit(w, app, monkeypatch):
     assert w.dock_panel('wheel.hls')
 
 
-def test_hue_gestures_keep_relative_position_or_locked_lightness(w):
+def test_hue_gestures_keep_absolute_lc_and_cross_gesture_lock_anchor(w):
     assert w.picker_drop.apply_panel_drop(('wheel.lch',), rearrange.RIGHT)
     wheel = w.wheel_panels['lch'].wheel
     for locked in (False, True):
@@ -184,55 +180,65 @@ def test_hue_gestures_keep_relative_position_or_locked_lightness(w):
         if locked:
             w.toggle_sv_lock()
         green, blue = (_ring_point(wheel, h) for h in (145, 255))
+        # Within a single drag, sweeping through narrow-gamut blue and back to
+        # green restores full (L, C) both unlocked and locked.
         QTest.mousePress(wheel, Qt.MouseButton.LeftButton, pos=blue)
         _assert_green_position(w.color_state.current, locked)
         QTest.mouseMove(wheel, green)
         QTest.mouseRelease(wheel, Qt.MouseButton.LeftButton, pos=green)
         restored = w.color_state.current.oklch
         assert restored[:2] == pytest.approx((0.78, 0.23), abs=0.006)
+        # Releasing on blue commits clamped blue chroma; returning on a new
+        # click keeps that chroma when unlocked, or restores anchor when locked.
         QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=blue)
+        blue_c = w.color_state.current.oklch[1]
         _assert_green_position(w.color_state.current, locked)
         QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=green)
-        assert w.color_state.current.oklch == pytest.approx(restored, abs=1e-5)
+        expected_after_blue = 0.23 if locked else blue_c
+        assert w.color_state.current.oklch[:2] == pytest.approx((0.78, expected_after_blue), abs=0.006)
         hsv = w.color_wheel
         QTest.mouseClick(hsv, Qt.MouseButton.LeftButton, pos=_ring_point(hsv, 214))
-        light, chroma, hue = w.color_state.current.oklch
+        light, chroma, _ = w.color_state.current.oklch
         QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=green)
-        ratio = chroma / find_max_oklch_c(light, hue)
-        expected = 0.23 if locked else ratio * find_max_oklch_c(light, restored[2])
-        assert w.color_state.current.oklch[1] == pytest.approx(expected)
+        expected = 0.23 if locked else min(chroma, find_max_oklch_c(light, restored[2]))
+        assert w.color_state.current.oklch[1] == pytest.approx(expected, abs=0.003)
 
 
-@pytest.mark.parametrize("light, ratio", [(0.66, 0.10 / 0.17), (0.78, 1), (0.69, 0.46), (0.99, 0.25)])
-def test_hue_changes_keep_both_slider_centers_on_full_tracks(w, light, ratio):
+@pytest.mark.parametrize("light, chroma", [(0.66, 0.08), (0.78, 0.23), (0.69, 0.10), (0.99, 0.005)])
+def test_oklch_hue_changes_keep_absolute_l_and_c_across_unlocked_gestures(w, light, chroma):
     assert w.picker_drop.apply_panel_drop(("wheel.lch",), rearrange.RIGHT)
     wheel = w.wheel_panels["lch"].wheel
-    init = (light, ratio * find_max_oklch_c(light, 145), 145)
+    init_c = min(chroma, find_max_oklch_c(light, 145))
+    init = (light, init_c, 145)
     w._project_color(w.color_state.set_from("oklch", init), source="picker")
     l_slider = w.slider_widgets["L_oklch"][0]
     c_slider, label = w.slider_widgets["C_oklch"]
     h_slider = w.slider_widgets["h_oklch"][0]
 
-    def check():
+    def check(target_c):
         l_now, c_now, hue = w.color_state.current.oklch
+        expected_c = min(target_c, find_max_oklch_c(light, hue))
         assert l_now == pytest.approx(light)
-        assert c_now == pytest.approx(ratio * find_max_oklch_c(light, hue))
+        assert c_now == pytest.approx(expected_c, abs=1e-4)
         assert l_slider.value_anchor_x(width=480) == l_slider.value_anchor_x(light, width=480)
-        assert c_slider.value_anchor_x(width=480) == c_slider.value_anchor_x(round(ratio, 3), width=480)
+        frac = expected_c / find_max_oklch_c(light, hue) if find_max_oklch_c(light, hue) > 0 else 0.0
+        assert c_slider.value_anchor_x(width=480) == c_slider.value_anchor_x(round(frac, 3), width=480)
         assert label.text() == f"{c_now:.3f}"
 
-    check()
-    QTest.mouseClick(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 255))
-    check()
+    check(init_c)
     h_slider.setSliderDown(True)
-    for hue in (190, 90, 300):
+    for hue in (255, 190, 90, 300, 145):
         h_slider.setValue(hue)
-        check()
+        check(init_c)
     h_slider.setSliderDown(False)
-    check()
-    h_slider.setValue(145)
-    check()
-    assert w.color_state.current.oklch == pytest.approx(init)
+    check(init_c)
+    assert w.color_state.current.oklch == pytest.approx(init, abs=1e-4)
+    # Single ring drag across blue and back to green also preserves init_c.
+    QTest.mousePress(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 255))
+    check(init_c)
+    QTest.mouseMove(wheel, _ring_point(wheel, 145))
+    QTest.mouseRelease(wheel, Qt.MouseButton.LeftButton, pos=_ring_point(wheel, 145))
+    check(init_c)
 
 
 @pytest.mark.parametrize("hue", [0, 109.77, 264.07, 264.15, 264.205, 359.99])
@@ -256,18 +262,75 @@ def test_chroma_track_and_readout_switch_without_changing_color(w):
     slider, label = w.slider_widgets["C_oklch"]
     assert slider.value() == slider.maximum()
     assert slider.gradient_colors[-1][0] == 1
+    assert slider._gamut_max is None
     assert w._compute_oklch_L_gamut_range() == (round(light * 100),) * 2
     slider.setValue(slider.maximum() // 2)
     color = w.color_state.current
     assert color.oklch == pytest.approx((light, chroma / 2, hue))
-    for locked in (True, False):
+    # Toggling Sun lock no longer changes the C slider track scale or thumb.
+    for _ in (True, False):
         w.toggle_sv_lock()
         assert w.color_state.current == color
         assert label.text() == f"{chroma / 2:.3f}"
-        if locked:
-            assert slider.value() == round(chroma * 500)
-        else:
+        assert slider.value() == slider.maximum() // 2
+        assert slider._gamut_max is None
+    # Switching the dedicated OKLCh workspace option flips between full
+    # absolute range (with gray out-of-gamut overlay) and clipped track.
+    for clipped in (False, True):
+        w.workspace_set_option("oklchChromaClipGamut", clipped)
+        assert w.color_state.current == color
+        assert label.text() == f"{chroma / 2:.3f}"
+        if clipped:
             assert slider.value() == slider.maximum() // 2
+            assert slider._gamut_max is None
+            assert slider.gradient_colors[-1][0] == 1
+        else:
+            assert slider.value() == round(chroma * 500)
+            assert slider._gamut_max == round(chroma * 1000)
+            assert slider.gradient_colors[-1][0] < 1
+
+
+def test_unclipped_chroma_tracks_l_oklch_drag_without_sticking_in_gamut_mask(w):
+    _green(w)
+    w.workspace_set_option("oklchChromaClipGamut", False)
+    l_slider = w.slider_widgets["L_oklch"][0]
+    c_slider, c_label = w.slider_widgets["C_oklch"]
+    assert c_slider.value() == 230
+    l_slider.setSliderDown(True)
+    l_slider.setValue(20)
+    clamped_c = w.color_state.current.oklch[1]
+    assert clamped_c < 0.10
+    assert c_slider.value() == round(clamped_c * 1000)
+    assert c_label.text() == f"{clamped_c:.3f}"
+    # Sweeping back up within the same drag restores target chroma 0.23.
+    l_slider.setValue(78)
+    assert w.color_state.current.oklch[1] == pytest.approx(0.23, abs=0.002)
+    assert c_slider.value() == 230
+    # Releasing at L=20 settles cleanly at the real in-gamut chroma.
+    l_slider.setValue(20)
+    l_slider.setSliderDown(False)
+    assert c_slider.value() == round(w.color_state.current.oklch[1] * 1000)
+    assert c_label.text() == f"{w.color_state.current.oklch[1]:.3f}"
+
+
+def test_outer_ring_wheel_scroll_preserves_sv_lock_anchor(w):
+    from PyQt6.QtGui import QWheelEvent
+
+    _green(w)
+    w.toggle_sv_lock()
+    anchor_before = w.sv_lock.anchor
+    wheel = w.color_wheel
+    wheel.resize(320, 320)
+    cx, cy, _, outer, inner, _ = wheel.get_wheel_geometry()
+    pt = QPointF(cx + (outer + inner) / 2.0, cy)
+    for _ in range(25):
+        ev = QWheelEvent(
+            pt, pt, pt.toPoint(), QPoint(0, 120),
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase, False,
+        )
+        wheel.wheelEvent(ev)
+    assert w.sv_lock.anchor == pytest.approx(anchor_before)
 
 
 def test_relative_chroma_click_and_theme_refresh_keep_absolute_readout(w, app):
@@ -286,7 +349,7 @@ def test_relative_chroma_click_and_theme_refresh_keep_absolute_readout(w, app):
     assert w.color_state.current.oklch[1] == pytest.approx(chroma + 0.001, abs=0.0002)
 
 
-def test_hue_preview_tracks_lock_and_relative_position(w):
+def test_hue_preview_matches_oklch_lock_and_tracks_cielab_lock(w):
     _green(w)
     slider = w.slider_widgets["h_oklch"][0]
     w._update_oklch_slider_gradients()
@@ -295,9 +358,15 @@ def test_hue_preview_tracks_lock_and_relative_position(w):
         return dict(slider.gradient_colors)[2 / 3].getRgb()[:3]
 
     preview = sample()
+    # Unlocked OKLCh and OKLCh Sun lock share the exact same (L, C) preview.
     w.toggle_sv_lock()
     assert sample() == w.sv_lock.apply_hue(240, "oklch").rgb
+    assert sample() == preview
+    # Switching Sun lock to CIELAB updates the h_oklch preview to CIELAB lock.
+    w.workspace_set_option("svLockSpace", "lch")
+    assert sample() == w.sv_lock.apply_hue(240, "oklch").rgb
     assert sample() != preview
+    w.workspace_set_option("svLockSpace", "oklch")
     w.toggle_sv_lock()
     assert sample() == preview
     slider.setValue(240)
@@ -310,13 +379,15 @@ def test_oklch_hue_slider_uses_one_anchor_per_drag(w):
     slider.setSliderDown(True)
     slider.setValue(255)
     _assert_green_position(w.color_state.current, False)
+    blue_c = w.color_state.current.oklch[1]
     slider.setValue(145)
     assert w.color_state.current.oklch[1] == pytest.approx(0.23)
     slider.setValue(255)
     slider.setSliderDown(False)
     _assert_green_position(w.color_state.current, False)
+    # After releasing on blue without Sun lock, a new edit keeps blue's C.
     slider.setValue(145)
-    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, 0.23))
+    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, blue_c), abs=0.002)
 
 
 def test_gray_hue_edit_updates_both_rings_and_survives_release(w):
@@ -461,11 +532,13 @@ def test_missed_mouse_release_ends_hue_drag_and_commits_once(w, monkeypatch):
     slider = w.slider_widgets['h_oklch'][0]
     slider.setSliderDown(True)
     slider.setValue(255)
+    blue_c = w.color_state.current.oklch[1]
     w.enterEvent(QEnterEvent(QPointF(), QPointF(), QPointF()))
     assert not slider.isSliderDown()
+    assert w._slider_hue_position is None
     assert len(sync.calls) == 1
     slider.setValue(145)
-    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, 0.23))
+    assert w.color_state.current.oklch[:2] == pytest.approx((0.78, blue_c), abs=0.002)
     sync.calls.clear()
     QTest.mousePress(w.color_wheel, Qt.MouseButton.LeftButton, pos=_ring_point(w.color_wheel, 210))
     w.enterEvent(QEnterEvent(QPointF(), QPointF(), QPointF()))
