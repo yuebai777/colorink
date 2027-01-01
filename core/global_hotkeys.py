@@ -1,4 +1,6 @@
+import os
 import sys
+import threading
 
 import keyboard
 import mouse as _mouse
@@ -48,6 +50,188 @@ def get_hotkey_signals() -> HotkeySignals:
 
 _bound_hotkeys = {}
 _bound_hotkey_removers = {}  # hotkey_type -> remover handle returned by keyboard.add_hotkey
+# Hover-scoped hotkeys are matched directly against each KeyboardEvent's
+# immutable press-time chord snapshot (rather than keyboard.add_hotkey's
+# dequeue-time global _pressed_events) to eliminate multi-key queue-backlog races.
+# Maps hotkey_type -> (target_chord, binding_seq).
+_bound_hover_hotkeys: dict[str, tuple[frozenset[str], int]] = {}
+_bound_hover_lock = threading.Lock()
+
+# Hover-scoped shortcuts only act on fresh (non-auto-repeat) presses whose
+# press-time pointer coordinates belong to a Colorink window.
+_HOVER_SCOPED_HOTKEYS = frozenset({"toggleLabKey", "toggleLabLocalKey"})
+
+_current_event_tls = threading.local()
+_event_context_hook_installed = False
+
+
+def _get_current_keyboard_event():
+    """Return the KeyboardEvent currently being dispatched on this thread, if any."""
+    return getattr(_current_event_tls, "event", None)
+
+
+def _dispatch_hover_hotkeys(event) -> None:
+    """Match registered hover-scoped hotkeys against ``event``'s press-time snapshot."""
+    if getattr(event, "event_type", None) != "down":
+        return
+    if getattr(event, "_colorink_is_auto_repeat", False):
+        return
+    with _bound_hover_lock:
+        if not _bound_hover_hotkeys:
+            return
+        items = list(_bound_hover_hotkeys.items())
+
+    canon_key = getattr(event, "_colorink_canonical_key", None)
+    if canon_key is None:
+        canon_key = _win_hooks.canonicalize_key_name(
+            getattr(event, "name", None),
+            scan_code=getattr(event, "scan_code", None),
+        )
+    if not canon_key:
+        return
+
+    snapshot = getattr(event, "_colorink_pressed_snapshot", None)
+    if snapshot is None:
+        snap_keys: set[str] = {canon_key}
+        pressed_map = getattr(keyboard, "_pressed_events", None)
+        if isinstance(pressed_map, dict):
+            lock = getattr(keyboard, "_pressed_events_lock", None)
+            if lock is not None:
+                with lock:
+                    pressed_vals = list(pressed_map.values())
+            else:
+                pressed_vals = list(pressed_map.values())
+            for pev in pressed_vals:
+                pk = getattr(pev, "_colorink_canonical_key", None)
+                if pk is None:
+                    pk = _win_hooks.canonicalize_key_name(
+                        getattr(pev, "name", None),
+                        scan_code=getattr(pev, "scan_code", None),
+                    )
+                if pk:
+                    snap_keys.add(pk)
+        snapshot = frozenset(snap_keys)
+
+    ev_seq = getattr(event, "_colorink_event_seq", None)
+    matched_types = [
+        htype
+        for htype, (target_chord, binding_seq) in items
+        if (ev_seq is None or ev_seq > binding_seq)
+        and canon_key in target_chord
+        and snapshot == target_chord
+    ]
+    if not matched_types:
+        return
+
+    raw_pos = getattr(event, "_colorink_cursor_pos", None)
+    if raw_pos is _win_hooks.CURSOR_POS_FAILED:
+        return
+    if not _cursor_over_own_process(raw_pos):
+        return
+
+    signals = get_hotkey_signals()
+    for htype in matched_types:
+        signals.triggered.emit(htype)
+
+
+def _ensure_event_context_hook() -> None:
+    """Wrap ``keyboard._listener.pre_process_event`` once so hover-scoped
+    hotkeys are matched from press-time immutable snapshots and every
+    nonblocking hotkey callback can inspect the exact ``KeyboardEvent`` being
+    processed.
+
+    Wrapping ``pre_process_event`` guarantees the wrapper runs before any
+    ``add_hotkey(..., suppress=False)`` callback, cleans up in ``finally``, and
+    survives ``clear_all_hotkeys()`` / ``unhook_all_hotkeys()`` / ``unhook_all()``.
+    """
+    global _event_context_hook_installed
+    listener = getattr(keyboard, "_listener", None)
+    orig_pre_process = getattr(listener, "pre_process_event", None)
+    if listener is None or not callable(orig_pre_process):
+        return
+    if getattr(orig_pre_process, "_colorink_ctx_wrapped", False):
+        _event_context_hook_installed = True
+        return
+
+    def _wrapped_pre_process_event(event):
+        ev_reset_epoch = getattr(event, "_colorink_reset_epoch", None)
+        if (
+            ev_reset_epoch is not None
+            and ev_reset_epoch != _win_hooks.current_reset_epoch()
+        ):
+            return False
+        prev = getattr(_current_event_tls, "event", None)
+        _current_event_tls.event = event if hasattr(event, "event_type") else None
+        try:
+            _dispatch_hover_hotkeys(event)
+            return orig_pre_process(event)
+        finally:
+            _current_event_tls.event = prev
+
+    _wrapped_pre_process_event._colorink_ctx_wrapped = True
+    listener.pre_process_event = _wrapped_pre_process_event
+    _event_context_hook_installed = True
+
+
+_ensure_event_context_hook()
+
+_cursor_user32 = None
+
+
+def _get_cursor_user32():
+    """Return a private user32 WinDLL with 64-bit-safe cursor hit-test prototypes."""
+    global _cursor_user32
+    if _cursor_user32 is not None:
+        return _cursor_user32
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _cursor_user32 = user32
+    return user32
+
+
+def _cursor_over_own_process(pos: tuple[int, int] | None = None) -> bool:
+    """Return True if the Win32 window at ``pos`` (or live cursor) belongs to this process.
+
+    Failure semantics:
+    - Non-Win32 platforms or unexpected ctypes/Win32 exceptions fail open (``True``),
+      so hover shortcuts degrade to the GUI-thread hit test.
+    - Normal Win32 calls that cannot confirm an own-process window (``GetCursorPos``
+      failing when ``pos is None``, ``WindowFromPoint`` returning 0, or
+      ``GetWindowThreadProcessId`` returning 0 / ``pid == 0``) fail closed (``False``).
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = _get_cursor_user32()
+        pt = wintypes.POINT()
+        if pos is not None:
+            pt.x, pt.y = int(pos[0]), int(pos[1])
+        elif not user32.GetCursorPos(ctypes.byref(pt)):
+            return False
+        hwnd = user32.WindowFromPoint(pt)
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD(0)
+        tid = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not tid or not pid.value:
+            return False
+        return int(pid.value) == os.getpid()
+    except Exception:
+        return True
 
 # Canonical mouse-button hotkey names (ui.hotkey_button) → mouse-lib button names.
 _MOUSE_BUTTON_NAMES = {
@@ -102,6 +286,32 @@ def _zone_gate_active():
 
 _WIN_BACKTICK_SCAN_CODE = 41  # Physical key left of '1' (0x29 / VK_OEM_3 on US/CN)
 
+_RELIABLE_NORMAL_KEYS = frozenset(
+    list("abcdefghijklmnopqrstuvwxyz0123456789`,")
+    + [f"f{i}" for i in range(1, 25)]
+    + [
+        "ctrl", "shift", "alt", "windows",
+        "space", "enter", "tab", "backspace", "esc",
+        "delete", "insert", "left", "right", "up", "down",
+        "page up", "page down", "home", "end",
+    ]
+)
+
+
+def _parse_reliable_normal_chord(hotkey_str: str, normalized: str) -> frozenset[str] | None:
+    """Return canonical chord for reliably parseable single-step normal hotkeys;
+    return None for multi-step sequences or ambiguous/exotic keys (fail-open)."""
+    if "," in normalized and normalized != "," and not normalized.endswith("+,"):
+        return None
+    # Reject empty segments around '+' (e.g. "+", "shift++", "shift + +", "ctrl++")
+    # so literal '+' bindings never degrade into truncated modifier-only chords.
+    if any(not part.strip() for part in normalized.split("+")):
+        return None
+    chord = _win_hooks.parse_hotkey_chord(hotkey_str)
+    if not chord or not chord.issubset(_RELIABLE_NORMAL_KEYS):
+        return None
+    return chord
+
 
 def _to_keyboard_hotkey(normalized: str):
     """Translate keys that ``keyboard.parse_hotkey`` cannot resolve directly.
@@ -146,10 +356,60 @@ def bind_hotkey(hotkey_type: str, hotkey_str: str, force: bool = False):
             _logger.warning("Forced hotkey %s -> %s collides with %s; both callbacks may fire",
                             hotkey_type, normalized, other_type)
 
+    _ensure_event_context_hook()
     old_key = _bound_hotkeys.get(hotkey_type)
     old_remover = _bound_hotkey_removers.get(hotkey_type)
 
+    if hotkey_type in _HOVER_SCOPED_HOTKEYS:
+        target_chord = _win_hooks.parse_hotkey_chord(hotkey_str)
+        if not target_chord:
+            _logger.warning(
+                "Failed to parse hover-scoped hotkey %s (%s)", hotkey_type, hotkey_str
+            )
+            return
+        binding_seq = _win_hooks.current_event_seq()
+        with _bound_hover_lock:
+            _bound_hover_hotkeys[hotkey_type] = (target_chord, binding_seq)
+        if old_remover is not None:
+            try:
+                keyboard.remove_hotkey(old_remover)
+            except Exception:
+                pass
+            _bound_hotkey_removers.pop(hotkey_type, None)
+        _bound_hotkeys[hotkey_type] = normalized
+        listener = getattr(keyboard, "_listener", None)
+        if listener is not None and hasattr(listener, "start_if_necessary"):
+            listener.start_if_necessary()
+        _win_hooks.ensure_hooks_alive(check_keyboard=True, check_mouse=False)
+        _logger.debug(
+            "Bound hover-scoped hotkey: %s -> %s (chord=%s)",
+            hotkey_type,
+            normalized,
+            sorted(target_chord),
+        )
+        return
+
+    binding_seq = _win_hooks.current_event_seq()
+    target_chord = _parse_reliable_normal_chord(hotkey_str, normalized)
+
     def callback():
+        ev = _get_current_keyboard_event()
+        ev_seq = getattr(ev, "_colorink_event_seq", None)
+        if ev_seq is not None and ev_seq <= binding_seq:
+            return
+        if target_chord is not None and ev is not None:
+            snapshot = getattr(ev, "_colorink_pressed_snapshot", None)
+            if snapshot is not None:
+                canon_key = getattr(ev, "_colorink_canonical_key", None)
+                if not canon_key:
+                    canon_key = _win_hooks.canonicalize_key_name(
+                        getattr(ev, "name", None),
+                        scan_code=getattr(ev, "scan_code", None),
+                    )
+                if canon_key and (
+                    canon_key not in target_chord or snapshot != target_chord
+                ):
+                    return
         get_hotkey_signals().triggered.emit(hotkey_type)
 
     # 先注册新键、成功后再移除旧键：新组合非法/失败时用户原来的
@@ -381,5 +641,10 @@ def unbind_all():
     _bound_mouse_names.clear()
     _bound_hotkeys.clear()
     _bound_hotkey_removers.clear()
-    _win_hooks.reset_input_state()
+    with _bound_hover_lock:
+        _bound_hover_hotkeys.clear()
+    # Do not call _win_hooks.reset_input_state() on ordinary hotkey rebinds:
+    # preserving _active_down_ts / _active_down_keys ensures keys currently held
+    # by the user (e.g. Space in CSP) remain tracked as held across rebinds.
+    # Full input-state resets remain on sleep/lock recovery and shutdown_hooks().
     _logger.debug("Unbound all global hotkeys")

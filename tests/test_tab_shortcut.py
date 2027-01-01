@@ -86,8 +86,12 @@ def _outside(tabs: QTabWidget) -> QPoint:
     return tabs.mapToGlobal(QPoint(rect.right() + 400, rect.bottom() + 400))
 
 
-def _key_event(key=Qt.Key.Key_Space, modifiers=Qt.KeyboardModifier.NoModifier):
-    return QKeyEvent(QEvent.Type.KeyPress, key, modifiers)
+def _key_event(
+    key=Qt.Key.Key_Space,
+    modifiers=Qt.KeyboardModifier.NoModifier,
+    autorep: bool = False,
+):
+    return QKeyEvent(QEvent.Type.KeyPress, key, modifiers, "", autorep)
 
 
 class _FakePointerEvent:
@@ -310,6 +314,33 @@ def test_an_unbound_shortcut_switches_nothing(window):
     win.cfg["toggleLabKey"] = ""
     assert LayoutMixin._maybe_handle_local_view_key(win, _key_event()) is False
     assert tabs.currentIndex() == 0
+
+
+def test_auto_repeat_key_is_consumed_without_switching_tab(window):
+    """Focused auto-repeat Space is swallowed without advancing tabs or toggling LAB."""
+    win, _host, tabs, wheel = window
+    with mock.patch("ui.window.layout.QCursor.pos", return_value=_inside(tabs)), \
+         mock.patch.object(win, "_run_tab_shortcut", wraps=win._run_tab_shortcut) as spy_run:
+        assert LayoutMixin._maybe_handle_local_view_key(win, _key_event(autorep=True)) is True
+        spy_run.assert_not_called()
+    assert tabs.currentIndex() == 0
+
+    # Non-repeat press still advances the tab normally.
+    with mock.patch("ui.window.layout.QCursor.pos", return_value=_inside(tabs)):
+        assert LayoutMixin._maybe_handle_local_view_key(win, _key_event(autorep=False)) is True
+    assert tabs.currentIndex() == 1
+
+    # Auto-repeat in a text input still passes through to the field.
+    with mock.patch("ui.window.layout.QApplication.focusWidget", return_value=QLineEdit()):
+        assert LayoutMixin._maybe_handle_local_view_key(win, _key_event(autorep=True)) is False
+
+    # Auto-repeat on dedicated LAB hotkey is also consumed without toggling.
+    win.cfg["toggleLabLocalKey"] = "M"
+    wheel_center = wheel.mapToGlobal(wheel.rect().center())
+    with mock.patch("ui.window.layout.QCursor.pos", return_value=wheel_center):
+        assert LayoutMixin._maybe_handle_local_view_key(
+            win, _key_event(Qt.Key.Key_M, autorep=True)) is True
+    assert win.picker_toggles == 0
 
 
 # ── Mouse / pen presses ────────────────────────────────────────────────────

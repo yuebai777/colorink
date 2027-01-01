@@ -99,6 +99,176 @@ VK_SCROLL = 0x91
 # immediately after any lock-screen / UAC / sleep transition.
 GHOST_KEY_MIN_AGE_SEC = 0.15
 
+# Maximum gap (seconds) between consecutive KEY_DOWN events for the same scan
+# code to be treated as OS keyboard auto-repeat and filtered out before
+# reaching ``keyboard`` callbacks. Exceeds Windows' maximum initial repeat
+# delay (1.0s) and slowest repeat interval (0.4s), while allowing automatic
+# self-healing if a KEY_UP was lost on a UAC/secure-desktop transition.
+_KEY_REPEAT_MAX_GAP_SEC = 1.25
+
+# Sentinel attached to ``kb_event._colorink_cursor_pos`` when GetCursorPos
+# fails or raises inside WH_KEYBOARD_LL, distinguishing explicit capture
+# failure (must fail closed) from ``None`` (event not tagged by the hook).
+CURSOR_POS_FAILED = object()
+
+_KEY_NAME_ALIASES: dict[str, str] = {
+    # Modifiers
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "left ctrl": "ctrl",
+    "right ctrl": "ctrl",
+    "left control": "ctrl",
+    "right control": "ctrl",
+    "shift": "shift",
+    "left shift": "shift",
+    "right shift": "shift",
+    "alt": "alt",
+    "left alt": "alt",
+    "right alt": "alt",
+    "menu": "alt",
+    "left menu": "alt",
+    "right menu": "alt",
+    "alt gr": "alt",
+    "altgr": "alt",
+    "windows": "windows",
+    "win": "windows",
+    "left windows": "windows",
+    "right windows": "windows",
+    "left win": "windows",
+    "right win": "windows",
+    "meta": "windows",
+    "super": "windows",
+    "cmd": "windows",
+    "command": "windows",
+    # Whitespace / control keys
+    " ": "space",
+    "space": "space",
+    "spacebar": "space",
+    "space bar": "space",
+    "\r": "enter",
+    "\n": "enter",
+    "enter": "enter",
+    "return": "enter",
+    "num enter": "enter",
+    "\t": "tab",
+    "tab": "tab",
+    "\x08": "backspace",
+    "backspace": "backspace",
+    "back": "backspace",
+    "\x1b": "esc",
+    "esc": "esc",
+    "escape": "esc",
+    "del": "delete",
+    "delete": "delete",
+    "ins": "insert",
+    "insert": "insert",
+    # Punctuation / aliases
+    "comma": ",",
+    "plus": "+",
+    "minus": "-",
+    "tilde": "`",
+    "~": "`",
+    "grave": "`",
+    # Navigation
+    "pgup": "page up",
+    "pageup": "page up",
+    "page up": "page up",
+    "pgdn": "page down",
+    "pagedown": "page down",
+    "page down": "page down",
+}
+
+_VK_CANONICAL_FALLBACK: dict[int, str] = {
+    0x08: "backspace",
+    0x09: "tab",
+    0x0D: "enter",
+    0x10: "shift",
+    0x11: "ctrl",
+    0x12: "alt",
+    0x1B: "esc",
+    0x20: "space",
+    0x25: "left",
+    0x26: "up",
+    0x27: "right",
+    0x28: "down",
+    0x2E: "delete",
+    0x5B: "windows",
+    0x5C: "windows",
+    0xA0: "shift",
+    0xA1: "shift",
+    0xA2: "ctrl",
+    0xA3: "ctrl",
+    0xA4: "alt",
+    0xA5: "alt",
+    0xBC: ",",
+}
+
+_SCAN_CODE_FALLBACK: dict[int, str] = {
+    29: "ctrl",
+    41: "`",
+    42: "shift",
+    54: "shift",
+    56: "alt",
+    57: "space",
+    91: "windows",
+    92: "windows",
+}
+
+
+def canonicalize_key_name(
+    name: str | None,
+    *,
+    vk: int | None = None,
+    scan_code: int | None = None,
+) -> str:
+    """Normalize a key/modifier name from Win32 hooks, keyboard events, or config."""
+    if vk is not None:
+        vk_int = int(vk)
+        if vk_int in _VK_CANONICAL_FALLBACK:
+            return _VK_CANONICAL_FALLBACK[vk_int]
+        if 0x30 <= vk_int <= 0x39:
+            return chr(vk_int)
+        if 0x41 <= vk_int <= 0x5A:
+            return chr(vk_int).lower()
+        if 0x70 <= vk_int <= 0x87:
+            return f"f{vk_int - 0x70 + 1}"
+        if vk_int == 0xC0 and scan_code == 41:
+            return "`"
+
+    if isinstance(name, str) and name:
+        if name in _KEY_NAME_ALIASES:
+            return _KEY_NAME_ALIASES[name]
+        raw = name.strip().lower()
+        if raw:
+            return _KEY_NAME_ALIASES.get(raw, raw)
+
+    if scan_code is not None and scan_code in _SCAN_CODE_FALLBACK:
+        return _SCAN_CODE_FALLBACK[scan_code]
+    return ""
+
+
+def parse_hotkey_chord(hotkey_str: str) -> frozenset[str]:
+    """Parse a hotkey string (e.g. ``'Ctrl+Space'``) into canonical key tokens."""
+    if not isinstance(hotkey_str, str):
+        return frozenset()
+    text = hotkey_str.strip()
+    if not text:
+        return frozenset()
+    if text == "+":
+        return frozenset({"+"})
+    if text.endswith("++"):
+        parts = [p for p in text[:-2].split("+") if p.strip()]
+        parts.append("+")
+    else:
+        parts = [p for p in text.split("+") if p.strip()]
+    chord: set[str] = set()
+    for part in parts:
+        canon = canonicalize_key_name(part)
+        if not canon:
+            return frozenset()
+        chord.add(canon)
+    return frozenset(chord)
+
 LRESULT = c_ssize_t
 
 
@@ -173,6 +343,9 @@ def _init_win32_apis() -> bool:
 
     user32.GetDoubleClickTime.argtypes = []
     user32.GetDoubleClickTime.restype = c_uint
+
+    user32.GetCursorPos.argtypes = [POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
 
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -458,10 +631,36 @@ _mouse_hook = _ManagedWinHook("mouse", WH_MOUSE_LL)
 # Maps scan_code -> (vk_code, monotonic_ts) for real hardware KEY_DOWN events
 # seen by our WH_KEYBOARD_LL hook, enabling real-time ghost-key pruning.
 _pressed_key_meta: dict[int, tuple[int, float]] = {}
+# Maps (scan_code, is_injected) -> last KEY_DOWN monotonic_ts for both physical
+# and injected keys (kept isolated so driver-injected key cycles cannot clear
+# held physical key state), used to tag OS auto-repeat events in WH_KEYBOARD_LL.
+_active_down_ts: dict[tuple[int, bool], float] = {}
+# Maps (scan_code, is_injected) -> canonical key name for active held keys,
+# used to capture immutable press-time chord snapshots before enqueueing.
+_active_down_keys: dict[tuple[int, bool], str] = {}
+# Maps scan_code -> vk_code for active injected keys so stale injected pruning
+# can verify physical GetAsyncKeyState before cleaning keyboard._pressed_events.
+_active_injected_vk: dict[int, int] = {}
+# Strictly monotonic counters (never reset to 0) for isolating queued events
+# across hotkey rebinds (_event_seq) and reset_input_state() (_reset_epoch).
+_event_seq: int = 0
+_reset_epoch: int = 0
 _pressed_key_meta_lock = threading.Lock()
 
 _previous_mouse_button_mono: float | None = None
 _installed_patches = False
+
+
+def current_event_seq() -> int:
+    """Return the monotonic sequence number of the latest hook event."""
+    with _pressed_key_meta_lock:
+        return _event_seq
+
+
+def current_reset_epoch() -> int:
+    """Return the monotonic reset generation incremented by ``reset_input_state``."""
+    with _pressed_key_meta_lock:
+        return _reset_epoch
 
 
 def prune_stale_pressed_keys(
@@ -486,32 +685,88 @@ def prune_stale_pressed_keys(
 
     pruned: list[int] = []
     with keyboard._pressed_events_lock:
-        tracked = list(keyboard._pressed_events.keys())
-        for sc in tracked:
+        kb_tracked = list(keyboard._pressed_events.keys())
+
+    physical_candidates: list[tuple[int, int, float]] = []
+    injected_candidates: list[tuple[int, float, int | None]] = []
+    with _pressed_key_meta_lock:
+        for sc in set(kb_tracked) | set(_pressed_key_meta.keys()):
             if sc == current_scan_code:
                 continue
+            meta = _pressed_key_meta.get(sc)
+            if meta is not None and (now - meta[1]) >= GHOST_KEY_MIN_AGE_SEC:
+                physical_candidates.append((sc, meta[0], meta[1]))
+        for (sc_inj, is_inj), ts in _active_down_ts.items():
+            if (
+                is_inj
+                and sc_inj != current_scan_code
+                and (now - ts) >= GHOST_KEY_MIN_AGE_SEC
+            ):
+                injected_candidates.append((sc_inj, ts, _active_injected_vk.get(sc_inj)))
+
+    kb_to_clean: list[int] = []
+    for sc, prev_vk, prev_ts in physical_candidates:
+        try:
+            physically_down = bool(get_async_key_state(prev_vk) & 0x8000)
+        except Exception:
+            continue
+        if physically_down:
+            continue
+        should_clean_kb = False
+        with _pressed_key_meta_lock:
+            cur_meta = _pressed_key_meta.get(sc)
+            if cur_meta is not None and cur_meta[1] == prev_ts:
+                _pressed_key_meta.pop(sc, None)
+                _active_down_ts.pop((sc, False), None)
+                _active_down_keys.pop((sc, False), None)
+                should_clean_kb = (sc, True) not in _active_down_ts
+        if should_clean_kb:
+            kb_to_clean.append(sc)
+
+    for sc_inj, ts, inj_vk in injected_candidates:
+        check_vk = inj_vk if inj_vk is not None else (-sc_inj if sc_inj < 0 else None)
+        if check_vk is None:
+            continue
+        try:
+            os_down = bool(get_async_key_state(check_vk) & 0x8000)
+        except Exception:
+            continue
+        if not os_down:
+            should_clean_kb = False
             with _pressed_key_meta_lock:
-                meta = _pressed_key_meta.get(sc)
-            if meta is None:
-                continue
-            prev_vk, prev_ts = meta
-            if now - prev_ts < GHOST_KEY_MIN_AGE_SEC:
-                continue
-            try:
-                physically_down = bool(get_async_key_state(prev_vk) & 0x8000)
-            except Exception:
-                continue
-            if not physically_down:
-                keyboard._pressed_events.pop(sc, None)
-                keyboard._logically_pressed_keys.pop(sc, None)
-                listener = getattr(keyboard, "_listener", None)
-                if listener is not None:
-                    active_mods = getattr(listener, "active_modifiers", None)
+                if _active_down_ts.get((sc_inj, True)) == ts:
+                    _active_down_ts.pop((sc_inj, True), None)
+                    _active_down_keys.pop((sc_inj, True), None)
+                    _active_injected_vk.pop(sc_inj, None)
+                    should_clean_kb = (sc_inj, False) not in _active_down_ts
+            if should_clean_kb:
+                kb_to_clean.append(sc_inj)
+        elif (now - ts) > _KEY_REPEAT_MAX_GAP_SEC:
+            # OS confirms the key is still down. Keep all four tables intact for
+            # pure injected holds; only retire an aged overlapping injected layer
+            # when a physical press already owns this scan code.
+            with _pressed_key_meta_lock:
+                if (
+                    (sc_inj, False) in _active_down_ts
+                    and _active_down_ts.get((sc_inj, True)) == ts
+                ):
+                    _active_down_ts.pop((sc_inj, True), None)
+                    _active_down_keys.pop((sc_inj, True), None)
+                    _active_injected_vk.pop(sc_inj, None)
+
+    if kb_to_clean:
+        with keyboard._pressed_events_lock:
+            listener = getattr(keyboard, "_listener", None)
+            active_mods = (
+                getattr(listener, "active_modifiers", None) if listener is not None else None
+            )
+            for sc in dict.fromkeys(kb_to_clean):
+                if sc in keyboard._pressed_events:
+                    keyboard._pressed_events.pop(sc, None)
+                    keyboard._logically_pressed_keys.pop(sc, None)
                     if isinstance(active_mods, set):
                         active_mods.discard(sc)
-                with _pressed_key_meta_lock:
-                    _pressed_key_meta.pop(sc, None)
-                pruned.append(sc)
+                    pruned.append(sc)
     return pruned
 
 
@@ -521,11 +776,15 @@ def reset_input_state() -> None:
     Safe to call from any thread on suspend, resume, session lock/unlock, or
     hook reinstallation.
     """
-    global _previous_mouse_button_mono
+    global _previous_mouse_button_mono, _reset_epoch
     _previous_mouse_button_mono = None
 
     with _pressed_key_meta_lock:
+        _reset_epoch += 1
         _pressed_key_meta.clear()
+        _active_down_ts.clear()
+        _active_down_keys.clear()
+        _active_injected_vk.clear()
 
     try:
         import keyboard
@@ -592,9 +851,9 @@ def _make_keyboard_hook_handler(callback):
     to_name = winkb.to_name
     keypad_keys = winkb.keypad_keys
     fake_alt = LLKHF_INJECTED | LLKHF_ALTDOWN
-    monotonic = time.monotonic
 
     def _low_level_keyboard_handler(nCode, wParam, lParam):
+        global _event_seq
         u32 = _user32
         assert u32 is not None
         if nCode < 0:
@@ -619,26 +878,11 @@ def _make_keyboard_hook_handler(callback):
 
                 # Heal stuck Shift state if Shift's KEY_UP was lost on a secure desktop.
                 if vk not in shift_vks and winkb.shift_is_pressed:
-                    if not (u32.GetAsyncKeyState(VK_SHIFT) & 0x8000):
-                        winkb.shift_is_pressed = False
-
-                is_injected = bool(flags & LLKHF_INJECTED)
-                if event_type == KEY_DOWN:
-                    now = monotonic()
-                    need_prune = False
-                    with _pressed_key_meta_lock:
-                        if _pressed_key_meta:
-                            for prev_sc, (_prev_vk, prev_ts) in _pressed_key_meta.items():
-                                if prev_sc != eff_sc and (now - prev_ts) >= GHOST_KEY_MIN_AGE_SEC:
-                                    need_prune = True
-                                    break
-                        if not is_injected:
-                            _pressed_key_meta[eff_sc] = (int(vk), now)
-                    if need_prune:
-                        prune_stale_pressed_keys(eff_sc, now=now)
-                elif _pressed_key_meta:
-                    with _pressed_key_meta_lock:
-                        _pressed_key_meta.pop(eff_sc, None)
+                    try:
+                        if not (u32.GetAsyncKeyState(VK_SHIFT) & 0x8000):
+                            winkb.shift_is_pressed = False
+                    except Exception:
+                        pass
 
                 mod_mask = (
                     (1 if winkb.shift_is_pressed else 0)
@@ -653,6 +897,77 @@ def _make_keyboard_hook_handler(callback):
                     names = list(winkb.get_event_names(*entry))
                     to_name[entry] = names
                 name = names[0] if names else None
+                canon_key = canonicalize_key_name(name, vk=int(vk), scan_code=int(scan_code))
+
+                is_injected = bool(flags & LLKHF_INJECTED)
+                is_auto_repeat = False
+                cursor_pos: object = None
+                pressed_snapshot: frozenset[str] | None = None
+                if event_type == KEY_DOWN:
+                    now = time.monotonic()
+                    need_prune = False
+                    down_key = (eff_sc, is_injected)
+                    with _pressed_key_meta_lock:
+                        prev_down_ts = _active_down_ts.get(down_key)
+                    if prev_down_ts is not None:
+                        if (now - prev_down_ts) <= _KEY_REPEAT_MAX_GAP_SEC:
+                            is_auto_repeat = True
+                        elif vk:
+                            try:
+                                if bool(u32.GetAsyncKeyState(int(vk)) & 0x8000):
+                                    is_auto_repeat = True
+                            except Exception:
+                                pass
+                    with _pressed_key_meta_lock:
+                        _active_down_ts[down_key] = now
+                        if canon_key:
+                            _active_down_keys[down_key] = canon_key
+                        if is_injected:
+                            _active_injected_vk[eff_sc] = int(vk)
+                        if not is_auto_repeat:
+                            if _pressed_key_meta:
+                                for prev_sc, (_prev_vk, prev_ts) in _pressed_key_meta.items():
+                                    if prev_sc != eff_sc and (now - prev_ts) >= GHOST_KEY_MIN_AGE_SEC:
+                                        need_prune = True
+                                        break
+                            if not need_prune and _active_down_ts:
+                                for (prev_sc, prev_inj), prev_ts in _active_down_ts.items():
+                                    if (
+                                        prev_inj
+                                        and prev_sc != eff_sc
+                                        and (now - prev_ts) >= GHOST_KEY_MIN_AGE_SEC
+                                    ):
+                                        need_prune = True
+                                        break
+                            if not is_injected:
+                                _pressed_key_meta[eff_sc] = (int(vk), now)
+                    if need_prune:
+                        prune_stale_pressed_keys(eff_sc, now=now)
+                    with _pressed_key_meta_lock:
+                        snap_keys = set(_active_down_keys.values())
+                        if canon_key:
+                            snap_keys.add(canon_key)
+                        pressed_snapshot = frozenset(snap_keys)
+                    # Capture physical screen coordinates synchronously on KEY_DOWN
+                    # using non-blocking GetCursorPos only (never WindowFromPoint in
+                    # WH_KEYBOARD_LL, which sends cross-process WM_NCHITTEST).
+                    try:
+                        pt = wintypes.POINT()
+                        if u32.GetCursorPos(ctypes.byref(pt)):
+                            cursor_pos = (int(pt.x), int(pt.y))
+                        else:
+                            cursor_pos = CURSOR_POS_FAILED
+                    except Exception:
+                        cursor_pos = CURSOR_POS_FAILED
+                else:
+                    with _pressed_key_meta_lock:
+                        down_key = (eff_sc, is_injected)
+                        _active_down_ts.pop(down_key, None)
+                        _active_down_keys.pop(down_key, None)
+                        if is_injected:
+                            _active_injected_vk.pop(eff_sc, None)
+                        else:
+                            _pressed_key_meta.pop(eff_sc, None)
 
                 if vk in shift_vks:
                     winkb.shift_is_pressed = (event_type == KEY_DOWN)
@@ -660,15 +975,25 @@ def _make_keyboard_hook_handler(callback):
                     winkb.ignore_next_right_alt = True
                     winkb.altgr_is_pressed = (event_type == KEY_DOWN)
 
+                with _pressed_key_meta_lock:
+                    _event_seq += 1
+                    ev_seq = _event_seq
+                    ev_epoch = _reset_epoch
+
                 is_keypad = (scan_code, vk, is_extended) in keypad_keys
-                should_continue = callback(
-                    KeyboardEvent(
-                        event_type=event_type,
-                        scan_code=eff_sc,
-                        name=name,
-                        is_keypad=is_keypad,
-                    )
+                kb_event = KeyboardEvent(
+                    event_type=event_type,
+                    scan_code=eff_sc,
+                    name=name,
+                    is_keypad=is_keypad,
                 )
+                kb_event._colorink_is_auto_repeat = is_auto_repeat
+                kb_event._colorink_cursor_pos = cursor_pos
+                kb_event._colorink_canonical_key = canon_key
+                kb_event._colorink_pressed_snapshot = pressed_snapshot
+                kb_event._colorink_event_seq = ev_seq
+                kb_event._colorink_reset_epoch = ev_epoch
+                should_continue = callback(kb_event)
                 if not should_continue:
                     return 1
         except Exception as exc:

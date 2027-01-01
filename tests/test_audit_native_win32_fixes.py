@@ -297,6 +297,1584 @@ class TestManagedWinHookConcurrency:
                 gh._bound_hotkey_removers.clear()
                 gh._bound_hotkey_removers.update(saved_removers)
 
+    @staticmethod
+    def _make_real_keyboard_pipeline(monkeypatch, *, cursor_pos_ref, own_window_rects):
+        """Wire WH_KEYBOARD_LL -> keyboard._listener.direct_callback -> real Queue ->
+        keyboard._listener.pre_process_event with deterministic clock & Win32 hit-testing.
+        """
+        import os
+        import queue as _queue
+        import keyboard
+        from core import global_hotkeys as gh
+        from core import win_hotkey_hooks as wh
+
+        assert wh._init_win32_apis() is True
+        if not hasattr(keyboard._listener, "nonblocking_hotkeys"):
+            keyboard._listener.init()
+        gh._ensure_event_context_hook()
+
+        real_queue: _queue.Queue = _queue.Queue()
+        monkeypatch.setattr(keyboard._listener, "queue", real_queue)
+        monkeypatch.setattr(keyboard._listener, "start_if_necessary", lambda: None)
+        monkeypatch.setattr(gh._win_hooks, "ensure_hooks_alive", lambda **kw: True)
+        monkeypatch.setattr(wh._user32, "CallNextHookEx", lambda *a: 0)
+
+        def fake_hook_get_cursor_pos(pt_ptr):
+            pt = pt_ptr._obj
+            pt.x, pt.y = cursor_pos_ref[0]
+            return 1
+
+        monkeypatch.setattr(wh._user32, "GetCursorPos", fake_hook_get_cursor_pos)
+
+        wfp_queries: list[tuple[int, int]] = []
+        own_pid = os.getpid()
+
+        class _FakeCursorUser32:
+            def GetCursorPos(self, pt_ptr):
+                pt = pt_ptr._obj
+                pt.x, pt.y = cursor_pos_ref[0]
+                return 1
+
+            def WindowFromPoint(self, pt):
+                pos = (int(pt.x), int(pt.y))
+                wfp_queries.append(pos)
+                for x1, y1, x2, y2 in own_window_rects:
+                    if x1 <= pos[0] < x2 and y1 <= pos[1] < y2:
+                        return 0x1001
+                return 0x2002
+
+            def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+                pid_ptr._obj.value = own_pid if hwnd == 0x1001 else own_pid + 7777
+                return 1
+
+        monkeypatch.setattr(gh, "_get_cursor_user32", lambda: _FakeCursorUser32())
+
+        handler = wh._make_keyboard_hook_handler(keyboard._listener.direct_callback)
+
+        def drain_queue() -> list[object]:
+            processed = []
+            while not real_queue.empty():
+                ev = real_queue.get_nowait()
+                keyboard._listener.pre_process_event(ev)
+                real_queue.task_done()
+                processed.append(ev)
+            return processed
+
+        return wh, gh, keyboard, handler, real_queue, drain_queue, wfp_queries
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_async_queue_uses_press_time_cursor_pos_not_moved_cursor(self, monkeypatch):
+        """Blocker 1: pressing Space outside Colorink then moving cursor into Colorink
+        before the keyboard queue drains must NOT fire toggleLabKey; hook thread must
+        never call WindowFromPoint."""
+        clock = [100.0]
+        cursor_pos = [(100, 100)]  # Outside Colorink (CSP canvas)
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, wfp_queries = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+
+            # 1. Press Space while cursor is on CSP canvas (100, 100).
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            assert real_queue.qsize() == 1
+            # Low-level hook must NOT invoke WindowFromPoint (only non-blocking GetCursorPos).
+            assert wfp_queries == []
+
+            # 2. Cursor sweeps into Colorink (500, 500) BEFORE listener queue consumes event.
+            cursor_pos[0] = (500, 500)
+            processed = drain_queue()
+            assert len(processed) == 1
+            assert processed[0]._colorink_cursor_pos == (100, 100)
+            assert wfp_queries == [(100, 100)]
+            assert emitted == []
+            assert gh._get_current_keyboard_event() is None
+
+            # Release Space.
+            clock[0] = 100.1
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 3. Press Space while cursor is INSIDE Colorink (500, 500), then move out before drain.
+            clock[0] = 100.2
+            cursor_pos[0] = (500, 500)
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            cursor_pos[0] = (100, 100)
+            drain_queue()
+            assert wfp_queries[-1] == (500, 500)
+            assert emitted == ["toggleLabKey"]
+            assert gh._get_current_keyboard_event() is None
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    @pytest.mark.parametrize("is_injected", [False, True])
+    def test_hover_hotkey_filters_repeats_while_non_hover_preserves_repeats(
+        self, monkeypatch, is_injected
+    ):
+        """Blocker 2: colorUndoKey (F8) keeps OS auto-repeat; toggleLabKey (Space)
+        fires once per press (physical & injected), resets on KEY_UP, self-heals >1.25s,
+        and held Ctrl repeats do not break Ctrl+Shift+1 chords."""
+        clock = [200.0]
+        cursor_pos = [(500, 500)]  # Inside Colorink
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(
+            wh._user32,
+            "GetAsyncKeyState",
+            lambda vk: 0x8000 if vk in (0xA2, 0xA0, 0x10) else 0,
+        )
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "F8")
+            gh.bind_hotkey("toggleLabKey", "Space")
+            gh.bind_hotkey("pickKey", "Ctrl+Shift+1")
+
+            flags = wh.LLKHF_INJECTED if is_injected else 0
+            f8 = wh._KBDLLHOOKSTRUCT(vk_code=0x77, scan_code=66, flags=flags, time=0, dwExtraInfo=0)
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=flags, time=0, dwExtraInfo=0)
+
+            # 1. Non-hover colorUndoKey (F8): 3 consecutive WM_KEYDOWN -> fires all 3 times.
+            for t in (200.0, 200.4, 200.45):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+                drain_queue()
+            clock[0] = 200.5
+            handler(0, wh.WM_KEYUP, ctypes.addressof(f8))
+            drain_queue()
+            assert emitted == ["colorUndoKey", "colorUndoKey", "colorUndoKey"]
+
+            # 2. Hover toggleLabKey (Space): 3 consecutive WM_KEYDOWN -> fires only 1 time.
+            emitted.clear()
+            for t in (201.0, 201.4, 202.2):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+                drain_queue()
+            assert emitted == ["toggleLabKey"]
+            if is_injected:
+                assert 57 not in wh._pressed_key_meta
+            else:
+                assert 57 in wh._pressed_key_meta
+
+            # Release & press again -> fires a 2nd time.
+            clock[0] = 202.25
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+            assert (57, is_injected) not in wh._active_down_ts
+
+            clock[0] = 202.30
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            drain_queue()
+            assert emitted == ["toggleLabKey", "toggleLabKey"]
+
+            # Orphaned state (lost KEY_UP) self-heals after >1.25s -> fires a 3rd time.
+            clock[0] = 202.30 + wh._KEY_REPEAT_MAX_GAP_SEC + 0.05
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            drain_queue()
+            assert emitted == ["toggleLabKey", "toggleLabKey", "toggleLabKey"]
+
+            clock[0] += 0.05
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 3. Held Ctrl auto-repeating during Ctrl+Shift+1 chord still triggers normally.
+            emitted.clear()
+            ctrl = wh._KBDLLHOOKSTRUCT(vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0)
+            shift = wh._KBDLLHOOKSTRUCT(vk_code=0xA0, scan_code=42, flags=0, time=0, dwExtraInfo=0)
+            one = wh._KBDLLHOOKSTRUCT(vk_code=0x31, scan_code=2, flags=0, time=0, dwExtraInfo=0)
+
+            clock[0] = 210.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+            drain_queue()
+            for t in (210.5, 210.55, 210.6):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+                drain_queue()
+            clock[0] = 210.65
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(shift))
+            drain_queue()
+            clock[0] = 210.70
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(one))
+            drain_queue()
+            assert emitted == ["pickKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_physical_and_injected_key_repeat_states_are_isolated(self, monkeypatch):
+        """Suggestion 1: driver-injected Space down+up during a held physical Space
+        must not clear physical Space's held state or unmask subsequent repeats."""
+        clock = [300.0]
+        cursor_pos = [(100, 100)]  # Start outside Colorink
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            phys_space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            inj_space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+
+            # 1. Hold physical Space while cursor is outside Colorink.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            ev_phys_1 = drain_queue()[0]
+            assert ev_phys_1._colorink_is_auto_repeat is False
+            assert emitted == []
+
+            # 2. Tablet driver injects synthetic Space down + up while physical Space stays held.
+            clock[0] = 300.2
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_space))
+            drain_queue()
+            clock[0] = 300.25
+            handler(0, wh.WM_KEYUP, ctypes.addressof(inj_space))
+            drain_queue()
+
+            # Physical Space tracking must remain intact despite injected KEY_UP.
+            assert (57, False) in wh._active_down_ts
+            assert (57, True) not in wh._active_down_ts
+            assert 57 in wh._pressed_key_meta
+
+            # 3. Cursor moves over Colorink, then physical Space OS auto-repeat arrives.
+            cursor_pos[0] = (500, 500)
+            clock[0] = 300.5
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            ev_phys_repeat = drain_queue()[0]
+            assert ev_phys_repeat._colorink_is_auto_repeat is True
+            assert emitted == []
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows cursor hit-testing")
+    def test_cursor_over_own_process_boundaries_and_clear_all_hotkeys_survival(self, monkeypatch):
+        """Suggestion 2: verify explicit pos (including negative multi-monitor coords),
+        fail-closed on GetCursorPos/hwnd/pid==0, fail-open on Win32 exception, own
+        main/float/child HWNDs, and context-hook survival across clear_all_hotkeys()."""
+        import os
+        from ctypes import wintypes
+        from core import global_hotkeys as gh
+
+        u32 = gh._get_cursor_user32()
+        assert u32 is not ctypes.windll.user32
+        assert u32.WindowFromPoint.argtypes == [wintypes.POINT]
+        assert u32.WindowFromPoint.restype == wintypes.HWND
+
+        own_pid = os.getpid()
+        get_cursor_calls = 0
+        wfp_points: list[tuple[int, int]] = []
+        get_cursor_ok = [1]
+        target_hwnd = [0x1001]
+        target_tid = [42]
+        target_pid = [own_pid]
+
+        class _FakeUser32:
+            def GetCursorPos(self, pt_ptr):
+                nonlocal get_cursor_calls
+                get_cursor_calls += 1
+                if not get_cursor_ok[0]:
+                    return 0
+                pt = pt_ptr._obj
+                pt.x, pt.y = 100, 200
+                return 1
+
+            def WindowFromPoint(self, pt):
+                wfp_points.append((int(pt.x), int(pt.y)))
+                return target_hwnd[0]
+
+            def GetWindowThreadProcessId(self, _hwnd, pid_ptr):
+                pid_ptr._obj.value = target_pid[0]
+                return target_tid[0]
+
+        monkeypatch.setattr(gh, "_get_cursor_user32", lambda: _FakeUser32())
+
+        # Explicit negative multi-monitor coordinates bypass GetCursorPos and pass exact POINT.
+        assert gh._cursor_over_own_process((-1200, -300)) is True
+        assert get_cursor_calls == 0
+        assert wfp_points[-1] == (-1200, -300)
+
+        # Own-process main window, floating/popup window, and child control HWNDs all return True.
+        for own_hwnd in (0x1001, 0x2002, 0x3003):
+            target_hwnd[0] = own_hwnd
+            target_pid[0] = own_pid
+            target_tid[0] = 77
+            assert gh._cursor_over_own_process((50, 60)) is True
+
+        # Foreign process -> False.
+        target_pid[0] = own_pid + 9999
+        assert gh._cursor_over_own_process((50, 60)) is False
+
+        # Fail-closed: pid == 0 or tid == 0 -> False.
+        target_pid[0] = 0
+        assert gh._cursor_over_own_process((50, 60)) is False
+        target_pid[0] = own_pid
+        target_tid[0] = 0
+        assert gh._cursor_over_own_process((50, 60)) is False
+
+        # Fail-closed: hwnd == 0 -> False.
+        target_tid[0] = 42
+        target_hwnd[0] = 0
+        assert gh._cursor_over_own_process((50, 60)) is False
+
+        # Fail-closed: pos is None and GetCursorPos returns 0 -> False.
+        target_hwnd[0] = 0x1001
+        get_cursor_ok[0] = 0
+        assert gh._cursor_over_own_process(None) is False
+        assert get_cursor_calls == 1
+
+        # Fail-open: unexpected ctypes / Win32 exception -> True.
+        def _boom():
+            raise OSError("simulated Win32 failure")
+
+        monkeypatch.setattr(gh, "_get_cursor_user32", _boom)
+        assert gh._cursor_over_own_process((50, 60)) is True
+
+        # Event context hook must survive keyboard.clear_all_hotkeys() + rebind.
+        clock = [400.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            keyboard.clear_all_hotkeys()
+            gh._bound_hotkeys.clear()
+            gh._bound_hotkey_removers.clear()
+            gh.bind_hotkey("toggleLabKey", "Space")
+
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            # Press outside, move inside before drain -> context still captured -> blocked.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            cursor_pos[0] = (500, 500)
+            drain_queue()
+            assert emitted == []
+
+            # Repeat while inside -> context still sees _colorink_is_auto_repeat -> blocked.
+            clock[0] = 400.4
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            drain_queue()
+            assert emitted == []
+
+            # Release & fresh press inside -> fires once.
+            clock[0] = 400.45
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+            clock[0] = 400.5
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            drain_queue()
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_backlog_canvas_space_hold_then_ctrl_tap_inside_colorink_fires_zero(self, monkeypatch):
+        """Backlog scenario 1: holding Space outside Colorink then tapping Ctrl inside
+        Colorink while events queue up must trigger toggleLabKey 0 times."""
+        clock = [500.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            ctrl = wh._KBDLLHOOKSTRUCT(vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0)
+
+            # Enqueue Space down on external canvas, then move over Colorink and tap Ctrl
+            # before the listener queue drains anything.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            cursor_pos[0] = (500, 500)
+            clock[0] = 500.05
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+            clock[0] = 500.08
+            handler(0, wh.WM_KEYUP, ctypes.addressof(ctrl))
+            assert real_queue.qsize() == 3
+
+            drain_queue()
+            assert emitted == []
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_backlog_ctrl_space_both_queued_before_drain_fires_exactly_once(self, monkeypatch):
+        """Backlog scenario 2: Ctrl down + Space down queued before dequeue for
+        toggleLabKey='Ctrl+Space' must fire exactly once (never twice)."""
+        clock = [510.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Ctrl+Space")
+
+            ctrl = wh._KBDLLHOOKSTRUCT(vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0)
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+
+            # Enqueue both Ctrl down and Space down before draining the queue.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+            clock[0] = 510.02
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            assert real_queue.qsize() == 2
+
+            processed = drain_queue()
+            assert processed[0]._colorink_pressed_snapshot == frozenset({"ctrl"})
+            assert processed[1]._colorink_pressed_snapshot == frozenset({"ctrl", "space"})
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_backlog_fast_space_tap_down_and_up_before_drain_fires_exactly_once(self, monkeypatch):
+        """Backlog scenario 3: fast Space down + up inside Colorink both processed by
+        hook before dequeue (so keyboard._pressed_events is empty) must still fire once."""
+        clock = [520.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 520.02
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+
+            assert real_queue.qsize() == 2
+            assert keyboard._pressed_events == {}
+
+            processed = drain_queue()
+            assert processed[0]._colorink_pressed_snapshot == frozenset({"space"})
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_cursor_pos_capture_failure_sentinel_fails_closed_without_live_fallback(
+        self, monkeypatch
+    ):
+        """Suggestion 1: GetCursorPos failure or exception in WH_KEYBOARD_LL attaches
+        CURSOR_POS_FAILED and rejects toggleLabKey without falling back to live cursor,
+        while synthetic events without _colorink_cursor_pos still fall back."""
+        from keyboard._keyboard_event import KEY_DOWN, KeyboardEvent
+
+        clock = [530.0]
+        cursor_pos = [(500, 500)]  # Live cursor IS inside Colorink
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, wfp_queries = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+
+            # 1. Hook GetCursorPos returns 0 -> CURSOR_POS_FAILED -> fail-closed (no live fallback).
+            monkeypatch.setattr(wh._user32, "GetCursorPos", lambda _pt: 0)
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_fail = drain_queue()[0]
+            assert ev_fail._colorink_cursor_pos is wh.CURSOR_POS_FAILED
+            assert wfp_queries == []
+            assert emitted == []
+
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 2. Hook GetCursorPos raises -> CURSOR_POS_FAILED -> fail-closed.
+            def _raise_cursor(_pt):
+                raise OSError("hook GetCursorPos boom")
+
+            monkeypatch.setattr(wh._user32, "GetCursorPos", _raise_cursor)
+            clock[0] = 530.1
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_exc = drain_queue()[0]
+            assert ev_exc._colorink_cursor_pos is wh.CURSOR_POS_FAILED
+            assert wfp_queries == []
+            assert emitted == []
+
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 3. Synthetic KeyboardEvent without _colorink_cursor_pos (None) keeps live fallback.
+            synthetic_ev = KeyboardEvent(KEY_DOWN, scan_code=57, name="space")
+            keyboard._listener.pre_process_event(synthetic_ev)
+            assert wfp_queries == [(500, 500)]
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_prune_stale_injected_key_cleans_keyboard_pressed_events_safely(self, monkeypatch):
+        """Suggestion 2: expired injected keys clean keyboard._pressed_events when no
+        physical key with the same scan code is held, and preserve it when held."""
+        clock = [540.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        try:
+            wh.reset_input_state()
+            inj_space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            phys_space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # Case 1: Injected Space down with lost KEY_UP -> pruned from both tables after >1.25s.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_space))
+            drain_queue()
+            assert (57, True) in wh._active_down_ts
+            assert 57 in keyboard._pressed_events
+
+            pruned = wh.prune_stale_pressed_keys(
+                current_scan_code=30,
+                now=540.0 + wh._KEY_REPEAT_MAX_GAP_SEC + 0.5,
+                get_async_key_state=lambda _vk: 0,
+            )
+            assert 57 in pruned
+            assert (57, True) not in wh._active_down_ts
+            assert (57, True) not in wh._active_down_keys
+            assert 57 not in keyboard._pressed_events
+
+            # Case 2: Physical Space is also held -> stale injected key pruned from
+            # _active_down_ts, but keyboard._pressed_events[57] is preserved.
+            wh.reset_input_state()
+            clock[0] = 550.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_space))
+            drain_queue()
+            assert (57, False) in wh._active_down_ts
+            assert (57, True) in wh._active_down_ts
+            assert 57 in keyboard._pressed_events
+
+            pruned_held = wh.prune_stale_pressed_keys(
+                current_scan_code=30,
+                now=550.0 + wh._KEY_REPEAT_MAX_GAP_SEC + 0.5,
+                get_async_key_state=lambda vk: 0x8000 if vk == 0x20 else 0,
+            )
+            assert 57 not in pruned_held
+            assert (57, True) not in wh._active_down_ts
+            assert (57, False) in wh._active_down_ts
+            assert 57 in keyboard._pressed_events
+        finally:
+            wh.reset_input_state()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_rebind_preserves_held_key_repeat_state_while_reset_input_state_clears_it(
+        self, monkeypatch
+    ):
+        """Suggestion 3: unbind_all()/clear_all_hotkeys() + rebind during a held Space
+        must not wipe _active_down_ts/_active_down_keys so repeats stay suppressed;
+        reset_input_state() (sleep recovery) still clears all held state."""
+        clock = [560.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh, "prune_stale_pressed_keys", lambda *a, **kw: [])
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            # Hold Space outside Colorink.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            drain_queue()
+            assert (57, False) in wh._active_down_ts
+            assert (57, False) in wh._active_down_keys
+            assert emitted == []
+
+            # Ordinary hotkey clear & rebind while Space is still held.
+            gh.unbind_all()
+            keyboard.clear_all_hotkeys()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            assert (57, False) in wh._active_down_ts
+            assert (57, False) in wh._active_down_keys
+
+            # Cursor enters Colorink and Space OS auto-repeat arrives -> still suppressed.
+            cursor_pos[0] = (500, 500)
+            clock[0] = 560.4
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_rep = drain_queue()[0]
+            assert ev_rep._colorink_is_auto_repeat is True
+            assert emitted == []
+
+            # Sleep/lock recovery resets held state; next Space press inside Colorink fires.
+            gh.reset_input_state()
+            assert wh._active_down_ts == {}
+            assert wh._active_down_keys == {}
+
+            clock[0] = 560.5
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_fresh = drain_queue()[0]
+            assert ev_fresh._colorink_is_auto_repeat is False
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_dropped_injected_keyup_auto_prunes_on_next_physical_key(self, monkeypatch):
+        """3rd-review Blocker 1 E2E: an injected key that drops KEY_UP must be
+        automatically pruned by the real hook entry on a subsequent physical key
+        press (no manual prune_stale_pressed_keys call), so F8 keeps firing."""
+        clock = [600.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh._user32, "GetAsyncKeyState", lambda _vk: 0)
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "F8")
+
+            inj_space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            f8 = wh._KBDLLHOOKSTRUCT(vk_code=0x77, scan_code=66, flags=0, time=0, dwExtraInfo=0)
+
+            # Injected Space KEY_DOWN with NO KEY_UP (physical _pressed_key_meta stays empty).
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_space))
+            drain_queue()
+            assert wh._pressed_key_meta == {}
+            assert (57, True) in wh._active_down_ts
+            assert 57 in keyboard._pressed_events
+
+            # At +2.0s and +3.0s, press physical F8 via real hook entry (no manual prune).
+            for t in (602.0, 603.0):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+                drain_queue()
+                clock[0] = t + 0.05
+                handler(0, wh.WM_KEYUP, ctypes.addressof(f8))
+                drain_queue()
+
+            assert emitted == ["colorUndoKey", "colorUndoKey"]
+            assert (57, True) not in wh._active_down_ts
+            assert (57, True) not in wh._active_down_keys
+            assert 57 not in wh._active_injected_vk
+            assert 57 not in keyboard._pressed_events
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_held_injected_ctrl_1_5s_plus_physical_shift_space_does_not_misfire(
+        self, monkeypatch
+    ):
+        """3rd-review Blocker 2 E2E: holding an injected Ctrl for 1.5s without repeats
+        must NOT be prematurely dropped from snapshot state when physical Shift+Space
+        is pressed, and GetAsyncKeyState exceptions must conservatively keep all tables."""
+        clock = [700.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+
+        os_down_vks = {0xA2, 0x11}
+        raise_async = [False]
+
+        def fake_async_state(vk):
+            if raise_async[0]:
+                raise OSError("simulated GetAsyncKeyState failure")
+            return 0x8000 if vk in os_down_vks else 0
+
+        monkeypatch.setattr(wh._user32, "GetAsyncKeyState", fake_async_state)
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Shift+Space")
+
+            inj_ctrl = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA2, scan_code=29, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            phys_shift = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA0, scan_code=42, flags=0, time=0, dwExtraInfo=0
+            )
+            phys_space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # t=0.0s: driver injects Ctrl KEY_DOWN (no repeats).
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_ctrl))
+            drain_queue()
+
+            # t=1.0s: user holds physical Shift.
+            os_down_vks.update({0xA0, 0x10})
+            clock[0] = 701.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_shift))
+            drain_queue()
+
+            # t=1.5s: user presses physical Space inside Colorink -> Ctrl must stay in snapshot!
+            clock[0] = 701.5
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            ev_space = drain_queue()[0]
+            assert ev_space._colorink_pressed_snapshot == frozenset({"ctrl", "shift", "space"})
+            assert emitted == []
+            assert (29, True) in wh._active_down_ts
+            assert (29, True) in wh._active_down_keys
+            assert 29 in wh._active_injected_vk
+            assert 29 in keyboard._pressed_events
+
+            # Release Space, then verify GetAsyncKeyState exception keeps all 4 tables intact.
+            clock[0] = 701.55
+            handler(0, wh.WM_KEYUP, ctypes.addressof(phys_space))
+            drain_queue()
+
+            raise_async[0] = True
+            clock[0] = 702.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            ev_space_exc = drain_queue()[0]
+            assert ev_space_exc._colorink_pressed_snapshot == frozenset({"ctrl", "shift", "space"})
+            assert emitted == []
+            assert (29, True) in wh._active_down_ts
+            assert (29, True) in wh._active_down_keys
+            assert 29 in wh._active_injected_vk
+            assert 29 in keyboard._pressed_events
+
+            # Restore GetAsyncKeyState, release Space & injected Ctrl -> Shift+Space fires once.
+            raise_async[0] = False
+            clock[0] = 702.05
+            handler(0, wh.WM_KEYUP, ctypes.addressof(phys_space))
+            drain_queue()
+
+            os_down_vks.difference_update({0xA2, 0x11})
+            clock[0] = 702.1
+            handler(0, wh.WM_KEYUP, ctypes.addressof(inj_ctrl))
+            drain_queue()
+
+            clock[0] = 702.2
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_space))
+            ev_after = drain_queue()[0]
+            assert ev_after._colorink_pressed_snapshot == frozenset({"shift", "space"})
+            assert emitted == ["toggleLabKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_rebind_and_reset_isolate_previously_queued_events(self, monkeypatch):
+        """3rd-review Suggestion E2E:
+        - 3a: Events queued before hotkey rebind (both hover and non-hover) must not
+          trigger the newly bound hotkey; subsequent new presses fire normally.
+        - 3b: Events queued before reset_input_state() are dropped on dequeue;
+          subsequent new presses still fire on existing bindings because _event_seq
+          never resets to 0."""
+        clock = [800.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh._user32, "GetAsyncKeyState", lambda _vk: 0)
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            # ── 3a (hover): bound to 'M', Space queued, rebound to 'Space' -> old=0, new=1 ──
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "M")
+
+            space = wh._KBDLLHOOKSTRUCT(vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0)
+            f8 = wh._KBDLLHOOKSTRUCT(vk_code=0x77, scan_code=66, flags=0, time=0, dwExtraInfo=0)
+
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 800.02
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            assert real_queue.qsize() == 2
+
+            gh.unbind_all()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            drain_queue()
+            assert emitted == []
+
+            clock[0] = 800.05
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 800.07
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+            assert emitted == ["toggleLabKey"]
+
+            # ── 3a (non-hover): bound to 'M', F8 queued, rebound to 'F8' -> old=0, new=1 ──
+            emitted.clear()
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "M")
+
+            clock[0] = 801.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            assert real_queue.qsize() == 1
+
+            gh.unbind_all()
+            gh.bind_hotkey("colorUndoKey", "F8")
+            drain_queue()
+            assert emitted == []
+
+            clock[0] = 801.05
+            handler(0, wh.WM_KEYUP, ctypes.addressof(f8))
+            drain_queue()
+            clock[0] = 801.10
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            drain_queue()
+            assert emitted == ["colorUndoKey"]
+
+            # ── 3b (reset): Space & F8 queued before reset_input_state() -> old=0, new=1 ──
+            emitted.clear()
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            gh.bind_hotkey("colorUndoKey", "F8")
+
+            clock[0] = 802.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 802.01
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            clock[0] = 802.02
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            assert real_queue.qsize() == 3
+
+            seq_before_reset = wh.current_event_seq()
+            epoch_before_reset = wh.current_reset_epoch()
+            gh.reset_input_state()
+            assert wh.current_event_seq() == seq_before_reset
+            assert wh.current_reset_epoch() == epoch_before_reset + 1
+
+            drain_queue()
+            assert emitted == []
+
+            # New presses after reset still trigger existing bindings.
+            clock[0] = 802.1
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 802.12
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+            clock[0] = 802.15
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            drain_queue()
+            assert emitted == ["toggleLabKey", "colorUndoKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_physical_ctrl_lost_up_after_same_sc_injected_cycle_cleans_snapshot(
+        self, monkeypatch
+    ):
+        """4th-review Issue 1: physical Ctrl held -> same-sc injected Ctrl down+up
+        (which removes sc from keyboard._pressed_events) -> physical Ctrl drops KEY_UP
+        -> OS reports Ctrl UP -> pressing Space at +2s and +4s must prune stale physical
+        Ctrl from _pressed_key_meta so Space does NOT misfire Ctrl+Space."""
+        clock = [900.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+
+        os_down_vks: set[int] = {0xA2, 0x11}
+        monkeypatch.setattr(
+            wh._user32,
+            "GetAsyncKeyState",
+            lambda vk: 0x8000 if vk in os_down_vks else 0,
+        )
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("toggleLabKey", "Space")
+            gh.bind_hotkey("toggleLabLocalKey", "Ctrl+Space")
+
+            phys_ctrl = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0
+            )
+            inj_ctrl = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA2, scan_code=29, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # 1. Hold physical Ctrl.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_ctrl))
+            drain_queue()
+            assert 29 in wh._pressed_key_meta
+
+            # 2. Same-scan-code injected Ctrl down + up removes 29 from keyboard._pressed_events,
+            # while physical Ctrl loses its KEY_UP and remains in _pressed_key_meta.
+            clock[0] = 900.05
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_ctrl))
+            drain_queue()
+            clock[0] = 900.08
+            handler(0, wh.WM_KEYUP, ctypes.addressof(inj_ctrl))
+            drain_queue()
+            assert 29 not in keyboard._pressed_events
+            assert 29 in wh._pressed_key_meta
+
+            # 3. OS now reports physical Ctrl is UP; press Space at +2s and +4s.
+            os_down_vks.clear()
+            for t in (902.0, 904.0):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+                ev = drain_queue()[0]
+                assert ev._colorink_pressed_snapshot == frozenset({"space"})
+                clock[0] = t + 0.05
+                handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+                drain_queue()
+
+            assert emitted == ["toggleLabKey", "toggleLabKey"]
+            assert 29 not in wh._pressed_key_meta
+            assert (29, False) not in wh._active_down_ts
+            assert (29, False) not in wh._active_down_keys
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_normal_hotkey_f8_with_backlogged_space_tap_fires_once(self, monkeypatch):
+        """4th-review Issue 2: fast Space down+up followed by F8 down all queued before
+        dequeue must trigger colorUndoKey (F8) exactly 1 time, never 2 times."""
+        clock = [910.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(wh._user32, "GetAsyncKeyState", lambda _vk: 0)
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "F8")
+
+            space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0
+            )
+            f8 = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x77, scan_code=66, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # Enqueue Space down, Space up, and F8 down before draining the queue.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            clock[0] = 910.02
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            clock[0] = 910.04
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            assert real_queue.qsize() == 3
+
+            drain_queue()
+            assert emitted == ["colorUndoKey"]
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_physical_prune_boundaries_held_exception_and_injected_layer_protection(
+        self, monkeypatch
+    ):
+        """4th-review Issue 1 boundaries:
+        - Truly held physical Ctrl (>2s, GetAsyncKeyState=0x8000) is preserved.
+        - GetAsyncKeyState exception conservatively preserves physical Ctrl.
+        - When stale physical Ctrl is pruned while a live same-sc injected Ctrl exists,
+          only the physical layer is removed; injected layer & keyboard._pressed_events
+          remain intact."""
+        clock = [920.0]
+        cursor_pos = [(500, 500)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+
+        os_down_vks: set[int] = {0xA2, 0x11}
+        raise_async = [False]
+
+        def fake_async_state(vk):
+            if raise_async[0]:
+                raise OSError("simulated GetAsyncKeyState failure")
+            return 0x8000 if vk in os_down_vks else 0
+
+        monkeypatch.setattr(wh._user32, "GetAsyncKeyState", fake_async_state)
+        try:
+            wh.reset_input_state()
+            phys_ctrl = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0
+            )
+            inj_ctrl = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA2, scan_code=29, flags=wh.LLKHF_INJECTED, time=0, dwExtraInfo=0
+            )
+            space = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x20, scan_code=57, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # 1. Truly held physical Ctrl (>2s) is preserved when Space is pressed.
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(phys_ctrl))
+            drain_queue()
+            clock[0] = 922.5
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_held = drain_queue()[0]
+            assert ev_held._colorink_pressed_snapshot == frozenset({"ctrl", "space"})
+            assert 29 in wh._pressed_key_meta
+            assert (29, False) in wh._active_down_ts
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 2. GetAsyncKeyState raising an exception conservatively keeps physical Ctrl.
+            os_down_vks.clear()
+            raise_async[0] = True
+            clock[0] = 925.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_exc = drain_queue()[0]
+            assert ev_exc._colorink_pressed_snapshot == frozenset({"ctrl", "space"})
+            assert 29 in wh._pressed_key_meta
+            assert (29, False) in wh._active_down_ts
+            handler(0, wh.WM_KEYUP, ctypes.addressof(space))
+            drain_queue()
+
+            # 3. Stale physical Ctrl pruned while a fresh same-sc injected Ctrl is live:
+            #    physical layer is removed, injected layer & keyboard._pressed_events stay.
+            raise_async[0] = False
+            clock[0] = 926.95  # Fresh (<0.15s before Space at 927.0)
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(inj_ctrl))
+            drain_queue()
+
+            clock[0] = 927.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(space))
+            ev_prot = drain_queue()[0]
+            assert ev_prot._colorink_pressed_snapshot == frozenset({"ctrl", "space"})
+            assert 29 not in wh._pressed_key_meta
+            assert (29, False) not in wh._active_down_ts
+            assert (29, False) not in wh._active_down_keys
+            assert (29, True) in wh._active_down_ts
+            assert (29, True) in wh._active_down_keys
+            assert 29 in wh._active_injected_vk
+            assert 29 in keyboard._pressed_events
+        finally:
+            wh.reset_input_state()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_normal_hotkey_boundaries_repeats_chords_extra_mods_and_fail_open(
+        self, monkeypatch
+    ):
+        """4th-review Issue 2 boundaries:
+        - F8 auto-repeat fires all 3 times through real hook + queue.
+        - Normal chord Ctrl+Z fires on Ctrl+Z, does not fire on Ctrl+Shift+Z, and
+          F8 does not fire on Ctrl+F8 (exact match consistent with keyboard.add_hotkey).
+        - Synthetic events without _colorink_pressed_snapshot fail open.
+        - Multi-step or exotic bindings skip snapshot validation safely."""
+        from keyboard._keyboard_event import KEY_DOWN, KEY_UP, KeyboardEvent
+
+        clock = [940.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(
+            wh._user32,
+            "GetAsyncKeyState",
+            lambda vk: 0x8000 if vk in (0xA2, 0xA0, 0x10) else 0,
+        )
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "F8")
+            gh.bind_hotkey("colorRedoKey", "Ctrl+Z")
+
+            f8 = wh._KBDLLHOOKSTRUCT(vk_code=0x77, scan_code=66, flags=0, time=0, dwExtraInfo=0)
+            ctrl = wh._KBDLLHOOKSTRUCT(vk_code=0xA2, scan_code=29, flags=0, time=0, dwExtraInfo=0)
+            shift = wh._KBDLLHOOKSTRUCT(vk_code=0xA0, scan_code=42, flags=0, time=0, dwExtraInfo=0)
+            z_key = wh._KBDLLHOOKSTRUCT(vk_code=0x5A, scan_code=44, flags=0, time=0, dwExtraInfo=0)
+
+            # 1. F8 auto-repeat fires 3 times.
+            for t in (940.0, 940.4, 940.45):
+                clock[0] = t
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+                drain_queue()
+            clock[0] = 940.5
+            handler(0, wh.WM_KEYUP, ctypes.addressof(f8))
+            drain_queue()
+            assert emitted == ["colorUndoKey", "colorUndoKey", "colorUndoKey"]
+
+            # 2. Ctrl+F8 does NOT fire F8 (even if Ctrl releases before F8 dequeues).
+            emitted.clear()
+            clock[0] = 941.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+            clock[0] = 941.02
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(f8))
+            clock[0] = 941.04
+            handler(0, wh.WM_KEYUP, ctypes.addressof(ctrl))
+            drain_queue()
+            assert emitted == []
+            clock[0] = 941.06
+            handler(0, wh.WM_KEYUP, ctypes.addressof(f8))
+            drain_queue()
+
+            # 3. Ctrl+Z fires colorRedoKey, while Ctrl+Shift+Z does NOT.
+            clock[0] = 942.0
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(ctrl))
+            drain_queue()
+            clock[0] = 942.02
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(z_key))
+            drain_queue()
+            assert emitted == ["colorRedoKey"]
+            clock[0] = 942.04
+            handler(0, wh.WM_KEYUP, ctypes.addressof(z_key))
+            drain_queue()
+
+            clock[0] = 942.10
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(shift))
+            drain_queue()
+            clock[0] = 942.12
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(z_key))
+            drain_queue()
+            assert emitted == ["colorRedoKey"]
+            handler(0, wh.WM_KEYUP, ctypes.addressof(z_key))
+            handler(0, wh.WM_KEYUP, ctypes.addressof(shift))
+            handler(0, wh.WM_KEYUP, ctypes.addressof(ctrl))
+            drain_queue()
+
+            # 4. Synthetic event without _colorink_pressed_snapshot fails open.
+            emitted.clear()
+            syn_f8_down = KeyboardEvent(KEY_DOWN, scan_code=66, name="f8")
+            syn_f8_up = KeyboardEvent(KEY_UP, scan_code=66, name="f8")
+            keyboard._listener.direct_callback(syn_f8_down)
+            drain_queue()
+            keyboard._listener.direct_callback(syn_f8_up)
+            drain_queue()
+            assert emitted == ["colorUndoKey"]
+
+            # 5. Unreliable / special bindings (multi-step sequence & exotic key) skip guard.
+            assert gh._parse_reliable_normal_chord("Ctrl+A, B", "ctrl+a, b") is None
+            assert gh._parse_reliable_normal_chord("Volume Up", "volume up") is None
+            assert gh._parse_reliable_normal_chord(",", ",") == frozenset({","})
+            assert gh._parse_reliable_normal_chord("Ctrl+,", "ctrl+,") == frozenset({"ctrl", ","})
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows keyboard hook pipeline")
+    def test_e2e_normal_hotkey_plus_minus_symbols_and_keypad_plus_compat(self, monkeypatch):
+        """5th-review patch: normal hotkeys bound to +/-/= and aliases must not be
+        false-rejected when Shift/main-keyboard produces '_' or '=' in the snapshot."""
+        clock = [960.0]
+        cursor_pos = [(100, 100)]
+        own_rects = [(400, 400, 700, 700)]
+        wh, gh, keyboard, handler, _real_queue, drain_queue, _wfp = (
+            self._make_real_keyboard_pipeline(
+                monkeypatch, cursor_pos_ref=cursor_pos, own_window_rects=own_rects
+            )
+        )
+        monkeypatch.setattr(wh.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(
+            wh._user32,
+            "GetAsyncKeyState",
+            lambda vk: 0x8000 if vk in (0xA0, 0x10) else 0,
+        )
+
+        emitted: list[str] = []
+        sig = gh.get_hotkey_signals().triggered
+        sig.connect(emitted.append)
+        saved_bound = dict(gh._bound_hotkeys)
+        saved_removers = dict(gh._bound_hotkey_removers)
+        saved_hover = dict(gh._bound_hover_hotkeys)
+        try:
+            left_shift = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xA0, scan_code=42, flags=0, time=0, dwExtraInfo=0
+            )
+            main_minus = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xBD, scan_code=12, flags=0, time=0, dwExtraInfo=0
+            )
+            main_equal_plus = wh._KBDLLHOOKSTRUCT(
+                vk_code=0xBB, scan_code=13, flags=0, time=0, dwExtraInfo=0
+            )
+            keypad_plus = wh._KBDLLHOOKSTRUCT(
+                vk_code=0x6B, scan_code=78, flags=0, time=0, dwExtraInfo=0
+            )
+
+            # 1. Normal hotkey 'Shift+-': left Shift + main keyboard VK 0xBD (sc 12) -> fires 1x.
+            gh.unbind_all()
+            wh.reset_input_state()
+            gh.bind_hotkey("colorUndoKey", "Shift+-")
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(left_shift))
+            drain_queue()
+            clock[0] = 960.02
+            handler(0, wh.WM_KEYDOWN, ctypes.addressof(main_minus))
+            ev_minus = drain_queue()[0]
+            assert ev_minus._colorink_canonical_key == "_"
+            handler(0, wh.WM_KEYUP, ctypes.addressof(main_minus))
+            handler(0, wh.WM_KEYUP, ctypes.addressof(left_shift))
+            drain_queue()
+            assert emitted == ["colorUndoKey"]
+
+            # 2. Normal hotkeys '+' and 'plus': main keyboard VK 0xBB (sc 13, snap '=') -> 1x each.
+            for spec in ("+", "plus"):
+                emitted.clear()
+                gh.unbind_all()
+                wh.reset_input_state()
+                gh.bind_hotkey("colorRedoKey", spec)
+                clock[0] += 0.1
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(main_equal_plus))
+                ev_eq = drain_queue()[0]
+                assert ev_eq._colorink_canonical_key == "="
+                handler(0, wh.WM_KEYUP, ctypes.addressof(main_equal_plus))
+                drain_queue()
+                assert emitted == ["colorRedoKey"], f"Expected {spec!r} to trigger once"
+
+            # 3. Control: keypad '+' (VK 0x6B, sc 78) on '+' and 'plus' -> fires 1x each.
+            for spec in ("+", "plus"):
+                emitted.clear()
+                gh.unbind_all()
+                wh.reset_input_state()
+                gh.bind_hotkey("colorRedoKey", spec)
+                clock[0] += 0.1
+                handler(0, wh.WM_KEYDOWN, ctypes.addressof(keypad_plus))
+                drain_queue()
+                handler(0, wh.WM_KEYUP, ctypes.addressof(keypad_plus))
+                drain_queue()
+                assert emitted == ["colorRedoKey"], f"Expected keypad + on {spec!r} to trigger once"
+
+            # 4. All unreliable symbol/alias bindings bypass snapshot guard (return None).
+            for raw in (
+                "+",
+                "plus",
+                "Shift++",
+                "Shift + +",
+                "Ctrl++",
+                "Shift+-",
+                "-",
+                "minus",
+                "=",
+                "equal",
+            ):
+                assert gh._parse_reliable_normal_chord(raw, raw.lower().strip()) is None
+        finally:
+            try:
+                sig.disconnect(emitted.append)
+            except Exception:
+                pass
+            gh.unbind_all()
+            wh.reset_input_state()
+            keyboard._hotkeys.clear()
+            gh._bound_hotkeys.update(saved_bound)
+            gh._bound_hotkey_removers.update(saved_removers)
+            gh._bound_hover_hotkeys.update(saved_hover)
+
 
 # ── 2. 64-bit ctypes prototypes, "sai" match, StylusFocusGuard ──────────────
 

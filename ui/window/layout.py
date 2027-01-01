@@ -1948,7 +1948,16 @@ class LayoutMixin:
 
     def _maybe_handle_local_view_key(self, event) -> bool:
         """Handle local tab-switch and local LAB-toggle keyboard shortcuts."""
-        return self._maybe_handle_local_view_hotkey_str(parse_key_event(event))
+        pressed = parse_key_event(event)
+        if not (self._matches_cfg_hotkey("toggleLabKey", pressed)
+                or self._matches_cfg_hotkey("toggleLabLocalKey", pressed)):
+            return False
+        focus_widget = QApplication.focusWidget()
+        if isinstance(focus_widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return False
+        if event.isAutoRepeat():
+            return True
+        return self._maybe_handle_local_view_hotkey_str(pressed)
 
     def _handle_win_sys_space_message(self, msg_id: int, wparam: int, lparam: int) -> bool:
         """Handle focused Windows Alt+Space combos for local hover shortcuts.
