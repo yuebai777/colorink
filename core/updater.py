@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 # Bump this when shipping a new release. Must match the Windows file version
 # major.minor.patch (trailing build component is ignored for comparison).
-APP_VERSION = "1.9.20"
+APP_VERSION = "1.9.21"
 
 # Marker written by the Inno Setup installer into {app} so the running build
 # knows it was installed via the wizard and remembers its install scope
