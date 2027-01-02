@@ -60,7 +60,6 @@ def _strip_dist(dist_dir: str):
         'qtuiotouchplugin.dll',
     }
     unused_path_parts = (
-        os.sep + 'numpy' + os.sep + 'random' + os.sep,
         os.sep + 'numpy' + os.sep + 'fft' + os.sep,
         os.sep + 'numpy' + os.sep + '_core' + os.sep + '_multiarray_tests.',
     )
