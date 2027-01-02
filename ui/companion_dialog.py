@@ -11,7 +11,8 @@ from collections.abc import Callable
 import threading
 import time
 
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
+from PyQt6 import sip
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QCursor, QImage
 from PyQt6.QtWidgets import (
     QApplication,
@@ -26,6 +27,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import i18n
+from ui.dialog_job import DialogJob
 from core.foreground import (
     find_csp_companion_qr_window,
     get_widget_screen_rect,
@@ -66,7 +68,6 @@ def _build_companion_dialog_qss(tokens: dict[str, str]) -> str:
         QLabel {{
             color: {tokens["text"]};
             background: transparent;
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
             font-size: 12px;
         }}
         QLabel#CompanionSeparator {{
@@ -127,7 +128,6 @@ def _build_companion_dialog_qss(tokens: dict[str, str]) -> str:
         QCheckBox#CompanionSuppressCheck {{
             color: {tokens["muted"]};
             background: transparent;
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
             font-size: 11px;
             spacing: 6px;
         }}
@@ -251,6 +251,31 @@ def _qimage_to_pil(qimg: QImage):
     return Image.frombytes("RGBA", (w, h), raw, "raw", "RGBA", stride, 1).convert("RGB")
 
 
+def _restore_scan(state, dialog):
+    pending = state.pop('restore_pending', None)
+    if pending is not None:
+        restore, snapshot = pending
+        host = getattr(restore, '__self__', None)
+        if isinstance(host, QObject) and sip.isdeleted(host):
+            return  # parent destruction is already tearing down the host
+        restore(snapshot, dialog)
+
+
+class _ScanCleanup(QObject):
+    """Keep scan recovery alive across GC preceding DeferredDelete."""
+    def __init__(self, state):
+        super().__init__(QApplication.instance())
+        self.state = state
+
+    @pyqtSlot()
+    def finish(self):
+        state, self.state = self.state, None
+        self.deleteLater()
+        state['closed'] = True
+        state['scanning'] = False
+        _restore_scan(state, None)
+
+
 def create_companion_dialog(
     parent: QWidget | None = None,
     *,
@@ -259,7 +284,7 @@ def create_companion_dialog(
     auto_prompt_enabled: bool = True,
     on_auto_prompt_changed_cb: Callable[[bool], None] | None = None,
     hide_for_scan_cb: Callable[[QDialog], object] | None = None,
-    restore_after_scan_cb: Callable[[object, QDialog], None] | None = None,
+    restore_after_scan_cb: Callable[[object, QDialog | None], None] | None = None,
     find_qr_window_cb: Callable[[], tuple[int, tuple[int, int, int, int]] | None] | None = None,
     sync_overlap_cb: Callable[[tuple[int, int, int, int] | None], None] | None = None,
     on_connected_cb: Callable[[], None] | None = None,
@@ -293,7 +318,7 @@ def create_companion_dialog(
 
     if reconnect_mode:
         guide_text = i18n.tr(
-            "<b style='font-size:13px;'>🔗 CSP 智能手机连接已断开，请重新连接</b>"
+            "<b style='font-size:13px;'>CSP 智能手机连接已断开，请重新连接</b>"
         )
         step1_html = i18n.tr(
             "在 <b>CLIP STUDIO PAINT</b> 顶部点击菜单 <b>文件 → 连接智能手机</b>"
@@ -315,7 +340,7 @@ def create_companion_dialog(
         )
     else:
         guide_text = i18n.tr(
-            "<b style='font-size:13px;'>🔗 CSP 智能手机连接 — 操作步骤</b>"
+            "<b style='font-size:13px;'>CSP 智能手机连接 — 操作步骤</b>"
         )
         s1 = i18n.tr("打开 <b>CLIP STUDIO PAINT</b>")
         s2 = i18n.tr("点击菜单 <b>文件 → 连接智能手机</b>")
@@ -387,10 +412,10 @@ def create_companion_dialog(
     btn_layout = QHBoxLayout()
     btn_layout.setSpacing(8)
 
-    scan_btn = QPushButton(i18n.tr("📷 自动扫描二维码"))
+    scan_btn = QPushButton(i18n.tr("自动扫描二维码"))
     scan_btn.setToolTip(i18n.tr("直接抓取 CSP 二维码窗口或临时隐藏软件截屏搜索"))
 
-    paste_btn = QPushButton(i18n.tr("📋 剪贴板导入"))
+    paste_btn = QPushButton(i18n.tr("剪贴板导入"))
     paste_btn.setToolTip(i18n.tr("从剪贴板读取二维码截图或连接 URL"))
 
     connect_btn = QPushButton(i18n.tr("连接"))
@@ -421,6 +446,15 @@ def create_companion_dialog(
     }
     instance = CSPCompanionSync()
     bridge = _CompanionConnectBridge(dlg)
+    scanner = DialogJob(dlg, 'companion.scan')
+
+    def restore_scan():
+        _restore_scan(state, None if state['closed'] else dlg)
+
+    def cancel_scan():
+        scanner.cancel()
+        state['scanning'] = False
+        restore_scan()
     qr_finder = find_qr_window_cb or find_csp_companion_qr_window
 
     setattr(dlg, "result_ok", False)
@@ -437,16 +471,16 @@ def create_companion_dialog(
             d.hide()
         return was_vis
 
-    def _default_restore(snap: object, d: QDialog) -> None:
-        if snap and _is_alive():
+    def _default_restore(snap: object, d: QDialog | None) -> None:
+        if snap and d is not None:
             d.show()
             d.raise_()
 
     hide_fn = hide_for_scan_cb or _default_hide
     restore_fn = restore_after_scan_cb or _default_restore
 
-    watch_timer = QTimer(dlg)
-    watch_timer.setInterval(120)
+    from ui.window_events import WindowWatch
+    watch_timer = WindowWatch(dlg)
 
     def _set_buttons_enabled(enabled: bool) -> None:
         connect_btn.setEnabled(enabled)
@@ -617,26 +651,27 @@ def create_companion_dialog(
         if clipboard is None:
             return
         mime = clipboard.mimeData()
-        if mime is not None and mime.hasImage():
-            qimg = clipboard.image()
-            if not qimg.isNull():
-                try:
-                    pil_img = _qimage_to_pil(qimg)
-                    info = CSPCompanionSync.scan_qr_from_image(pil_img)
-                except Exception:
-                    info = None
-                if info:
-                    _set_status(
-                        status_lbl,
-                        i18n.tr("✓ 已从剪贴板图片识别 CSP 服务器: {host}:{port}", host=info["host"], port=info["port"]),
-                        "ok",
-                    )
-                    _apply_qr_info(info)
-                    url_input.clear()
-                    _complete_connect(auto_triggered=False, from_clipboard_image=True)
-                    return
-
         text = (clipboard.text() or "").strip()
+        if mime is not None and mime.hasImage():
+            image = clipboard.image()
+            if not image.isNull():
+                state["scanning"] = True
+                _set_buttons_enabled(False)
+                scanner.submit(lambda: CSPCompanionSync.scan_qr_from_image(_qimage_to_pil(image)),
+                               lambda info: clipboard_done(info, text))
+                return
+        clipboard_done(None, text)
+
+    def clipboard_done(info, text):
+        state["scanning"] = False
+        _set_buttons_enabled(True)
+        if info:
+            _set_status(status_lbl, i18n.tr("✓ 已从剪贴板图片识别 CSP 服务器: {host}:{port}",
+                                          host=info["host"], port=info["port"]), "ok")
+            _apply_qr_info(info)
+            url_input.clear()
+            _complete_connect(auto_triggered=False, from_clipboard_image=True)
+            return
         if text:
             info = CSPCompanionSync.decode_qr_text(text)
             if info:
@@ -665,46 +700,29 @@ def create_companion_dialog(
         # Fast-path: capture the CSP QR dialog bitmap directly via PrintWindow
         # with zero window-hide flicker and zero 180ms wait when a live HWND exists.
         direct_hwnd = qr_hwnd or int(state["last_qr_hwnd"] or 0)
-        if direct_hwnd:
-            direct_info = None
-            try:
-                direct_info = CSPCompanionSync.scan_qr_from_hwnd(direct_hwnd)
-            except Exception:
-                direct_info = None
-            if direct_info:
-                state["scanning"] = False
-                _set_status(
-                    status_lbl,
-                    i18n.tr("✓ 发现 CSP 服务器: {host}:{port}", host=direct_info["host"], port=direct_info["port"]),
-                    "ok",
-                )
-                _apply_qr_info(direct_info)
-                url_input.clear()
-                _complete_connect(auto_triggered=auto_triggered, qr_hwnd=direct_hwnd)
+        def screen_capture():
+            if not _is_alive() or not state["scanning"]:
                 return
+            rect = target_rect if target_rect is not None else state["last_qr_rect"]
+            scanner.submit(lambda: CSPCompanionSync.scan_qr_code(target_rect=rect), scanned)
 
-        _set_status(status_lbl, i18n.tr("正在临时隐藏软件并扫描屏幕上的二维码..."), "info")
-        QApplication.processEvents()
+        def fallback():
+            _set_status(status_lbl, i18n.tr("正在临时隐藏软件并扫描屏幕上的二维码..."), "info")
+            snap = hide_fn(dlg)
+            state['restore_pending'] = restore_fn, snap
+            QTimer.singleShot(180, screen_capture)
 
-        snap = hide_fn(dlg)
-        QApplication.processEvents()
+        def direct_done(info):
+            if info:
+                scanned(info, direct_hwnd)
+            else:
+                fallback()
 
-        def _scan_tick() -> None:
-            info = None
-            try:
-                if _is_alive():
-                    rect = target_rect if target_rect is not None else state["last_qr_rect"]
-                    info = CSPCompanionSync.scan_qr_code(target_rect=rect)  # type: ignore[arg-type]
-            finally:
-                try:
-                    restore_fn(snap, dlg)
-                except Exception:
-                    pass
-                state["scanning"] = False
-
-            if not _is_alive():
+        def scanned(info, hwnd=qr_hwnd):
+            restore_scan()
+            state["scanning"] = False
+            if not _is_alive() or state["ok"]:
                 return
-
             if info:
                 _set_status(
                     status_lbl,
@@ -713,7 +731,7 @@ def create_companion_dialog(
                 )
                 _apply_qr_info(info)
                 url_input.clear()
-                _complete_connect(auto_triggered=auto_triggered, qr_hwnd=qr_hwnd)
+                _complete_connect(auto_triggered=auto_triggered, qr_hwnd=hwnd)
             else:
                 if auto_triggered and qr_hwnd:
                     attempts_map = state["qr_attempts"]
@@ -746,7 +764,10 @@ def create_companion_dialog(
                 _set_buttons_enabled(True)
                 scan_btn.setText(i18n.tr("重新扫描"))
 
-        QTimer.singleShot(180, _scan_tick)
+        if direct_hwnd:
+            scanner.submit(lambda: CSPCompanionSync.scan_qr_from_hwnd(direct_hwnd), direct_done)
+        else:
+            fallback()
 
     def _auto_scan_for_hwnd(hwnd: int) -> None:
         if not _is_alive() or state["scanning"] or state["connecting"] or state["ok"]:
@@ -824,6 +845,7 @@ def create_companion_dialog(
         if not _is_alive() or state["ok"]:
             return
         state["ok"] = True
+        cancel_scan()
         state["connecting"] = False
         state["notified_connected"] = True
         setattr(dlg, "result_ok", True)
@@ -833,6 +855,7 @@ def create_companion_dialog(
 
     def _on_finished(_res: int) -> None:
         state["closed"] = True
+        cancel_scan()
         state["connecting"] = False
         state["connect_gen"] = int(state["connect_gen"]) + 1
         watch_timer.stop()
@@ -863,19 +886,15 @@ def create_companion_dialog(
     _ = paste_btn.clicked.connect(lambda _checked=False: do_clipboard_import())
     _ = connect_btn.clicked.connect(lambda _checked=False: _complete_connect(auto_triggered=False))
     _ = cancel_btn.clicked.connect(dlg.reject)
+    cleanup = _ScanCleanup(state)
+    _ = dlg.destroyed.connect(cleanup.finish)
     _ = dlg.finished.connect(_on_finished)
 
     watch_timer.timeout.connect(_watch_tick)
     watch_timer.start()
 
-    initial_hit = None
-    try:
-        initial_hit = qr_finder()
-    except Exception:
-        initial_hit = None
-    position_dialog_clear_of_qr(
-        dlg, qr_rect=(initial_hit[1] if initial_hit is not None else None)
-    )
+    _watch_tick()
+    position_dialog_clear_of_qr(dlg, qr_rect=state["last_qr_rect"])
     return dlg
 
 

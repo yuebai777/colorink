@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ui.lazy_views import mounted
 from copy import deepcopy
 from functools import partial
 from html import escape
@@ -102,7 +103,7 @@ def _custom(cfg):
 
 def sync_preset_settings(main):
     """Mirror library edits and undo/cancel into the modeless sidebar's separate config."""
-    sidebar_cfg = getattr(getattr(main, "settings_sidebar", None), "cfg", None)
+    sidebar_cfg = getattr(mounted(main, 'settings_sidebar'), "cfg", None)
     if not isinstance(sidebar_cfg, dict) or sidebar_cfg is main.cfg:
         return
     for key in (*PRESET_SETTINGS_KEYS, "workspaceRecentPresets"):
@@ -137,6 +138,20 @@ def available_presets(cfg: dict) -> dict[str, dict]:
 def preset_names(cfg: dict) -> dict[str, str]:
     """Stable ID → display name for software-binding selectors."""
     return {key: name for key, name, _ in _catalog(cfg)}
+
+
+def preset_by_id(cfg, key):
+    """Resolve just one selection without copying or validating unrelated layouts."""
+    if not isinstance(key, str):
+        return None
+    if key.startswith('custom:'):
+        name = key[7:]
+        snapshot = _custom(cfg).get(name)
+        if _valid_name(name) and isinstance(snapshot, dict) and _valid_snapshot(snapshot):
+            return deepcopy(snapshot)
+    elif key in _BUILTINS and key not in _hidden_builtins(cfg):
+        return deepcopy(_BUILTINS[key][2])
+    return None
 
 
 def presets_by_id(cfg: dict) -> dict[str, dict]:
@@ -314,6 +329,18 @@ def _summary(name, snapshot):
     parts = [registry.module_title(pid, english=english, qualified=True) for pid in modules]
     return _tr("应用：", "Apply: ") + name + "\n" + " · ".join(parts)
 
+
+def current_snapshot(main):
+    snapshot = layout_codec.normalized_snapshot(main.cfg)
+    stack = getattr(main, "stack", None)
+    if stack is not None:
+        snapshot["workspaceView"] = "lab" if stack.currentIndex() == 1 else "wheel"
+    rect_fn = getattr(main, "main_window_rect", None)
+    if callable(rect_fn):
+        rect = rect_fn()
+        if layout_codec.valid_window_rect(rect):
+            snapshot[layout_codec.WINDOW_RECT_KEY] = list(rect)
+    return snapshot
 
 class PresetsPage(QWidget):
     applied = pyqtSignal(dict)
@@ -493,16 +520,7 @@ class PresetsPage(QWidget):
             self._persist()
 
     def _current_snapshot(self):
-        snapshot = layout_codec.normalized_snapshot(self._main.cfg)
-        stack = getattr(self._main, "stack", None)
-        if stack is not None:
-            snapshot["workspaceView"] = "lab" if stack.currentIndex() == 1 else "wheel"
-        rect_fn = getattr(self._main, "main_window_rect", None)
-        if callable(rect_fn):
-            rect = rect_fn()
-            if layout_codec.valid_window_rect(rect):
-                snapshot[layout_codec.WINDOW_RECT_KEY] = list(rect)
-        return snapshot
+        return current_snapshot(self._main)
 
     def _save(self):
         if self._save_as is not None:

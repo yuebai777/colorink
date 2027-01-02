@@ -123,6 +123,7 @@ class _Win32Env:
 
     def __init__(self, monkeypatch, pids=None, our_fg_hwnd=None, focus=0):
         self.user32 = _FakeUser32()
+        self.user32.IsHungAppWindow = lambda hwnd: False
         self.proc = _FakeWin32Process(self.user32, dict(pids or {}))
         self.api = _FakeWin32Api()
         monkeypatch.setitem(sys.modules, "win32gui", self.user32)
@@ -313,6 +314,18 @@ def test_restore_attaches_and_detaches_input_queue(monkeypatch):
     # 前台锁：跨进程 SetForegroundWindow 需要先挂输入队列，且必须解挂。
     assert ("AttachThreadInput", 77, 200, True) in env.proc.calls
     assert ("AttachThreadInput", 77, 200, False) in env.proc.calls
+
+
+def test_restore_does_not_join_hung_target_or_foreground(monkeypatch):
+    env = _Win32Env(monkeypatch, pids={100: _OTHER_PID, 200: _MY_PID})
+    for stuck in (100, 200):
+        env.user32.foreground = 100
+        g = StylusFocusGuard()
+        assert g.capture()
+        env.user32.foreground = 200
+        env.user32.IsHungAppWindow = lambda hwnd: hwnd == stuck
+        assert not g.restore()
+        assert not any(call[0] == 'AttachThreadInput' for call in env.proc.calls)
 
 
 def test_restore_uses_keyboard_focus_when_foreground_is_elsewhere(monkeypatch):

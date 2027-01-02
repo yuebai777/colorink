@@ -33,6 +33,8 @@ from core import i18n
 from core.foreground import focus_guard
 from core.logging_utils import get_logger
 from ui.chrome_opacity import CHROME_ALPHA_FLOOR
+from ui.screen_capture import ScreenQueue
+from ui.surface_policy import SurfacePolicy
 
 _logger = get_logger("picker_overlay")
 
@@ -114,6 +116,9 @@ def _qround(v: float) -> int:
     return int(math.floor(v + 0.5))
 
 
+_user32 = ctypes.WinDLL("user32", use_last_error=True) if sys.platform == 'win32' else None
+
+
 def _apply_win_exclude_from_capture(widget: QWidget) -> bool:
     """Hide *widget* from Windows screen capture (WDA_EXCLUDEFROMCAPTURE) so
     live pixel sampling & on-demand screen freeze never self-capture picker UI."""
@@ -124,8 +129,7 @@ def _apply_win_exclude_from_capture(widget: QWidget) -> bool:
         return False
     try:
         hwnd = int(widget.winId())
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        fn = user32.SetWindowDisplayAffinity
+        fn = _user32.SetWindowDisplayAffinity
         fn.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
         fn.restype = ctypes.wintypes.BOOL
         return bool(
@@ -154,8 +158,7 @@ def _set_win_layered_alpha(widget: QWidget, opacity: float) -> bool:
     try:
         hwnd = int(widget.winId())
         alpha = max(1, min(255, round(opacity * 255)))
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        fn = user32.SetLayeredWindowAttributes
+        fn = _user32.SetLayeredWindowAttributes
         fn.argtypes = [
             ctypes.wintypes.HWND,
             ctypes.wintypes.COLORREF,
@@ -235,6 +238,7 @@ class _PickerSurface(QWidget):
         """Store and synchronously paint *pixmap* before raising surface opacity."""
         self._frozen_pixmap = pixmap if (pixmap is not None and not pixmap.isNull()) else None
         if self._frozen_pixmap is not None:
+            self.setUpdatesEnabled(True)
             self.repaint()
 
     def clear_frozen_immediate(self) -> None:
@@ -283,7 +287,7 @@ class CursorDot(QWidget):
         super().__init__(None)
         self.setFixedSize(16,16)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint|Qt.WindowType.WindowStaysOnTopHint|Qt.WindowType.Tool|Qt.WindowType.WindowTransparentForInput|Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground,True)
+        SurfacePolicy.apply(self, holes=True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
     def _apply_noactivate(self):
@@ -334,14 +338,16 @@ def _extract_magnifier_image(img: QImage, lx: int, ly: int, half: int) -> QImage
     iw = img.width()
     ih = img.height()
     if x0 >= 0 and y0 >= 0 and x0 + side <= iw and y0 + side <= ih:
-        return img.copy(x0, y0, side, side)
+        crop = img.copy(x0, y0, side, side)
+        crop.setDevicePixelRatio(1.0)
+        return crop
     out = QImage(side, side, QImage.Format.Format_RGB32)
     out.fill(Qt.GlobalColor.black)
     src = QRect(x0, y0, side, side).intersected(QRect(0, 0, iw, ih))
     if not src.isEmpty():
         painter = QPainter(out)
         try:
-            painter.drawImage(src.x() - x0, src.y() - y0, img, src.x(), src.y(), src.width(), src.height())
+            painter.drawImage(src.translated(-x0, -y0), img, src)
         finally:
             painter.end()
     return out
@@ -378,7 +384,7 @@ class ShortcutHintOverlay(QWidget):
             | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        SurfacePolicy.apply(self, holes=True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
@@ -534,6 +540,9 @@ class ColorPickerOverlay(QWidget):
         self._cap_size = 2 * _RADIUS + 1
         self._radius = _RADIUS
         self._cursor_surfaces: list[_PickerSurface] = []
+        self._captures = ScreenQueue(self, self._capture_screen)
+        self._starting_capture = False
+        self._initial_patch = None
         self._shots = []  # list of (QScreen, QImage, QRect geometry, float dpr) snapshots
         self._shot_pixmaps: list[tuple[Any, QPixmap, QRect]] = []
         self._live_capture_ok = False
@@ -561,7 +570,7 @@ class ColorPickerOverlay(QWidget):
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        SurfacePolicy.apply(self, holes=True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.CursorShape.BlankCursor)
         self._timer = QTimer(self)
@@ -599,38 +608,41 @@ class ColorPickerOverlay(QWidget):
         self._freeze_fade_from = CHROME_ALPHA_FLOOR
         self._freeze_fade_to = CHROME_ALPHA_FLOOR
 
-    def _capture_all_screens(self):
-        """Snapshot every screen once, before any picker UI is shown.
+    def _capture_screen(self, index, screen):
+        try:
+            geo = QRect(screen.geometry())
+            pix = screen.grabWindow(cast(Any, 0))
+            if pix is None or pix.isNull():
+                return
+            image = pix.toImage()
+            if image.isNull():
+                return
+            dpr = screen.devicePixelRatio()
+            self._shots.append((screen, image, geo, dpr if dpr >= 0.1 else 1.0))
+            self._shot_pixmaps.append((screen, pix, geo))
+        except Exception:
+            _logger.exception("Screen disappeared or capture failed")
 
-        Capture happens at start() time, so the magnifier panel and the
-        cross-hair dot are NOT in the snapshot.  _tick() then samples pixels
-        from these still images instead of the live desktop, which means:
-          * the picker panel's own window never appears in the preview
-          * other overlay windows / small floating UI don't bleed in either
-          * replacing / hiding the cursor (or any other visual overlay) is
-            safe — it cannot corrupt the sampled pixels.
-        """
-        shots = []
-        shot_pixmaps = []
-        for sc in QApplication.screens():
-            geo = sc.geometry()
-            dpr = sc.devicePixelRatio()
-            if dpr < 0.1:
-                dpr = 1.0
-            try:
-                pix = sc.grabWindow(cast(Any, 0))
-                if pix is None or pix.isNull():
-                    continue
-                img = pix.toImage().convertToFormat(QImage.Format.Format_RGB32)
-                if img.isNull():
-                    continue
-                rect = QRect(geo)
-                shots.append((sc, img, rect, float(dpr)))
-                shot_pixmaps.append((sc, pix, rect))
-            except Exception:
-                continue
-        self._shots = shots
-        self._shot_pixmaps = shot_pixmaps
+    def _capture_all_screens(self):
+        """Freeze is atomic; initial live capture is completed after Paint."""
+        self._initial_patch = None
+        self._shots.clear()
+        self._shot_pixmaps.clear()
+        pos = QCursor.pos()
+        self._captures.begin(pos)
+        if not self._starting_capture:
+            self._finish_pending_captures()
+            return
+        # Live mode needs only the cursor-local patch. Grab it before any
+        # picker HWND is shown; full snapshots follow Paint if WDA is usable.
+        patch = self._resolve_live_at(pos, self._radius)
+        if patch is not None:
+            self._initial_patch = (pos, self._radius, patch)
+        else:
+            # A locked/private desktop may have no valid cursor screen.
+            self._captures.take()
+            if not self._shots:
+                raise RuntimeError('No initial picker snapshot')
 
     def _apply_frozen_surfaces(self) -> None:
         """Synchronously paint the frozen frame on every surface, then smoothly fade in."""
@@ -706,6 +718,9 @@ class ColorPickerOverlay(QWidget):
             if i == len(self._cursor_surfaces):
                 self._cursor_surfaces.append(_PickerSurface(self))
             surface = self._cursor_surfaces[i]
+            # In live mode this is an input-only HWND, not an image. Avoid
+            # uploading an empty full-resolution backing store on every show.
+            surface.setUpdatesEnabled(False)
             surface.setScreen(screen)
             surface.setGeometry(screen.geometry())
             _apply_win_noactivate(surface)
@@ -799,6 +814,8 @@ class ColorPickerOverlay(QWidget):
         else:
             if self._live_capture_ok or not self._shots:
                 self._capture_all_screens()
+            else:
+                self._finish_pending_captures()
             self._frozen = True
             self._apply_frozen_surfaces()
         self._last_tick_key = None
@@ -939,11 +956,12 @@ class ColorPickerOverlay(QWidget):
         (self._cap_size, self._radius, grid_disp,
          self._panel_w, self._panel_h) = _zoom_geometry(self._zoom)
         self._sync_panel_size()
-        # Snapshot ALL screens BEFORE showing the picker panel / cross-hair dot
-        # so neither appears in the captured pixels.  _tick() will sample from
-        # these still images instead of the live desktop.
-        self._capture_all_screens()
         try:
+            self._starting_capture = True
+            try:
+                self._capture_all_screens()
+            finally:
+                self._starting_capture = False
             self._show_picker_windows()
         except Exception:
             # An unplugged display can invalidate geometry/handles between
@@ -989,9 +1007,27 @@ class ColorPickerOverlay(QWidget):
         wda_targets: list[QWidget] = [*self._cursor_surfaces, self._dot, self]
         if self._show_shortcuts_hint:
             wda_targets.append(self._hint_hud)
-        self._live_capture_ok = bool(self._shots) and bool(wda_targets) and all(
+        captured = self._initial_patch is not None or bool(self._shots)
+        self._live_capture_ok = captured and bool(wda_targets) and all(
             _apply_win_exclude_from_capture(w) for w in wda_targets
         )
+
+        if not self._live_capture_ok and self._captures.pending:
+            self._initial_patch = None
+            # A transparent hit surface still affects a desktop readback on
+            # systems without WDA. Hide our windows until the snapshot is safe.
+            for widget in wda_targets:
+                widget.hide()
+            self._finish_pending_captures()
+            if not self._shots:
+                raise RuntimeError('No picker snapshot without capture exclusion')
+            for widget in wda_targets:
+                widget.show()
+                _apply_win_noactivate(widget)
+
+    def _finish_pending_captures(self):
+        while self._captures.pending and self._captures.take():
+            pass
 
     def _watchdog_stop(self):
         if self._active:
@@ -1111,6 +1147,8 @@ class ColorPickerOverlay(QWidget):
             focus_guard.restore()
 
     def stop(self):
+        self._captures.clear()
+        self._initial_patch = None
         self._active = False
         self._wheel_accumulator = 0
         self._timer.stop()
@@ -1147,6 +1185,8 @@ class ColorPickerOverlay(QWidget):
         self.deactivated.emit()
 
     def closeEvent(self, ev):
+        self._captures.clear()
+        self._initial_patch = None
         self._active = False
         self._wheel_accumulator = 0
         self._timer.stop()
@@ -1196,17 +1236,13 @@ class ColorPickerOverlay(QWidget):
                 return ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)
             return None
         half = sample_size // 2
-        sr = sg = sb = cnt = 0
-        for py in range(max(0, ly - half), min(ih, ly + half + 1)):
-            for px in range(max(0, lx - half), min(iw, lx + half + 1)):
-                rgb = img.pixel(px, py)
-                sr += (rgb >> 16) & 0xFF
-                sg += (rgb >> 8) & 0xFF
-                sb += rgb & 0xFF
-                cnt += 1
-        if cnt == 0:
+        bounds = QRect(lx - half, ly - half, 2 * half + 1, 2 * half + 1).intersected(img.rect())
+        if bounds.isEmpty():
             return None
-        return (round(sr / cnt), round(sg / cnt), round(sb / cnt))
+        patch = img.copy(bounds).convertToFormat(QImage.Format.Format_RGBA8888)
+        pixels = patch.constBits().asstring(patch.sizeInBytes())
+        count = len(pixels) // 4
+        return tuple(round(sum(pixels[channel::4]) / count) for channel in range(3))
 
     @staticmethod
     def _average_grid_center(
@@ -1233,6 +1269,8 @@ class ColorPickerOverlay(QWidget):
         sc = QApplication.screenAt(pos)
         if sc is None:
             return None
+        if self._captures.pending:
+            self._captures.take(pos)
         shot = None
         for s, img, geo, dpr in self._shots:
             if s is sc or geo.contains(pos):
@@ -1283,6 +1321,9 @@ class ColorPickerOverlay(QWidget):
     def _resolve_frame_at(self, pos: QPoint, half: int):
         """Sample frozen snapshot when frozen, live screen when unfrozen & supported."""
         if not self._frozen and self._live_capture_ok:
+            initial, self._initial_patch = self._initial_patch, None
+            if initial is not None and initial[0] == pos and initial[1] == half:
+                return initial[2]
             live = self._resolve_live_at(pos, half)
             if live is not None:
                 return live
@@ -1423,6 +1464,8 @@ class ColorPickerOverlay(QWidget):
 
     def _clamp_to_shots(self, pt: QPoint) -> QPoint:
         """Clamp *pt* inside the nearest captured screen when snapshots exist."""
+        if self._captures.pending:
+            self._captures.take(pt)
         if not self._shots:
             return pt
         for _s, _img, geo, _dpr in self._shots:
@@ -1613,6 +1656,7 @@ class ColorPickerOverlay(QWidget):
             pass
 
     def paintEvent(self, ev):
+        self._captures.painted()
         if self._magnifier_img is None and self._pixel_grid is None:
             return
         p = QPainter(self)

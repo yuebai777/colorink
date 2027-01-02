@@ -31,6 +31,7 @@ from core.foreground import (
     is_known_non_drawing_exe,  # noqa: F401  (re-export)
     find_running_drawing_software,  # noqa: F401  (re-export)
 )
+from ui.panels.edit_history import queue_history
 from ui.window.workspace import WorkspaceMixin
 from ui.window.lab_pages import standalone_lab_pages
 from ui.color_model import ColorState
@@ -42,13 +43,13 @@ from ui.window.picker_elements import compare_in_use, lab_config, primary_config
 from ui.color_session import ColorSession
 from ui.sv_lock import SvLockState
 from ui.panels.host import PanelHost
-from ui.color_picker_overlay import ColorPickerOverlay
 from ui.color_preview_box import ColorPreviewBox
 from ui.lab_visualizer import LabSlider, LabSquare
 from ui.picker_panes import LabPane, PickerTabBar, WheelPane
 from ui.wheel_grip import WheelGripBar
 from ui.wheel_modules import WheelModulePanel
-from ui.settings_sidebar import SettingsSidebar
+from functools import cached_property
+from ui.lazy_views import WheelPages
 from ui.widgets import ColorValueReadout, PickerIconButton, TitleBar, _title_bar_content_offset  # noqa: F401  (re-export)
 from ui.window.module_defs import _MODULE_DEFS, _MODULE_NAMES, _MODULE_ORDER
 from ui.window import (
@@ -148,12 +149,14 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if not claimed_from_edge:
             config.save_hotkey_config(self.cfg)
             self.refresh_slider_visibility_and_order()
+        queue_history(self)
 
     def _on_panel_split_resized(self, tree):
         record = getattr(self, "save_panel_layout", None)
         if callable(record):
             record(tree)
             config.save_hotkey_config(self.cfg)
+            queue_history(self)
 
     def _on_panel_tab_changed(self, idx: int):
         record = getattr(self, "save_panel_layout", None)
@@ -161,6 +164,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
             record(self.panel_host.tree())
             config.save_hotkey_config(self.cfg)
         self._adjust_content_height()
+        queue_history(self)
 
     def _on_wheel_panel_shown(self, panel: WheelModulePanel) -> None:
         # Picker tabs and floating pages have their own activation paths.
@@ -168,11 +172,9 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if panel.window() is self and not self.wheel_stack.isAncestorOf(panel):
             self._sync_wheel_page(panel.wheel)
 
-    def __init__(self):
+    def __init__(self, startup_cfg=None):
         super().__init__()
-        self.cfg = config.load_hotkey_config()
-        from ui.picker_renderer import renderer
-        renderer.configure(self.cfg.get("pickerRenderer", "auto"))
+        self.cfg = config.load_hotkey_config() if startup_cfg is None else startup_cfg
         from ui.panels import transitions as _transitions
         _transitions.set_animation_mode(self.cfg.get("uiAnimationMode", "standard"))
         # Resolve the UI language before any widget is built so every tr()
@@ -287,82 +289,6 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._display_restore_timer.setSingleShot(True)
         self._display_restore_timer.timeout.connect(self._restore_displaced_windows)
 
-        # Fullscreen grayscale:
-        # dcomp: DirectComposition 硬件加速 (支持 OKLCh/Luma，延迟 <1ms)
-        # mag: Windows 系统级别 Luma 灰度
-        from core.dcomp_grayscale import VALID_DCOMP_PRESENT_MODES, VALID_INSPECTION_MODES
-
-        mode = self.cfg.get("grayscaleFilterMode", "oklch")
-        region_mode = self.cfg.get("regionGrayscaleFilterMode", "oklch")
-        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
-        present_mode = self.cfg.get("grayscaleDcompPresentMode", "gdi")
-        if mode not in VALID_INSPECTION_MODES:
-            mode = "oklch"
-        if region_mode not in VALID_INSPECTION_MODES:
-            region_mode = "oklch"
-        if present_mode not in VALID_DCOMP_PRESENT_MODES:
-            present_mode = "gdi"
-
-        if backend == "mag":
-            from core.mag_grayscale import MagFilterController
-            self.grayscale_overlay = MagFilterController(mode="luma")
-        else:  # dcomp (默认优先推荐)
-            from core.dcomp_grayscale import DCompGrayscaleController
-            self.grayscale_overlay = DCompGrayscaleController(mode=mode)
-            self.grayscale_overlay.set_present_mode(present_mode)
-            if (not self.grayscale_overlay.is_available or not self.grayscale_overlay.is_healthy) and mode in ("oklch", "luma"):
-                _logger.warning("DComp backend unavailable — falling back to Mag (Luma)")
-                from core.mag_grayscale import MagFilterController as _Mag
-                mag_fb = _Mag(mode="luma")
-                if mag_fb.is_available:
-                    self.grayscale_overlay = mag_fb
-
-        screen_target = self.cfg.get("grayscaleFilterScreen", "all")
-        self.grayscale_overlay.set_target(screen_target)
-
-        # Window / Region grayscale filter (默认最大化无边框无任务栏窗口，支持自定义框选多区域)
-        from core.region_grayscale import (
-            RegionGrayscaleController,
-            active_region_tuples,
-            read_region_entries_from_config,
-        )
-        region_backend = "mag" if backend == "mag" else "auto"
-        region_entries = read_region_entries_from_config(self.cfg)
-        self.region_grayscale_overlay = RegionGrayscaleController(
-            mode="luma" if backend == "mag" else region_mode,
-            backend=region_backend,
-            regions=active_region_tuples(region_entries),
-        )
-        self.region_grayscale_overlay.set_present_mode(present_mode)
-        self.region_grayscale_overlay.set_target(screen_target)
-        self._ensure_region_grayscale_selector()
-
-        self._dcomp_warmup_timer = QTimer(self)
-        self._dcomp_warmup_timer.setSingleShot(True)
-        self._dcomp_warmup_timer.timeout.connect(self._prepare_grayscale_backend)
-        if backend != "mag" and not os.environ.get("PYTEST_CURRENT_TEST"):
-            # grayscale_overlay.prepare runs once the window is up:
-            self._dcomp_warmup_timer.start(800)
-
-        # Global color picker overlay (magnifier + click-to-pick)
-        self.picker_overlay = ColorPickerOverlay(None)
-        self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
-        self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))
-        self.picker_overlay.set_shortcuts_hint_visible(
-            self.cfg.get("pickerShowShortcutsHint", True)
-        )
-        self.picker_overlay.colorPicked.connect(self._on_picker_color_picked)
-        self.picker_overlay.zoomChanged.connect(self._on_picker_zoom_changed)
-        self.picker_overlay.sampleSizeChanged.connect(self._on_picker_sample_size_changed)
-        self.picker_overlay.shortcutsHintVisibleChanged.connect(
-            self._on_picker_shortcuts_hint_changed
-        )
-        # Pause the sync thread while the picker is up: its GIL traffic
-        # and repaint signals make the picker's 16 ms tick drop frames
-        # while sweeping, shifting the picked position.
-        self.picker_overlay.activated.connect(self._on_picker_activated)
-        self.picker_overlay.deactivated.connect(self._on_picker_deactivated)
-
         # Park restored floating panels during construction so they never flash
         # or steal focus before init_foreground_tracker() checks the real
         # foreground app and before login background startup settles.
@@ -370,9 +296,17 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         try:
             self.init_ui()
             self.init_hotkeys()
-            self.init_memory_sync()
+            if startup_cfg is None:
+                self.init_memory_sync()
+            else:
+                self.init_memory_sync(deferred=True)
             self.init_foreground_tracker()
-            self.apply_theme()
+            if hasattr(self, '_style_ratio'):
+                self.apply_layout()
+                self._adjust_content_height()
+                self.update_geometries()
+            else:
+                self.apply_theme()
             self.init_tray()
         finally:
             self._suppress_initial_float_reveal = False
@@ -387,6 +321,12 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._has_app_event_filter = False
         app = QApplication.instance()
         if app is not None:
+            container = getattr(self, '_sliders_filter_installed_on', None)
+            if container is not None:
+                container.removeEventFilter(self)
+                self._sliders_filter_installed_on = None
+            import weakref
+            app._colorink_input_owner = weakref.ref(self)
             app.installEventFilter(self)
             self._has_app_event_filter = True
             self._connect_display_signals(app)
@@ -399,30 +339,125 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             self._update_check_timer.start(4000)
 
-    def _prepare_grayscale_backend(self):
-        """Warm up the grayscale filter backend and fall back to Mag if unhealthy."""
-        prepare = getattr(self.grayscale_overlay, "prepare", None)
-        if callable(prepare):
-            prepare()
-        if not getattr(self.grayscale_overlay, "is_healthy", True):
-            _logger.warning("Grayscale backend failed health check after prepare — falling back to Mag")
+    @cached_property
+    def settings_sidebar(self):
+        from ui.settings_sidebar import SettingsSidebar
+        sidebar = SettingsSidebar(self)
+        sidebar.hide()
+        sidebar.settingChanged.connect(self.on_settings_saved)
+        return sidebar
+
+    @cached_property
+    def picker_overlay(self):
+        from ui.color_picker_overlay import ColorPickerOverlay
+        overlay = ColorPickerOverlay(None)
+        overlay.set_zoom(self.cfg.get("pickerZoom", 6))
+        overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))
+        overlay.set_shortcuts_hint_visible(
+            self.cfg.get("pickerShowShortcutsHint", True)
+        )
+        overlay.colorPicked.connect(self._on_picker_color_picked)
+        overlay.zoomChanged.connect(self._on_picker_zoom_changed)
+        overlay.sampleSizeChanged.connect(self._on_picker_sample_size_changed)
+        overlay.shortcutsHintVisibleChanged.connect(
+            self._on_picker_shortcuts_hint_changed
+        )
+        # Pause the sync thread while the picker is up: its GIL traffic
+        # and repaint signals make the picker's 16 ms tick drop frames
+        # while sweeping, shifting the picked position.
+        overlay.activated.connect(self._on_picker_activated)
+        overlay.deactivated.connect(self._on_picker_deactivated)
+
+        return overlay
+
+    def _grayscale_options(self):
+        from core.dcomp_grayscale import VALID_DCOMP_PRESENT_MODES, VALID_INSPECTION_MODES
+
+        mode = self.cfg.get("grayscaleFilterMode", "oklch")
+        region_mode = self.cfg.get("regionGrayscaleFilterMode", "oklch")
+        backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
+        present_mode = self.cfg.get("grayscaleDcompPresentMode", "gdi")
+        if mode not in VALID_INSPECTION_MODES:
+            mode = "oklch"
+        if region_mode not in VALID_INSPECTION_MODES:
+            region_mode = "oklch"
+        if present_mode not in VALID_DCOMP_PRESENT_MODES:
+            present_mode = "gdi"
+
+        return backend, mode, region_mode, present_mode, self.cfg.get('grayscaleFilterScreen', 'all')
+
+    @cached_property
+    def grayscale_overlay(self):
+        backend, mode, _, present_mode, screen_target = self._grayscale_options()
+        if backend == "mag":
             from core.mag_grayscale import MagFilterController
-            mag_ctrl = MagFilterController(mode="luma")
-            if mag_ctrl.is_available:
-                try:
-                    close_fn = getattr(self.grayscale_overlay, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-                except Exception:
-                    pass
-                self.grayscale_overlay = mag_ctrl
-                self.cfg["grayscaleFilterBackend"] = "mag"
+            controller = MagFilterController(mode="luma")
+        else:  # dcomp (默认优先推荐)
+            from core.dcomp_grayscale import DCompGrayscaleController
+            controller = DCompGrayscaleController(mode=mode)
+            controller.set_present_mode(present_mode)
+            if (not controller.is_available or not controller.is_healthy) and mode in ("oklch", "luma"):
+                _logger.warning("DComp backend unavailable — falling back to Mag (Luma)")
+                from core.mag_grayscale import MagFilterController as _Mag
+                mag_fb = _Mag(mode="luma")
+                if mag_fb.is_available:
+                    controller = mag_fb
+
+        controller.set_target(screen_target)
+
+        return controller
+
+    @cached_property
+    def region_grayscale_overlay(self):
+        backend, _, region_mode, present_mode, screen_target = self._grayscale_options()
+        # Window / Region grayscale filter (默认最大化无边框无任务栏窗口，支持自定义框选多区域)
+        from core.region_grayscale import (
+            RegionGrayscaleController,
+            active_region_tuples,
+            read_region_entries_from_config,
+        )
+        region_backend = "mag" if backend == "mag" else "auto"
+        region_entries = read_region_entries_from_config(self.cfg)
+        controller = RegionGrayscaleController(
+            mode="luma" if backend == "mag" else region_mode,
+            backend=region_backend,
+            regions=active_region_tuples(region_entries),
+        )
+        controller.set_present_mode(present_mode)
+        controller.set_target(screen_target)
+        return controller
+
+    def _prepare_grayscale_backend(self):
+        from core.dcomp_grayscale import prewarm_device
+        prewarm_device()
+
+    def ensure_wheel(self, key):
+        if key not in _MODULE_DEFS:
+            raise KeyError(key)
+        if key not in self.wheel_panels:
+            panel = WheelModulePanel(key, _MODULE_DEFS[key]["wheel"],
+                                      cfg=picker_config(self.cfg, registry.wheel_panel_id(key)))
+            panel.wheel.color_state = self.color_state
+            panel.wheel.sv_lock = self.sv_lock
+            panel.shown.connect(self._on_wheel_panel_shown)
+            panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
+            panel.wheel.interactionStarted.connect(self.color_session.begin_interaction)
+            panel.wheel.interactionFinished.connect(self.color_session.end_interaction)
+            panel.wheel.interactionFinished.connect(self.on_interaction_finished)
+            self.wheel_panels[key] = panel
+            self.wheel_stack.addWidget(panel)
+            self._sync_wheel_page(panel.wheel)
+            if hasattr(self, '_wheel_theme'):
+                panel.wheel.set_visual_theme(**self._wheel_theme)
+        return self.wheel_panels[key]
 
     def init_ui(self):
         self.setWindowTitle("Colorink")
         # Frameless, transparent, stays on top, taskbar icon based on config
+        from ui.chrome_opacity import resolve_chrome_opacity
+        from ui.surface_policy import SurfacePolicy
+        SurfacePolicy.apply(self, opacity=resolve_chrome_opacity(self.cfg) / 100, resize_layer=True)
         self.update_window_flags()
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         
         # Load window dimensions (persisted in logical pixels)
         win_cfg = config.load_window_config()
@@ -517,31 +552,19 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         wheel_layout.setContentsMargins(0, 0, 0, 0)
         # One real page per wheel module. The stack is switched by the top tab
         # strip; the pages themselves are what the grip strip tears off.
-        self.wheel_panels = {}
+        self.wheel_panels = WheelPages(self)
         self.wheel_stack = QStackedWidget()
         self._floating_wheel_pages = {}
         self._floating_preview_boxes = []
         self._wheel_float_origin = {}
         self._floating_lab_pages = {}
         self._floating_lab_page = None
-        for _module_key in _MODULE_ORDER:
-            _panel = WheelModulePanel(_module_key, _MODULE_DEFS[_module_key]["wheel"])
-            _panel.wheel.cfg = picker_config(_panel.wheel.cfg, registry.wheel_panel_id(_module_key))
-            _panel.wheel.color_state = self.color_state
-            _panel.wheel.sv_lock = self.sv_lock
-            _panel.shown.connect(self._on_wheel_panel_shown)
-            _panel.wheel.colorChanged.connect(self.on_wheel_color_changed)
-            _panel.wheel.interactionStarted.connect(self.color_session.begin_interaction)
-            _panel.wheel.interactionFinished.connect(self.color_session.end_interaction)
-            _panel.wheel.interactionFinished.connect(self.on_interaction_finished)
-            self.wheel_panels[_module_key] = _panel
-            self.wheel_stack.addWidget(_panel)
-        self.color_wheel = self.wheel_panels["hsv"].wheel
         self._current_module = str(
             self.cfg.get("colorSpaceModule", "hsv")
         ).lower()
         if self._current_module not in _MODULE_DEFS:
             self._current_module = "hsv"
+        self.color_wheel = self.ensure_wheel(self._current_module).wheel
         wheel_layout.addWidget(self.wheel_stack)
 
         # Source-space tracking — carries the "native" color space the user
@@ -661,7 +684,7 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         # the arrangement is data, and the widgets are mounted into it rather
         # than added by hand. Visibility and order still come from the config
         # (refresh_slider_visibility_and_order drives both).
-        self.panel_host = PanelHost(self.panel_provider(), self.sliders_container)
+        self.panel_host = PanelHost(self.panel_provider(), self.sliders_container, persistent_column=True)
         # Wheel pages are dragged out of the picker into this host.
         self.panel_host.set_allow_external_drops(True)
         self.panel_host.set_external_drop_filter(self._can_accept_external_panel)
@@ -694,11 +717,6 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         
 
 
-        # Settings Sidebar (Floating on MainWindow to avoid z-order issues)
-        self.settings_sidebar = SettingsSidebar(self)
-        self.settings_sidebar.setVisible(False)
-        self.settings_sidebar.settingChanged.connect(self.on_settings_saved)
-
         # Sync slider state
         init_color = self.color_state.set_from("rgb", self.current_rgb)
         self._project_color(init_color, source="init")
@@ -708,16 +726,18 @@ class MainWindow(WorkspaceMixin, PickerActionsMixin, ThemeMixin, LayoutMixin, Co
         self._init_lab_toggle_buttons()
 
         # Apply color-space module (wheel mode + slider set from config or default)
-        self._apply_module(self._current_module)
+        self._apply_module(self._current_module, initializing=True)
         
-        # Apply slider visibility and order on startup
-        self.refresh_slider_visibility_and_order()
+        self.panel_host.set_non_picker_side_margin(int(4 * self.current_ui_scale / 100))
         # Re-open whatever was torn off last time (after the column exists,
         # so the panels have somewhere to come back to).
-        self.restore_floating_panels()
-        if hasattr(self, "picker_drop"):
+        with self.panel_host.batch_update():
+            self.restore_floating_panels()
             self.picker_drop.restore_from_config()
             self.refresh_slider_visibility_and_order()
+        # Docks mounted before final chrome must use the persisted centre and
+        # final margins, not QWidget's unpolished default frame width.
+        self.picker_drop._sync_side_window_width(w)
         self._restore_workspace_view()
         self.update_mode_buttons_visibility()
         self.update_no_focus_policies()

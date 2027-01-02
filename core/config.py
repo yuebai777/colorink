@@ -1,4 +1,10 @@
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+import atexit
 import json
+import threading
+from copy import deepcopy
 import os
 import re
 import shutil
@@ -7,6 +13,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Callable
 
+from core import perf_trace as _perf
 from core.color_groups import (
     DEFAULT_COLS as COLOR_GROUPS_DEFAULT_COLS,
     DEFAULT_ROWS as COLOR_GROUPS_DEFAULT_ROWS,
@@ -110,6 +117,404 @@ def sorted_slider_groups(cfg):
     return sorted(SLIDER_GROUPS, key=lambda g: (get_slider_order(cfg, g), SLIDER_GROUPS.index(g)))
 
 
+def rebase_fields(base, edited, target):
+    """Apply additions, replacements and deletions since base, not a stale document."""
+    merged = dict(target)
+    for key in base.keys() - edited.keys():
+        merged.pop(key, None)
+    for key, value in edited.items():
+        if key not in base or value != base[key]:
+            merged[key] = value
+    return merged
+
+
+class ConfigConflictError(OSError):
+    """Disk no longer matches the document this client edited."""
+
+
+_UNREADABLE = object()
+
+
+def _disk_baseline(path):
+    try:
+        return _read_if_present(Path(path))
+    except OSError:
+        return _UNREADABLE
+
+
+_preimages = ContextVar('settings_preimages', default=None)
+
+
+def _mutex_name(directory):
+    # Bind ownership to the data directory, never to the executable or its
+    # single-instance namespace (the development and packaged apps differ).
+    import hashlib
+    identity = os.path.normcase(os.path.realpath(directory))
+    return 'Global\\Colorink.Settings.' + hashlib.sha256(os.fsencode(identity)).hexdigest()
+
+
+@contextmanager
+def _commit_lock(directory):
+    """Serialize the pair without materializing files on read-only startup."""
+    with ExitStack() as release:
+        if os.name == 'nt':
+            import pywintypes
+            import win32event
+            try:
+                mutex = win32event.CreateMutex(None, False, _mutex_name(directory))
+                release.callback(mutex.Close)
+                status = win32event.WaitForSingleObject(mutex, win32event.INFINITE)
+            except pywintypes.error as exc:
+                raise OSError('Cannot lock settings directory') from exc
+            # WAIT_ABANDONED also grants ownership. Never infer a valid disk
+            # state from either result: callers validate *after* acquisition.
+            if status not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+                raise OSError(f'Cannot lock settings directory ({status})')
+            release.callback(win32event.ReleaseMutex, mutex)
+        else:
+            import fcntl
+            fd = os.open(directory, os.O_RDONLY)
+            release.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        expected = {}
+        release.callback(_preimages.reset, _preimages.set(expected))
+        yield expected
+
+
+def _check_disk(path, current, baseline):
+    try:
+        if current is _UNREADABLE or current != baseline:
+            raise ValueError
+        if current is not None:
+            data = json.loads(current.decode('utf-8-sig'))
+            version = data.get(CONFIG_SCHEMA_KEY, 0) if isinstance(data, dict) else None
+            if isinstance(version, str):
+                version = int(version)
+            if type(version) is not int or not 0 <= version <= CONFIG_SCHEMA_VERSION:
+                raise ValueError
+    except (ValueError, RecursionError):
+        raise ConfigConflictError(f'Settings conflict: {path} changed or cannot be validated') from None
+
+
+_write_token = ContextVar('settings_write_token', default=None)
+
+
+@contextmanager
+def write_scope(token):
+    previous = _write_token.set(token)
+    try:
+        yield
+    finally:
+        _write_token.reset(previous)
+
+
+class ConfigWriter:
+    """One disk owner. Receipts belong to a path and revision, never the queue."""
+
+    def __init__(self):
+        self._cv = threading.Condition()
+        self._pending = {}
+        self._latest = {}
+        self._committed = {}
+        # Raw bytes are the exact disk identity; the migrated/UI representation
+        # is separate so normalizing an old document is not itself a user edit.
+        self._disk = {}
+        self._saved = {}
+        self.restored = False
+        self._thread = None
+        self.frozen = False
+        self._collector = None
+        self._startup_path = self._startup_token = None
+        self._baseline = self._deferred = self._published = self._translated = None
+
+    @staticmethod
+    def _key(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    def observe(self, path, raw, document):
+        key = self._key(path)
+        with self._cv:
+            # A later sidebar read must never authorize publishing a stale model.
+            if key not in self._latest and self._disk.setdefault(key, raw) == raw:
+                if document is not None and key not in self._saved:
+                    self._saved[key] = deepcopy(document)
+
+    def observe_startup(self, path, raw, document, window):
+        self.observe(path, raw, document)
+        self.observe(path.parent / CFG_NAME, window, None)
+
+    def begin_startup(self, path, baseline):
+        with self._cv:
+            if self.restored or self.frozen or self._collector is not None:
+                raise ValueError('Settings closed for handoff')
+            if self._startup_path is not None or self._published is not None:
+                raise ValueError('Startup transaction already in progress')
+            self._startup_path = self._key(path)
+            self._baseline = deepcopy(baseline)
+            self._deferred = self._translated = None
+            self._startup_token = object()
+            return self._startup_token
+
+    def rebase(self, target):
+        with self._cv:
+            if self._deferred is None:
+                return target
+            return rebase_fields(self._baseline, self._deferred, target)
+
+    def complete_startup(self, result):
+        with self._cv:
+            path = self._startup_path
+            self._startup_path = self._startup_token = None
+            if isinstance(result, dict):
+                # Until Qt receives the result, callers still edit the original
+                # model. Translate those snapshots, including an exit before Qt.
+                self._published = path, deepcopy(result)
+            if self._deferred is not None:
+                if self._published is None or self.rebase(result) != self._translated:
+                    with write_scope(self._collector):
+                        self.submit(path, self._deferred)
+            elif isinstance(result, Exception):
+                # Never expose or retry a rejected speculative document. Keep
+                # the last accepted model as the data for explicit recovery.
+                failed = self._latest.get(path)
+                if failed and failed[3] is not None:
+                    self._latest[path] = failed[0], self._baseline, None, failed[3]
+            self._deferred = None
+            self._cv.notify_all()
+
+    def acknowledge(self):
+        with self._cv:
+            self._published = self._baseline = self._translated = None
+
+    def submit(self, path, document, *, checked=False):
+        key = self._key(path)
+        snapshot = deepcopy(document)
+        with self._cv:
+            token = _write_token.get()
+            finishing = (checked and key == self._startup_path and token is not None
+                         and token is self._startup_token)
+            if self.restored:
+                raise RuntimeError('Backup restored; restart Colorink before saving changes')
+            if self.frozen or (self._collector is not None and token is not self._collector and not finishing):
+                raise RuntimeError('Settings closed for handoff')
+            if key == self._startup_path and not checked:
+                self._deferred = snapshot
+                return
+            if self._published and key == self._published[0] and not checked:
+                snapshot = rebase_fields(self._baseline, snapshot, self._published[1])
+                self._translated = snapshot
+            # Checked revisions are immutable queue boundaries. Only an
+            # outstanding asynchronous tail may be superseded.
+            previous = self._latest.get(key)
+            version = previous[0] + 1 if previous else 1
+            if previous and not previous[2]:
+                self._pending.pop((key, previous[0]), None)
+            receipt = Future() if checked else None
+            self._latest[key] = version, snapshot, receipt, None
+            self._pending[key, version] = path, snapshot, receipt
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name='ConfigWriter', daemon=True)
+                self._thread.start()
+            self._cv.notify_all()
+        if receipt:
+            receipt.result()
+            with self._cv:
+                if key == self._startup_path:
+                    self._translated = snapshot
+        return version
+
+    def _commit(self, key, path, snapshot):
+        # Only the single writer enters here. A clean exit need not even open
+        # the lock file. A startup transaction must still validate before Run.
+        unchanged = self._saved.get(key) == snapshot
+        if unchanged and key != self._startup_path:
+            return
+        with _commit_lock(Path(path).parent) as expected:
+            current = _disk_baseline(path)
+            _check_disk(path, current, self._disk.setdefault(key, current))
+            if unchanged:
+                return
+            data = snapshot
+            if Path(path).name == CFG_NAME and current is not None:
+                # Geometry is a projection, not authority to drop extension keys.
+                data = {**json.loads(current.decode('utf-8-sig')), **snapshot}
+            expected[Path(path)] = current
+            _atomic_write_json(path, data)
+            self._disk[key] = expected[Path(path)]
+            self._saved[key] = snapshot
+
+    def _run(self):
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._pending)
+                key, version = next(iter(self._pending))
+                path, snapshot, receipt = self._pending.pop((key, version))
+            try:
+                self._commit(key, path, snapshot)
+            except Exception as exc:
+                error = exc
+                _logger.error('Failed to persist %s revision %s: %s', path, version, exc)
+            else:
+                error = None
+            with self._cv:
+                if error is None:
+                    self._committed[key] = version
+                if self._latest[key][0] == version:
+                    self._latest[key] = version, snapshot if error else None, None, error
+                if receipt:
+                    if error:
+                        receipt.set_exception(error)
+                    else:
+                        receipt.set_result(version)
+                self._cv.notify_all()
+
+    def pending(self, path):
+        key = self._key(path)
+        with self._cv:
+            if key == self._startup_path and self._deferred is not None:
+                return deepcopy(self._deferred)
+            if key in self._latest:
+                return deepcopy(self._latest[key][1])
+
+    def retry(self, path):
+        with self._cv:
+            state = self._latest.get(self._key(path))
+            if state and state[3] is not None:
+                self.submit(path, state[1])
+
+    def flush(self, path=None, *, exiting=False):
+        key = self._key(path) if path is not None else None
+        with self._cv:
+            if exiting:
+                self._cv.wait_for(lambda: self._startup_path is None)
+            def settled():
+                return all(self._committed.get(k) == v or error is not None
+                           for k, (v, _, _, error) in self._latest.items() if key is None or k == key)
+            self._cv.wait_for(settled)
+            for k, (_, _, _, error) in self._latest.items():
+                if (key is None or k == key) and error is not None:
+                    raise error
+
+
+_writer = None
+_startup_read = None
+
+
+def backup_owns_disk():
+    return _writer is not None and _writer.restored
+
+
+def queued_writes_enabled():
+    return _writer is not None
+
+
+def start_config_writer():
+    """Enable queued persistence for the app lifetime (not standalone file tools)."""
+    global _writer, _startup_read
+    if _writer is None:
+        _writer = ConfigWriter()
+        if _startup_read is not None:
+            _writer.observe_startup(*_startup_read)
+            _startup_read = None
+        atexit.register(flush_pending_writes)
+
+
+def rollback_settings(path, raw):
+    """A failed startup transaction may undo only its own commit."""
+    with _commit_lock(path.parent) as expected:
+        if _writer is not None:
+            key = _writer._key(path)
+            _check_disk(path, _disk_baseline(path), _writer._disk[key])
+            expected[path] = _writer._disk[key]
+        if raw is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_write_bytes(path, raw)
+        if _writer is not None:
+            _writer._disk[key] = raw
+            _writer._saved[key] = merge_imported_config(json.loads(raw) if raw else {})
+
+
+def retry_settings():
+    """An explicit user retry may recover the last rejected settings write."""
+    if _writer is not None:
+        _writer.retry(os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME))
+
+
+def begin_startup_edit(baseline=None):
+    if _writer is not None:
+        path = os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME)
+        return _writer.begin_startup(path, load_hotkey_config() if baseline is None else baseline)
+
+
+def startup_document(target):
+    return _writer.rebase(target) if _writer is not None else target
+
+
+def confirm_startup_document(merged):
+    """Consume the exact disk outcome. A second save must not hide a failure."""
+    if _writer is None or _writer._published is None:
+        return
+    path = _writer._published[0]
+    _writer.flush(path)
+    # A GUI-only edit (e.g. a live slider preview) may not have been queued.
+    if merged != _writer._translated:
+        save_hotkey_config_checked(merged)
+
+
+def complete_startup_edit(result):
+    if _writer is not None:
+        _writer.complete_startup(result)
+
+
+def acknowledge_startup_edit():
+    if _writer is not None:
+        _writer.acknowledge()
+
+
+def begin_handoff():
+    """Admit only the GUI collector and completion of the existing transaction."""
+    if _writer is not None:
+        with _writer._cv:
+            if _writer._collector is not None:
+                raise RuntimeError('Exit already in progress')
+            _writer._collector = object()
+            return _writer._collector
+
+
+def finish_writes():
+    """Close admission atomically with the all-path barrier, not after launch."""
+    if _writer is not None:
+        with _writer._cv:
+            _writer._cv.wait_for(lambda: _writer._startup_path is None)
+            _writer.frozen = True
+            _writer.flush()
+
+
+def resume_writes():
+    if _writer is not None:
+        with _writer._cv:
+            _writer.frozen = False
+            _writer._collector = None
+
+
+def flush_pending_writes():
+    if _writer is not None:
+        try:
+            _writer.flush(exiting=True)
+        except Exception:
+            _logger.exception('Pending settings could not be saved')
+            return False
+    return True
+
+
+def _save(path, cfg, *, checked=False):
+    if _writer is None:
+        _atomic_write_json(path, cfg)
+    else:
+        _writer.submit(path, cfg, checked=checked)
+
+
 def get_user_data_dir():
     appdata = os.getenv("APPDATA") or os.path.expanduser("~")
     path = os.path.join(appdata, "Colorink")
@@ -123,15 +528,30 @@ def _atomic_write_json(path, data):
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if _perf.ENABLED:
+        started = _perf.now()
     tmp = NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
     try:
         with tmp:
             tmp.write(data)
             tmp.flush()
+            if _perf.ENABLED:
+                sync = _perf.now()
             os.fsync(tmp.fileno())
+            if _perf.ENABLED:
+                _perf.mark('fsync', sync)
+        # Even a non-cooperating editor may have replaced the target while
+        # we were serializing or syncing. Recheck at the point of publication.
+        expected = _preimages.get()
+        if expected is not None and path in expected and _disk_baseline(path) != expected[path]:
+            raise ConfigConflictError(f'Settings conflict: {path} changed during commit')
         os.replace(tmp.name, path)
+        if expected is not None and path in expected:
+            expected[path] = data
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+        if _perf.ENABLED:
+            _perf.mark('atomic_write', started, file=path.name)
 
 
 def _backup_corrupt_file(path: str) -> None:
@@ -152,23 +572,33 @@ def _backup_corrupt_file(path: str) -> None:
 
 def load_window_config():
     path = os.path.join(get_user_data_dir(), CFG_NAME)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                return loaded
-            _backup_corrupt_file(path)
-            _logger.warning("Corrupt %s (expected JSON object); backed up and falling back to empty dict", CFG_NAME)
-        except (OSError, ValueError, TypeError) as exc:
-            _backup_corrupt_file(path)
-            _logger.warning("Failed to load %s (%s); backed up and falling back to empty dict", CFG_NAME, exc)
-    return {}
+    if _writer is not None and (pending := _writer.pending(path)) is not None:
+        return pending
+    # The main window is constructed after the strict startup read. Use the
+    # same pair until the first local commit, not half of a concurrent restore.
+    if _writer is not None and (key := _writer._key(path)) in _writer._disk:
+        raw = _writer._disk[key]
+    else:
+        raw = _disk_baseline(path)
+    try:
+        if raw is _UNREADABLE:
+            raise OSError('Unreadable window settings')
+        loaded = {} if raw is None else json.loads(raw.decode('utf-8-sig'))
+        if not isinstance(loaded, dict):
+            raise ValueError('Expected a JSON object')
+    except (OSError, ValueError, RecursionError) as exc:
+        _backup_corrupt_file(path)
+        _logger.warning('Failed to load %s (%s); falling back to empty dict', CFG_NAME, exc)
+        loaded = {}
+    if _writer is not None:
+        _writer.observe(path, raw, loaded)
+    return loaded
+
 
 def save_window_config(cfg):
     path = os.path.join(get_user_data_dir(), CFG_NAME)
     try:
-        _atomic_write_json(path, cfg)
+        _save(path, cfg)
     except Exception as exc:
         _logger.warning("Failed to save %s: %s", CFG_NAME, exc)
 
@@ -1028,7 +1458,7 @@ def _read_if_present(path: Path) -> bytes | None:
         return None
 
 
-def _backup_before_workspace(backup: Path, raw: bytes) -> None:
+def _backup_before_workspace(backup: Path, raw: bytes, window) -> None:
     if (backup / HOTKEY_CFG_NAME).is_file():
         return
     # Publish the whole snapshot at once. A failed copy must not look like
@@ -1036,7 +1466,8 @@ def _backup_before_workspace(backup: Path, raw: bytes) -> None:
     with TemporaryDirectory(dir=backup.parent, prefix=".before-workspace-") as tmp:
         pending = Path(tmp)
         (pending / HOTKEY_CFG_NAME).write_bytes(raw)
-        window = _read_if_present(backup.parent / CFG_NAME)
+        if window is _UNREADABLE:
+            raise OSError('Unreadable window settings')
         if window is not None:
             (pending / CFG_NAME).write_bytes(window)
         pending.rename(backup)
@@ -1052,7 +1483,40 @@ def has_before_workspace_backup() -> bool:
     return (get_before_workspace_backup_dir() / HOTKEY_CFG_NAME).is_file()
 
 
-def restore_before_workspace_backup() -> tuple[bool, str]:
+def _publish_safety_copy(directory, previous):
+    """Never publish a partial backup or mix files from separate generations."""
+    safety = directory / 'before-restore'
+    with TemporaryDirectory(dir=directory, prefix='.before-restore-') as tmp:
+        staging = Path(tmp)
+        for path, raw in previous.items():
+            if raw is not None:
+                _atomic_write_bytes(staging / path.name, raw)
+        if safety.is_dir():
+            safety.rename(directory / staging.name.lstrip('.'))
+        staging.rename(safety)
+
+
+def _restore_pair(hotkey, window, previous, raw_hk, raw_win):
+    # Preallocate the undo before publishing anything. A full disk on the
+    # second write must not require another write to undo the first.
+    with TemporaryDirectory(dir=hotkey.parent, prefix='.restore-undo-') as tmp:
+        undo = Path(tmp) / hotkey.name
+        if previous is not None and raw_win is not None:
+            _atomic_write_bytes(undo, previous)
+        _atomic_write_bytes(hotkey, raw_hk)
+        if raw_win is not None:
+            try:
+                _atomic_write_bytes(window, raw_win)
+            except OSError:
+                _check_disk(hotkey, _disk_baseline(hotkey), raw_hk)
+                if previous is None:
+                    hotkey.unlink()
+                else:
+                    os.replace(undo, hotkey)
+                raise
+
+
+def restore_before_workspace_backup(*, prepared=False) -> tuple[bool, str]:
     """Validate and atomically restore ``before-workspace`` settings files.
 
     Saves a ``before-restore`` copy of the current live settings first so the
@@ -1064,41 +1528,54 @@ def restore_before_workspace_backup() -> tuple[bool, str]:
         return False, "backup_missing"
     try:
         raw_hk = src_hk.read_bytes()
-        parsed_hk = json.loads(raw_hk.decode("utf-8-sig"))
-        if not isinstance(parsed_hk, dict):
-            return False, "backup_invalid"
+        _check_disk(src_hk, raw_hk, raw_hk)
         raw_win = _read_if_present(backup / CFG_NAME)
         if raw_win is not None:
-            parsed_win = json.loads(raw_win.decode("utf-8-sig"))
-            if not isinstance(parsed_win, dict):
-                return False, "backup_invalid"
+            _check_disk(backup / CFG_NAME, raw_win, raw_win)
     except (OSError, ValueError, TypeError) as exc:
         _logger.warning("Pre-workspace backup validation failed: %s", exc)
         return False, "backup_invalid"
 
-    data_dir = Path(get_user_data_dir())
+    data_dir = backup.parent
+    acquired = False
     try:
-        safety_dir = data_dir / "before-restore"
-        safety_dir.mkdir(parents=True, exist_ok=True)
-        for name in (HOTKEY_CFG_NAME, CFG_NAME):
-            cur = _read_if_present(data_dir / name)
-            if cur is not None:
-                _atomic_write_bytes(safety_dir / name, cur)
-        _atomic_write_bytes(data_dir / HOTKEY_CFG_NAME, raw_hk)
-        if raw_win is not None:
-            _atomic_write_bytes(data_dir / CFG_NAME, raw_win)
-    except OSError as exc:
-        _logger.warning("Failed to restore pre-workspace backup: %s", exc)
+        if _writer is not None:
+            if not prepared:
+                begin_handoff()
+                acquired = True
+                finish_writes()
+            if not _writer.frozen or _writer.restored:
+                raise RuntimeError('Restore requires an exclusive handoff')
+        with _commit_lock(data_dir) as preimages:
+            hotkey, window = data_dir / HOTKEY_CFG_NAME, data_dir / CFG_NAME
+            previous = {p: _read_if_present(p) for p in (hotkey, window)}
+            preimages.update(previous)
+            for path, raw in previous.items():
+                expected = _writer._disk.get(_writer._key(path), raw) if _writer else raw
+                _check_disk(path, raw, expected)
+            _publish_safety_copy(data_dir, previous)
+            _restore_pair(hotkey, window, previous[hotkey], raw_hk, raw_win)
+            if _writer is not None:
+                _writer._disk[_writer._key(hotkey)] = raw_hk
+                _writer._disk[_writer._key(window)] = raw_win if raw_win is not None else previous[window]
+                _writer.restored = True
+    except (OSError, RuntimeError) as exc:
+        _logger.warning('Failed to restore pre-workspace backup: %s', exc)
         return False, str(exc)
+    finally:
+        if acquired:
+            resume_writes()
     return True, str(backup)
 
 
-def _checked_settings() -> tuple[Path, bytes | None, dict]:
+def _checked_settings(*, drain=True) -> tuple[Path, bytes | None, dict]:
     """Read the original bytes and validated object together for atomic rollback."""
     path = None
     language = None
     try:
         path = Path(get_user_data_dir()) / HOTKEY_CFG_NAME
+        if drain and _writer is not None:
+            _writer.flush(path)
         raw = _read_if_present(path)
         if raw is None:
             return path, None, {}
@@ -1114,6 +1591,8 @@ def _checked_settings() -> tuple[Path, bytes | None, dict]:
         if version > CONFIG_SCHEMA_VERSION:
             raise StartupConfigError("newer", path, language)
         return path, raw, loaded
+    except ConfigConflictError:
+        raise
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise StartupConfigError("read", path or exc, language) from exc
 
@@ -1128,9 +1607,18 @@ def startup_conflict_detected() -> bool:
 
 def load_startup_config() -> dict:
     """Strict load for the lock holder only, before the first settings write."""
-    global _startup_conflict
+    global _startup_conflict, _startup_read
     _startup_conflict = False
-    path, raw, loaded = _checked_settings()
+    if _perf.ENABLED:
+        _perf.mark('config_read', startup=True)
+    if _writer is not None:
+        _writer.flush()
+    try:
+        with _commit_lock(Path(get_user_data_dir())):
+            path, raw, loaded = _checked_settings(drain=False)
+            window = _disk_baseline(path.parent / CFG_NAME)
+    except OSError as exc:
+        raise StartupConfigError('read', exc, None) from exc
     language = loaded.get("language")
     try:
         cfg = merge_imported_config(loaded)
@@ -1142,39 +1630,54 @@ def load_startup_config() -> dict:
     if raw is not None and "workspaceView" not in loaded:
         backup = path.parent / "before-workspace"
         try:
-            _backup_before_workspace(backup, raw)
+            _backup_before_workspace(backup, raw, window)
         except OSError as exc:
             raise StartupConfigError("backup", backup, language) from exc
+    if _writer is None:
+        _startup_read = path, raw, deepcopy(cfg), window
+    else:
+        _writer.observe_startup(path, raw, cfg, window)
     return cfg
 
 
 def load_hotkey_config():
+    if _perf.ENABLED:
+        _perf.mark('config_load')
     path = os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                loaded = json.load(f)
-                if not isinstance(loaded, dict):
-                    _backup_corrupt_file(path)
-                    _logger.warning("Corrupt %s (expected JSON object); backed up and falling back to defaults", HOTKEY_CFG_NAME)
-                    return dict(default_hotkey_config())
-                return merge_imported_config(loaded)
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            _backup_corrupt_file(path)
-            _logger.warning("Failed to load %s (%s); backed up and falling back to defaults", HOTKEY_CFG_NAME, exc)
-    return normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
+    if _writer is not None and (pending := _writer.pending(path)) is not None:
+        return pending
+    raw = _UNREADABLE
+    try:
+        raw = _read_if_present(Path(path))
+        if raw is None:
+            cfg = normalize_slider_orders(migrate_config(dict(default_hotkey_config())))
+        else:
+            if _perf.ENABLED:
+                _perf.mark('config_read', startup=False)
+            loaded = json.loads(raw.decode('utf-8-sig'))
+            if not isinstance(loaded, dict):
+                raise ValueError('Expected a JSON object')
+            cfg = merge_imported_config(loaded)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        _backup_corrupt_file(path)
+        _logger.warning('Failed to load %s (%s); falling back to defaults', HOTKEY_CFG_NAME, exc)
+        cfg = dict(default_hotkey_config())
+    if _writer is not None:
+        _writer.observe(path, raw, cfg)
+    return cfg
 
 
 def save_hotkey_config_checked(cfg: dict) -> None:
     """Save atomically and let callers handle I/O or serialization failures."""
     cfg.setdefault(CONFIG_SCHEMA_KEY, CONFIG_SCHEMA_VERSION)
     path = os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME)
-    _atomic_write_json(path, cfg)
+    _save(path, cfg, checked=True)
 
 
 def save_hotkey_config(cfg):
     try:
-        save_hotkey_config_checked(cfg)
+        cfg.setdefault(CONFIG_SCHEMA_KEY, CONFIG_SCHEMA_VERSION)
+        _save(os.path.join(get_user_data_dir(), HOTKEY_CFG_NAME), cfg)
     except Exception as exc:
         _logger.warning("Failed to save %s: %s", HOTKEY_CFG_NAME, exc)
 

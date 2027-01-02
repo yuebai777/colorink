@@ -486,6 +486,8 @@ def _private_kernel32():
 def _private_user32():
     """Return a private user32 WinDLL with explicit 64-bit HWND prototypes."""
     u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.IsHungAppWindow.argtypes = (wintypes.HWND,)
+    u32.IsHungAppWindow.restype = wintypes.BOOL
     u32.IsWindowVisible.argtypes = (wintypes.HWND,)
     u32.IsWindowVisible.restype = wintypes.BOOL
     u32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -1568,6 +1570,13 @@ class StylusFocusGuard:
                     fg_tid = int(fg_tid or 0)
                 except Exception:
                     fg_tid = 0
+            # Joining a hung input queue would hang this UI as well. Avoid a
+            # synchronous WM_NULL probe on the stylus path; probe both queues.
+            hung = getattr(win32gui, 'IsHungAppWindow', None)
+            if hung is None:
+                hung = getattr(_user32(), 'IsHungAppWindow', None)
+            if hung and (hung(hwnd) or (fg and fg != hwnd and hung(fg))):
+                return False
             attached = False
             try:
                 # 前台锁：跨进程调 SetForegroundWindow 会被系统拒绝，

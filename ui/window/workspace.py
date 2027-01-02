@@ -1,11 +1,13 @@
 """Live workspace editing. Only the real panel hosts ever own live widgets."""
 from __future__ import annotations
 
+from ui.lazy_views import notify_settings
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cached_property
 
 from PyQt6 import sip
+from ui.window.exit_state import editable
 from PyQt6.QtCore import QMimeData, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QDrag
 from PyQt6.QtWidgets import QApplication, QFrame
@@ -41,7 +43,7 @@ from ui.window.placements import (
     workspace_layout,
 )
 from ui.workspace_float_pages import PRESETS_KEY
-from ui.workspace_presets import PRESET_SETTINGS_KEYS, presets_by_id, sync_preset_settings
+from ui.workspace_presets import PRESET_SETTINGS_KEYS, current_snapshot, preset_by_id, sync_preset_settings
 from ui.workspace_theme import workspace_theme
 
 
@@ -175,6 +177,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         else:
             self.open_workspace()
 
+    @editable
     def open_workspace(self, window=None):
         from ui.workspace_editor import WorkspaceEditor
         if window is None:
@@ -199,24 +202,32 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 self._main_edit = MainEdit(self._workspace_state(), set())
                 self._claim_main_layout()
                 self.cfg['panelDrag'] = True
-                self.refresh_slider_visibility_and_order()
+                self._run_panel_refresh(grips_only=True)
             else:
-                session = FloatSession(self, window)
-                editor = self._float_editors[window] = WorkspaceEditor(self, session)
+                editor = getattr(window, '_workspace_editor', None)
+                if editor is None:
+                    editor = window._workspace_editor = WorkspaceEditor(self, FloatSession(self, window))
+                    window.destroyed.connect(editor.deleteLater)
+                else:
+                    editor.session.reset()
+                self._float_editors[window] = editor
                 window.set_drag_enabled(True)
                 window.set_allow_tab_drops(True, editing=True)
                 window.adjust_size_for_content(shrink=True)
-            config.save_hotkey_config(self.cfg)
-            self.settings_sidebar.notify_module_changed()
+                # Opening edit grips changes the live rectangle, not the draft.
+                editor.session.initial[1]['rect'] = window.geometry_record()
+            if window is None:
+                config.save_hotkey_config(self.cfg)
+            notify_settings(self, 'notify_module_changed')
             editor.begin()
-            self._refresh_editor_libraries()
+            self._refresh_editor_libraries(exclude=editor)
         editor.show()
         editor.raise_()
         return editor
 
-    def _refresh_editor_libraries(self):
+    def _refresh_editor_libraries(self, *, exclude=None):
         for editor in [self.editor_for(), *self._float_editors.values()]:
-            if editor is not None:
+            if editor is not None and editor is not exclude:
                 editor.refresh_placements()
 
     def _sync_independent_edits(self, finished=()):
@@ -448,6 +459,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         extras[layout_codec.WINDOW_RECT_KEY] = self._editable_window_geometry()
         return layout_codec.capture(self.cfg), extras, self.stack.currentIndex()
 
+    @editable
     def set_workspace_flip_hotkey(self, window, index, value) -> bool:
         """Persist a Settings edit. The caller refreshes bindings after success."""
         if (not flip.valid_hotkey(value) or type(index) is not int
@@ -461,7 +473,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             return False
         # Settings is modeless. Patch only this field, never overwrite a newer
         # preference, a group's current face, or a neighbouring window's layout.
-        latest = config.load_hotkey_config()
+        latest = self.cfg if config.queued_writes_enabled() else config.load_hotkey_config()
         if window is None:
             saved = flip.groups(latest)
         else:
@@ -651,7 +663,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             return False
         drafts = self.workspace_editor.switcher.session
         if drafts and drafts.choices:
-            return self.workspace_editor.presets._current_snapshot() != drafts.current.baseline
+            return current_snapshot(self) != drafts.current.baseline
         current = self._workspace_state()
         return current[:2] != self._main_edit.initial[:2]
 
@@ -713,10 +725,15 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             if cancel:
                 editor.session._restore_workspace_state(editor.session.initial)
             del self._float_editors[window]
-            editor.deleteLater()
+            # QDrag.exec can reenter open_workspace. The source must keep its
+            # original session until exec returns, never commit into a new edit.
+            if editor.session._workspace_dragging:
+                window._workspace_editor = None
             draft = getattr(window, '_workspace_draft', False)
             window._workspace_draft = False
             if draft and not window.panel_ids:
+                if not editor.session._workspace_dragging:
+                    editor.deleteLater()
                 window.hide()
                 window.deleteLater()
             elif window in self.floating_windows().values():
@@ -1024,7 +1041,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             return
         if self._float_editors:
             self._sync_lock_mode_history(source)
-        self.settings_sidebar.notify_module_changed()
+        notify_settings(self, 'notify_module_changed')
         if source is not None:
             self._sync_float_presets(source)
         for editor in [self.editor_for(), *self._float_editors.values()]:
@@ -1080,13 +1097,69 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                         library[key] = deepcopy(current[key])
                     else:
                         library.pop(key, None)
-            if editor.pages.currentWidget() is editor.presets:
+            if editor.pages.currentWidget() is vars(editor).get('_presets', vars(editor).get('presets')):
                 editor.presets.refresh()
 
-    def workspace_apply(self, snapshot):
+    def _apply_float_geometry(self, snapshot, current=None):
+        """Moving/resizing a preset does not change panel ownership or picker state."""
+        records = snapshot.get('floatingPanels')
+        if not isinstance(records, dict) or not records or self._float_editors:
+            return False
+        windows = self.floating_windows()
+        if records.keys() != windows.keys():
+            return False
+        current = current.copy() if current is not None else current_snapshot(self)
+        old = current.pop('floatingPanels', {})
+        main = current.pop(layout_codec.WINDOW_RECT_KEY, None)
+        target = snapshot.get(layout_codec.WINDOW_RECT_KEY, main)
+        if target != main and not layout_codec.valid_window_rect(target):
+            return False
+        if old.keys() != records.keys():
+            return False
+        layout = snapshot.copy()
+        layout.pop('floatingPanels', None)
+        layout.pop(layout_codec.WINDOW_RECT_KEY, None)
+        # Saved drafts are already canonical. Only sparse/legacy inputs need
+        # the defaults and deep-copy conversion before comparing them.
+        if current != layout and current != layout_codec.normalized_snapshot(layout):
+            return False
+        # A grouped window has several records but just one native geometry.
+        # Validate the entire change set before touching the first HWND.
+        from ui.window.display_guard import MAIN_WINDOW_KEY, floating_window_key
+        guard = getattr(self, '_display_guard', None)
+        displaced = guard is not None and guard.has_displaced()
+        changed = {}
+        for pid, record in records.items():
+            win = windows[pid]
+            if not isinstance(record, dict) or not isinstance(old[pid], dict):
+                return False
+            rect = record.get('rect')
+            if (not layout_codec.valid_window_rect(rect) or old[pid] | {'rect': rect} != record
+                    or not win.panel_ids or not isinstance(records.get(win.panel_ids[0]), dict)
+                    or records[win.panel_ids[0]].get('rect') != rect):
+                return False
+            if (old[pid] != record or list(win.geometry_record()) != rect
+                    or (displaced and guard.is_displaced(floating_window_key(win.panel_ids[0])))):
+                changed[win] = win.panel_ids[0]
+        self._float_mutating = True
+        try:
+            if changed:
+                self.cfg['floatingPanels'] = deepcopy(records)
+                for win, leader in changed.items():
+                    win.setGeometry(*self._resolve_float_target(leader, records[leader]['rect']))
+            if target != main or (displaced and guard.is_displaced(MAIN_WINDOW_KEY)):
+                self._apply_workspace_window_rect(target)
+        finally:
+            self._float_mutating = False
+        self._workspace_changed()
+        return True
+
+    def workspace_apply(self, snapshot, *, current=None):
         """Release previous mounts, then reconstruct like startup, without
         replacing live colors, global settings or any cached panel widgets.
         """
+        if self._apply_float_geometry(snapshot, current):
+            return True
         before = self._is_wheel_enabled(), self._is_lab_enabled()
         # Only rebuild hosts when the arrangement really changed. In particular,
         # undoing a readout toggle must not close/remap unrelated tool windows.
@@ -1097,13 +1170,21 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         self._workspace_restoring = True
         self.workspace_highlight('')
         try:
+            retained = set()
             if replace_floats:
+                for win in set(self.floating_windows().values()):
+                    if win not in self._float_editors and all(
+                            self.cfg.get(k, {}).get(pid) == snapshot.get(k, {}).get(pid)
+                            for pid in win.panel_ids
+                            for k in ('floatingPanels', 'floatingWheelPageOptions', flip.FLOATS)):
+                        retained.update(win.panel_ids)
                 for window in tuple(self._float_editors):
                     editor = self._float_editors.get(window)
                     if editor is not None and (window.panel_ids or editor.session.claimed):
                         self.finish_workspace(window)
                 for pid in tuple(self.floating_windows()):
-                    self.dock_panel(pid, refresh=False)
+                    if pid not in retained:
+                        self.dock_panel(pid, refresh=False)
             elif self._float_editors:
                 live_ch = self.cfg.get(SLIDER_CHANNELS_KEY, {})
                 snap_ch = snapshot.get(SLIDER_CHANNELS_KEY, {})
@@ -1120,12 +1201,20 @@ class WorkspaceMixin(FloatWorkspaceMixin):
             self._face_tabs = {}
             layout_codec.restore(self.cfg, snapshot)
             self.cfg.pop(layout_codec.WINDOW_RECT_KEY, None)
-            # Wheels consult the config file when refreshing their rendering.
-            config.save_hotkey_config(self.cfg)
             self._apply_workspace_settings(*before)
             self._flush_module_layout_refresh()
             if replace_floats:
                 self.restore_floating_panels()
+            guard = getattr(self, '_display_guard', None)
+            if guard is not None and guard.has_displaced():
+                # Even a retained HWND can have an obsolete recovery anchor.
+                from ui.window.display_guard import floating_window_key
+                for win in set(self.floating_windows().values()):
+                    leader = win.panel_ids[0]
+                    record = snapshot.get('floatingPanels', {}).get(leader, {})
+                    if (guard.is_displaced(floating_window_key(leader))
+                            and layout_codec.valid_window_rect(record.get('rect'))):
+                        win.setGeometry(*self._resolve_float_target(leader, record['rect']))
             if rebuild:
                 self.picker_drop.restore_from_config()
                 self.refresh_slider_visibility_and_order()
@@ -1187,7 +1276,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
                 return
             if not was_visible:
                 if self.workspace_visible(pid):
-                    self.settings_sidebar.notify_module_changed()
+                    notify_settings(self, 'notify_module_changed')
                 else:
                     self.workspace_toggle(pid)
             self._reveal_workspace_face(pid)
@@ -1272,7 +1361,7 @@ class WorkspaceMixin(FloatWorkspaceMixin):
         app_id = self._workspace_pending_app
         key = bindings.get(app_id) if isinstance(bindings, dict) else None
         if isinstance(key, str):
-            snapshot = presets_by_id(self.cfg).get(key)
+            snapshot = preset_by_id(self.cfg, key)
             if snapshot:
                 if (getattr(self, '_workspace_loaded_app', None) is None
                         and layout_codec.layout_signature(layout_codec.capture(self.cfg))

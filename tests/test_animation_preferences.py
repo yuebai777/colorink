@@ -124,7 +124,7 @@ def test_settings_sidebar_animation_mode_roundtrip(qapp, tmp_path, monkeypatch):
         saved = config.load_hotkey_config()
         saved["uiAnimationMode"] = "off"
         config.save_hotkey_config(saved)
-        sidebar.refresh_ui()
+        sidebar.reload_external_settings()
         assert sidebar.combo_animation_mode.currentData() == "off"
     finally:
         sidebar.deleteLater()

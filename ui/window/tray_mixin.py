@@ -1,9 +1,11 @@
 """System-tray, window-visibility and app-lifecycle concerns for MainWindow."""
 
+from ui.lazy_views import mounted
 import os
 import sys
 import time
 
+from ui.window.exit_state import editable
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QStyle, QSystemTrayIcon
@@ -40,6 +42,9 @@ class TrayMixin:
 
     def init_tray(self):
         """Setup system tray icon with context menu for minimized window access."""
+        # Missing geometry fields and DPI normalization are not user edits.
+        if config.queued_writes_enabled():
+            self._initial_geometry = self._geometry_document()
         self.silent_update_result.connect(self._on_silent_update_result)
         self.tray_icon = QSystemTrayIcon(self)
         icon_path = os.path.join("icons", "icon.ico")
@@ -212,6 +217,7 @@ class TrayMixin:
         )
         action.setVisible(bool(show_action))
 
+    @editable
     def _on_tray_companion_connect(self):
         sync_thread = getattr(self, "sync_thread", None)
         c = getattr(sync_thread, "companion_sync", None) if sync_thread is not None else None
@@ -226,6 +232,7 @@ class TrayMixin:
     def _refresh_tray_quit_actions(self):
         self.tray_full_quit_action.setVisible(_can_wait_for_drawing_app(self.cfg))
 
+    @editable
     def close_application(self):
         """Both the title bar and ordinary tray Quit honor drawing startup."""
         if _can_wait_for_drawing_app(self.cfg):
@@ -233,6 +240,7 @@ class TrayMixin:
         else:
             self._finish_quit()
 
+    @editable
     def exit_and_wait_for_drawing_app(self):
         """Shared by the tray and the opt-in action in Settings."""
         from core import drawing_startup, watcher_handoff
@@ -240,10 +248,21 @@ class TrayMixin:
         if getattr(self, "_watcher_handoff", None):
             return
         if _can_wait_for_drawing_app(self.cfg):
+            from ui.window.exit_state import prepare_exit, cancel_exit
+            try:
+                prepare_exit(self)
+            except Exception as exc:
+                QMessageBox.warning(self, 'Colorink', i18n.tr('保存失败：{detail}', detail=exc))
+                return
+            if not _can_wait_for_drawing_app(self.cfg):
+                # An in-flight reset may have removed the drawing targets.
+                cancel_exit(self)
+                self._warn_handoff_failed()
+                return
             try:
                 self._watcher_handoff = watcher_handoff.WatcherHandoff()
             except (drawing_startup.StartupError, OSError):
-                pass
+                cancel_exit(self)
             else:
                 self._watcher_targets = list(self.cfg["drawingStartupPaths"])
                 self._watcher_timer = QTimer(self)
@@ -265,7 +284,7 @@ class TrayMixin:
             ready = False
         self._finish_watcher_handoff(ready)
         if ready:
-            self._finish_quit()
+            self._finish_quit(prepared=True)
         else:
             self._warn_handoff_failed()
 
@@ -275,6 +294,9 @@ class TrayMixin:
         pending, self._watcher_handoff = self._watcher_handoff, None
         self._watcher_targets = None
         pending.finish(ready)
+        if not ready:
+            from ui.window.exit_state import cancel_exit
+            cancel_exit(self)
 
     def _warn_handoff_failed(self):
         QMessageBox.warning(
@@ -300,6 +322,7 @@ class TrayMixin:
                 if callable(retranslate):
                     retranslate()
 
+    @editable
     def on_tray_activated(self, reason):
         """Handle tray icon click.
 
@@ -418,6 +441,7 @@ class TrayMixin:
             target=_run, daemon=True, name="colorink-update-check"
         ).start()
 
+    @editable
     def _on_silent_update_result(self, result):
         """Show a tray notification when a newer release exists."""
         if "error" in result or not result.get("has_update"):
@@ -440,6 +464,7 @@ class TrayMixin:
         """Open CSP Companion setup/reconnect dialog from the tray menu."""
         self._on_tray_companion_connect()
 
+    @editable
     def _on_tray_message_clicked(self):
         """Dispatch tray balloon clicks between companion reconnect & update."""
         action = getattr(self, "_pending_tray_action", None)
@@ -455,7 +480,7 @@ class TrayMixin:
         if not result:
             return
         self._pending_update = None
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = getattr(self, 'settings_sidebar', None)
         if sidebar is not None and hasattr(sidebar, "prompt_update"):
             self._show_settings_window()
             sidebar.prompt_update(result)
@@ -471,6 +496,7 @@ class TrayMixin:
         else:
             self.hide()
 
+    @editable
     def toggle_visibility(self):
         """Toggle window visibility — same logic as hotkey hide/show."""
         minimized = callable(getattr(self, "isMinimized", None)) and self.isMinimized()
@@ -488,6 +514,7 @@ class TrayMixin:
             self.show()
             self.raise_()
 
+    @editable
     def set_title_bar_visible(self, visible: bool):
         """Show or hide the title bar and keep the top border aligned."""
         visible = bool(visible)
@@ -505,13 +532,14 @@ class TrayMixin:
             self._adjust_content_height()
         if hasattr(self, "tray_title_action"):
             self.tray_title_action.setChecked(visible)
-        sidebar = getattr(self, "settings_sidebar", None)
-        cb = getattr(sidebar, "cb_show_title_bar", None) if sidebar is not None else None
+        sidebar = mounted(self, 'settings_sidebar')
+        cb = mounted(sidebar, "cb_show_title_bar")
         if cb is not None:
             cb.blockSignals(True)
             cb.setChecked(visible)
             cb.blockSignals(False)
 
+    @editable
     def set_window_border_visible(self, visible: bool):
         """Show or hide the outer window border and re-adapt title/frame margins."""
         visible = bool(visible)
@@ -526,12 +554,8 @@ class TrayMixin:
             self._adjust_content_height()
         if hasattr(self, "tray_border_action"):
             self.tray_border_action.setChecked(visible)
-        sidebar = getattr(self, "settings_sidebar", None)
-        cb = (
-            getattr(sidebar, "cb_show_window_border", None)
-            if sidebar is not None
-            else None
-        )
+        sidebar = mounted(self, 'settings_sidebar')
+        cb = mounted(sidebar, "cb_show_window_border")
         if cb is not None:
             cb.blockSignals(True)
             cb.setChecked(visible)
@@ -547,6 +571,19 @@ class TrayMixin:
 
     def save_window_geometry(self):
         """Persist current window geometry, normalized to 1x DPI."""
+        cfg = TrayMixin._geometry_document(self)
+        initial = getattr(self, '_initial_geometry', None)
+        # Automatic height can settle after show(). Only manual height is an
+        # independent edit; always persist the full rect on a real change.
+        if initial is not None and not getattr(self, '_manual_height_override', False):
+            initial = dict(initial, height=cfg['height'])
+        if cfg != initial:
+            config.save_window_config(cfg)
+            # Submission is not a receipt. From here the writer owns equality
+            # and retries, including a second exit after a failed handoff.
+            self._initial_geometry = None
+
+    def _geometry_document(self):
         dpr = self.devicePixelRatio() if hasattr(self, "devicePixelRatio") else 1.0
         if dpr < 0.1:
             dpr = 1.0
@@ -557,6 +594,8 @@ class TrayMixin:
             saved_h = user_h if user_h is not None else self.height()
         else:
             saved_h = self.height()
+            if getattr(self, '_exiting', False) and getattr(self, '_main_workspace_open', False):
+                saved_h = self.main_window_rect()[3]
         home_pos_fn = getattr(self, "_popup_home_pos_for", None)
         home_pos = home_pos_fn(self) if callable(home_pos_fn) else None
         guard = getattr(self, "_display_guard", None)
@@ -566,7 +605,7 @@ class TrayMixin:
         else:
             pos_x = home_pos.x() if home_pos is not None else self.x()
             pos_y = home_pos.y() if home_pos is not None else self.y()
-        cfg = {
+        return {
             "x": pos_x,
             "y": pos_y,
             "width": undocked_width(self, saved_w),
@@ -574,21 +613,19 @@ class TrayMixin:
             "dpr": dpr,  # Store DPR so we can restore correctly
             "zoom": 0  # Default placeholder
         }
-        config.save_window_config(cfg)
 
-    def _finish_quit(self):
+    def _finish_quit(self, *, prepared=False):
         # Full Quit can interrupt a pending handoff. A successful one is
         # detached before we get here so its watcher survives our exit.
         if getattr(self, "_watcher_handoff", None):
             self._finish_watcher_handoff(False)
-        if getattr(self, "_workspace_active", False):
-            self.finish_all_workspaces()
-        # Flush coalesced module state before writing the final window config.
-        dismiss = getattr(self, "dismiss_active_popup", None)
-        if callable(dismiss):
-            dismiss(restore_pos=True)
-        self._flush_module_config_save()
-        self.save_window_geometry()
+        from ui.window.exit_state import prepare_exit
+        try:
+            if not prepared:
+                prepare_exit(self)
+        except Exception as exc:
+            QMessageBox.warning(self, 'Colorink', i18n.tr('保存失败：{detail}', detail=exc))
+            return
 
         # Clean up hotkeys, OS resume notifications, and hook threads
         disconnect_disp = getattr(self, "_disconnect_display_signals", None)
@@ -600,17 +637,19 @@ class TrayMixin:
         teardown_recovery = getattr(self, "_teardown_hotkey_recovery", None)
         if callable(teardown_recovery):
             teardown_recovery()
+        from ui import window_events
+        window_events.shutdown()
         global_hotkeys.unbind_all()
         global_hotkeys.shutdown_hooks()
-        if hasattr(self, 'picker_overlay'):
+        if mounted(self, 'picker_overlay') is not None:
             self.picker_overlay.stop()
             self.picker_overlay.close()
-        if hasattr(self, 'grayscale_overlay'):
+        if mounted(self, 'grayscale_overlay') is not None:
             self.grayscale_overlay.set_active(False)
             close_fn = getattr(self.grayscale_overlay, "close", None)
             if callable(close_fn):
                 close_fn()
-        if hasattr(self, 'region_grayscale_overlay'):
+        if mounted(self, 'region_grayscale_overlay') is not None:
             self.region_grayscale_overlay.set_active(False)
             close_fn = getattr(self.region_grayscale_overlay, "close", None)
             if callable(close_fn):
@@ -621,7 +660,7 @@ class TrayMixin:
                 self.region_grayscale_selector.close()
             except Exception:
                 pass
-        sb = getattr(self, "settings_sidebar", None)
+        sb = mounted(self, 'settings_sidebar')
         cancel_pick = getattr(sb, "cancel_eyedropper_pick", None)
         if callable(cancel_pick):
             try:
@@ -632,17 +671,17 @@ class TrayMixin:
             # Disable sync & reset PS COM ref so the polling loop
             # won't try to make new COM calls to a dead Photoshop.
             self.sync_thread.sync_enabled = False
-            if hasattr(self.sync_thread, 'ps_sync'):
+            if mounted(self.sync_thread, 'ps_sync') is not None:
                 try:
                     self.sync_thread.ps_sync._reset()
                 except Exception:
                     pass
-            if hasattr(self.sync_thread, 'photocraft_sync'):
+            if mounted(self.sync_thread, 'photocraft_sync') is not None:
                 try:
                     self.sync_thread.photocraft_sync.abort()
                 except Exception:
                     pass
-            if hasattr(self.sync_thread, 'companion_sync'):
+            if mounted(self.sync_thread, 'companion_sync') is not None:
                 self.sync_thread.companion_sync._disconnect()
             # Signal the thread to stop, but DO NOT join it.
             # If it's blocked in a hung COM RPC call (Photoshop died
@@ -669,4 +708,10 @@ class TrayMixin:
         # sys.exit(0) would try to join non-daemon threads, which
         # can hang if the sync thread is stuck in a COM RPC call.
         import os as _os
+        from core.system_state import current
+        if (service := current()) is not None:
+            service.shutdown()
+        from core import perf_trace
+        if perf_trace.ENABLED:
+            perf_trace.flush()
         _os._exit(0)

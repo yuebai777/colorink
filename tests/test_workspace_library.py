@@ -354,6 +354,12 @@ def test_translation_theme_and_distinct_previews(library, monkeypatch):
     for pid in ALL:
         button = card(page, pid)
         image = button.grab().toImage()
+        if pid in PICKERS and button._thumbnail is None:
+            # First paint requests detached images. Check the delivered artwork,
+            # not a placeholder, and fail if the worker never publishes it.
+            assert QSignalSpy(button._thumbnail_pool.finished).wait(2000), pid
+            assert button._thumbnail is not None
+            image = button.grab().toImage()
         dpr = image.devicePixelRatio()
         # Sample just the artwork, excluding the footer and corner badges.
         preview = image.copy(round((button.width() / 2 - 48) * dpr), round(6 * dpr),

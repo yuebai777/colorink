@@ -49,7 +49,6 @@ _UNUSED_BIN_PREFIXES = (
     'PIL/_imagingcms.',
     'PIL/_imagingmath.',
     'PIL/_imagingtk.',
-    'numpy/random/',
     'numpy/fft/',
     'numpy/_core/_multiarray_tests.',
 )
@@ -119,20 +118,19 @@ a = Analysis(
         'pyzbar.pyzbar',
         'PIL',
         'PIL.Image',
+        'numpy.ma',  # D3D11 calibration via numpy.percentile
     ],
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=['scripts/pyi_rth_instance.py'],
     excludes=[
         'Pythonwin',
         'pywin.debugger',
         'PyQt6.QtPdf',
         'PyQt6.QtNetwork',
         'PyQt6.QtSvg',
-        'numpy.random',
         'numpy.fft',
         'numpy.polynomial',
-        'numpy.ma',
         'numpy.testing',
         'numpy.matlib',
         'numpy.rec',
@@ -145,7 +143,7 @@ a = Analysis(
         'charset_normalizer',
     ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 pyz = PYZ(a.pure)
 
@@ -174,7 +172,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
@@ -193,7 +191,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=['ColorinkWatcher.exe'],
     name='Colorink',
 )

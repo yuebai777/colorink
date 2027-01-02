@@ -793,3 +793,52 @@ def test_hovering_tab_header_switches_tab(host):
     hsv_tab_pt = bar.mapTo(host, bar.tabRect(1).center())
     host.check_tab_hover(hsv_tab_pt)
     assert tabs.currentIndex() == 1
+
+
+def test_transaction_mounts_once_and_reuses_unsubscribed_grips(host):
+    count = []
+    host.mount_finished.connect(lambda: count.append(1))
+    with host.batch_update():
+        host.set_tree(host.tree())
+        with host.batch_update():
+            host.set_drag_enabled(True, remount=False)
+            host.set_tree(host.tree())
+    assert len(count) == 1
+    frame = host.frame_for(RGB)
+    for _ in range(20):
+        host.set_drag_enabled(False)
+        assert len(host._parked_frames) <= len(host.tree().panels())
+        host.set_drag_enabled(True)
+        assert host.frame_for(RGB) is frame
+    assert not host._parked_frames
+
+
+def test_retired_grip_not_reused_inside_native_drag(host):
+    from ui.panels import drag
+    from PyQt6 import sip
+    host.set_drag_enabled(True)
+    original = host.frame_for(RGB)
+    drag._begin_panel_drag(RGB)
+    try:
+        host.set_drag_enabled(False)
+        host.set_drag_enabled(True)
+        assert host.frame_for(RGB) is not original
+        assert not sip.isdeleted(original) and original.isHidden()
+    finally:
+        drag._end_panel_drag(RGB)
+    host.set_drag_enabled(False)
+    assert len(host._parked_frames) <= len(host.tree().panels())
+
+
+def test_tab_frames_survive_edit_cycles_without_ghost_pages(host):
+    panels = (RGB, HSV, HSL)
+    host.set_tree(dock.Tabs((), 0, tuple((pid,) for pid in panels)))
+    for editing in (True, False, True, False, True):
+        host.set_drag_enabled(editing)
+        _lay_out(host)
+        tabs, = host.findChildren(QTabWidget)
+        for active in (1, 2, 0):
+            tabs.setCurrentIndex(active)
+            QApplication.sendEvent(tabs, QPaintEvent(QRect(0, 0, 1, 1)))
+            assert [pid for pid in panels if host.widget_for(pid).isVisibleTo(host)] == [panels[active]]
+            assert all(tabs.widget(i).isHidden() == (i != active) for i in range(3))

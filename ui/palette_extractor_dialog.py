@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core import i18n
+from ui.dialog_job import DialogJob
 from core.palette_extractor import (
     MAX_PALETTE_COUNT,
     MIN_PALETTE_COUNT,
@@ -40,7 +41,7 @@ def _qimage_to_rgba_array(image: QImage) -> np.ndarray:
     ptr = rgba.constBits()
     ptr.setsize(h * bpl)
     buf = np.frombuffer(ptr, dtype=np.uint8).reshape((h, bpl))
-    return np.ascontiguousarray(buf[:, : w * 4].reshape((h, w, 4)))
+    return buf[:, : w * 4].reshape((h, w, 4)).copy()  # own bytes after rgba is destroyed
 
 
 class _SwatchButton(QPushButton):
@@ -66,6 +67,7 @@ class _SwatchButton(QPushButton):
 class PaletteExtractorDialog(QDialog):
     """Extract 5..12 dominant colors via OKLab K-Means++ from image or clipboard."""
 
+    palette_ready = pyqtSignal()
     color_picked = pyqtSignal(int, int, int)
     create_group_requested = pyqtSignal(str, list)
     send_to_mixer_requested = pyqtSignal(list)
@@ -78,7 +80,9 @@ class PaletteExtractorDialog(QDialog):
         self.resize(520, 400)
 
         self._source_name: str = ""
-        self._rgba_array: np.ndarray | None = None
+        self._image = QImage()
+        self._extraction = DialogJob(self, "palette.extract")
+        self.finished.connect(self._extraction.cancel)
         self._swatches: list[ExtractedSwatch] = []
 
         root = QVBoxLayout(self)
@@ -154,21 +158,13 @@ class PaletteExtractorDialog(QDialog):
         return list(self._swatches)
 
     def load_qimage(self, image: QImage, source_name: str = "") -> bool:
-        """Load an in-memory QImage and extract its palette immediately."""
+        """Accept an in-memory image. palette_ready signals completion."""
         if image.isNull() or image.width() <= 0 or image.height() <= 0:
             self.lbl_status.setText(i18n.tr("未读取到有效图片"))
             return False
         self._source_name = source_name or i18n.tr("提取色板")
-        self._rgba_array = _qimage_to_rgba_array(image)
-        pm = QPixmap.fromImage(image)
-        scaled = pm.scaled(
-            480,
-            220,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.lbl_preview.setPixmap(scaled)
-        self.lbl_preview.setText("")
+        self._image = QImage(image)
+        self.lbl_preview.clear()
         self._reextract()
         return True
 
@@ -208,13 +204,33 @@ class PaletteExtractorDialog(QDialog):
             self.load_file(path)
 
     def _reextract(self) -> None:
-        if self._rgba_array is None:
+        if self._image.isNull():
             return
-        count = int(self.spin_count.value())
+        image = QImage(self._image)
+        count = self.spin_count.value()
         sort_by = str(self.combo_sort.currentData() or "weight")
-        self._swatches = extract_palette_from_array(
-            self._rgba_array, count=count, sort_by=sort_by, max_side=160, seed=0
-        )
+        self._swatches = []
+        self._rebuild_swatch_buttons()
+        self.btn_create_group.setEnabled(False)
+        self.btn_send_mixer.setEnabled(False)
+        self.lbl_status.setText(self._source_name + " …")
+
+        def extract():
+            preview = image.scaled(480, 220, Qt.AspectRatioMode.KeepAspectRatio,
+                                   Qt.TransformationMode.SmoothTransformation)
+            swatches = extract_palette_from_array(
+                _qimage_to_rgba_array(image), count=count, sort_by=sort_by, max_side=160, seed=0)
+            return preview, swatches
+
+        self._extraction.submit(extract, self._palette_ready)
+
+    def _palette_ready(self, result):
+        if result is None:
+            self.lbl_status.setText(i18n.tr("未读取到有效图片"))
+            self.palette_ready.emit()
+            return
+        preview, self._swatches = result
+        self.lbl_preview.setPixmap(QPixmap.fromImage(preview))
         self._rebuild_swatch_buttons()
         enabled = bool(self._swatches)
         self.btn_create_group.setEnabled(enabled)
@@ -223,11 +239,14 @@ class PaletteExtractorDialog(QDialog):
             f"{self._source_name} · {len(self._swatches)}"
         )
 
+        self.palette_ready.emit()
+
     def _rebuild_swatch_buttons(self) -> None:
         while self._swatch_layout.count():
             item = self._swatch_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
         for sw in self._swatches:
             btn = _SwatchButton(sw, self._swatch_host)

@@ -352,7 +352,9 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     w.workspace_apply(capture(cfg))
     assert not hasattr(w,'flip_bar') and not w.cfg.get('workspaceFlips')
     for timer in w.findChildren(QTimer): timer.stop()
-    w.hide(); w.deleteLater(); app.processEvents()
+    w.hide()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''
 
 

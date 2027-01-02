@@ -239,5 +239,5 @@ if __name__ == '__main__':
             for timer in window.findChildren(QTimer):
                 timer.stop()
             window.hide()
-            window.deleteLater()
-            app.processEvents()
+            from tests.qt_cleanup import destroy_window
+            destroy_window(window)

@@ -163,7 +163,7 @@ def test_refresh_ui_reflects_an_unbound_hotkey(sidebar, monkeypatch):
     monkeypatch.setattr("ui.settings_sidebar.config.save_hotkey_config",
                         lambda cfg: None)
 
-    sidebar.refresh_ui()
+    sidebar.reload_external_settings()
 
     assert sidebar.btn_pick.val == ""
     assert sidebar.btn_pick.text() == i18n.tr("未绑定")

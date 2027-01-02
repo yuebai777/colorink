@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from core import config
 from ui.panels import layout_codec
 from ui.panels.edit_history import EditHistory
-from ui.workspace_presets import PRESETS_KEY, presets_by_id, sync_preset_settings
+from ui.workspace_presets import PRESETS_KEY, current_snapshot, preset_by_id, presets_by_id, sync_preset_settings
 from ui.workspace_theme import tr_bi as _tr
 
 APP_NAMES = {'ps': 'Photoshop', 'csp': 'CSP', 'sai': 'SAI 2',
@@ -32,7 +32,7 @@ class WorkspaceDrafts:
     def __init__(self, editor):
         self.editor = editor
         self.main = editor.main
-        self.initial = editor.presets._current_snapshot()
+        self.initial = current_snapshot(self.main)
         self.switching = False
         self.drafts = {}
         self.choices = {}
@@ -44,9 +44,10 @@ class WorkspaceDrafts:
         if not app:
             app = self.main.cfg.get('syncSoftware')
         self.app = config.normalize_app_appearance_id(app)
-        catalog = presets_by_id(self.main.cfg)
-        self.key = self.binding(self.app, catalog)
-        if self.key and layout_codec.layout_signature(self.initial) != layout_codec.layout_signature(catalog[self.key]):
+        key = _mapping(self.main.cfg, 'workspaceByApp').get(self.app)
+        bound = preset_by_id(self.main.cfg, key)
+        self.key = key if bound else None
+        if bound and layout_codec.layout_signature(self.initial) != layout_codec.layout_signature(bound):
             self.app = self.key = None
         self.start_app = self.app
         self._start(self.initial, editor._edit_history)
@@ -55,31 +56,32 @@ class WorkspaceDrafts:
         key = _mapping(self.main.cfg, 'workspaceByApp').get(app)
         return key if isinstance(key, str) and key in catalog else None
 
-    def recent(self, app):
-        values = _mapping(self.main.cfg, 'workspaceRecentPresets').get(app)
+    def recent(self, app, cfg=None):
+        values = _mapping(self.main.cfg if cfg is None else cfg, 'workspaceRecentPresets').get(app)
         return [key for key in values if isinstance(key, str)] if isinstance(values, list) else []
 
-    def _remember(self, app, key):
+    def _remember(self, app, key, cfg=None):
         if app and key:
-            recents = _mapping(self.main.cfg, 'workspaceRecentPresets')
-            names = list(dict.fromkeys([key, *self.recent(app)]))[:3]
-            self.main.cfg['workspaceRecentPresets'] = {**recents, app: names}
+            cfg = self.main.cfg if cfg is None else cfg
+            recents = _mapping(cfg, 'workspaceRecentPresets')
+            names = list(dict.fromkeys([key, *self.recent(app, cfg)]))[:3]
+            cfg['workspaceRecentPresets'] = {**recents, app: names}
 
     def _start(self, live, history):
         self.current = Draft(live, live, history)
         self.drafts[self.app, self.key] = self.current
 
     def capture(self):
-        self.current.snapshot = self.editor.presets._current_snapshot()
+        self.current.snapshot = current_snapshot(self.main)
 
     def switch(self, app, key=None, *, choose=False):
         editor = self.editor
         if self.switching or not editor._history_active():
             return
-        catalog = presets_by_id(self.main.cfg)
         if not choose:
-            key = self.choices.get(app, self.binding(app, catalog))
-        if key not in catalog:
+            key = self.choices.get(app, _mapping(self.main.cfg, 'workspaceByApp').get(app))
+        selected = preset_by_id(self.main.cfg, key)
+        if selected is None:
             key = None
         if (app, key) == (self.app, self.key):
             return
@@ -90,14 +92,14 @@ class WorkspaceDrafts:
         editor.changed()
         self.capture()
         target = self.drafts.get((app, key))
-        snapshot = target.snapshot if target else catalog.get(key, self.initial)
+        snapshot = target.snapshot if target else selected or self.initial
         self.switching = True
         try:
-            self.main.workspace_apply(snapshot)
+            geometry_only = self.main.workspace_apply(snapshot, current=self.current.snapshot)
             self.app, self.key = app, key
             self.choices[app] = key
             state = self.main._workspace_state()
-            live = editor.presets._current_snapshot()
+            live = current_snapshot(self.main)
             if target is None:
                 history = EditHistory()
                 history.reset(state)
@@ -118,14 +120,20 @@ class WorkspaceDrafts:
         finally:
             self.switching = False
         editor._sync_history_buttons()
-        editor._refresh_after_change()
-        if editor.pages.currentWidget() is editor.presets:
+        # We just captured live. Moving HWNDs cannot change module ownership.
+        if geometry_only:
+            editor.switcher.refresh()
+            if editor.pages.currentWidget() is editor._presets:
+                editor.presets.refresh_active()
+        else:
+            editor._refresh_after_change(captured=True)
+        if editor.pages.currentWidget() is editor._presets:
             editor.app.setCurrentIndex(max(0, editor.app.findData(app)))
             editor._refresh_binding()
 
-    def _write(self, app, key, snapshot, *, name=None):
+    def _write(self, app, key, snapshot, *, name=None, cfg=None):
         """Copy on edit for built-ins and layouts shared by multiple apps."""
-        cfg = self.main.cfg
+        cfg = self.main.cfg if cfg is None else cfg
         bindings = _mapping(cfg, 'workspaceByApp')
         library = _mapping(cfg, PRESETS_KEY)
         if name is None:
@@ -169,7 +177,8 @@ class WorkspaceDrafts:
         if self.app == self.start_app:
             edit = self.main._main_edit
             edit.initial = deepcopy(self.current.snapshot), edit.initial[1], self.main.stack.currentIndex()
-        self.editor.presets.refresh()
+        if self.editor._presets is not None:
+            self.editor.presets.refresh()
         self.editor._refresh_binding()
         self.editor.changed()
         self.editor.switcher.refresh()
@@ -186,9 +195,10 @@ class WorkspaceDrafts:
                 self.main._workspace_pending_app = None
         config.save_hotkey_config(self.main.cfg)
 
-    def finish(self):
+    def finish(self, *, into=None):
+        """Stage into an exit document without retiring a still-retryable editor."""
         self.capture()
-        cfg = self.main.cfg
+        cfg = self.main.cfg if into is None else into
         catalog = presets_by_id(cfg)
         old_bindings = dict(_mapping(cfg, 'workspaceByApp'))
         bindings = dict(old_bindings)
@@ -205,15 +215,17 @@ class WorkspaceDrafts:
         for (app, key), draft in live.items():
             selected = self.choices.get(app, self.binding(app, catalog)) == key
             if (app, key) in dirty:
-                key = self._write(app, key, draft.snapshot)
+                key = self._write(app, key, draft.snapshot, cfg=cfg)
                 written_keys.add(key)
-                self._remember(app, key)
+                self._remember(app, key, cfg)
             if app and selected and key:
                 bindings[app] = key
         for app in self.choices:
-            self._remember(app, bindings.get(app))
+            self._remember(app, bindings.get(app), cfg)
         if bindings != _mapping(cfg, 'workspaceByApp'):
             cfg['workspaceByApp'] = bindings
+        if into is not None:
+            return True
         self.main._workspace_loaded_app = self.app
         if self.choices or dirty:
             changed_apps = {app for app in set(bindings) | set(old_bindings)

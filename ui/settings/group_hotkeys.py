@@ -1,5 +1,4 @@
 """Dedicated shortcuts for the live main and floating face groups."""
-from copy import deepcopy
 from functools import partial
 from html import escape
 
@@ -100,11 +99,6 @@ class GroupHotkeysMixin:
         if index is None or not owner.set_workspace_flip_hotkey(window, index, value):
             self.refresh_floating_hotkeys_ui()
             return
-        # Export uses the sidebar snapshot. Refresh just the persisted section;
-        # a conflict replacement may still be saving another action.
-        key = flip.FLOATS if window is not None else flip.KEY
-        self.cfg[key] = deepcopy(owner.cfg[key])
-        self._loaded_cfg[key] = deepcopy(self.cfg[key])
         if value:
             self._prompt_hotkey_conflict(active, value)
         self._refresh_hotkey_conflict_ui()

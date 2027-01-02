@@ -160,6 +160,9 @@ def _query_display_friendly_names() -> dict[str, str]:
 
         paths = (_PATH_INFO * num_paths.value)()
         modes = (_MODE_INFO * max(1, num_modes.value))()
+        from core import perf_trace
+        if perf_trace.ENABLED:
+            perf_trace.mark('display_query')
         if u32.QueryDisplayConfig(
             QDC_ONLY_ACTIVE_PATHS,
             ctypes.byref(num_paths),
@@ -286,6 +289,15 @@ def _enumerate_win32_screens(friendly_map: dict[str, str]) -> list[dict]:
 
 def enumerate_native_screens(dll=None) -> list[dict]:
     """Return screens in the exact canonical index order used by ``dcomp_filter_set_target``."""
+    if dll is None:
+        from core.system_state import current
+        state = current()
+        if state is not None:
+            return state.displays()
+    return _enumerate_native_screens(dll)
+
+
+def _enumerate_native_screens(dll=None):
     friendly_map = _query_display_friendly_names()
     target_dll = dll if dll is not None else _get_query_dll()
     if (
@@ -409,6 +421,24 @@ _DCOMP_ERROR_MESSAGES: dict[int, str] = {
     5: "DComp 后端响应超时（可能是多显示器驱动阻塞或全屏独占冲突），已自动停止以避免界面卡死，可切换「系统 Luma (Mag)」或在设置中指定单个目标屏幕",
 }
 _NON_RETRYABLE_DCOMP_ERRORS: frozenset[int] = frozenset({1, 5})
+
+
+def prewarm_device():
+    """Initialize only the DLL's mutex-protected D3D resources, never a Qt widget."""
+    path = DCompGrayscaleController._find_dll()
+    if path:
+        from core import perf_trace
+        try:
+            dll = ctypes.CDLL(path)
+            dll.dcomp_filter_init.restype = ctypes.c_bool
+            if perf_trace.ENABLED:
+                start = perf_trace.now()
+            dll.dcomp_filter_init()
+            if perf_trace.ENABLED:
+                perf_trace.mark('dcomp_init', start)
+        except (AttributeError, OSError):
+            # The controller checks availability and falls back on first use.
+            return
 
 
 class DCompGrayscaleController:
@@ -585,7 +615,12 @@ class DCompGrayscaleController:
         if not self._dll:
             return
         try:
+            from core import perf_trace
+            if perf_trace.ENABLED:
+                start = perf_trace.now()
             ok = self._dll.dcomp_filter_init()
+            if perf_trace.ENABLED:
+                perf_trace.mark('dcomp_init', start)
             if not ok:
                 self.last_error = "DComp 渲染设备初始化失败"
         except Exception as exc:

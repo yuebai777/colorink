@@ -1,9 +1,25 @@
+from core import perf_trace as perf, startup_gate
+
+_primary = startup_gate.start() if __name__ == '__main__' else None
+SINGLE_INSTANCE_KEY = startup_gate.SINGLE_INSTANCE_KEY
+SOURCE_INSTANCE_KEY = startup_gate.SOURCE_INSTANCE_KEY
+_bench = startup_gate._bench
+
+if _primary is not None:
+    # Both dependencies are required for the initial palette. Overlap NumPy
+    # extension loading and keyboard's Windows WMI query with PyQt imports.
+    # Normal import locking joins them at their first use. Never do this in
+    # a secondary instance, or import Qt widgets on a worker.
+    from threading import Thread
+    for name in ('keyboard', 'numpy'):
+        Thread(target=__import__, args=(name,), name='colorink-' + name).start()
+
 import ctypes
 import os
 import struct
 import sys
 
-from PyQt6.QtCore import QEvent, QObject, QSharedMemory, Qt
+from PyQt6.QtCore import QEvent, QObject, QSharedMemory, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication, QWidget
 
@@ -18,14 +34,8 @@ if core_dir not in sys.path:
 
 from ui.main_window import MainWindow, bring_process_to_foreground
 
-SINGLE_INSTANCE_KEY = "ColorinkPaletteLitePyQt_SingleInstance_v1"
-SOURCE_INSTANCE_KEY = SINGLE_INSTANCE_KEY + "_dev"
-#: A packaged build may be auto-started at login (or left open from a test)
-#: and hold the single-instance lock; a source run must not then silently
-#: exit — that is how "用源码启动打不开" happens. Keep source launches on
-#: their own lock so they can run side by side with a packaged instance.
-if not getattr(sys, "frozen", False):
-    SINGLE_INSTANCE_KEY = SOURCE_INSTANCE_KEY
+if perf.ENABLED:
+    perf.mark("imports")
 
 #: Keep the faulthandler file objects alive for the whole process.
 _FAULTHANDLER_FILES = []
@@ -308,6 +318,79 @@ class _StartupFocusGuard(QObject):
         self.changed.clear()
 
 
+class _StartupJobs(QObject):
+    """Start OS work only after the first paint, or first turn for hidden launches."""
+    wake = pyqtSignal(list)
+    ready = pyqtSignal(object)
+    failed = pyqtSignal()
+
+    def __init__(self, window, cfg, first_run):
+        super().__init__()
+        self.window = window
+        self.cfg = dict(cfg)
+        self.first_run = first_run
+        self.wake.connect(self._activate, Qt.ConnectionType.QueuedConnection)
+        self.ready.connect(self._start_sync, Qt.ConnectionType.QueuedConnection)
+        self.failed.connect(self._warn, Qt.ConnectionType.QueuedConnection)
+
+    def _activate(self, argv):
+        # Arguments are data only; no file associations or command dispatch.
+        if not self.window.isVisible() or self.window.isMinimized():
+            self.window.toggle_visibility()
+        bring_process_to_foreground(os.getpid())
+
+    def schedule(self):
+        if self.window.isVisible():
+            self.window.installEventFilter(self)
+        else:
+            QTimer.singleShot(0, self.start)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.Type.Paint, QEvent.Type.Hide):
+            obj.removeEventFilter(self)
+            QTimer.singleShot(0, self.start)
+        return False
+
+    def start(self):
+        import threading
+        from core.system_state import install
+        from ui.picker_renderer import renderer
+        self.service = install(QApplication.instance())
+        renderer.configure(self.window.cfg.get('pickerRenderer', 'auto'))
+        if self.cfg.get('grayscaleFilterBackend') != 'mag':
+            threading.Thread(target=self.window._prepare_grayscale_backend, name='DComp', daemon=True).start()
+        threading.Thread(target=self._prepare, name='Startup', daemon=True).start()
+        if not self.first_run:
+            self.service.submit(self._repair, self._repaired)
+
+    def _repair(self):
+        from core import drawing_startup
+        drawing_startup.sync_startup(self.cfg)
+
+    def _repaired(self, result):
+        if isinstance(result, Exception):
+            self.failed.emit()
+
+    def _prepare(self):
+        from core.photoshop_script_bridge import PhotoshopScriptBridge
+        from core.foreground import find_running_drawing_software
+        running = None
+        try:
+            # Upgrade before any PS connection, but not before first paint.
+            PhotoshopScriptBridge().upgrade_if_installed()
+            if self.cfg.get('syncSoftware', 'auto') == 'auto':
+                running = find_running_drawing_software()
+        finally:
+            self.ready.emit(running)
+
+    def _start_sync(self, running):
+        self.window.start_memory_sync(running)
+
+    def _warn(self):
+        from core import i18n
+        self.window.tray_icon.showMessage('Colorink', i18n.tr('无法同步 Windows 启动设置，请在设置中检查自启动选项。'))
+
+
 def main():
     # Install global exception hooks early (main thread + background threads)
     import threading
@@ -335,13 +418,15 @@ def main():
 
     # Initialize QApplication (needed before QSharedMemory)
     app = QApplication(sys.argv)
+    if perf.ENABLED:
+        perf.mark("qapp")
     app.started_from_drawing_app = from_drawing_app
     app.started_at_login = login_autostart
     app.started_automatically = automatic
     app.setApplicationName("Colorink")
     app.setQuitOnLastWindowClosed(False)
 
-    # Single-instance guard — lock MUST stay alive for app lifetime
+    # Keep the v1 segment for compatibility with already deployed builds.
     lock = _acquire_instance_lock(activate_existing=not automatic)
     if lock is None:
         sys.exit(0)
@@ -354,6 +439,9 @@ def main():
             source_lock.detach()
             sys.exit(0)
 
+    if _bench:
+        from scripts import bench_open_latency as bench
+        bench.isolate(MainWindow)
     from core import config as _config
     try:
         startup_cfg = _config.load_startup_config()
@@ -377,24 +465,15 @@ def main():
     # excepthook: also enable faulthandler so they leave a thread-stack log.
     _install_faulthandler_log()
 
-    # PS loads CEP once at startup. Upgrade existing installations before
-    # the first sync connection, even if Photoshop is currently closed.
-    from core.photoshop_script_bridge import PhotoshopScriptBridge
-    PhotoshopScriptBridge().upgrade_if_installed()
+    if _primary is not None:
+        _config.start_config_writer()
+    app.aboutToQuit.connect(_config.flush_pending_writes)
 
     # Grips are transient editor chrome now, not a persistent preference.
     # Recover from a legacy always-on switch or an interrupted edit session.
     if startup_cfg.get("panelDrag"):
         startup_cfg["panelDrag"] = False
         _config.save_hotkey_config(startup_cfg)
-
-    # Repair moved installations in all three modes, respecting Windows'
-    # Startup Manager. A broken helper must not prevent manual repair.
-    if not first_run:
-        try:
-            drawing_startup.sync_startup(startup_cfg)
-        except drawing_startup.StartupError:
-            sync_failed = True
 
     # Load and apply window icon
     icon_path = os.path.join("icons", "icon.ico")
@@ -417,16 +496,27 @@ def main():
     if guard:
         app.installEventFilter(guard)
     try:
-        window = MainWindow()
+        if perf.ENABLED:
+            perf.mark("pre_window")
+            perf.instrument(MainWindow, "__init__ init_ui init_hotkeys init_memory_sync init_foreground_tracker apply_theme apply_style init_tray _prepare_grayscale_backend toggle_settings_sidebar open_workspace finish_workspace workspace_apply")
+        window = MainWindow(startup_cfg)
+        jobs = _StartupJobs(window, startup_cfg, first_run)
+        if _primary is not None:
+            _primary.bind(jobs.wake.emit)
         if (not login_autostart
                 and not getattr(window, "auto_hidden", False)
                 and getattr(window, "_user_hidden", False) is not True):
             window.show()
+            if perf.ENABLED:
+                perf.mark("show")
+            if _bench:
+                bench.exercise(app, window)
     finally:
         if guard:
             app.removeEventFilter(guard)
             guard.restore()
 
+    jobs.schedule()
     if conflict or sync_failed:
         from core import i18n
         notices = []
@@ -450,4 +540,8 @@ def main():
     sys.exit(app.exec())
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        if _primary is not None:
+            _primary.close()

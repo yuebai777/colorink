@@ -1,18 +1,11 @@
 import threading
 import time
+from functools import cached_property
 from collections.abc import Mapping
 from typing import Any
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from core import (
-    csp_brush_link,
-    csp_companion_sync,
-    photocraft_color_sync,
-    photoshop_color_sync,
-    sai2_brush_link,
-    udm_brush_link,
-)
 from core.logging_utils import get_logger
 from core.sync_backends import (
     SyncBackend,
@@ -22,6 +15,15 @@ from core.sync_backends import (
     sai_picker_source as _sai_picker_source,
     write_succeeded,
 )
+
+class _Client(cached_property):
+    """The sync loop and a GUI action may request the same backend concurrently."""
+    def __get__(self, owner, cls=None):
+        if owner is None:
+            return self
+        with owner._state_lock:
+            return super().__get__(owner, cls)
+
 
 _logger = get_logger("memory_sync")
 
@@ -107,14 +109,6 @@ class MemorySyncThread(QThread):
         self.last_write_time = 0.0
         self._last_error_text = ("", False)
 
-        # Instantiate per-software sync clients (tests may replace these attributes)
-        self.csp_sync = csp_brush_link.CSPSync()
-        self.sai2_sync = sai2_brush_link.SAI2Sync()
-        self.udm_sync = udm_brush_link.UDMSync()
-        self.ps_sync = photoshop_color_sync.PhotoshopSync()
-        self.photocraft_sync = photocraft_color_sync.PhotoCraftSync()
-        self.companion_sync = csp_companion_sync.CSPCompanionSync()
-
         self._backends: dict[str, SyncBackend] = build_default_backends(self)
         self.update_versions()
 
@@ -133,13 +127,61 @@ class MemorySyncThread(QThread):
     def _current_backend(self) -> SyncBackend | None:
         return self._backends.get(self.software_mode)
 
+    @_Client
+    def csp_sync(self):
+        from core.csp_brush_link import CSPSync
+        client = CSPSync()
+        client.set_version(self.csp_version)
+        return client
+
+    @_Client
+    def sai2_sync(self):
+        from core.sai2_brush_link import SAI2Sync
+        client = SAI2Sync()
+        client.set_version(self.sai2_version)
+        client.set_ui_refresh(self.sai_ui_refresh)
+        client.set_panel_mode(self.sai2_panel_mode)
+        return client
+
+    @_Client
+    def udm_sync(self):
+        from core.udm_brush_link import UDMSync
+        client = UDMSync()
+        client.set_version(self.udm_version)
+        return client
+
+    @_Client
+    def ps_sync(self):
+        from core.photoshop_color_sync import PhotoshopSync
+        client = PhotoshopSync()
+        client.set_version(getattr(self, 'ps_version', 'auto'))
+        return client
+
+    @_Client
+    def photocraft_sync(self):
+        from core.photocraft_color_sync import PhotoCraftSync
+        return PhotoCraftSync()
+
+    @_Client
+    def companion_sync(self):
+        from core.csp_companion_sync import CSPCompanionSync
+        return CSPCompanionSync()
+
     def update_versions(self):
-        self.csp_sync.set_version(self.csp_version)
-        self.sai2_sync.set_version(self.sai2_version)
-        self.sai2_sync.set_ui_refresh(self.sai_ui_refresh)
-        self.sai2_sync.set_panel_mode(self.sai2_panel_mode)
-        self.udm_sync.set_version(self.udm_version)
-        self.ps_sync.set_version(getattr(self, "ps_version", "auto"))
+        with self._state_lock:
+            self._update_live_versions()
+
+    def _update_live_versions(self):
+        if 'csp_sync' in vars(self):
+            self.csp_sync.set_version(self.csp_version)
+        if 'sai2_sync' in vars(self):
+            self.sai2_sync.set_version(self.sai2_version)
+            self.sai2_sync.set_ui_refresh(self.sai_ui_refresh)
+            self.sai2_sync.set_panel_mode(self.sai2_panel_mode)
+        if 'udm_sync' in vars(self):
+            self.udm_sync.set_version(self.udm_version)
+        if 'ps_sync' in vars(self):
+            self.ps_sync.set_version(getattr(self, 'ps_version', 'auto'))
 
     def set_software_mode(self, mode, initial_palette: dict | None = None):
         with self._state_lock:
@@ -167,10 +209,11 @@ class MemorySyncThread(QThread):
             self._external_picker_source.clear()
             self.companion_hsv = None
             self._last_companion_hsv = None
-            self.csp_sync.unsupported_reason = ""
-            if hasattr(self.udm_sync, "last_error"):
+            if "csp_sync" in vars(self):
+                self.csp_sync.unsupported_reason = ""
+            if hasattr(vars(self).get("udm_sync"), "last_error"):
                 self.udm_sync.last_error = ""
-            if hasattr(self.udm_sync, "permission_issue"):
+            if hasattr(vars(self).get("udm_sync"), "permission_issue"):
                 self.udm_sync.permission_issue = False
             self._last_error_text = ("", False)
             self._last_companion_connect_try = 0.0

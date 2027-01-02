@@ -865,8 +865,8 @@ with patch('core.memory_sync.MemorySyncThread.start'), \
         timer.stop()
     w.hide()
     fwin.hide()
-    w.deleteLater()
-    app.processEvents()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -961,8 +961,8 @@ with patch('core.memory_sync.MemorySyncThread.start'), \
         timer.stop()
     w.hide()
     fwin.hide()
-    w.deleteLater()
-    app.processEvents()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''
     result = subprocess.run(
         [sys.executable, "-c", script],

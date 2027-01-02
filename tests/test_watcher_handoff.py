@@ -37,6 +37,11 @@ def entry(monkeypatch, qapp):
     monkeypatch.setattr(config, "startup_conflict_detected", lambda: False)
     monkeypatch.setattr(crash_report, "detect_previous_crash", Mock(return_value=None))
     monkeypatch.setattr(main, "MainWindow", Mock())
+    # A mocked QApplication.exec has no paint turn. Drive the delayed work
+    # explicitly in tests that need it, never leave OS work in Qt's queue.
+    monkeypatch.setattr("core.photoshop_script_bridge.PhotoshopScriptBridge.upgrade_if_installed", Mock())
+    monkeypatch.setattr("core.foreground.find_running_drawing_software", Mock(return_value=None))
+    monkeypatch.setattr(main._StartupJobs, 'schedule', lambda jobs: setattr(app, 'jobs', jobs))
     return main
 
 
@@ -89,7 +94,7 @@ def test_packaged_autostart_leaves_running_source_bridge_alone(
 
 
 @pytest.mark.parametrize("automatic", [True, False])
-def test_upgrade_existing_ps_panel_before_window_without_photoshop(entry, monkeypatch, automatic):
+def test_upgrade_existing_ps_panel_after_window_before_sync(entry, monkeypatch, automatic):
     from core.photoshop_script_bridge import PhotoshopScriptBridge
 
     if not automatic:
@@ -97,14 +102,21 @@ def test_upgrade_existing_ps_panel_before_window_without_photoshop(entry, monkey
     monkeypatch.setattr(entry, "_acquire_instance_lock", Mock(return_value=object()))
     upgrade = Mock()
     monkeypatch.setattr(PhotoshopScriptBridge, "upgrade_if_installed", upgrade)
-    def construct():
-        upgrade.assert_called_once()
+    def construct(cfg):
+        upgrade.assert_not_called()
         return Mock()
     entry.MainWindow.side_effect = construct
     with pytest.raises(SystemExit) as stopped:
         entry.main()
     assert stopped.value.code == 0
     entry.MainWindow.assert_called_once()
+    jobs = entry.QApplication.return_value.jobs
+    upgrade.assert_not_called()
+    jobs._prepare()
+    upgrade.assert_called_once()
+    jobs.window.start_memory_sync.assert_not_called()
+    QApplication.processEvents()
+    jobs.window.start_memory_sync.assert_called_once()
 
 
 @pytest.mark.parametrize("automatic,hidden", [(True, False), (False, False), (True, True)])
@@ -123,7 +135,7 @@ def test_restored_windows_and_main_show_without_activation_only_on_auto_start(
     main_panel, floating = Panel(), Panel()
     main_panel.auto_hidden = hidden
 
-    def construct():
+    def construct(cfg):
         floating.show()
         return main_panel
 
@@ -226,7 +238,9 @@ def test_main_ready_only_inside_lock_after_config_and_through_event_loop(
     entry.QApplication.return_value.exec.side_effect = check_ready
     with pytest.raises(SystemExit):
         entry.main()
-    assert trace == ["lock", "config", cfg, "ready"]
+    assert trace == ["lock", "config", "ready"]
+    entry.QApplication.return_value.jobs._repair()
+    assert trace[-1] == cfg
     entry.MainWindow.return_value.tray_icon.showMessage.assert_called_once()
     autostart.apply_autostart.assert_not_called()
 
@@ -242,6 +256,11 @@ def test_startup_sync_failed_still_shows_palette_and_tray_message(entry, monkeyp
         entry.main()
     assert stopped.value.code == 0
     entry.MainWindow.return_value.show.assert_called_once()
+    jobs = entry.QApplication.return_value.jobs
+    with pytest.raises(drawing_startup.StartupError) as exc:
+        jobs._repair()
+    jobs._repaired(exc.value)
+    QApplication.processEvents()
     entry.MainWindow.return_value.tray_icon.showMessage.assert_called_once()
 
 

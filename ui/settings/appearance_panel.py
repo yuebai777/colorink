@@ -4,6 +4,7 @@ Extracted from ``ui.settings_sidebar``: interface/picker appearance controls,
 theme resolution and the dual-point eyedropper workflow.
 """
 
+from ui.window.exit_state import editable
 from PyQt6.QtCore import QPoint, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
@@ -20,6 +21,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui.lazy_views import mounted
 from core import autostart, drawing_startup, drawing_targets, i18n
 from core.config import (
     APP_APPEARANCE_IDS,
@@ -280,6 +282,7 @@ class AppearancePanelMixin:
         from core.region_grayscale import read_region_entries_from_config
         return read_region_entries_from_config(self.cfg)
 
+    @editable
     def _apply_grayscale_region_entries(self, entries: list[dict]) -> None:
         from core.region_grayscale import write_regions_to_config
         if hasattr(self, "_parent") and self._parent is not None:
@@ -302,8 +305,8 @@ class AppearancePanelMixin:
     def _refresh_grayscale_status_ui(self) -> None:
         from ui.hotkey_button import display_hotkey
         parent = getattr(self, "_parent", None)
-        fs_ctrl = getattr(parent, "grayscale_overlay", None) if parent is not None else None
-        rg_ctrl = getattr(parent, "region_grayscale_overlay", None) if parent is not None else None
+        fs_ctrl = mounted(parent, "grayscale_overlay")
+        rg_ctrl = mounted(parent, "region_grayscale_overlay")
         fs_active = bool(getattr(fs_ctrl, "is_active", False))
         rg_active = bool(getattr(rg_ctrl, "is_active", False))
 
@@ -450,7 +453,7 @@ class AppearancePanelMixin:
             card_regions.updateGeometry()
 
     def _refresh_grayscale_region_ui(self) -> None:
-        if not hasattr(self, "lbl_grayscale_region"):
+        if mounted(self, "lbl_grayscale_region") is None:
             return
         entries = self._read_grayscale_region_entries()
         active_count = sum(1 for e in entries if e.get("enabled", True))
@@ -496,6 +499,7 @@ class AppearancePanelMixin:
             if callable(start_fn):
                 start_fn()
 
+    @editable
     def _on_reset_grayscale_region(self) -> None:
         if hasattr(self, "_parent") and self._parent is not None:
             reset_fn = getattr(self._parent, "reset_grayscale_region_to_maximized", None)
@@ -600,6 +604,7 @@ class AppearancePanelMixin:
         font_factor = self.cfg.get("fontSize", 100) / 100.0
         return build_settings_stylesheet(c, font_factor=font_factor)
 
+    @editable
     def font_decrease(self):
         val = int(self.lbl_font_size.text().replace("%", ""))
         val = max(50, val - 10)
@@ -607,6 +612,7 @@ class AppearancePanelMixin:
         self.cfg["fontSize"] = val
         self._persist_and_emit()
 
+    @editable
     def font_increase(self):
         val = int(self.lbl_font_size.text().replace("%", ""))
         val = min(150, val + 10)
@@ -614,6 +620,7 @@ class AppearancePanelMixin:
         self.cfg["fontSize"] = val
         self._persist_and_emit()
 
+    @editable
     def zoom_decrease(self):
         val = int(self.lbl_picker_zoom.text().replace("×", ""))
         val = max(2, val - 1)
@@ -621,6 +628,7 @@ class AppearancePanelMixin:
         self.cfg["pickerZoom"] = val
         self._persist_and_emit()
 
+    @editable
     def zoom_increase(self):
         val = int(self.lbl_picker_zoom.text().replace("×", ""))
         val = min(20, val + 1)
@@ -628,6 +636,7 @@ class AppearancePanelMixin:
         self.cfg["pickerZoom"] = val
         self._persist_and_emit()
 
+    @editable
     def on_zoom_slider_changed(self):
         """Update label in real-time, snapped to nearest 5% step.
         Does NOT apply resize — that happens only on slider release."""
@@ -635,8 +644,13 @@ class AppearancePanelMixin:
         snapped = round(v / 5) * 5
         self.lbl_zoom.setText(f"{snapped}%")
 
+    @editable
     def on_zoom_slider_released(self):
-        """Snap slider to nearest 5%, apply zoom once, then save."""
+        self.collect_zoom_slider()
+        self.save_settings()
+
+    def collect_zoom_slider(self):
+        """Commit just the active slider, including during exit collection."""
         v = self.zoom_slider.value()
         snapped = round(v / 5) * 5
         # Snap the slider handle to the aligned value
@@ -648,9 +662,9 @@ class AppearancePanelMixin:
         # Apply zoom immediately (heavy op — done once on release, not during drag)
         self._parent.zoom_ui(snapped / 100.0)
         self._parent.current_ui_scale = snapped
-        # Persist to config; on_settings_saved will see scale already matches → cheap update()
-        self.save_settings()
+        self.cfg["uiScale"] = snapped
 
+    @editable
     def on_opacity_slider_changed(self):
         """Repaint the window chrome at the dragged opacity, without saving.
 
@@ -677,6 +691,7 @@ class AppearancePanelMixin:
             # instead of leaving a preview that no save would pick up.
             self.on_opacity_slider_released()
 
+    @editable
     def on_opacity_slider_released(self):
         """Commit the previewed opacity to the config file."""
         self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
@@ -697,7 +712,7 @@ class AppearancePanelMixin:
         return i18n.tr("固定主题：{name}", name=names.get(theme, theme))
 
     def _refresh_theme_status(self):
-        if not hasattr(self, "lbl_theme_status"):
+        if mounted(self, "lbl_theme_status") is None:
             return
         combo = getattr(self, "combo_theme", None)
         theme = combo.currentData() if combo is not None else None
@@ -970,6 +985,7 @@ class AppearancePanelMixin:
             except Exception:
                 pass
 
+    @editable
     def _on_per_app_appearance_toggled(self, checked) -> None:
         checked = bool(checked)
         row = getattr(self, "row_app_appearance_scope", None)
@@ -980,12 +996,14 @@ class AppearancePanelMixin:
         self.save_settings()
         self._set_parent_appearance_preview(target_app)
 
+    @editable
     def _on_appearance_target_changed(self, _index=None) -> None:
         target_app = self._current_appearance_target()
         self._rebuild_appearance_combos_for_target(target_app)
         self._set_parent_appearance_preview(target_app)
         self._refresh_theme_status()
 
+    @editable
     def _on_reset_app_appearance(self) -> None:
         target_app = self._current_appearance_target()
         if target_app is None:
@@ -1214,6 +1232,7 @@ class AppearancePanelMixin:
             self._theme_pick_launch_timer = timer
             timer.start(delay_ms)
 
+    @editable
     def _on_theme_point_picked_interactive(self, x: int, y: int, hex_color: str) -> None:
         """Apply the coordinate + pre-sampled color before windows reappear."""
         try:
@@ -1239,6 +1258,7 @@ class AppearancePanelMixin:
             )
             self.cfg[global_color_key] = normalized
 
+    @editable
     def _on_eyedropper_point_picked(
         self, x: int, y: int, hex_color: str | None = None
     ):
@@ -1694,6 +1714,7 @@ class AppearancePanelMixin:
         parent_layout.addWidget(card_env)
         return card_env
 
+    @editable
     def _on_restore_workspace_backup(self):
         reply = QMessageBox.question(
             self,
@@ -1704,12 +1725,22 @@ class AppearancePanelMixin:
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        ok, detail = restore_before_workspace_backup()
+        from ui.window.exit_state import cancel_exit, prepare_exit
+        owner = self._parent or self
+        try:
+            prepare_exit(owner, self)
+        except Exception as exc:
+            ok, detail = False, str(exc)
+        else:
+            try:
+                ok, detail = restore_before_workspace_backup(prepared=True)
+            finally:
+                cancel_exit(owner)
         if ok:
             QMessageBox.information(
                 self,
                 i18n.tr("恢复工作区备份"),
-                i18n.tr("已恢复升级前配置备份，请重启 Colorink 使更改生效。"),
+                i18n.tr("已恢复升级前配置备份，请重启 Colorink 使更改生效。重启前的更改不会保存。"),
             )
         else:
             QMessageBox.warning(
@@ -1724,7 +1755,9 @@ class AppearancePanelMixin:
         mode = drawing_startup.startup_mode(self.cfg)
         drawing = mode == "drawing"
         paths = self.cfg.get("drawingStartupPaths", [])
-        unsupported = drawing_startup.support_error()
+        from core.system_state import current
+        service = current()
+        unsupported = service.watcher_error if service else drawing_startup.support_error()
         blocked = mode != "manual" and autostart.is_autostart_blocked_by_windows()
         with QSignalBlocker(self.cb_autostart), QSignalBlocker(self.cb_drawing_startup):
             self.cb_autostart.setChecked(mode == "login")

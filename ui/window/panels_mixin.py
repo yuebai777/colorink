@@ -13,7 +13,14 @@ def column_plan(owner, groups, visible):
     but don't turn a default column into a saved layout by merely showing it.
     """
     cfg = owner.cfg
-    derived = slider_layout.column(cfg, groups, visible, lambda pid: owner.panel_widget(pid) is not None)
+    # The column plan includes hidden slots. Asking the widget provider here
+    # would construct every optional tool even for a read-only layout query.
+    containers = getattr(owner, 'slider_containers', {}) or {}
+
+    def available(pid):
+        return registry.group_of(pid) in containers or owner.panel_widget(pid) is not None
+
+    derived = slider_layout.column(cfg, groups, visible, available)
     # Append visible dynamic color-group modules so each group is a first-class panel.
     cg_ids = [
         pid for pid in registry.dynamic_color_group_ids()
@@ -50,7 +57,7 @@ def column_plan(owner, groups, visible):
             registry.is_wheel_panel(pid)
             or registry.is_lab_panel(pid)
             or (registry.is_color_group_registered(pid) and owner.panel_widget(pid) is not None)
-            or (registry.group_of(pid) is not None and owner.panel_widget(pid) is not None)
+            or (registry.group_of(pid) is not None and available(pid))
             for pid in placed
         )
         if valid and (placed or not set(required).difference(docked)):
@@ -87,7 +94,7 @@ class PanelProviderMixin:
         if registry.is_wheel_panel(panel_id):
             key = registry.wheel_panel_key(panel_id)
             panels = getattr(self, "wheel_panels", None) or {}
-            return panels.get(key)
+            return self.ensure_wheel(key) if hasattr(self, "ensure_wheel") else panels.get(key)
         if registry.is_lab_panel(panel_id):
             # The primary slot has one reusable canvas. A dock always owns a
             # separate fixed-mode page, never the primary or a floating widget.
@@ -97,6 +104,8 @@ class PanelProviderMixin:
             return getattr(self, "lab_slider_column", None)
         if panel_id == registry.SWATCHES:
             return getattr(self, "preview_box", None)
+        if hasattr(self, 'ensure_panel') and panel_id in (registry.SWATCH_BAR, registry.SHADING_RAMP, registry.MIXING_PAD):
+            return self.ensure_panel(registry.group_of(panel_id))
         if panel_id == registry.SWATCH_BAR:
             # The layout unit is the group container, not the bar itself:
             # the classic column adds slider_containers["SwatchBar"].

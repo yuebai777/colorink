@@ -124,9 +124,9 @@ def build_settings_stylesheet(c: dict, font_factor: float = 1.0) -> str:
             border-left: 3px solid {danger};
             border-radius: 4px;
         }}
-        QWidget {{
+        SettingsSidebar {{ color: {bar_text}; }}
+        QLabel, QCheckBox, QRadioButton, QComboBox, QPushButton, QToolButton, QSpinBox, QLineEdit {{
             color: {bar_text};
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
             font-size: {font_size}px;
         }}
         QLabel {{
@@ -251,6 +251,9 @@ def build_settings_stylesheet(c: dict, font_factor: float = 1.0) -> str:
             selection-color: white;
             outline: none;
             padding: 2px;
+        }}
+        QWidget#EnglishSystemPage QPushButton, QWidget#EnglishSystemPage QLabel {{
+            font-family: "Segoe UI";
         }}
         QPushButton {{
             background-color: {bg};

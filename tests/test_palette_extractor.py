@@ -115,15 +115,20 @@ def test_palette_extractor_dialog_load_and_signals(qapp):
             for y in range(60):
                 img.setPixelColor(x, y, col)
 
+    from PyQt6.QtTest import QSignalSpy
+    ready = QSignalSpy(dlg.palette_ready)
     assert dlg.load_qimage(img, source_name="test_sheet") is True
+    assert ready.wait(3000)
     assert len(dlg.swatches) == 6
     assert dlg.btn_create_group.isEnabled()
     assert dlg.btn_send_mixer.isEnabled()
 
     # Change sort mode and count
     dlg.combo_sort.setCurrentIndex(1)  # lightness
+    assert ready.wait(3000)
     assert dlg.swatches[0].oklch[0] <= dlg.swatches[-1].oklch[0]
     dlg.spin_count.setValue(5)
+    assert ready.wait(3000)
     assert len(dlg.swatches) <= 5
 
     picked = []

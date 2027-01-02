@@ -36,6 +36,7 @@ from PyQt6.QtWidgets import (
 
 from core import config
 from core.color_modules import normalize_lab_visualizer_tabs
+from ui.panels.edit_history import queue_history
 from ui.panels import rearrange, registry, store
 from ui.panels import tree as dock
 from ui.panels.drag import (
@@ -1806,7 +1807,7 @@ class PickerDropController(QObject):
                 else False
             )
             host.set_floating_panels(floating, remount=False)
-            host.set_drag_enabled(drag_enabled)
+            host.set_drag_enabled(drag_enabled, remount=not (remount or hidden_changed))
             configure_tab_drops(owner, host, always=slot == SLOT_CENTER)
             if (remount or hidden_changed) and host.tree().panels():
                 host.set_tree(host.tree())
@@ -2084,11 +2085,13 @@ class PickerDropController(QObject):
         if isinstance(cfg, dict):
             from core import config
             config.save_hotkey_config(cfg)
+            queue_history(self.owner)
 
     def _on_host_tab_changed(self, slot: str, _idx: int) -> None:
         if slot == SLOT_CENTER:
             self._sync_center_tabs()
         self.save_into_config()
+        queue_history(self.owner)
 
     def _on_host_mount_changed(self, _slot: str) -> None:
         self.sync_docks()
@@ -2124,6 +2127,7 @@ class PickerDropController(QObject):
             if hasattr(owner, "_adjust_content_height"):
                 owner._adjust_content_height()
         config.save_hotkey_config(getattr(owner, "cfg", {}))
+        queue_history(owner)
 
     # ── Persistence ──────────────────────────────────────────────────────
 

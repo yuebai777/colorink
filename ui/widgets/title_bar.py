@@ -1,5 +1,6 @@
 """Main-window title bar (drag handle + window controls + quick toggles)."""
 
+from ui.lazy_views import mounted
 from typing import TYPE_CHECKING, cast
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
@@ -283,7 +284,7 @@ class TitleBar(QWidget):
         config.save_hotkey_config(p.cfg)
         if checked and p.isVisible():
             p.show_window_at_cursor()
-        sidebar = getattr(p, "settings_sidebar", None)
+        sidebar = mounted(p, 'settings_sidebar')
         if sidebar is not None and sidebar.isVisible():
             sidebar.cfg["followMouseEnabled"] = checked
             sidebar.cb_follow_mouse.blockSignals(True)
@@ -301,7 +302,7 @@ class TitleBar(QWidget):
         p.update_window_flags()
         p.update_no_focus_policies()
         p.refresh_foreground_tracker()
-        sidebar = getattr(p, "settings_sidebar", None)
+        sidebar = mounted(p, 'settings_sidebar')
         if sidebar is not None and sidebar.isVisible():
             sidebar.cfg["noFocusMode"] = checked
             sidebar.cb_no_focus.blockSignals(True)
@@ -317,7 +318,9 @@ class TitleBar(QWidget):
         layout.setSpacing(4)
 
         # Settings Button (Hamburger)
-        self.btn_settings = QPushButton("☰")
+        from ui.widgets.picker_icon_button import PickerIconButton
+        self.btn_settings = PickerIconButton(icon_kind="menu")
+        self.btn_settings.setAccessibleName(i18n.tr("打开设置"))
         self.btn_settings.setFixedSize(9, 9)
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         # Never keep keyboard focus — otherwise Space (the default LAB-toggle

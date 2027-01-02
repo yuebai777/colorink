@@ -50,6 +50,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from ui.screen_capture import ScreenQueue
+
 from core import i18n
 from ui.theme_contrast import readable_ink
 
@@ -71,7 +73,7 @@ _BANNER_DODGE_BAND = 148
 
 @dataclass(frozen=True)
 class ScreenSnapshot:
-    """Frozen per-screen image captured before showing the picker overlay."""
+    """Frozen per-screen image captured before showing that screen's canvas."""
 
     geometry: QRect
     dpr: float
@@ -100,14 +102,14 @@ def rgb_to_hex(r: int, g: int, b: int) -> str:
     return f"#{int(r) & 0xFF:02x}{int(g) & 0xFF:02x}{int(b) & 0xFF:02x}"
 
 
-def capture_screen_snapshots(screens: Sequence[Any] | None = None) -> list[ScreenSnapshot]:
+def capture_screen_snapshots(screens: Sequence[Any] | None = None, *, first_index=0) -> list[ScreenSnapshot]:
     """Capture a native-DPI snapshot for every available ``QScreen``."""
     if screens is None:
         app = QApplication.instance()
         screens = list(app.screens()) if isinstance(app, QGuiApplication) else []
 
     snapshots: list[ScreenSnapshot] = []
-    for idx, sc in enumerate(screens):
+    for idx, sc in enumerate(screens, first_index):
         try:
             geo = QRect(sc.geometry())
             dpr = float(sc.devicePixelRatio() or 1.0)
@@ -116,17 +118,15 @@ def capture_screen_snapshots(screens: Sequence[Any] | None = None) -> list[Scree
             pix = sc.grabWindow(cast(Any, 0))
             if pix is None or pix.isNull():
                 continue
-            img = pix.toImage().convertToFormat(QImage.Format.Format_RGB32)
+            img = pix.toImage()
             if img.isNull():
                 continue
-            display_pix = QPixmap.fromImage(img)
-            display_pix.setDevicePixelRatio(dpr)
             snapshots.append(
                 ScreenSnapshot(
                     geometry=geo,
                     dpr=dpr,
                     image=img,
-                    pixmap=display_pix,
+                    pixmap=pix,
                     screen_index=idx,
                 )
             )
@@ -161,8 +161,8 @@ def _resolve_snapshot_for_pos(
         return None
 
     dpr = chosen.dpr if chosen.dpr >= 0.1 else 1.0
-    px = int(round((global_pos.x() - chosen.geometry.x()) * dpr))
-    py = int(round((global_pos.y() - chosen.geometry.y()) * dpr))
+    px = int((global_pos.x() - chosen.geometry.x()) * dpr + 0.5)
+    py = int((global_pos.y() - chosen.geometry.y()) * dpr + 0.5)
     px = max(0, min(px, chosen.image.width() - 1))
     py = max(0, min(py, chosen.image.height() - 1))
     return chosen, px, py
@@ -180,29 +180,39 @@ def sample_snapshot_pixel(
     return ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)
 
 
-def sample_snapshot_grid(
-    snapshots: Sequence[ScreenSnapshot], global_pos: QPoint, radius: int
-) -> list[list[tuple[int, int, int]]] | None:
-    """Sample a ``(2*radius+1) × (2*radius+1)`` RGB grid around *global_pos*."""
+def _grid_image(snapshots, global_pos, radius) -> QImage | None:
     resolved = _resolve_snapshot_for_pos(snapshots, global_pos)
     if resolved is None:
         return None
     snap, cx, cy = resolved
-    img = snap.image
-    iw, ih = img.width(), img.height()
-    grid: list[list[tuple[int, int, int]]] = []
-    for dy in range(-radius, radius + 1):
-        py = cy + dy
-        row: list[tuple[int, int, int]] = []
-        for dx in range(-radius, radius + 1):
-            px = cx + dx
-            if 0 <= px < iw and 0 <= py < ih:
-                rgb = img.pixel(px, py)
-                row.append(((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF))
-            else:
-                row.append((20, 20, 20))
-        grid.append(row)
+    image = snap.image
+    side = 2 * radius + 1
+    box = QRect(cx - radius, cy - radius, side, side)
+    if image.rect().contains(box):
+        grid = image.copy(box)
+        grid.setDevicePixelRatio(1.0)
+        return grid
+    # QImage.copy pads out-of-bounds with black, but this loupe uses #141414.
+    grid = QImage(side, side, QImage.Format.Format_RGB32)
+    grid.fill(QColor(20, 20, 20))
+    src = image.rect().intersected(box)
+    with QPainter(grid) as painter:
+        painter.drawImage(src.translated(-box.topLeft()), image, src)
     return grid
+
+
+def sample_snapshot_grid(
+    snapshots: Sequence[ScreenSnapshot], global_pos: QPoint, radius: int
+) -> list[list[tuple[int, int, int]]] | None:
+    """Compatibility API; interactive painting consumes the image directly."""
+    image = _grid_image(snapshots, global_pos, radius)
+    if image is None:
+        return None
+    import struct
+    image = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    stride = image.bytesPerLine()
+    bits = image.constBits().asstring(image.sizeInBytes())
+    return [list(struct.iter_unpack('BBBx', bits[i:i+stride])) for i in range(0, len(bits), stride)]
 
 
 def grab_single_screen_pixel(x: int, y: int) -> str:
@@ -344,7 +354,8 @@ class _ScreenPickerCanvas(QWidget):
     # ── Events ─────────────────────────────────────────────────────────────
 
     def mouseMoveEvent(self, ev: QMouseEvent) -> None:
-        gpos = self._to_global(ev.position().toPoint())
+        gpos = (ev.globalPosition().toPoint() if self._session._capture_guard is self
+                else self._to_global(ev.position().toPoint()))
         self._session._on_cursor_moved(gpos, active_canvas=self)
         # Show pointing hand over the cancel button so its affordance is clear
         if not self._cancel_rect.isEmpty() and self._cancel_rect.contains(ev.position()):
@@ -363,7 +374,8 @@ class _ScreenPickerCanvas(QWidget):
                 self._session.cancel()
                 ev.accept()
                 return
-            gpos = self._to_global(ev.position().toPoint())
+            gpos = (ev.globalPosition().toPoint() if self._session._capture_guard is self
+                    else self._to_global(ev.position().toPoint()))
             self._session._on_cursor_moved(gpos, active_canvas=self)
             self._session.confirm_current()
             ev.accept()
@@ -408,6 +420,7 @@ class _ScreenPickerCanvas(QWidget):
     # ── Painting ───────────────────────────────────────────────────────────
 
     def paintEvent(self, ev) -> None:
+        self._session._captures.painted()
         p = QPainter(self)
         try:
             # 1. Crisp 1:1 frozen desktop snapshot
@@ -515,7 +528,7 @@ class _ScreenPickerCanvas(QWidget):
         p.restore()
 
     def _paint_loupe(self, p: QPainter, rect: QRectF) -> None:
-        grid = self._session.current_grid
+        grid = self._session._current_grid
         r, g, b = self._session.current_rgb
         zoom = self._session.zoom
         pos = self._session.current_pos
@@ -540,15 +553,12 @@ class _ScreenPickerCanvas(QWidget):
             p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             p.setClipRect(grid_rect)
             p.setPen(Qt.PenStyle.NoPen)
-            half = len(grid) // 2
+            half = grid.width() // 2
             center_left = cx_ - zoom // 2
             center_top = cy_ - zoom // 2
-            for ri, row in enumerate(grid):
-                dy = ri - half
-                for ci, (cr, cg, cb) in enumerate(row):
-                    dx = ci - half
-                    p.setBrush(QBrush(QColor(cr, cg, cb)))
-                    p.drawRect(center_left + dx * zoom, center_top + dy * zoom, zoom, zoom)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            p.drawImage(QRect(center_left - half * zoom, center_top - half * zoom,
+                              grid.width() * zoom, grid.height() * zoom), grid)
 
             # Highlight exact center sampled pixel
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -726,7 +736,9 @@ class ThemePointPickerSession(QObject):
         self._active_canvas: _ScreenPickerCanvas | None = None
         self._current_pos = QPoint(0, 0)
         self._current_rgb: tuple[int, int, int] = (128, 128, 128)
-        self._current_grid: list[list[tuple[int, int, int]]] | None = None
+        self._capture_guard = None
+        self._captures = ScreenQueue(self, self._capture_screen, self._release_capture_guard)
+        self._current_grid: QImage | None = None
         self._zoom = _DEFAULT_ZOOM
         self._app_filter_installed = False
         self._saw_activation = False
@@ -751,7 +763,7 @@ class ThemePointPickerSession(QObject):
 
     @property
     def current_grid(self) -> list[list[tuple[int, int, int]]] | None:
-        return self._current_grid
+        return sample_snapshot_grid(self._snapshots, self._current_pos, _loupe_radius_for_zoom(self._zoom))
 
     @property
     def zoom(self) -> int:
@@ -778,12 +790,17 @@ class ThemePointPickerSession(QObject):
         if self._active:
             self._teardown()
 
-        snaps = (
-            list(snapshots)
-            if snapshots is not None
-            else (capture_fn() if callable(capture_fn) else capture_screen_snapshots())
-        )
+        pos = QPoint(initial_pos) if initial_pos is not None else QCursor.pos()
+        if snapshots is not None or callable(capture_fn):
+            snaps = list(snapshots) if snapshots is not None else capture_fn()
+        else:
+            self._captures.begin(pos)
+            snaps = self._snapshots = []
+            # Never substitute an adjacent monitor when the requested
+            # display failed: Enter would confirm a different pixel.
+            self._captures.take()
         if not snaps:
+            self._captures.clear()
             self.canceled.emit()
             return False
 
@@ -795,7 +812,6 @@ class ThemePointPickerSession(QObject):
         self._activated_mono = 0.0
 
         self._canvases = [_ScreenPickerCanvas(self, snap) for snap in snaps]
-        pos = QPoint(initial_pos) if initial_pos is not None else QCursor.pos()
         self._update_sample_at(pos, active_canvas=None)
 
         app = QApplication.instance()
@@ -811,7 +827,37 @@ class ThemePointPickerSession(QObject):
         if target_canvas is not None:
             target_canvas.activateWindow()
             target_canvas.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        return True
+            if self._captures.pending and QApplication.platformName() == 'windows':
+                # A fast move/click must not reach the underlying application
+                # while another monitor still lacks its frozen canvas.
+                if QWidget.mouseGrabber() is None:
+                    target_canvas.grabMouse()
+                    self._capture_guard = target_canvas
+                if QWidget.mouseGrabber() is not target_canvas:
+                    while self._captures.take():
+                        pass
+        return self._active
+
+    def _release_capture_guard(self):
+        guard, self._capture_guard = self._capture_guard, None
+        if guard is not None and QWidget.mouseGrabber() is guard:
+            guard.releaseMouse()
+
+    def _capture_screen(self, index, screen):
+        shots = capture_screen_snapshots([screen], first_index=index)
+        if self._active and not shots:
+            self.cancel()
+            return
+        for snap in shots:
+            self._snapshots.append(snap)
+            if self._active:
+                canvas = _ScreenPickerCanvas(self, snap)
+                canvas.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                self._canvases.append(canvas)
+                canvas.show()
+                pos = QCursor.pos()
+                if snap.geometry.contains(pos):
+                    self._update_sample_at(pos, canvas)
 
     def eventFilter(self, obj, event) -> bool:
         if self._active and event is not None:
@@ -869,7 +915,7 @@ class ThemePointPickerSession(QObject):
         if rgb is not None:
             self._current_rgb = rgb
         radius = _loupe_radius_for_zoom(self._zoom)
-        self._current_grid = sample_snapshot_grid(self._snapshots, clamped, radius)
+        self._current_grid = _grid_image(self._snapshots, clamped, radius)
 
         if prev_canvas is not None and prev_canvas is not self._active_canvas:
             prev_canvas.update()
@@ -881,15 +927,23 @@ class ThemePointPickerSession(QObject):
     ) -> None:
         if not self._active:
             return
+        if self._capture_guard is not None:
+            self._captures.take(global_pos)
+            if not self._active:
+                return
+            active_canvas = None  # the grabber may be on a different monitor
         self._update_sample_at(global_pos, active_canvas=active_canvas)
 
     def nudge_cursor(self, dx: int, dy: int) -> None:
         """Move the sampling point by ``(dx, dy)`` logical pixels via arrow keys."""
         if not self._active:
             return
-        new_pos = self._clamp_to_virtual_bounds(
-            QPoint(self._current_pos.x() + dx, self._current_pos.y() + dy)
-        )
+        proposed = self._current_pos + QPoint(dx, dy)
+        if self._captures.pending:
+            self._captures.take(proposed)
+            if not self._active:
+                return
+        new_pos = self._clamp_to_virtual_bounds(proposed)
         self._update_sample_at(new_pos, active_canvas=None)
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
@@ -904,7 +958,7 @@ class ThemePointPickerSession(QObject):
             self._zoom = new_zoom
             if self._active:
                 radius = _loupe_radius_for_zoom(self._zoom)
-                self._current_grid = sample_snapshot_grid(
+                self._current_grid = _grid_image(
                     self._snapshots, self._current_pos, radius
                 )
                 if self._active_canvas is not None:
@@ -928,6 +982,8 @@ class ThemePointPickerSession(QObject):
         self.canceled.emit()
 
     def _teardown(self) -> None:
+        self._captures.clear()
+        self._release_capture_guard()
         self._active = False
         self._saw_activation = False
         self._activated_mono = 0.0

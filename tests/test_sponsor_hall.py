@@ -253,6 +253,8 @@ class TestAvatars:
         self._install(monkeypatch, tmp_path, "avatars/x.png")
 
         dialog = sponsor_hall.SponsorHallDialog(None)
+        from PyQt6.QtTest import QSignalSpy
+        assert QSignalSpy(dialog.avatars_ready).wait(3000)
         rendered = dialog._rows[0].avatar.pixmap()
 
         assert dialog._rows[0].image_path == image.resolve()
@@ -290,6 +292,8 @@ class TestAvatars:
         self._install(monkeypatch, tmp_path, "avatars/x.png")
 
         dialog = sponsor_hall.SponsorHallDialog(None)
+        from PyQt6.QtTest import QSignalSpy
+        assert QSignalSpy(dialog.avatars_ready).wait(3000)
         dialog._apply_theme()
 
         centre = dialog._rows[0].avatar.pixmap().toImage().pixelColor(34, 34)
@@ -310,6 +314,8 @@ class TestAvatars:
         self._install(monkeypatch, tmp_path, "avatars/wide.png")
 
         dialog = sponsor_hall.SponsorHallDialog(None)
+        from PyQt6.QtTest import QSignalSpy
+        assert QSignalSpy(dialog.avatars_ready).wait(3000)
         rendered = dialog._rows[0].avatar.pixmap().toImage()
 
         # Corners stay transparent (inside the ring, outside the circle) while

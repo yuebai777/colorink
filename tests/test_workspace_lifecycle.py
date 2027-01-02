@@ -4,7 +4,8 @@ import pytest
 from tests.test_workspace_drop import _run
 
 _MAIN_WHEELS = r'''
-    pages = dict(w.wheel_panels)
+    # Exercise identity and ownership of all five views, including initially lazy pages.
+    pages = {key: w.ensure_wheel(key) for key in ('hsv', 'vhsv', 'hls', 'lch', 'rgb')}
     bar = w.picker_tab_bar
     docks = w.picker_drop
 

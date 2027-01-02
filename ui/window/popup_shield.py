@@ -67,8 +67,13 @@ class PopupClickShield(QObject):
         flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                  | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
         screens = list(QApplication.screens())
+        spare = vars(host).pop('_spare_shields', [])
+        available = [w for w in spare if not sip.isdeleted(w)]
         for screen in screens:
-            window = _ShieldWindow(host, flags)
+            window = available.pop(0) if available else _ShieldWindow(host, flags)
+            # Input-only windows have no paint content. Do not allocate and
+            # flush a full monitor of empty backing pixels on each show.
+            window.setUpdatesEnabled(False)
             window.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             window.setWindowOpacity(CHROME_ALPHA_FLOOR)
@@ -76,6 +81,8 @@ class PopupClickShield(QObject):
             window.setGeometry(_shield_screen_rect(screen))
             window.installEventFilter(self)
             self.windows.append(window)
+        for window in available:
+            window.deleteLater()
         target.installEventFilter(self)
         # MainWindow already owns a persistent app-level eventFilter that
         # forwards QMenu open/close events to active shields; only install a
@@ -182,7 +189,8 @@ class PopupClickShield(QObject):
     def refresh(self, *, active_popup=None, exclude_popup=None):
         if self._disposed or self._target is None or sip.isdeleted(self._target):
             return
-        picker = getattr(self.parent(), "picker_overlay", None)
+        from ui.lazy_views import mounted
+        picker = mounted(self.parent(), "picker_overlay")
         if getattr(picker, "is_active", False):
             self.hide()
             return
@@ -268,12 +276,21 @@ class PopupClickShield(QObject):
             lingering = getattr(host, "_lingering_shields", None)
             if isinstance(lingering, set):
                 lingering.discard(self)
+        # Recycle only after the paired release (or explicit disposal). Never
+        # re-arm a lingering shield, which still owns another pen sequence.
+        recycle = host is not None and not sip.isdeleted(host) and not vars(host).get('_spare_shields')
+        if recycle:
+            host._spare_shields = []
         for window in self.windows:
             if sip.isdeleted(window):
                 continue
             window.removeEventFilter(self)
             window.hide()
-            window.deleteLater()
+            window.clearMask()
+            if recycle:
+                host._spare_shields.append(window)
+            else:
+                window.deleteLater()
         self.windows.clear()
         self.deleteLater()
 

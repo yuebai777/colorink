@@ -295,6 +295,8 @@ with patch("core.config.load_hotkey_config", return_value=dict(cfg)), \
     assert win.readout_wheel.isVisible()
 
     win.close()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(win)
 """
     res = subprocess.run(
         [sys.executable, "-c", script],

@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.foreground import focus_guard
+from ui.surface_policy import SurfacePolicy
 from core.i18n import tr
 
 try:
@@ -156,7 +157,7 @@ class _MonitorSelectorSurface(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        SurfacePolicy.apply(self, holes=True)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -217,7 +218,7 @@ class RegionGrayscaleSelector(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        SurfacePolicy.apply(self, holes=True)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
@@ -256,14 +257,14 @@ class RegionGrayscaleSelector(QWidget):
             }
             QLabel#SelectorStatus {
                 color: #F0F4FF;
-                font-family: "Microsoft YaHei UI", "Segoe UI";
+                font-family: "Microsoft YaHei UI";
                 font-size: 12px;
                 font-weight: bold;
                 background: transparent;
             }
             QLabel#SelectorHint {
                 color: rgba(210, 222, 245, 195);
-                font-family: "Microsoft YaHei UI", "Segoe UI";
+                font-family: "Microsoft YaHei UI";
                 font-size: 11px;
                 background: transparent;
             }
@@ -273,7 +274,7 @@ class RegionGrayscaleSelector(QWidget):
                 color: #EEF3FF;
                 border-radius: 6px;
                 padding: 4px 10px;
-                font-family: "Microsoft YaHei UI", "Segoe UI";
+                font-family: "Microsoft YaHei UI";
                 font-size: 11px;
             }
             QPushButton:hover {
@@ -463,7 +464,6 @@ class RegionGrayscaleSelector(QWidget):
         except Exception:
             pass
 
-        self._clear_extra_surfaces()
         self._monitors = build_monitor_maps()
         self._primary_monitor = self._monitors[0] if self._monitors else None
         self._is_selecting = True
@@ -498,12 +498,18 @@ class RegionGrayscaleSelector(QWidget):
             primary = QGuiApplication.primaryScreen()
             self.setGeometry(primary.geometry() if primary else QRect(0, 0, 1920, 1080))
 
-        for mon in self._monitors[1:]:
-            surface = _MonitorSelectorSurface(self, mon)
+        extras = self._monitors[1:]
+        while len(self._extra_surfaces) > len(extras):
+            self._extra_surfaces.pop().deleteLater()
+        for index, mon in enumerate(extras):
+            if index == len(self._extra_surfaces):
+                self._extra_surfaces.append(_MonitorSelectorSurface(self, mon))
+            surface = self._extra_surfaces[index]
+            surface._monitor = mon
+            surface.setCursor(Qt.CursorShape.CrossCursor)
             if isinstance(mon.screen, QScreen):
                 surface.setScreen(mon.screen)
             surface.setGeometry(mon.logical_geo)
-            self._extra_surfaces.append(surface)
 
         self._sync_toolbar()
         self._toolbar.show()
@@ -518,7 +524,7 @@ class RegionGrayscaleSelector(QWidget):
 
     def stop_selection(self) -> None:
         """关闭所有显示器的框选遮罩并恢复原前台窗口焦点."""
-        if not self._is_selecting and not self.isVisible() and not self._extra_surfaces:
+        if not self._is_selecting and not self.isVisible():
             return
         self._is_selecting = False
         self._drag_mode = None

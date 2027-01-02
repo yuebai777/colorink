@@ -122,7 +122,7 @@ def test_local_save_is_a_patch_and_refresh_is_silent(sidebar, host, monkeypatch)
     live.update(historyRows=4, mixerRows=11)
     config.save_hotkey_config(live)
     monkeypatch.setattr(config, 'save_hotkey_config', lambda cfg: pytest.fail('refresh wrote config'))
-    sidebar.refresh_ui()
+    sidebar.reload_external_settings()
     assert history.combo_history_rows.currentText() == '4'
     assert mixer.slider_mixer_rows.value() == 11 and len(seen) == 5
 
@@ -140,7 +140,7 @@ def test_layout_actions_and_shared_slider_step(sidebar, host):
     store.save_into(live, tree.Leaf(registry.MIXER), 'tabs')
     store.save_floating_into(live, {registry.HISTORY: store.FloatingState((0, 0, 200, 80))})
     config.save_hotkey_config(live)
-    sidebar.refresh_ui()
+    sidebar.reload_external_settings()
     assert layout.btn_dock_all_panels.isEnabled()
     layout.btn_reset_panel_layout.click()
     store.clear(live)
@@ -281,7 +281,8 @@ def test_workspace_spin_values_fit_beside_buttons(sidebar, host, qapp, style_nam
 
 def test_history_displays_intermediate_preset_sizes(sidebar, host):
     page = sidebar.workspace_properties(registry.HISTORY, host)
-    config.save_hotkey_config(dict(sidebar.cfg, historyColumns=11, historyRows=7))
+    sidebar.cfg.update(historyColumns=11, historyRows=7)
+    config.save_hotkey_config(sidebar.cfg)
     sidebar.notify_module_changed()
     assert page.combo_history_cols.currentData() == 11
     assert page.combo_history_rows.currentData() == 7
@@ -291,7 +292,7 @@ def test_existing_property_pages_never_restore_an_external_reset(sidebar, host):
     live = config.load_hotkey_config()
     store.save_into(live, tree.Leaf(registry.MIXER), 'stack')
     config.save_hotkey_config(live)
-    sidebar.refresh_ui()
+    sidebar.reload_external_settings()
     for pid in (registry.PICKER, registry.LAB_FLOAT_ID, 'layout', registry.MIXER):
         sidebar.workspace_properties(pid, host)
     store.clear(live)

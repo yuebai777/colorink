@@ -28,7 +28,9 @@ class CspMemoryBackend(BaseSyncBackend):
         self._clear_unsupported()
 
     def on_leave(self, active_hint: int) -> None:
-        self._clear_unsupported()
+        # The initial mode is a placeholder, not necessarily an opened client.
+        if self._client_attr in vars(self._owner):
+            self._clear_unsupported()
 
     def write_single(self, color_index: int, payload: WritePayload) -> bool:
         if not payload.activate:

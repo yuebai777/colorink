@@ -1,4 +1,5 @@
 """A transient sidecar for the real palette; no second copy of the layout."""
+from ui.lazy_views import notify_settings
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QMimeData, QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QColor, QDrag, QKeySequence, QPainter, QShortcut
@@ -19,7 +20,7 @@ from PyQt6.QtWidgets import (
 
 from core import config, i18n
 from ui.panels import registry
-from ui.panels.drag import DropIndicator, is_panel_drag_active, library_drag
+from ui.panels.drag import DropIndicator, is_panel_drag_active, library_drag, on_panel_drag_change
 from ui.panels.edit_controls import module_label, on_language_change
 from ui.panels.edit_history import EditHistory
 from ui.settings.settings_helpers import NonScrollComboBox
@@ -116,6 +117,8 @@ class WorkspaceEditor(QWidget):
         # Preserve existing page ids while keeping the visual editing tools together.
         self.nav.insertWidget(1, self.nav_buttons[3], 1)
         self.flips = None
+        self._presets = None
+        self._active = False
         self.detail = QWidget()
         row = QHBoxLayout(self.detail)
         row.setContentsMargins(0, 0, 0, 0)
@@ -129,16 +132,12 @@ class WorkspaceEditor(QWidget):
         if session:
             self._init_float_pages()
         else:
-            self.library = ModuleLibrary(main)
+            self.library = ModuleLibrary(main, initial_refresh=False)
             self.pages.addWidget(self.library)
             self.library.toggled.connect(main.workspace_toggle)
             self.library.customize.connect(main.workspace_customize)
             self.library.hovered.connect(main.workspace_highlight)
             self.library.dragStarted.connect(main.workspace_drag)
-            self.presets = PresetsPage(main, save_as=lambda: self.switcher.duplicate())
-            self.pages.addWidget(self.presets)
-            self.presets.presetsChanged.connect(self._refresh_binding)
-            self.presets.presetsChanged.connect(self.changed)
         create = QHBoxLayout()
         self.create_float = self._button(create, main.create_floating_workspace, 1)
         box.addLayout(create)
@@ -167,15 +166,14 @@ class WorkspaceEditor(QWidget):
             self.nav_buttons[2].hide()
             self.switcher = WorkspaceSwitcher(self)
             box.addWidget(self.switcher)
-            self.presets.selected.connect(self.switcher.select_preset)
-            self.presets.presetsChanged.connect(self.switcher.refresh)
         QShortcut(QKeySequence.StandardKey.Undo, self, activated=self._undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, activated=self._redo)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._escape)
-        # Native docking gestures, tab reorders and window moves don't all pass
-        # through buttons. Coalesce those changes at rest, only while editing.
+        # A single queued signal per committed action; never poll the UI.
+        self._awaiting_drop = False
+        on_panel_drag_change(self._drag_changed)
         self._settle = QTimer(self)
-        self._settle.setInterval(250)
+        self._settle.setSingleShot(True)
         self._settle.timeout.connect(self._record_if_idle)
         on_language_change(self._on_language_changed)
         main.installEventFilter(self)
@@ -203,7 +201,7 @@ class WorkspaceEditor(QWidget):
         return getattr(eff, 'slider_style', None)
 
     def _sync_theme(self):
-        if not self._settle.isActive():
+        if not self._active:
             return
         c = workspace_theme(self.main)
         slider_style = self._current_slider_style()
@@ -225,6 +223,7 @@ class WorkspaceEditor(QWidget):
     def _style(self, theme=None):
         c = theme or workspace_theme(self.main)
         self._theme = c
+        self._language = i18n.get_language()
         self._slider_style = self._current_slider_style()
         if getattr(self._target, '_workspace_draft', False):
             self._target.apply_chrome(self.main._floating_chrome)
@@ -283,7 +282,7 @@ class WorkspaceEditor(QWidget):
             b.setText(name)
 
     def _on_language_changed(self):
-        if not self._settle.isActive():
+        if not self._active:
             return
         self._style()
         self._sync_page_labels()
@@ -321,16 +320,32 @@ class WorkspaceEditor(QWidget):
         self.title.setToolTip(name)
         self.setWindowTitle(name)
 
+    @property
+    def presets(self):
+        if self._presets is None:
+            if self._target is None:
+                page = PresetsPage(self.main, save_as=lambda: self.switcher.duplicate())
+                page.presetsChanged.connect(self._refresh_binding)
+                page.presetsChanged.connect(self.changed)
+                page.selected.connect(self.switcher.select_preset)
+                page.presetsChanged.connect(self.switcher.refresh)
+            else:
+                from ui.workspace_float_pages import FloatPresetsPage
+                page = FloatPresetsPage(self.session)
+            self._presets = page
+            self.pages.addWidget(page)
+        return self._presets
+
     def _init_float_pages(self):
         from ui.window.float_workspace import FloatScope
         from ui.workspace_flips import FlipEditor
-        from ui.workspace_float_pages import FloatLayoutPage, FloatPresetsPage
+        from ui.workspace_float_pages import FloatLayoutPage
         from ui.workspace_float_picker import (
             FloatPickerProperties,
             FloatSliderProperties,
         )
         scope = FloatScope(self.session)
-        library = ModuleLibrary(scope)
+        library = ModuleLibrary(scope, initial_refresh=False)
         library.toggled.connect(scope.toggle)
         library.customize.connect(scope.customize)
         library.hovered.connect(lambda pid: self.main.workspace_highlight(pid, self._target))
@@ -338,25 +353,33 @@ class WorkspaceEditor(QWidget):
         self._float_layout = FloatLayoutPage(self.session)
         self._float_picker = FloatPickerProperties(self.session)
         self._float_slider = FloatSliderProperties(self.session)
-        self.library, self.presets, self.flips = library, FloatPresetsPage(self.session), FlipEditor(scope)
-        for page in (self.library, self.presets, self.flips, self._float_layout, self._float_picker, self._float_slider):
+        self.library, self.flips = library, FlipEditor(scope)
+        for page in (self.library, self.flips, self._float_layout, self._float_picker, self._float_slider):
             self.pages.addWidget(page)
 
     def begin(self):
         if self._target is not None:
             self._target.installEventFilter(self)
         self.create_float.setVisible(self._target is None)
-        self._style()
+        if getattr(self, '_language', None) != i18n.get_language():
+            self._style()
+        else:
+            self._active = True
+            self._sync_theme()
+            self._active = False
+            self._update_target()
         self.select(0)
         self._edit_history.reset(self.session._workspace_state())
         if self.switcher:
             self.switcher.begin()
         self._reattach()
         self._sync_history_buttons()
-        self._settle.start()
+        self._active = True
 
     def end(self):
+        self._active = False
         self._settle.stop()
+        self._awaiting_drop = False
         if self.switcher:
             self.switcher.end()
         self._drag_origin = None
@@ -434,6 +457,8 @@ class WorkspaceEditor(QWidget):
                 window.clear_drop_hint()
             if not sip.isdeleted(drag):
                 drag.deleteLater()
+            if not self._active and not sip.isdeleted(self):
+                self.deleteLater()
         # The nested drag loop can close and reopen an editor on the same window.
         if (action == Qt.DropAction.MoveAction and self._landing and window is self._target
                 and not sip.isdeleted(window) and self.main.editor_for(window) is self):
@@ -489,7 +514,7 @@ class WorkspaceEditor(QWidget):
                     self.move(max(area.left(), min(self.x(), area.right() + 1 - self.width())),
                               max(area.top(), min(self.y(), area.bottom() + 1 - self.height())))
                 self._drag_origin = None
-        elif (obj is self.main or obj is self._target) and self.main._workspace_active and self._settle.isActive():
+        elif (obj is self.main or obj is self._target) and self.main._workspace_active and self._active:
             if typ == QEvent.Type.StyleChange and obj is self.main:
                 QTimer.singleShot(0, self._sync_theme)
             if obj is not (self._target or self.main):
@@ -504,7 +529,7 @@ class WorkspaceEditor(QWidget):
 
     def closeEvent(self, event):
         self.main.finish_workspace(self._target)
-        event.setAccepted(not self._settle.isActive())
+        event.setAccepted(not self._active)
 
     def _escape(self):
         if self.switcher and not self.switcher.drawer.isHidden():
@@ -647,12 +672,24 @@ class WorkspaceEditor(QWidget):
         config.save_hotkey_config(self.main.cfg)
         self.changed()
 
+    def request_commit(self):
+        if not self._history_active():
+            return
+        if is_panel_drag_active():
+            self._awaiting_drop = True
+        elif not self._settle.isActive():
+            self._settle.start()
+
+    def _drag_changed(self, active):
+        if not active and self._awaiting_drop and not is_panel_drag_active():
+            self._awaiting_drop = False
+            self.request_commit()
+
     def _record_if_idle(self):
-        if not is_panel_drag_active() and not QApplication.mouseButtons():
-            self.changed()
+        self.changed()
 
     def _history_active(self):
-        return (self._settle.isActive() and not self._edit_history.replaying
+        return (self._active and not self._edit_history.replaying
                 and not (self.switcher and self.switcher.session and self.switcher.session.switching)
                 and not self.session._workspace_restoring and not self.session._workspace_dragging)
 
@@ -663,6 +700,10 @@ class WorkspaceEditor(QWidget):
     def changed(self):
         if not self._history_active():
             return
+        if is_panel_drag_active():
+            self._awaiting_drop = True
+            return
+        self._settle.stop()
         state = self.session._workspace_state()
         previous = self._edit_history.current
         recorded = self._edit_history.record(state)
@@ -673,7 +714,7 @@ class WorkspaceEditor(QWidget):
                 page = self.pages.currentWidget()
                 if self.flips is not None and page is self.flips:
                     self.flips.refresh()
-                elif self._target is None and page is self.presets:
+                elif self._target is None and page is self._presets:
                     self.presets.refresh_active()
             return
         self._refresh_after_change()
@@ -682,13 +723,16 @@ class WorkspaceEditor(QWidget):
         """Update both views of ownership, even when a neighbour only released a reservation."""
         self.library.refresh()
         page = self.pages.currentWidget()
-        if self._target is None and page is self.presets:
+        if self._target is None and page is self._presets:
             self.presets.refresh_active()
         if self._elements is not None and page is self._preview:
             self._elements.refresh()
 
-    def _refresh_after_change(self):
-        self._refresh_switcher()
+    def _refresh_after_change(self, *, captured=False):
+        if captured:
+            self.switcher.refresh()
+        else:
+            self._refresh_switcher()
         page = self.pages.currentWidget()
         if self._target is not None:
             self._update_target()
@@ -699,7 +743,7 @@ class WorkspaceEditor(QWidget):
             self.flips.refresh()
         if self.binding.isVisible():
             self._refresh_binding()
-        self.main.settings_sidebar.refresh_floating_panel_list()
+        notify_settings(self.main, 'refresh_floating_panel_list')
 
     def _refresh_switcher(self):
         if self.switcher and self.switcher.session:
@@ -724,5 +768,10 @@ class WorkspaceEditor(QWidget):
         if step(self._restore):
             self._sync_history_buttons()
             self._refresh_after_change()
-            if self.pages.currentWidget() == self.presets:
+            if self.pages.currentWidget() == self._presets:
                 self.presets.refresh()
+
+
+from core import perf_trace as _perf
+if _perf.ENABLED:
+    _perf.instrument(WorkspaceEditor, "__init__ begin paintEvent")

@@ -73,7 +73,9 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     w.open_workspace();e=w.workspace_editor;e.select(3);e.done.click();app.processEvents()
     assert c.panel_host.visible_panels()==('sliders.rgb',)
     for timer in w.findChildren(QTimer):timer.stop()
-    w.hide();w.deleteLater();app.processEvents()
+    w.hide()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''
 
 
@@ -163,7 +165,9 @@ def test_create_empty_window_and_build_local_faces(tmp_path):
     a._on_close_requested();app.processEvents()
     assert not w.floating_windows() and not e.isVisible()
     for timer in w.findChildren(QTimer):timer.stop()
-    w.hide();w.deleteLater();app.processEvents()
+    w.hide()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''
     result = subprocess.run([sys.executable, '-c', scenario], capture_output=True, check=False,
                             text=True, encoding='utf-8', errors='replace', timeout=90,
@@ -225,7 +229,9 @@ def test_concurrent_editors_keep_independent_history_and_targets(tmp_path):
     assert b._workspace_options['spacing']==17
     assert config.load_hotkey_config()['floatingWorkspaces']['sliders.vhsv']['spacing']==17
     for timer in w.findChildren(QTimer):timer.stop()
-    w.hide();w.deleteLater();app.processEvents()
+    w.hide()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 """
     result = subprocess.run([sys.executable, '-c', scenario], capture_output=True, check=False,
                             text=True, encoding='utf-8', errors='replace', timeout=90,

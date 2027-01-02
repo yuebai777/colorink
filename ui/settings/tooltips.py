@@ -114,7 +114,7 @@ def apply_settings_tooltips(sidebar, catalog=_SETTINGS_TOOLTIPS) -> None:
     left untouched.
     """
     for attr, tip in catalog.items():
-        widget = getattr(sidebar, attr, None)
+        widget = vars(sidebar).get(attr)
         if widget is None:
             continue
         try:

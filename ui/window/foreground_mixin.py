@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ui.lazy_views import mounted
 import os
 import sys
 
@@ -88,13 +89,13 @@ class ForegroundMixin:
         self._theme_switch_timer.setSingleShot(True)
         self._theme_switch_timer.setInterval(180)
         self._theme_switch_timer.timeout.connect(self._apply_pending_theme_app)
-        self.foreground_timer = QTimer(self)
-        self.foreground_timer.setInterval(100)
+        from ui.window_events import WindowWatch
+        self.foreground_timer = WindowWatch(self)
         self.foreground_timer.timeout.connect(self.check_foreground_window)
         self.refresh_foreground_tracker()
 
     def refresh_foreground_tracker(self):
-        """Apply the same polling rules at startup and after settings or title-bar changes."""
+        """Apply the same event subscription rules at startup and after settings or title-bar changes."""
         if self._needs_foreground_tracker():
             if not self.foreground_timer.isActive():
                 self.foreground_timer.start()
@@ -135,7 +136,7 @@ class ForegroundMixin:
             refresh()
 
     def check_foreground_window(self):
-        if getattr(self, "_workspace_active", False):
+        if getattr(self, "_exiting", False) or getattr(self, "_workspace_active", False):
             return
         if getattr(self, "_in_native_move", False) or getattr(self, "resizing", False):
             return
@@ -359,7 +360,7 @@ class ForegroundMixin:
                 should_be_visible = False
 
             # Keep the window up during an active color pick
-            picker = getattr(self, "picker_overlay", None)
+            picker = mounted(self, 'picker_overlay')
             if picker is not None and picker.is_active:
                 should_be_visible = True
 
@@ -434,7 +435,7 @@ class ForegroundMixin:
         if (no_focus and is_drawing_active and not is_our_focused
                 and not menu_open and not getattr(self, "_user_hidden", False)
                 and not getattr(self, "_qr_obscuring_hidden", False)
-                and not getattr(getattr(self, "picker_overlay", None), "is_active", False)
+                and not getattr(mounted(self, 'picker_overlay'), "is_active", False)
                 and self.isVisible()):
             _restore_palette_topmost(self, win32gui)
             floating = getattr(self, "floating_windows", None)

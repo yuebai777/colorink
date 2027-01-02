@@ -190,7 +190,12 @@ class PickerIconButton(QPushButton):
         sw = max(0.85, side * 0.032)
 
         kind = self._icon_kind
-        if kind.startswith("module:"):
+        if kind == "menu":
+            # No Unicode fallback font lookup just to measure a hamburger.
+            p.setPen(QPen(fg, sw))
+            for y in (cy - r, cy, cy + r):
+                p.drawLine(QPointF(cx - r * 1.2, y), QPointF(cx + r * 1.2, y))
+        elif kind.startswith("module:"):
             self._draw_module_icon(p, cx, cy, r, sw, fg, kind.split(":", 1)[1])
         elif kind == "mode:lab":
             self._draw_lab_mode_icon(p, cx, cy, r, sw, fg)

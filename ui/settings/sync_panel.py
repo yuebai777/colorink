@@ -124,6 +124,8 @@ class SyncPanelMixin:
         self.combo_ps.blockSignals(False)
 
     def _refresh_sync_status(self):
+        if 'sync' not in getattr(self, '_built_pages', ('sync',)):
+            return
         if not hasattr(self, "lbl_sync_status"):
             return
         self.lbl_sync_status.setToolTip("")
@@ -263,6 +265,8 @@ class SyncPanelMixin:
         return getattr(st, "photocraft_sync", None) if st is not None else None
 
     def _refresh_photocraft_bridge_status(self):
+        if 'sync' not in getattr(self, '_built_pages', ('sync',)):
+            return
         """Show / hide PhotoCraft local control bridge banner and action buttons."""
         if not hasattr(self, "row_photocraft_bridge_widget"):
             return
@@ -677,6 +681,8 @@ class SyncPanelMixin:
             self._on_ps_restart()
 
     def _refresh_companion_status(self):
+        if 'sync' not in getattr(self, '_built_pages', ('sync',)):
+            return
         if self._parent is None:
             return
         if not hasattr(self._parent, 'sync_thread'):

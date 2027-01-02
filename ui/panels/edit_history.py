@@ -92,3 +92,13 @@ class EditHistory:
         destination.append(before)
         self.current = actual
         return True
+
+
+def queue_history(owner):
+    """Business action completed. Capture after the last synchronous remount."""
+    if not getattr(owner, '_workspace_active', False) or getattr(owner, '_workspace_restoring', False):
+        return
+    for editor in (getattr(owner, 'workspace_editor', None), *getattr(owner, '_float_editors', {}).values()):
+        request = getattr(editor, 'request_commit', None)
+        if request is not None:
+            request()

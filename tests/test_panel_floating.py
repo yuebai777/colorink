@@ -328,12 +328,14 @@ def test_floating_opens_exactly_one_window(window):
     一两个空窗口。
     """
     window.panel_host.set_drag_enabled(True)
-    before = {id(w) for w in QApplication.topLevelWidgets() if not w.isHidden()}
+    # Keep the wrappers alive: Qt-owned windows can acquire a different Python
+    # id between topLevelWidgets() calls without any new native window.
+    before = {w for w in QApplication.topLevelWidgets() if not w.isHidden()}
 
     window.float_panel(HSV)
 
     fresh = [w for w in QApplication.topLevelWidgets()
-             if not w.isHidden() and id(w) not in before]
+             if not w.isHidden() and w not in before]
     assert [type(w).__name__ for w in fresh] == ["FloatingPanelWindow"]
 
 

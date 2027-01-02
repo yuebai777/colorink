@@ -1185,6 +1185,6 @@ def test_sync_mixin_restart_photocraft_off_ui_thread_and_relaunch_as_admin(qapp,
     assert fake_shell_fn.argtypes is not None
     assert fake_shell_fn.restype is not None
     assert len(fake_shell_calls) == 1
-    expected_args = subprocess.list2cmdline(["--flag", 'val with "quotes" and space'])
+    expected_args = subprocess.list2cmdline(["app.py", "--flag", 'val with "quotes" and space'])
     assert fake_shell_calls[0][3] == expected_args
     assert events == [("stop",), ("exit", 0)]

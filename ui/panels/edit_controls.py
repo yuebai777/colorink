@@ -20,6 +20,12 @@ def on_language_change(slot) -> None:
     app._workspace_language.changed.connect(slot)
 
 
+def off_language_change(slot) -> None:
+    relay = getattr(QApplication.instance(), '_workspace_language', None)
+    if relay is not None:
+        relay.changed.disconnect(slot)
+
+
 def _refresh_language() -> None:
     relay = getattr(QApplication.instance(), "_workspace_language", None)
     if relay is not None:

@@ -10,6 +10,9 @@ must not destroy a users state).
 from __future__ import annotations
 
 import weakref
+from contextlib import contextmanager
+
+from ui.panels.edit_controls import on_language_change, off_language_change
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -30,6 +33,8 @@ from ui.panels.drag import (
     PanelFrame,
     PanelTitleBar,
     active_library_drag,
+    active_panel_qdrag,
+    on_panel_drag_change,
 )
 from ui.panels.tree import HORIZONTAL, VERTICAL, Leaf, Split, Tabs, default_tree
 
@@ -119,18 +124,16 @@ class PanelHost(QWidget):
     #: A grip was right-clicked: (panel id, global position).
     menu_requested = pyqtSignal(str, object)
 
-    def __init__(self, provider, parent=None):
+    def __init__(self, provider, parent=None, *, persistent_column=False):
         super().__init__(parent)
+        self._persistent_column = persistent_column
+        self._column_signature = None
         self._provider = provider
         self._tree = default_tree()
         self._splitters: list[tuple[QSplitter, Split]] = []
         self._splitter_meta: dict[QSplitter, tuple[tuple[int, ...], tuple[int, ...]]] = {}
         self._split_handles: set[QWidget] = set()
         self._split_resize_dirty = False
-        self._split_resize_timer = QTimer(self)
-        self._split_resize_timer.setSingleShot(True)
-        self._split_resize_timer.setInterval(150)
-        self._split_resize_timer.timeout.connect(self.flush_pending_split_resize)
         self._tabs: list[tuple[QTabWidget, Tabs]] = []
         self._stacks: list[tuple[QWidget, Split]] = []
         self._wrappers: list[QWidget] = []
@@ -144,6 +147,10 @@ class PanelHost(QWidget):
         #: off the tree, and deleting the C++ object under Qt's modal drag
         #: loop (or letting PyQt recycle its wrapper) crashes the process.
         self._parked_frames: list[PanelFrame] = []
+        self._drag_retired = []
+        self._batch_depth = 0
+        self._pending_tree = None
+        on_panel_drag_change(self._finish_retiring)
         self._floating: set[str] = set()
         #: Panels switched off (showSlidersX=False) or outside the current
         #: module. Like ``_floating`` they keep their slot in ``_tree`` so
@@ -190,6 +197,7 @@ class PanelHost(QWidget):
         self._stack_spacing = 0
         #: Accumulate every crossing, without rebuilding any pages mid-drag.
         self._tab_pending: dict = {}
+        self._tab_start: dict = {}
         # Never claim more height than the panels need. An expanding host
         # swallows the window's spare room — with every panel torn off it
         # grew to 600px of nothing while the picker stayed frozen, and the
@@ -199,8 +207,23 @@ class PanelHost(QWidget):
 
     # ── building ─────────────────────────────────────────────────────────
 
+    @contextmanager
+    def batch_update(self):
+        """Mount only the final requested tree, after masks and grips settle."""
+        self._batch_depth += 1
+        try:
+            yield self
+        finally:
+            self._batch_depth -= 1
+            if not self._batch_depth and self._pending_tree is not None:
+                node, self._pending_tree = self._pending_tree, None
+                self.set_tree(node)
+
     def set_tree(self, node) -> None:
         """Mount *node*. Panels missing from the provider are skipped."""
+        if self._batch_depth:
+            self._pending_tree = node
+            return
         # A re-mount detaches and re-adopts every panel, which fires Hide/Show
         # on them. Holders mirror a panel's visibility onto their own chrome,
         # so without this flag a floating window hid itself when its panel
@@ -215,7 +238,32 @@ class PanelHost(QWidget):
         finally:
             self._mounting = False
 
+    def _toggle_column_grips(self, node):
+        # A stable non-resizable main column needs only a layout invalidation.
+        # No QWidget ownership, tab selection, dock view or drag loop can change.
+        signature = (self._non_picker_side_margin, self._stack_spacing)
+        previous, self._column_signature = self._column_signature, (signature, self._drag_enabled)
+        if (not self._persistent_column or previous != (signature, not self._drag_enabled)
+                or self._tree != node or not self._frames or self._frames.keys() != self._mounted.keys()
+                or self._tabs or self._splitters or self._dock_views or active_panel_qdrag()):
+            return False
+        for pid in node.panels():
+            item = self._mounted.get(pid)
+            if self._is_excluded(pid):
+                if item is not None:
+                    return False
+            elif (item is None or self._provider(pid) is not item
+                  or item.parentWidget() is not self._frames[pid]):
+                return False
+        for frame in self._frames.values():
+            frame.title_bar.setVisible(self._drag_enabled)
+            frame.updateGeometry()
+        self.mount_finished.emit()
+        return True
+
     def _set_tree(self, node) -> None:
+        if self._toggle_column_grips(node):
+            return
         was_mounted = set(self._mounted)
         # Capture current active tab page before detaching so setting adjustments
         # or module refreshes never flip the user's foreground tab.
@@ -227,6 +275,13 @@ class PanelHost(QWidget):
                     prev_active_page = tabs._panel_pages[idx]
                 break
         self._prev_active_page = prev_active_page
+        # A splitter destroys handles immediately when its panels leave.
+        for handle in self._split_handles:
+            if not self._is_deleted(handle):
+                handle.removeEventFilter(self)
+        for tabs, _ in self._tabs:
+            tabs.tabBar().removeEventFilter(self)
+            tabs.removeEventFilter(self)
         old_containers = ({c for c, _ in self._stacks}
                           | {sp for sp, _ in self._splitters}
                           | {t for t, _ in self._tabs}
@@ -236,14 +291,13 @@ class PanelHost(QWidget):
         if not self._drag_enabled and self._frames:
             self._release_frames()
         self._detach_mounted()
-        if self._split_resize_timer.isActive():
-            self._split_resize_timer.stop()
         self._split_resize_dirty = False
         self._splitters.clear()
         self._splitter_meta.clear()
         self._split_handles.clear()
         self._tabs.clear()
         self._tab_pending.clear()
+        self._tab_start.clear()
         self._stacks.clear()
         self._wrappers.clear()
         self._mounted.clear()
@@ -255,6 +309,13 @@ class PanelHost(QWidget):
                 self._root.deleteLater()
             self._root = None
         self._tree = node
+        if self._parked_frames:
+            ids = set(node.panels())
+            for frame in tuple(self._parked_frames):
+                if frame.panel_id not in ids:
+                    self._parked_frames.remove(frame)
+                    self._drag_retired.append(frame)
+            self._finish_retiring(bool(active_panel_qdrag()))
         built = self._build(node)
         if built is not None:
             self._root = built
@@ -513,16 +574,24 @@ class PanelHost(QWidget):
             return widget
         frame = self._frames.get(panel_id)
         if frame is None:
-            spec = registry.panel(panel_id)
-            frame = PanelFrame(panel_id, spec.title if spec else panel_id, self)
-            frame.title_bar.set_edit_controls(True)
-            frame.title_bar.menu_requested.connect(self.menu_requested.emit)
+            frame = next((item for item in self._parked_frames if item.panel_id == panel_id), None)
+            if frame is None:
+                spec = registry.panel(panel_id)
+                frame = PanelFrame(panel_id, spec.title if spec else panel_id, self)
+                frame.title_bar.set_edit_controls(True)
+            else:
+                self._parked_frames.remove(frame)
+                frame.setParent(self)
+                on_language_change(frame.title_bar._retranslate)
+                frame.title_bar._retranslate()
+            frame.title_bar.menu_requested.connect(self.menu_requested)
             frame.title_bar.apply_chrome(self._chrome)
             self._frames[panel_id] = frame
         else:
             if frame.parent() is None:
                 frame.setParent(self)
         frame.hide()
+        frame.title_bar.show()
         # Adopt first while hidden inside `self`; _set_tree settles visibility
         # (including follow_content_visibility) after the whole tree is placed
         # into self._layout, so no unparented PanelFrame HWND is ever created.
@@ -663,7 +732,7 @@ class PanelHost(QWidget):
     def _on_tab_current_changed(self, tabs: QTabWidget, idx: int) -> None:
         # Qt selects another page as we detach the current one. That isn't a
         # user selection: persisting it overwrites the saved page on startup.
-        if self._mounting or getattr(self, "_syncing_tabs", False) or idx < 0:
+        if self._mounting or getattr(self, "_syncing_tabs", False) or idx < 0 or tabs in self._tab_start:
             return
         for i, (t, n) in enumerate(self._tabs):
             if t is tabs:
@@ -953,21 +1022,11 @@ class PanelHost(QWidget):
         self._split_resize_dirty = True
         if QApplication.mouseButtons() == Qt.MouseButton.NoButton:
             self.flush_pending_split_resize()
-        else:
-            self._split_resize_timer.start()
 
     def flush_pending_split_resize(self) -> None:
-        """Emit split_resized immediately if a user splitter drag is waiting to persist."""
-        from PyQt6 import sip
-
+        """Commit at release, hide, remount or exit, never halfway through a drag."""
         if not self._split_resize_dirty:
-            timer = getattr(self, "_split_resize_timer", None)
-            if timer is not None and not sip.isdeleted(timer) and timer.isActive():
-                timer.stop()
             return
-        timer = getattr(self, "_split_resize_timer", None)
-        if timer is not None and not sip.isdeleted(timer) and timer.isActive():
-            timer.stop()
         self._split_resize_dirty = False
         self.split_resized.emit(self.tree())
 
@@ -1104,7 +1163,10 @@ class PanelHost(QWidget):
         are exactly that — a hidden container makes its panel's frame
         collapse with it (PanelFrame.follow_content_visibility).
         """
-        widget = self._panel_box(panel_id) or self._mounted.get(panel_id)
+        return self._box_hidden(self._panel_box(panel_id))
+
+    @staticmethod
+    def _box_hidden(widget):
         if widget is None:
             return True
         try:
@@ -1129,7 +1191,7 @@ class PanelHost(QWidget):
             # column whose every remaining panel was hidden still reported a
             # full block — that was the grey band left under the picker after
             # dragging the visible groups out into their own window.
-            if box is None or self._panel_hidden(node.panel):
+            if box is None or self._box_hidden(box):
                 return 0
             return self._box_height(box, include_grips)
         if isinstance(node, Tabs):
@@ -1301,7 +1363,7 @@ class PanelHost(QWidget):
 
     # ── drag to rearrange ────────────────────────────────────────────────
 
-    def set_drag_enabled(self, enabled: bool) -> None:
+    def set_drag_enabled(self, enabled: bool, *, remount=True) -> None:
         """Show (or hide) the grip strips and accept panel drops.
 
         Off by default: the grips are chrome the classic window never had,
@@ -1312,7 +1374,7 @@ class PanelHost(QWidget):
             return
         self._drag_enabled = enabled
         self.setAcceptDrops(enabled)
-        if self._root is None and not self._mounted:
+        if not remount or (self._root is None and not self._mounted):
             # Nothing mounted yet: the caller is about to set a tree, and
             # mounting the *default* one here would ask the provider for
             # panels this host was never meant to own — the picker among
@@ -1337,20 +1399,27 @@ class PanelHost(QWidget):
         self._external_drop_filter = predicate
 
     def _park_frame(self, frame: PanelFrame) -> None:
-        """Retire a grip frame without deleting it.
-
-        The panel is handed back and the frame becomes a hidden, parentless
-        widget that is never added to a layout again. Keeping the C++ object
-        alive (only the Python list reference is dropped later, when the host
-        is torn down) is deliberate: under Qt's modal QDrag loop a
-        ``deleteLater`` frame can still be visited by ``drop_target_at``, and
-        PyQt wrapper recycling then turns a live-looking pointer into a freed
-        one — the access violation seen while dragging the third panel.
-        """
+        """Detach callbacks and defer reuse until Qt's native drag loop unwinds."""
         frame.hide()
         frame.take_panel()
         frame.setParent(None)
-        self._parked_frames.append(frame)
+        off_language_change(frame.title_bar._retranslate)
+        frame.title_bar.menu_requested.disconnect(self.menu_requested)
+        self._drag_retired.append(frame)
+        self._finish_retiring(bool(active_panel_qdrag()))
+
+    def _finish_retiring(self, active):
+        if active or not self._drag_retired:
+            return
+        # One spare per id in the current tree, never one per operation.
+        spare = {f.panel_id for f in self._parked_frames}
+        for frame in self._drag_retired:
+            if frame.panel_id in spare or frame.panel_id not in self._tree.panels():
+                frame.deleteLater()
+            else:
+                self._parked_frames.append(frame)
+                spare.add(frame.panel_id)
+        self._drag_retired.clear()
 
     def set_floating_panels(self, panel_ids, remount: bool = True) -> None:
         """Panels torn off into their own windows: mounted by someone else.
@@ -1430,7 +1499,7 @@ class PanelHost(QWidget):
             self.set_tree(self._tree)
 
     def frame_for(self, panel_id: str) -> PanelFrame | None:
-        return self._frames.get(panel_id)
+        return self._frames.get(panel_id) if self._drag_enabled else None
 
     def _release_frames(self) -> None:
         """Hand every panel back and park the frames (never delete them).
@@ -1493,15 +1562,28 @@ class PanelHost(QWidget):
         self._tab_pending.setdefault(bar, []).append((from_index, to_index))
 
     def eventFilter(self, obj, event):
-        if (obj in self._split_handles
-                and event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.TabletRelease)):
-            self.flush_pending_split_resize()
-        if obj in self._tab_pending and event.type() == QEvent.Type.MouseButtonRelease:
-            self._commit_tab_reorder(obj)
+        # Child destruction can deliver events after cyclic GC clears the
+        # Python wrapper. Only input and tab paints require live host state.
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            for tabs, node in self._tabs:
+                if obj is tabs.tabBar() and obj.tabAt(event.pos()) >= 0:
+                    # Qt changes currentIndex *before* tabMoved. Freeze reads
+                    # at the original page identity for this entire gesture.
+                    self._tab_start[tabs] = self._canonical_tab_index(tabs, node, tabs.currentIndex())
+                    self._tab_pending[obj] = []
+                    break
+        if kind in (QEvent.Type.MouseButtonRelease, QEvent.Type.TabletRelease):
+            if obj in self._split_handles:
+                self.flush_pending_split_resize()
+        if ((kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton)
+                or kind in (QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate)):
+            if obj in self._tab_pending:
+                self._commit_tab_reorder(obj)
         # Qt can re-show every page of a freshly mounted tab stack while it is
         # first laid out; the Paint filter runs before the widget paints, so
         # re-applying the current page here keeps every frame single-page.
-        if isinstance(obj, QTabWidget) and event.type() == QEvent.Type.Paint:
+        if kind == QEvent.Type.Paint and isinstance(obj, QTabWidget):
             current = obj.currentIndex()
             if any(not obj.widget(i).isHidden()
                    for i in range(obj.count()) if i != current):
@@ -1516,12 +1598,15 @@ class PanelHost(QWidget):
         if entry is None:
             return
         tabs, node = entry
+        start = self._tab_start.pop(tabs, None)
         selected = tabs.currentIndex()
         if from_index is not None and to_index is not None:
             moves = [(from_index, to_index)]
             selected = None  # A programmatic move has not changed Qt's index.
         strip = rearrange.reorder_visible_pages(node, tabs._panel_pages, moves, selected=selected)
         if strip is node:
+            if start is not None and self._canonical_tab_index(tabs, node, selected) != start:
+                self._on_tab_current_changed(tabs, selected)
             return
         # Read live splitter proportions and the OTHER strips' active pages.
         moved = rearrange.replace_panels(self.tree(), node.panels(), strip)
@@ -2044,8 +2129,9 @@ class PanelHost(QWidget):
             if tabs is not None:
                 # Keep the pages: rebuilding from *items* alone would
                 # break a page holding several panels into one tab each.
-                real_idx = self._canonical_tab_index(
-                    tabs, node, max(0, tabs.currentIndex()))
+                real_idx = self._tab_start.get(tabs)
+                if real_idx is None:
+                    real_idx = self._canonical_tab_index(tabs, node, max(0, tabs.currentIndex()))
                 return Tabs((), real_idx, node.pages)
         return node
 
@@ -2065,3 +2151,8 @@ class PanelHost(QWidget):
 
     def mounted_panels(self) -> tuple[str, ...]:
         return tuple(self._mounted)
+
+
+from core import perf_trace as _perf
+if _perf.ENABLED:
+    _perf.instrument(PanelHost, "_set_tree")

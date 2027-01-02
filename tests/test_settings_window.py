@@ -751,7 +751,7 @@ class TestHotkeyLayout:
         from core import config
 
         config.save_hotkey_config(dict(sidebar.cfg, hideWindowKey='J', followMouseKey='j'))
-        sidebar.refresh_ui()
+        sidebar.reload_external_settings()
         assert sidebar.btn_hide.val == 'J'
         assert not sidebar.btn_follow.val
         assert sidebar.cb_follow_mouse.isChecked()

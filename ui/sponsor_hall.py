@@ -25,8 +25,9 @@ import webbrowser
 from dataclasses import dataclass
 
 from PyQt6 import sip
+from ui.dialog_job import DialogJob
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QDialog,
@@ -109,8 +110,19 @@ def _count_text(total: int) -> str:
     return i18n.tr("共 {n} 位赞助者", n=total)
 
 
+def _avatar_image(path, side):
+    image = QImage(str(path))
+    if image.isNull():
+        return None
+    # Centre-crop before resampling: wide images never allocate a giant strip.
+    size = min(image.width(), image.height())
+    square = image.copy((image.width() - size) // 2, (image.height() - size) // 2, size, size)
+    return square.scaled(side, side, Qt.AspectRatioMode.IgnoreAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+
+
 def _avatar_pixmap(name: str, size: int, surface: str, ink: str,
-                   image_path=None) -> QPixmap:
+                   photo=None) -> QPixmap:
     """A circular avatar: the sponsor's own image, else a drawn initial badge.
 
     Network avatars are intentionally not used: the afdiancdn URLs are not
@@ -133,19 +145,8 @@ def _avatar_pixmap(name: str, size: int, surface: str, ink: str,
     clip.addEllipse(QRectF(0, 0, side, side))
     painter.setClipPath(clip)
 
-    photo = QPixmap(str(image_path)) if image_path else QPixmap()
-    if not photo.isNull():
-        # Cover-fit: fill the circle, centre-crop the overflow.
-        scaled = photo.scaled(
-            side, side,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        painter.drawPixmap(
-            int((side - scaled.width()) / 2),
-            int((side - scaled.height()) / 2),
-            scaled,
-        )
+    if photo is not None and not photo.isNull():
+        painter.drawImage(0, 0, photo)
     else:
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(surface))
@@ -154,7 +155,7 @@ def _avatar_pixmap(name: str, size: int, surface: str, ink: str,
         # Name the CJK-capable faces explicitly: the badge's initial is often a
         # Chinese character, and relying on the bare default leaves that to
         # platform font fallback.
-        font.setFamilies(["Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC"])
+        font.setFamily("Microsoft YaHei UI")
         font.setPixelSize(int(size * 0.95))
         font.setBold(True)
         painter.setFont(font)
@@ -322,6 +323,7 @@ class _Row:
 class SponsorHallDialog(QDialog):
     """The honour roll itself: a scrollable, single time-ordered list."""
 
+    avatars_ready = pyqtSignal()
     _refresh_done = pyqtSignal(object)
 
     def __init__(self, parent=None, *, auto_refresh: bool = True):
@@ -350,8 +352,11 @@ class SponsorHallDialog(QDialog):
         self.setWindowTitle(i18n.tr("鸣谢 · 赞助者名单"))
         self._apply_fixed_size()
 
+        self._avatars = DialogJob(self, "sponsor.avatars")
+        self._photos = {}
         self._build_ui()
         self._apply_theme()
+        self._load_avatars()
 
         # Live theme/font follow, same contract as SettingsWindow.
         sidebar = getattr(parent, "sidebar", None)
@@ -422,10 +427,11 @@ class SponsorHallDialog(QDialog):
         body_layout.addWidget(self._lbl_empty)
 
         body_layout.addStretch(1)
+        # setWidget measures the whole visible body, including the empty
+        # state (and fallback font lookup) unless hidden before attachment.
+        self._show_empty_state(not self._sponsors)
         self._scroll.setWidget(body)
         layout.addWidget(self._scroll, 1)
-
-        self._show_empty_state(not self._sponsors)
 
         footer = QWidget()
         footer_layout = QHBoxLayout(footer)
@@ -491,7 +497,9 @@ class SponsorHallDialog(QDialog):
         self._show_empty_state(not self._sponsors)
         palette = self._colors()
         accent = palette["accent"]
+        self._photos = {}
         self._repaint_avatars(accent, readable_ink(accent))
+        self._load_avatars()
 
     def _build_row(self, sponsor: sponsors.Sponsor) -> _Row:
         widget = QWidget()
@@ -690,6 +698,10 @@ class SponsorHallDialog(QDialog):
         accent_ink = readable_ink(accent)
 
         factor = self._font_factor()
+        key = (palette, factor)
+        if key == getattr(self, '_theme_key', None):
+            return
+        self._theme_key = key
         font_size = int(11 * factor)
         small_size = max(9, int(10 * factor))
 
@@ -699,7 +711,6 @@ class SponsorHallDialog(QDialog):
             }}
             QWidget {{
                 color: {text};
-                font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
                 font-size: {font_size}px;
             }}
             QScrollArea, QScrollArea > QWidget > QWidget {{
@@ -733,10 +744,25 @@ class SponsorHallDialog(QDialog):
         self._title_bar.apply_theme(palette)
         self._repaint_avatars(accent, accent_ink)
 
+    def _load_avatars(self):
+        paths = {row.image_path for row in self._rows if row.image_path}
+        self._avatars.cancel()
+        if paths:
+            self._avatars.submit(lambda: {p: _avatar_image(p, _AVATAR_SIZE * 2) for p in paths},
+                                 self._avatars_loaded)
+
+    def _avatars_loaded(self, images):
+        self._photos = images or {row.image_path: None for row in self._rows}
+        accent = self._colors()['accent']
+        self._repaint_avatars(accent, readable_ink(accent))
+        self.avatars_ready.emit()
+
     def _repaint_avatars(self, surface: str, ink: str):
         for row in self._rows:
+            if row.image_path and row.image_path not in self._photos:
+                continue  # no badge rasterization for pending photographs
             row.avatar.setPixmap(_avatar_pixmap(
-                row.name, _AVATAR_SIZE, surface, ink, row.image_path))
+                row.name, _AVATAR_SIZE, surface, ink, self._photos.get(row.image_path)))
 
     # ── actions ───────────────────────────────────────────────────────────
 

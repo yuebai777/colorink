@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ui.lazy_views import mounted
+from ui.window.exit_state import editable
 from PyQt6.QtCore import QTimer
 
 from core import config
@@ -21,7 +23,7 @@ class GrayscaleMixin:
         if not self.isVisible():
             return
         for name in ("grayscale_overlay", "region_grayscale_overlay"):
-            controller = getattr(self, name, None)
+            controller = mounted(self, name)
             # System-wide Magnification has no overlay windows.
             raise_overlays = getattr(controller, "raise_overlays", None)
             if callable(raise_overlays) and controller.is_active:
@@ -29,6 +31,8 @@ class GrayscaleMixin:
 
     def _apply_grayscale_settings_from_cfg(self) -> None:
         """Synchronize fullscreen and region grayscale controllers with ``self.cfg``."""
+        if mounted(self, 'grayscale_overlay') is None and mounted(self, 'region_grayscale_overlay') is None:
+            return
         new_backend = self.cfg.get("grayscaleFilterBackend", "dcomp")
         if new_backend not in ("dcomp", "mag"):
             new_backend = "dcomp"
@@ -97,11 +101,9 @@ class GrayscaleMixin:
             sync_ui()
 
     def _sync_sidebar_grayscale_ui(self) -> None:
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = mounted(self, 'settings_sidebar')
         if sidebar is None:
             return
-        sidebar.cfg["grayscaleFilterRegions"] = list(self.cfg.get("grayscaleFilterRegions") or [])
-        sidebar.cfg["grayscaleFilterRegion"] = self.cfg.get("grayscaleFilterRegion")
         refresh_region = getattr(sidebar, "_refresh_grayscale_region_ui", None)
         if callable(refresh_region):
             refresh_region()
@@ -109,6 +111,7 @@ class GrayscaleMixin:
         if callable(refresh_status):
             refresh_status()
 
+    @editable
     def toggle_fullscreen_grayscale(self) -> bool:
         """Toggle the fullscreen grayscale filter with automatic Mag fallback."""
         fs_ctrl = getattr(self, "grayscale_overlay", None)
@@ -216,11 +219,11 @@ class GrayscaleMixin:
                 pass
 
     def _sync_sidebar_grayscale_mode_combo(self, scope: str, mode: str) -> None:
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = mounted(self, 'settings_sidebar')
         if sidebar is None:
             return
         attr = "combo_region_grayscale_mode" if scope == "region" else "combo_grayscale_mode"
-        combo = getattr(sidebar, attr, None)
+        combo = mounted(sidebar, attr)
         if combo is None:
             return
         combo.blockSignals(True)
@@ -229,6 +232,7 @@ class GrayscaleMixin:
             combo.setCurrentIndex(pos)
         combo.blockSignals(False)
 
+    @editable
     def set_inspection_default_mode(self, mode: str, *, scope: str) -> bool:
         """Persist the default inspection mode for 'fullscreen' or 'region' independently."""
         from core.dcomp_grayscale import VALID_INSPECTION_MODES
@@ -255,6 +259,7 @@ class GrayscaleMixin:
             sync_ui()
         return True
 
+    @editable
     def activate_inspection_mode(
         self,
         mode: str,
@@ -363,6 +368,7 @@ class GrayscaleMixin:
             self._inspection_quick_picker = picker
         return picker
 
+    @editable
     def toggle_inspection_quick_picker(self, cursor_pos=None) -> bool:
         """Toggle the non-activating pen-tip inspection filter quick picker."""
         picker = self._ensure_inspection_quick_picker()
@@ -417,6 +423,7 @@ class GrayscaleMixin:
         picker.hide()
         return True
 
+    @editable
     def toggle_region_grayscale(self) -> bool:
         """Toggle the window/region grayscale filter (maximized by default or custom regions)."""
         region_ctrl = getattr(self, "region_grayscale_overlay", None)
@@ -501,6 +508,7 @@ class GrayscaleMixin:
                 sw.raise_()
         self._sync_sidebar_grayscale_ui()
 
+    @editable
     def apply_grayscale_regions(self, entries: list, activate: bool = False) -> list[dict]:
         """Persist region entries and sync the live RegionGrayscaleController + sidebar."""
         from core.region_grayscale import (
@@ -521,6 +529,7 @@ class GrayscaleMixin:
         self._sync_sidebar_grayscale_ui()
         return normalized
 
+    @editable
     def start_select_grayscale_region(self, replace_index: int | None = None) -> None:
         """Launch the interactive fullscreen multi-region selector for the grayscale filter."""
         from core.region_grayscale import read_region_entries_from_config
@@ -549,6 +558,7 @@ class GrayscaleMixin:
         self._selecting_replace_index = replace_index
         selector.start_selection(regions=entries, replace_index=replace_index)
 
+    @editable
     def _on_grayscale_regions_selected(self, selected_entries: list) -> None:
         """Persist multi-region selection (preserving disabled rows) and activate region grayscale."""
         from core.region_grayscale import read_region_entries_from_config
@@ -558,6 +568,7 @@ class GrayscaleMixin:
         self.apply_grayscale_regions(merged, activate=False)
         self._restore_after_region_selection(activate_region=True)
 
+    @editable
     def _on_grayscale_region_replaced(
         self, index: int, x: int, y: int, width: int, height: int
     ) -> None:
@@ -581,6 +592,7 @@ class GrayscaleMixin:
         self.apply_grayscale_regions(entries, activate=False)
         self._restore_after_region_selection(activate_region=True)
 
+    @editable
     def _on_grayscale_region_reset(self) -> None:
         """Callback when user resets to maximized inside the region selector."""
         self.reset_grayscale_region_to_maximized()
@@ -589,6 +601,7 @@ class GrayscaleMixin:
     def _on_grayscale_selection_canceled(self) -> None:
         self._restore_after_region_selection(activate_region=None)
 
+    @editable
     def reset_grayscale_region_to_maximized(self) -> None:
         """Reset the region grayscale filter to its default frameless maximized window."""
         self.apply_grayscale_regions([], activate=False)

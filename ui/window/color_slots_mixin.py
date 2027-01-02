@@ -6,6 +6,7 @@ persisting the recently-used color grid lives here. Methods operate on
 shared ``self`` state set up by MainWindow.init_ui / setup_sliders.
 """
 
+from ui.lazy_views import mounted
 import os
 import sys
 import time
@@ -62,7 +63,7 @@ class ColorSlotsMixin:
             yield page.preview
         # The standalone swatch bar speaks the same broadcast API, so it rides
         # the same loop and can never drift from the picker swatches.
-        swatch_bar = getattr(self, "swatch_bar", None)
+        swatch_bar = mounted(self, "swatch_bar")
         if swatch_bar is not None and id(swatch_bar) not in seen:
             seen.add(id(swatch_bar))
             yield swatch_bar
@@ -444,7 +445,7 @@ class ColorSlotsMixin:
 
     def on_mixing_pad_corner_fill(self, corner_idx: int):
         """Fill one mixing pad corner bucket with the current active color."""
-        if not hasattr(self, "mixing_pad"):
+        if not mounted(self, "mixing_pad") is not None:
             return
         updated = self.mixing_pad.set_corner_color(corner_idx, QColor(*self.current_rgb))
         self.cfg["mixingPadCorners"] = updated
@@ -827,7 +828,7 @@ class ColorSlotsMixin:
         session = getattr(self, "color_session", None)
         if session is not None and getattr(session, "interacting", False):
             return True
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None and getattr(picker, "is_active", False):
             return True
         deact_ts = float(getattr(self, "_picker_last_deactivated_mono", 0.0) or 0.0)

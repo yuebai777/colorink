@@ -4,6 +4,7 @@ Extracted from ``ui.main_window``: applies the resolved UI theme, slider
 visual theme and per-widget geometry/stylesheet updates.
 """
 
+from ui.lazy_views import mounted
 from functools import lru_cache
 from math import ceil
 from typing import Any, cast
@@ -209,7 +210,7 @@ def resolve_style_tokens(owner, scale=None) -> dict[str, Any]:
     font_factor = (owner.cfg.get("fontSize", 100) / 100.0) * scale
     lbl_font_size = int(11 * font_factor)
     val_font_size = int(cast(int, slider_theme["value_font_size"]) * font_factor)
-    slider_font = '"Segoe UI", "PingFang SC", "Microsoft YaHei"'
+    slider_font = '"Segoe UI"'
     if eff.slider_style == "csp":
         slider_font = '"SimSun", "Times New Roman", ' + slider_font
         if not border["value_box"]:
@@ -335,6 +336,9 @@ def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
         font_size=max(12, int(tokens["lbl_font_size"]) + 1),
     )
 
+    from ui.surface_policy import SurfacePolicy
+    win_radius = SurfacePolicy.apply(owner, opacity=tokens["chrome_opacity"] / 100,
+                                     radius=win_radius, resize_layer=True)
     _set_css(owner, f"""
         QWidget#CentralWidget {{
             background-color: {chrome_bg};
@@ -353,7 +357,7 @@ def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
             color: {title_text_color};
             font-size: {fs_title}px;
             font-weight: bold;
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+            font-family: "Segoe UI";
         }}
         TitleBar QPushButton {{
             color: {title_text_color};
@@ -365,7 +369,6 @@ def _apply_window_chrome_styles(owner, tokens: dict[str, Any]) -> None:
         }}
         QLabel {{
             color: {tokens["text"]};
-            font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
             font-size: {tokens["lbl_font_size"]}px;
         }}
         QLabel#ChannelLabel {{
@@ -594,6 +597,7 @@ def _apply_title_bar_and_control_styles(owner, tokens: dict[str, Any]) -> None:
         ring_border_color=str(border["wheel_ring_border_color"]),
         slice_border_color=str(border["wheel_slice_border_color"]),
     )
+    owner._wheel_theme = wheel_theme_kw
     seen_wheels = set()
     for wheel in [
         getattr(owner, "color_wheel", None),
@@ -623,7 +627,7 @@ def _apply_title_bar_and_control_styles(owner, tokens: dict[str, Any]) -> None:
                 chip_radius=0.5 if is_sharp_ps else 1.5,
             )
 
-    swatch_bar = getattr(owner, "swatch_bar", None)
+    swatch_bar = mounted(owner, "swatch_bar")
     if swatch_bar is not None and hasattr(swatch_bar, "apply_scale_and_theme"):
         swatch_bar.apply_scale_and_theme(
             scale=scale,
@@ -682,7 +686,7 @@ def _apply_title_bar_and_control_styles(owner, tokens: dict[str, Any]) -> None:
             if cont is not None:
                 cont.updateGeometry()
 
-    if hasattr(owner, "shading_ramp"):
+    if mounted(owner, "shading_ramp") is not None:
         ramp_resized = owner.shading_ramp.configure(
             steps=owner.cfg.get("shadingRampSteps", 7),
             preset=owner.cfg.get("shadingRampPreset", "warm_light"),
@@ -699,7 +703,7 @@ def _apply_title_bar_and_control_styles(owner, tokens: dict[str, Any]) -> None:
             if cont is not None:
                 cont.updateGeometry()
 
-    if hasattr(owner, "mixing_pad"):
+    if mounted(owner, "mixing_pad") is not None:
         pad_changed = owner.mixing_pad.configure(
             color_space=owner.cfg.get("mixingPadColorSpace", "pigment"),
             stepped=bool(owner.cfg.get("mixingPadStepped", False)),
@@ -880,7 +884,7 @@ class ThemeMixin:
             return
         self._syncing_settings_theme = True
         try:
-            sidebar = getattr(self, "settings_sidebar", None)
+            sidebar = mounted(self, 'settings_sidebar')
             refresh_status = getattr(sidebar, "_refresh_theme_status", None)
             if sidebar is not None and callable(refresh_status):
                 refresh_status()
@@ -926,7 +930,7 @@ class ThemeMixin:
                     settings_window, "_apply_window_theme", None)
                 if settings_window is not None and callable(apply_window_theme):
                     apply_window_theme()
-                sidebar = getattr(self, "settings_sidebar", None)
+                sidebar = mounted(self, 'settings_sidebar')
                 refresh_status = getattr(sidebar, "_refresh_theme_status", None)
                 if sidebar is not None and callable(refresh_status):
                     refresh_status()
@@ -986,8 +990,8 @@ class ThemeMixin:
         """
         if scale is None:
             scale = self.cfg.get("uiScale", 100) / 100.0
-        self.apply_layout(scale)
-        self.apply_style(scale)
+        if not self.apply_layout(scale):
+            self.apply_style(scale)
         if not is_resize_event:
             self._adjust_content_height()
             update_geom = getattr(self, "update_geometries", None)
@@ -1011,7 +1015,8 @@ class ThemeMixin:
         # _sync_lab_lightness_bar.
         self._sync_lab_lightness_bar(scale)
 
-        self.update_mode_buttons_visibility()
+        if not getattr(self, '_panel_controls_current', False):
+            self.update_mode_buttons_visibility()
 
         # Update layouts margins & spacing
         # Get screen device pixel ratio to keep the physical size exactly 28px on High-DPI screens.
@@ -1120,7 +1125,8 @@ class ThemeMixin:
 
         # A DPI change arrives as a plain resize, and the chrome carries
         # ratio-scaled fonts, so refresh it once when the ratio really moves.
-        if ratio != getattr(self, "_style_ratio", None):
+        restyled = ratio != getattr(self, "_style_ratio", None)
+        if restyled:
             self._style_ratio = ratio
             self.apply_style(scale)
             ensure_dpi = getattr(self, "_ensure_dpi_min_height", None)
@@ -1131,6 +1137,8 @@ class ThemeMixin:
         # a theme/layout pass must not re-hide the only visible chrome.
         if getattr(self, "_empty_window_forced_title_bar", False):
             self.title_bar.show()
+
+        return restyled
 
     def apply_style(self, scale=None):
         """Chrome only: palette, borders, stylesheets, fonts.
@@ -1148,12 +1156,15 @@ class ThemeMixin:
 
     def _place_floating_chrome(self, scale):
         """Place the floating swatch cluster and keep the sidebar on top."""
+        if getattr(self, '_laying_out_panels', False):
+            return
         if not (hasattr(self, 'preview_box') and hasattr(self, 'sliders_container')
                 and hasattr(self, 'title_bar')):
             return
         # Event-driven re-clamp once the container gets its real geometry
         # (install once per container instance to avoid filter-list churn).
-        if getattr(self, "_sliders_filter_installed_on", None) is not self.sliders_container:
+        if (not getattr(self, '_has_app_event_filter', False)
+                and getattr(self, "_sliders_filter_installed_on", None) is not self.sliders_container):
             self.sliders_container.installEventFilter(self)
             self._sliders_filter_installed_on = self.sliders_container
 
@@ -1178,7 +1189,7 @@ class ThemeMixin:
             sync_ro = getattr(self, "_sync_readout_clearance", None)
             if callable(sync_ro):
                 sync_ro()
-            if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+            if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
                 self.settings_sidebar.raise_()
             return
 
@@ -1196,7 +1207,7 @@ class ThemeMixin:
                 _ro = getattr(self, _ro_attr, None)
                 if _ro is not None and _ro.isVisible():
                     _ro.raise_()
-            if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+            if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
                 self.settings_sidebar.raise_()
             return
 
@@ -1231,5 +1242,5 @@ class ThemeMixin:
             sync_ro()
 
         # If settings sidebar is open, ensure it remains on top!
-        if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+        if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
             self.settings_sidebar.raise_()

@@ -47,7 +47,6 @@ class SettingsWindow(QDialog):
 
         self._build_ui()
         self._connect_signals()
-        self._apply_window_theme()
         self._apply_fixed_size()
 
     # ── State ──────────────────────────────────────────────────────────────
@@ -74,6 +73,7 @@ class SettingsWindow(QDialog):
         # ── Custom title bar ──
         self._title_bar = _TitleBar(self)
         layout.addWidget(self._title_bar)
+        self._apply_window_theme()
 
         # ── Settings sidebar (the real, existing instance) ──
         layout.addWidget(self.sidebar)
@@ -108,22 +108,14 @@ class SettingsWindow(QDialog):
                 screen = QApplication.primaryScreen()
         except Exception:
             screen = QApplication.primaryScreen()
+        self._sized_screen = screen
         max_h = 560
         if screen is not None:
             max_h = min(560, screen.availableGeometry().height() - 40)
 
-        content_hint = 0
-        if hasattr(self.sidebar, "nav") and self.sidebar.nav is not None:
-            content_hint = max(content_hint, self.sidebar.nav.count() * 32 + 12)
-        for i in range(self.sidebar.stack.count()):
-            page_widget = self.sidebar.stack.widget(i)
-            if isinstance(page_widget, QScrollArea):
-                page = page_widget.widget()
-                if page is not None:
-                    content_hint = max(content_hint, page.sizeHint().height())
-        # 8px sidebar layout margins above and below the content
-        content_h = self._title_bar.height() + 8 + content_hint + 8
-        self.setFixedHeight(min(max_h, max(content_h, 320)))
+        # All pages scroll; unbuilt pages have no size hint. Keep a common
+        # viewport across navigation instead of polishing the entire stack.
+        self.setFixedHeight(max(320, max_h))
 
     def _on_picking_theme_point(self, active: bool):
         self._picking_theme_point = bool(active)
@@ -145,6 +137,8 @@ class SettingsWindow(QDialog):
             except Exception:
                 pass
         sidebar = getattr(self, "sidebar", None)
+        if 'interface' not in getattr(sidebar, '_built_pages', {'interface'}):
+            return
         combo = getattr(sidebar, "combo_appearance_target", None)
         if combo is not None:
             combo.blockSignals(True)
@@ -208,18 +202,12 @@ class SettingsWindow(QDialog):
         font_factor = self.sidebar.cfg.get("fontSize", 100) / 100.0
         font_size = int(11 * font_factor)
 
-        from ui.dialog_theme import dialog_qss
-
         css = f"""
             SettingsWindow {{
                 background-color: {bar_bg};
-            }}
-            QWidget {{
                 color: {text};
-                font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei";
                 font-size: {font_size}px;
             }}
-            {dialog_qss(bg=bg, bar_bg=bar_bg, accent=c["accent"], font_size=max(12, font_size + 1))}
         """
         if getattr(self, "_applied_window_css", None) != css:
             self._applied_window_css = css
@@ -272,7 +260,8 @@ class SettingsWindow(QDialog):
                 target_y = max(avail.top(), min(target_y, avail.bottom() - self.height()))
 
         self.move(target_x, target_y)
-        self._apply_fixed_size()
+        if self.screen() is not getattr(self, "_sized_screen", None):
+            self._apply_fixed_size()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -368,3 +357,8 @@ class _TitleBar(QWidget):
         if a0 is None:
             return
         self._drag_offset = None
+
+
+from core import perf_trace as _perf
+if _perf.ENABLED:
+    _perf.instrument(SettingsWindow, "__init__ show_near_main_window _apply_fixed_size")

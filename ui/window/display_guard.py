@@ -197,6 +197,9 @@ class DisplayPlacementGuard:
                 sleep_snapshot=False,
                 updated_at=now,
             )
+        elif screens and reason == "workspace":
+            # Keep the monitor identity if an existing home has just gone offline.
+            return self.record_offscreen_anchor(key, rect)
         else:
             # Target rect lies off every currently online screen (e.g. startup
             # or workspace switch while the secondary monitor is still asleep).

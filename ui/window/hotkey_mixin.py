@@ -1,11 +1,13 @@
 """Global-hotkey binding and dispatch for the main window."""
 
+from ui.lazy_views import mounted
 import os
 import sys
 import time
 from itertools import count
 from typing import cast
 
+from ui.window.exit_state import editable
 from PyQt6.QtCore import QTimer, pyqtSlot
 from PyQt6.QtWidgets import QApplication
 
@@ -159,6 +161,7 @@ class HotkeyMixin:
             self._display_restore_timer = timer
         timer.start(max(0, int(delay_ms)))
 
+    @editable
     def _restore_displaced_windows(self) -> list[str]:
         guard = getattr(self, "_display_guard", None)
         if guard is None:
@@ -175,6 +178,10 @@ class HotkeyMixin:
 
     def _on_display_topology_changed(self, reason: str = "") -> None:
         """React to monitor hotplug / sleep / resolution / WM_DISPLAYCHANGE."""
+        from core.system_state import current
+        service = current()
+        if service is not None:
+            service.invalidate_displays()
         self._reset_transient_interactions(
             reason=reason or "display_change",
             dismiss_popups=True,
@@ -245,7 +252,7 @@ class HotkeyMixin:
                         pass
 
         if stop_picker:
-            picker = getattr(self, "picker_overlay", None)
+            picker = mounted(self, 'picker_overlay')
             if picker is not None and getattr(picker, "is_active", False):
                 stop_fn = getattr(picker, "stop", None)
                 if callable(stop_fn):
@@ -289,6 +296,9 @@ class HotkeyMixin:
 
     def _on_system_resume_or_unlock(self, reason: str = "resume") -> None:
         """Recover global keyboard/mouse hooks and restore displaced windows."""
+        from core.system_state import current
+        if (service := current()) is not None:
+            service.invalidate_displays()
         self._hotkey_resume_reason = reason
         self._last_watchdog_mono = time.monotonic()
         self._last_watchdog_unbiased = win_hotkey_hooks.query_unbiased_interrupt_seconds()
@@ -417,10 +427,11 @@ class HotkeyMixin:
         global_hotkeys.bind_hotkey("__openSettings", "ctrl+alt+shift+,", force=True)
 
     @pyqtSlot(str)
+    @editable
     def on_hotkey_triggered(self, hotkey_type):
         if getattr(self, "_onboarding_open", False):
             return
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None and getattr(picker, "is_active", False):
             # While the global color picker is active, suppress all other
             # hotkeys (keyboard and mouse) so accidental presses cannot
@@ -464,10 +475,10 @@ class HotkeyMixin:
                 config.save_hotkey_config(self.cfg)
                 _logger.debug("Follow Mouse enabled")
 
-                sidebar = getattr(self, "settings_sidebar", None)
+                sidebar = mounted(self, 'settings_sidebar')
                 if sidebar is not None and hasattr(sidebar, "cb_follow_mouse"):
-                    if isinstance(getattr(sidebar, "cfg", None), dict):
-                        sidebar.cfg["followMouseEnabled"] = True
+                    if isinstance(getattr(sidebar, "cfg", None), dict) and sidebar.cfg is not self.cfg:
+                        sidebar.cfg = self.cfg
                     sidebar.cb_follow_mouse.blockSignals(True)
                     sidebar.cb_follow_mouse.setChecked(True)
                     sidebar.cb_follow_mouse.blockSignals(False)
@@ -584,10 +595,11 @@ class HotkeyMixin:
             if callable(redo_fn):
                 redo_fn()
 
+    @editable
     def _on_picker_activated(self):
         """Picker overlay is up — pause the sync thread so its GIL
         traffic and repaint signals cannot drop the picker's frames."""
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None:
             rgb = getattr(self, "current_rgb", None)
             if rgb is not None and len(rgb) >= 3 and hasattr(picker, "set_reference_color"):
@@ -604,6 +616,7 @@ class HotkeyMixin:
         if st is not None:
             st.paused = True
 
+    @editable
     def _on_picker_deactivated(self):
         """Picker overlay is gone — resume the sync thread. The picked
         colour is written after stop() emits this, so nothing is lost."""
@@ -661,15 +674,16 @@ class HotkeyMixin:
                 color_index=color_index,
                 activate=False,
             )
-            picker = getattr(self, "picker_overlay", None)
+            picker = mounted(self, 'picker_overlay')
             if picker is not None and picker.is_active:
                 self.sync_thread.request_paused_write_flush()
             else:
                 self.sync_thread.flush_pending_writes(timeout=0)
 
+    @editable
     def _on_picker_color_picked(self, r, g, b):
         """Handle color picked from the global magnifier overlay."""
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         is_continuous = bool(picker is not None and picker.is_active)
         target_slot = getattr(picker, "target_slot", None) if picker is not None else None
         if target_slot in ("fg", "bg") and target_slot != getattr(self, "active_slot", "fg"):
@@ -697,7 +711,7 @@ class HotkeyMixin:
         if undo_stack is not None:
             undo_stack.push(self.active_slot, (r, g, b))
         if hasattr(self, 'sync_thread') and self.sync_thread.isRunning():
-            picker = getattr(self, "picker_overlay", None)
+            picker = mounted(self, 'picker_overlay')
             if picker is not None and picker.is_active:
                 # Continuous pick keeps the overlay open (sync_thread.paused is
                 # True); request a non-blocking single write instead of
@@ -720,22 +734,24 @@ class HotkeyMixin:
             self._save_zoom_timer = timer
         timer.start(500)
 
+    @editable
     def _on_picker_zoom_changed(self, new_zoom: int):
         """Handle zoom dynamically adjusted via mouse wheel during global color picking."""
         self.cfg["pickerZoom"] = new_zoom
-        sidebar = getattr(self, "settings_sidebar", None)
-        if sidebar is not None and hasattr(sidebar, "lbl_picker_zoom"):
+        sidebar = mounted(self, 'settings_sidebar')
+        if mounted(sidebar, "lbl_picker_zoom") is not None:
             sidebar.lbl_picker_zoom.setText(f"{new_zoom}×")
         sw = getattr(self, "settings_window", None)
         if sw is not None and hasattr(sw, "lbl_picker_zoom"):
             sw.lbl_picker_zoom.setText(f"{new_zoom}×")
         self._schedule_picker_cfg_save()
 
+    @editable
     def _on_picker_sample_size_changed(self, new_size: int):
         """Persist sampling box size (1, 3, 5) changed during global picking."""
         self.cfg["pickerSampleSize"] = new_size
-        sidebar = getattr(self, "settings_sidebar", None)
-        combo = getattr(sidebar, "combo_picker_sample_size", None)
+        sidebar = mounted(self, 'settings_sidebar')
+        combo = mounted(sidebar, "combo_picker_sample_size")
         if combo is not None:
             idx = combo.findData(int(new_size))
             if idx >= 0:
@@ -744,11 +760,12 @@ class HotkeyMixin:
                 combo.blockSignals(False)
         self._schedule_picker_cfg_save()
 
+    @editable
     def _on_picker_shortcuts_hint_changed(self, visible: bool):
         """Persist bottom-left shortcut hint visibility toggled during picking."""
         self.cfg["pickerShowShortcutsHint"] = bool(visible)
-        sidebar = getattr(self, "settings_sidebar", None)
-        cb = getattr(sidebar, "cb_picker_shortcuts_hint", None)
+        sidebar = mounted(self, 'settings_sidebar')
+        cb = mounted(sidebar, "cb_picker_shortcuts_hint")
         if cb is not None:
             cb.blockSignals(True)
             cb.setChecked(bool(visible))

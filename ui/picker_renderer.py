@@ -255,13 +255,32 @@ class PickerRenderer:
         try:
             device = NativePicker()
             if mode == "auto":
-                for kind in (HSV, LAB, OKLAB_DISC):
-                    if generation != self._generation:
-                        return
-                    profile = _auto_threshold(device, kind)
-                    if profile is not None:
-                        profiles[kind] = profile
-        except Exception:
+                from pathlib import Path
+                from core import config, gpu_calibration, perf_trace
+                if perf_trace.ENABLED:
+                    start = perf_trace.now()
+                library = getattr(getattr(device, 'dll', None), '_name', None)
+                key = gpu_calibration.fingerprint(library) if library else None
+                if key:
+                    path = Path(config.get_user_data_dir()) / 'picker-calibration.json'
+                    profiles = gpu_calibration.read(path, key, Calibration)
+                hit = bool(key) and profiles is not None
+                if not hit:
+                    profiles = {}
+                    for kind in (HSV, LAB, OKLAB_DISC):
+                        if generation != self._generation:
+                            return
+                        profile = _auto_threshold(device, kind)
+                        if profile is not None:
+                            profiles[kind] = profile
+                    if key and generation == self._generation:
+                        gpu_calibration.write(path, key, profiles)
+                if perf_trace.ENABLED:
+                    perf_trace.mark('picker_calibration', start, hit=hit, keyed=bool(key))
+        except Exception as exc:
+            from core import perf_trace
+            if perf_trace.ENABLED:
+                perf_trace.mark('picker_fallback', error=str(exc))
             with self._state_lock:
                 if generation == self._generation:
                     self._failed_locked()

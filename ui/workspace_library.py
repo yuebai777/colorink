@@ -139,11 +139,18 @@ def _marker(p, x, y):
         p.drawEllipse(QPointF(x, y), 3.3, 3.3)
 
 
-def _preview(p, pid, ink, edge, cfg=None):
+def _draw_thumbnail(pid):
+    # Detached QImages only; no widgets, QPixmaps or QPainters on workers.
+    if mode := registry.lab_panel_mode(pid):
+        return _lab_plane(mode)
+    return _wheel_slice(registry.wheel_panel_key(pid) or "hsv")
+
+
+def _preview(p, pid, ink, edge, cfg=None, *, thumbnail=None):
     """Draw in the same 128 × 72 space for library cards and face-board icons."""
     p.setPen(Qt.PenStyle.NoPen)
     if pid == registry.PICKER or registry.is_wheel_panel(pid):
-        rect, image, angle = _wheel_slice(registry.wheel_panel_key(pid) or "hsv")
+        rect, image, angle = thumbnail if thumbnail is not None else _draw_thumbnail(pid)
         hue = QConicalGradient(64, 36, 30)
         for i in range(13):
             hue.setColorAt(i / 12, QColor.fromHsv(i * 30 % 360, 213, 255))
@@ -155,7 +162,7 @@ def _preview(p, pid, ink, edge, cfg=None):
         _marker(p, 68, 33)
     elif mode := registry.lab_panel_mode(pid):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.drawImage(QRectF(26, 5, 62, 62), _lab_plane(mode))
+        p.drawImage(QRectF(26, 5, 62, 62), thumbnail if thumbnail is not None else _lab_plane(mode))
         lightness = QLinearGradient(0, 5, 0, 67)
         lightness.setColorAt(0, QColor("white"))
         lightness.setColorAt(1, QColor("black"))
@@ -408,6 +415,8 @@ class _Card(QAbstractButton):
         super().__init__(library._scroll.widget())
         self.pid = pid
         self.category = registry.module_category(pid)
+        self._thumbnail = None
+        self._thumbnail_pool = None
         self.library = library
         self._origin = None
         self._hovering = False
@@ -544,7 +553,19 @@ class _Card(QAbstractButton):
         self._paint_preview(p, ink, edge, muted, accent)
         self._paint_footer(p, ink, muted, accent)
 
+    def _thumbnail_ready(self, image):
+        self._thumbnail = image
+        self.update()
+
     def _paint_preview(self, p, ink, edge, muted, accent):
+        if (self._thumbnail is None and (self.pid == registry.PICKER
+                or registry.is_wheel_panel(self.pid) or registry.lab_panel_mode(self.pid))):
+            if self._thumbnail_pool is None:
+                from ui.picker_prewarm import PrewarmPool
+                self._thumbnail_pool = PrewarmPool(self)
+                self._thumbnail_pool.finished.connect(self._thumbnail_ready)
+                self._thumbnail_pool.submit(self.pid, _draw_thumbnail)
+            return
         # Wide ramps and swatches need space below the corner badges. The
         # wheels and LAB plane have room on either side at their normal size.
         scale = min((self.width() - 2 * _INSET) / 128, (_PREVIEW_HEIGHT - 8) / 72)
@@ -562,7 +583,8 @@ class _Card(QAbstractButton):
             store = self.library._color_groups_store()
             _preview_color_group(p, store, registry.color_group_id(self.pid), ink, edge)
         else:
-            _preview(p, self.pid, ink, edge, cfg=getattr(self.library._main, "cfg", None))
+            _preview(p, self.pid, ink, edge, cfg=getattr(self.library._main, "cfg", None),
+                     thumbnail=self._thumbnail)
         p.restore()
 
         if self.face:
@@ -615,7 +637,7 @@ class ModuleLibrary(QWidget):
     customize = pyqtSignal(str)
     dragStarted = pyqtSignal(str, QPoint)  # Current global cursor position.
 
-    def __init__(self, main, parent=None):
+    def __init__(self, main, parent=None, *, initial_refresh=True):
         super().__init__(parent)
         self._main = main
         self._category = "all"
@@ -677,7 +699,8 @@ class ModuleLibrary(QWidget):
         self._cg_subscribed = None
         self._subscribe_color_groups()
         self._layout_sections = None
-        self.refresh()
+        if initial_refresh:
+            self.refresh()
         on_language_change(self.refresh)
 
     def _color_groups_store(self):
@@ -855,3 +878,8 @@ class ModuleLibrary(QWidget):
                 locked(pid) if locked else False, groups,
             )
         self._filter_cards()
+
+
+from core import perf_trace as _perf
+if _perf.ENABLED:
+    _perf.instrument(ModuleLibrary, "refresh")

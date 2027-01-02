@@ -255,11 +255,9 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         if self._preview_only:
             flags |= Qt.WindowType.WindowTransparentForInput
         self.setWindowFlags(flags)
-        # The chrome background carries opacity, which only means anything
-        # over a translucent window. Without these the half-transparent
-        # background composites over solid black — "调透明度会变黑"。
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        from ui.chrome_opacity import resolve_chrome_opacity
+        from ui.surface_policy import SurfacePolicy
+        SurfacePolicy.apply(self, opacity=resolve_chrome_opacity(cfg) / 100, holes=self._preview_only)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, self._no_focus)
         if self._preview_only:
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -482,6 +480,19 @@ class FloatingPanelWindow(PanelHolder, QWidget):
                 if not has_spacer:
                     body_box.addStretch(1)
 
+    def _content_metrics(self, hint_h):
+        chrome = getattr(self, "_chrome", None)
+        scale = float(getattr(chrome, "scale", 1.0) or 1.0) if chrome is not None else 1.0
+        border = chrome.border_width if chrome is not None else BORDER
+        top_edge = border if (chrome is None or chrome.title_inset) else 0
+        bar = (max(12, int(round(PanelTitleBar.FLOATING_HEIGHT * scale)))
+               if chrome is not None else PanelTitleBar.FLOATING_HEIGHT)
+        pad = chrome.content_margins if chrome is not None else (4, 6, 4, 6)
+        gap = chrome.grip_gap if chrome is not None else 4
+        top_gap = max(0, int(getattr(chrome, "top_gap", 0) or 0))
+        needed_h = hint_h + bar + top_edge + border + int(pad[1]) + int(gap) + top_gap * 2
+        return scale, needed_h
+
     def adjust_size_for_content(self, shrink: bool = False,
                                 min_content_h: int = 0) -> None:
         """Fit the window to its content.
@@ -504,16 +515,7 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         hint_h = max(int(min_content_h or 0), self.panel_host.column_hint())
         if hint_h <= 0:
             return
-        chrome = getattr(self, "_chrome", None)
-        scale = float(getattr(chrome, "scale", 1.0) or 1.0) if chrome is not None else 1.0
-        border = chrome.border_width if chrome is not None else BORDER
-        top_edge = border if (chrome is None or chrome.title_inset) else 0
-        bar = (max(12, int(round(PanelTitleBar.FLOATING_HEIGHT * scale)))
-               if chrome is not None else PanelTitleBar.FLOATING_HEIGHT)
-        pad = chrome.content_margins if chrome is not None else (4, 6, 4, 6)
-        gap = chrome.grip_gap if chrome is not None else 4
-        top_gap = max(0, int(getattr(chrome, "top_gap", 0) or 0))
-        needed_h = hint_h + bar + top_edge + border + int(pad[1]) + int(gap) + top_gap * 2
+        scale, needed_h = self._content_metrics(hint_h)
         if self.panel_host.has_fill_holder() and len(self.panel_ids) <= 1:
             min_w = max(160, int(180 * scale))
             min_h = max(180, int(200 * scale))
@@ -762,6 +764,13 @@ class FloatingPanelWindow(PanelHolder, QWidget):
 
     # ── placement ────────────────────────────────────────────────────────
 
+    def business_geometry_record(self):
+        """Same content height as closing the editor, without mutating its widgets."""
+        x, y, width, height = self.geometry_record()
+        if self._drag_enabled_pref and len(self.panel_ids) > 1 and not self._user_resized:
+            _, height = self._content_metrics(self.panel_host.column_hint(include_grips=False))
+        return x, y, width, height
+
     def geometry_record(self) -> tuple[int, int, int, int]:
         rect = self.geometry()
         return (rect.x(), rect.y(), rect.width(), rect.height())
@@ -862,13 +871,15 @@ class FloatingPanelWindow(PanelHolder, QWidget):
         prev_chrome = getattr(self, "_chrome", None)
         prev_bw = prev_chrome.border_width if prev_chrome is not None else chrome.border_width
         self._chrome = chrome
+        from ui.surface_policy import SurfacePolicy
+        radius = SurfacePolicy.apply(self, opacity=chrome.opacity, radius=chrome.radius, holes=self._preview_only)
         border_css = (f"{chrome.border_width}px solid {chrome.border_color}"
                       if chrome.border_width > 0 else "none")
         css = (
             "FloatingPanelWindow {"
             f" background-color: {chrome.background};"
             f" border: {border_css};"
-            f" border-radius: {chrome.radius}px; }}")
+            f" border-radius: {radius}px; }}")
         if getattr(self, "_applied_floating_css", None) != css:
             self._applied_floating_css = css
             self.setStyleSheet(css)

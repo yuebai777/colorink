@@ -8,6 +8,8 @@ back lands it where it came from instead of at the end of the column.
 
 from __future__ import annotations
 
+from ui.panels.edit_history import queue_history
+from ui.lazy_views import mounted
 from functools import cached_property
 
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer
@@ -295,7 +297,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             rebind = getattr(self, "update_hotkey_bindings", None)
             if callable(rebind):
                 rebind()
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = mounted(self, 'settings_sidebar')
         if sidebar is not None:
             refresh_ui = getattr(sidebar, "refresh_floating_hotkeys_ui", None)
             if callable(refresh_ui):
@@ -579,7 +581,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if panel_id in windows or self._floating_panel_busy(panel_id):
             return False
         panels = getattr(self, "wheel_panels", None) or {}
-        panel = panels.get(str(key).lower())
+        panel = self.ensure_wheel(key) if hasattr(self, "ensure_wheel") and registry.is_wheel_panel(panel_id) else panels.get(str(key).lower())
         if panel is None:
             return False
         fallback_snap = capture_widget_snapshot(panel)
@@ -674,7 +676,6 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         window.geometry_changed.connect(lambda _pid: self._save_floating_state())
         if persist:
             self._save_floating_state()
-            _config.save_hotkey_config(getattr(self, "cfg", {}))
         if refresh:
             self._refresh_after_wheel_float()
         self._refresh_floating_hotkeys_state()
@@ -800,7 +801,6 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         window.geometry_changed.connect(lambda _pid: self._save_floating_state())
         if persist:
             self._save_floating_state()
-            _config.save_hotkey_config(getattr(self, "cfg", {}))
         self._refresh_floating_hotkeys_state()
         return True
 
@@ -997,18 +997,20 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                     rx = max(pg.x(), min(rx, pg.right() - width + 1))
                     ry = max(pg.y(), min(ry, pg.bottom() - height + 1))
             rect = (rx, ry, width, height)
-        screens = QApplication.screens()
-        if screens:
-            target_rect = QRect(*rect)
-            if not any(s.geometry().intersects(target_rect) for s in screens):
-                guard = getattr(self, "_display_guard", None)
-                if guard is not None:
-                    from ui.window.display_guard import floating_window_key
-                    guard.record_offscreen_anchor(floating_window_key(panel_id), rect)
-                prim = QApplication.primaryScreen()
-                if prim:
-                    pg = prim.availableGeometry()
-                    rect = (pg.x() + 50, pg.y() + 50, rect[2], rect[3])
+        return self._resolve_float_target(panel_id, rect)
+
+    def _resolve_float_target(self, leader, rect):
+        """Commit the requested home, not the temporary on-screen fallback."""
+        guard = getattr(self, '_display_guard', None)
+        if guard is not None:
+            from ui.window.display_guard import floating_window_key
+            offline = guard.commit_rect(floating_window_key(leader), rect, reason='workspace').displaced
+        else:
+            screens = QApplication.screens()
+            offline = screens and not any(s.geometry().intersects(QRect(*rect)) for s in screens)
+        if offline and (primary := QApplication.primaryScreen()):
+            pg = primary.availableGeometry()
+            return pg.x() + 50, pg.y() + 50, rect[2], rect[3]
         return rect
 
     # ── back ─────────────────────────────────────────────────────────────
@@ -1063,7 +1065,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if guard is not None:
             from ui.window.display_guard import floating_window_key
             guard.forget(floating_window_key(panel_id))
-        self._save_floating_state()
+        self._save_floating_state(persist=not refresh)
         if refresh:
             if callable(fn):
                 fn()
@@ -1081,7 +1083,22 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if refresh and dock_host is not None:
             dock_host.trigger_landing_animation(panel_id)
         self._refresh_floating_hotkeys_state()
+        if refresh:
+            queue_history(self)
         return True
+
+    def replace_committed_floats(self, apply_settings):
+        """Transfer ownership to a committed document without saving torn-down widgets."""
+        self._replacing_committed_floats = True
+        try:
+            for window in tuple(self._float_editors):
+                self.finish_workspace(window)
+            for pid in tuple(self.floating_windows()):
+                self.dock_panel(pid, refresh=False)
+            apply_settings()
+            self.restore_floating_panels()
+        finally:
+            self._replacing_committed_floats = False
 
     def restore_floating_panels(self) -> None:
         """Re-open the windows that were torn off when the app last closed."""
@@ -1137,7 +1154,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
             host.set_floating_panels(off_main_panels(self, saved))
 
         for pids in groups:
-            if not pids:
+            if not pids or all(pid in windows for pid in pids):
                 continue
             if len(pids) == 1:
                 pid = pids[0]
@@ -1195,19 +1212,7 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 tree = Split(VERTICAL, tuple(Leaf(pid) for pid in widgets))
             tree_pids = tuple(tree.panels())
             canonical_leader = tree_pids[0] if tree_pids else leader_id
-            rect = leader_state.rect
-            screens = QApplication.screens()
-            if screens:
-                target_rect = QRect(*rect)
-                if not any(s.geometry().intersects(target_rect) for s in screens):
-                    guard = getattr(self, "_display_guard", None)
-                    if guard is not None:
-                        from ui.window.display_guard import floating_window_key
-                        guard.record_offscreen_anchor(floating_window_key(canonical_leader), rect)
-                    prim = QApplication.primaryScreen()
-                    if prim:
-                        pg = prim.availableGeometry()
-                        rect = (pg.x() + 50, pg.y() + 50, rect[2], rect[3])
+            rect = self._resolve_float_target(canonical_leader, leader_state.rect)
             with window.batch_setup():
                 window.set_tree(tree)
                 window.setGeometry(*rect)
@@ -1270,7 +1275,9 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 # Settings can change what is on screen (tabs on/off, grips on/off):
                 # follow the content down so toggling stacking never leaves a
                 # ghost band under the panels.
-                window.adjust_size_for_content(shrink=True)
+                restoring = (getattr(self, '_suppress_initial_float_reveal', False)
+                             or getattr(self, '_replacing_committed_floats', False))
+                window.adjust_size_for_content(shrink=not restoring)
             except (RuntimeError, AttributeError):
                 # A window torn down between the snapshot and the sync
                 # (drop/dock during a settings change) is gone from the map
@@ -1279,16 +1286,17 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
         if getattr(self, "_hotkeys_ready", False):
             self._refresh_floating_hotkeys_state()
 
-    def _save_floating_state(self) -> None:
+    def _save_floating_state(self, *, persist=True, committed_only=False) -> None:
         from core import config
 
         cfg = getattr(self, "cfg", None)
         windows = self.floating_windows()
         seen_windows = set()
-        if getattr(self, '_float_mutating', False):
+        if (getattr(self, '_float_mutating', False) or getattr(self, '_replacing_committed_floats', False)
+                or (getattr(self, '_exiting', False) and not committed_only)):
             return
-        floating_records = {}
-        workspaces = {}
+        floating_records = store.load_floating_from(cfg) if committed_only else {}
+        workspaces = dict(cfg.get(flip.FLOATS, {})) if committed_only else {}
 
         for pid, win in windows.items():
             if win in seen_windows:
@@ -1298,12 +1306,18 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 pids = list(win.panel_ids)
                 if not pids:
                     pids = [pid]
+                # Exit samples geometry, not ownership. An old/unmounted group
+                # must neither resurrect members nor erase the committed layout.
+                if committed_only and any(p not in floating_records or windows.get(p) is not win
+                                          or (floating_records[p].group_id or p) != pids[0]
+                                          for p in pids):
+                    continue
                 opts = local_options(cfg or {}, win)
                 if opts:
                     opts['groups'] = _keep_members(opts['groups'], pids)
                     workspaces[pids[0]] = dict(opts)
                 hand_sized = bool(getattr(win, "_user_resized", False))
-                rect_rec = win.geometry_record()
+                rect_rec = getattr(win, 'business_geometry_record', win.geometry_record)()
                 home_pos_fn = getattr(self, "_popup_home_pos_for", None)
                 home_pos = home_pos_fn(win) if callable(home_pos_fn) else None
                 guard = getattr(self, "_display_guard", None)
@@ -1340,7 +1354,9 @@ class FloatingPanelsMixin(FloatingMenusMixin, FloatingHandoffMixin):
                 cfg[flip.FLOATS] = workspaces
             else:
                 cfg.pop(flip.FLOATS, None)
-            config.save_hotkey_config(cfg)
+            if persist and not getattr(self, "_workspace_restoring", False):
+                config.save_hotkey_config(cfg)
+                queue_history(self)
 
     @staticmethod
     def _window_panel_ids(window) -> tuple[str, ...]:

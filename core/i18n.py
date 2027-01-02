@@ -1017,8 +1017,8 @@ _EN: dict[str, str] = {
     "○ 需要重新连接 — 请在 CSP 打开「文件 → 连接智能手机」": (
         "○ Reconnection needed — open File → Connect to smartphone in CSP"
     ),
-    "<b style='font-size:13px;'>🔗 CSP 智能手机连接已断开，请重新连接</b>": (
-        "<b style='font-size:13px;'>🔗 CSP Smartphone connection lost — please reconnect</b>"
+    "<b style='font-size:13px;'>CSP 智能手机连接已断开，请重新连接</b>": (
+        "<b style='font-size:13px;'>CSP Smartphone connection lost — please reconnect</b>"
     ),
     "在 <b>CLIP STUDIO PAINT</b> 顶部点击菜单 <b>文件 → 连接智能手机</b>": (
         "In <b>CLIP STUDIO PAINT</b>, click menu <b>File → Connect to smartphone</b>"
@@ -1030,8 +1030,8 @@ _EN: dict[str, str] = {
         "Scanning and reconnecting starts automatically once the QR dialog opens, or click <b>Auto-scan QR code</b> below"
     ),
     "（也可手动粘贴二维码链接 URL）": "(Or paste the QR URL manually)",
-    "<b style='font-size:13px;'>🔗 CSP 智能手机连接 — 操作步骤</b>": (
-        "<b style='font-size:13px;'>🔗 CSP Smartphone Connection — Steps</b>"
+    "<b style='font-size:13px;'>CSP 智能手机连接 — 操作步骤</b>": (
+        "<b style='font-size:13px;'>CSP Smartphone Connection — Steps</b>"
     ),
     "打开 <b>CLIP STUDIO PAINT</b>": "Open <b>CLIP STUDIO PAINT</b>",
     "点击菜单 <b>文件 → 连接智能手机</b>": "Click menu <b>File → Connect to smartphone</b>",
@@ -1043,10 +1043,10 @@ _EN: dict[str, str] = {
     "<b>连接 URL</b>（可选，手动粘贴链接）：": "<b>Connection URL</b> (optional, paste manually):",
     "粘贴以 https://companion.clip-studio.com 开头的 URL": "Paste a URL starting with https://companion.clip-studio.com",
     "等待在 CSP 中打开「文件 → 连接智能手机」...": "Waiting for File → Connect to smartphone to open in CSP...",
-    "📷 自动扫描二维码": "📷 Auto-scan QR code",
+    "自动扫描二维码": "Auto-scan QR code",
     "临时隐藏软件并截屏搜索 CSP 的二维码": "Temporarily hide Colorink and scan screen for CSP's QR code",
     "直接抓取 CSP 二维码窗口或临时隐藏软件截屏搜索": "Capture CSP's QR dialog directly or hide Colorink to scan the screen",
-    "📋 剪贴板导入": "📋 Import Clipboard",
+    "剪贴板导入": "Import Clipboard",
     "从剪贴板读取二维码截图或连接 URL": "Read a QR screenshot or companion URL from the clipboard",
     "检测到 CSP 二维码窗口一闪而过并已关闭（此现象属于 CSP 自身异常）：\n1. 检查后台托盘或手机端是否已自动连接（连接成功时 CSP 会自动关闭二维码）\n2. 临时关闭代理/VPN（如 Clash TUN）或安全软件拦截后重试\n3. 确认 CSP 已打开画布且处于工作室模式，或在 CSP「首选项 → 连接智能手机」中更换端口": (
         "CSP's QR dialog closed immediately (this occurs inside CSP itself):\n"
@@ -1331,8 +1331,8 @@ _EN: dict[str, str] = {
         "Restore settings from the backup created before upgrading to the new workspace? "
         "Your current settings will be saved to before-restore, and changes take effect after restart."
     ),
-    "已恢复升级前配置备份，请重启 Colorink 使更改生效。": (
-        "Pre-upgrade backup restored. Restart Colorink for the changes to take effect."
+    "已恢复升级前配置备份，请重启 Colorink 使更改生效。重启前的更改不会保存。": (
+        "Pre-upgrade backup restored. Restart Colorink to apply it. Changes made before restarting will not be saved."
     ),
     "恢复备份失败：{detail}": "Failed to restore backup: {detail}",
     "已验证：CSP v1.x – v5.x（手机 Companion 协议，推荐）": (

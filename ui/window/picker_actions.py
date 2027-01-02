@@ -5,6 +5,9 @@ settings window management, foreground visibility tracking and dynamic
 window-flag updates.
 """
 
+from ui.panels.edit_history import queue_history
+from ui.lazy_views import mounted
+from ui.window.exit_state import editable
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMenu, QPushButton
 
@@ -137,7 +140,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         for key, panel in panels.items():
             if key not in keys and stack.indexOf(panel) >= 0:
                 stack.removeWidget(panel)
-        for index, key in enumerate(keys):
+        index = 0
+        for key in keys:
             panel = panels.get(key)
             if panel is None:
                 continue
@@ -147,9 +151,12 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             elif current != index:
                 stack.removeWidget(panel)
                 stack.insertWidget(index, panel)
+            index += 1
         active = str(getattr(self, "_current_module", "hsv")).lower()
         target = active if active in keys else (keys[0] if keys else None)
         if target is not None:
+            if stack.indexOf(panels[target]) < 0:
+                stack.addWidget(panels[target])
             panels[target].show()
             stack.setCurrentWidget(panels[target])
         return keys
@@ -535,10 +542,13 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 self.cfg, visible_keys,
                 active=str(self.cfg.get("visualizerMode", "lab")).lower())
         else:
+            # A dragged background tab is now an explicitly requested page.
+            if 0 <= _to_idx < len(visible_keys):
+                self.ensure_wheel(visible_keys[_to_idx])
             reorder_wheel_tabs(self.cfg, visible_keys, active=getattr(self, "_current_module", "hsv"))
             self._sync_wheel_stack()
             self._sync_wheel_grip()
-            if hasattr(self, "settings_sidebar") and self.settings_sidebar.isVisible():
+            if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
                 self.settings_sidebar.notify_module_changed()
         self._schedule_module_config_save()
         # Reordering two background tabs doesn't emit currentChanged.
@@ -600,12 +610,14 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                     config.save_hotkey_config(self.cfg)
                     self.refresh_slider_visibility_and_order()
                     self._sync_picker_tab_bar()
+                    queue_history(self)
                 return
         if pdrop is not None and pdrop.owns_panel(panel_id):
             pdrop.remove_panel(panel_id)
             config.save_hotkey_config(self.cfg)
             self.refresh_slider_visibility_and_order()
             self._sync_picker_tab_bar()
+            queue_history(self)
             return
         keys = tab_bar.tab_keys()
         if key not in keys:
@@ -616,7 +628,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         reorder_wheel_tabs(self.cfg, keys, active=key)
         self._schedule_module_config_save()
         self._apply_module(key)
-        if hasattr(self, "settings_sidebar") and self.settings_sidebar.isVisible():
+        if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
             self.settings_sidebar.notify_module_changed()
 
     def _float_active_wheel_page(self) -> bool:
@@ -771,7 +783,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
 
     def _sync_settings_sidebar_lab_controls(self):
         """Keep the settings dialog's LAB combos in sync after an on-pane toggle."""
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = mounted(self, 'settings_sidebar')
         if sidebar is not None and sidebar.isVisible():
             sidebar.notify_lab_settings_changed()
 
@@ -856,7 +868,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             btn.blockSignals(False)
             btn.setToolTip(tip)
             btn.update()
-        swatch_bar = getattr(self, "swatch_bar", None)
+        swatch_bar = mounted(self, "swatch_bar")
         if swatch_bar is not None:
             swatch_bar.set_sv_lock_state(bool(sv_lock.enabled), tip)
         for page in decorated_wheels(self):
@@ -884,7 +896,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self._refresh_oklch_lock_mode()
         for target_btn in [
             getattr(self, "btn_sv_lock", None),
-            getattr(getattr(self, "swatch_bar", None), "btn_sv_lock", None),
+            getattr(mounted(self, "swatch_bar"), "btn_sv_lock", None),
             *(getattr(page, "sv_lock_btn", None) for page in decorated_wheels(self)),
         ]:
             pulse_fn = getattr(target_btn, "trigger_pulse", None)
@@ -995,7 +1007,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         sync_ro = getattr(self, "_sync_readout_clearance", None)
         if callable(sync_ro):
             sync_ro()
-        swatch_bar = getattr(self, "swatch_bar", None)
+        swatch_bar = mounted(self, "swatch_bar")
         if swatch_bar is not None:
             bar = bar_elements(self.cfg)
             swatch_bar.set_controls_visibility(
@@ -1003,6 +1015,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
                 show_readout=bar["showColorValueReadout"],
             )
 
+    @editable
     def _on_readout_mode_changed(self, mode: str) -> None:
         """Persist the inline numeric readout format and sync all panes."""
         self.cfg["colorValueReadoutMode"] = mode
@@ -1150,6 +1163,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             adjust()
         self.update()
 
+    @editable
     def _show_settings_window(self, page_index: int | None = None):
         """Ensure the settings window exists and is shown (no-op if already up)."""
         if getattr(self, "_workspace_active", False):
@@ -1159,27 +1173,20 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             self.settings_window = SettingsWindow(self, self.settings_sidebar)
         if page_index is not None and hasattr(self.settings_sidebar, "nav"):
             self.settings_sidebar.nav.setCurrentRow(page_index)
-        self.settings_sidebar.refresh_ui()
+        self.settings_sidebar.sync_from_main()
         if not self.settings_window.isVisible():
             self.settings_window.show_near_main_window()
         else:
             self.settings_window.raise_()
 
+    @editable
     def toggle_settings_sidebar(self):
-        # Lazy-create the independent settings window on first use
-        if not hasattr(self, 'settings_window') or self.settings_window is None:
-            from ui.settings_window import SettingsWindow
-            self.settings_window = SettingsWindow(self, self.settings_sidebar)
-        if self.settings_window.isVisible():
-            self.settings_window.hide()
+        window = getattr(self, 'settings_window', None)
+        if window is not None and window.isVisible():
+            window.hide()
         else:
             self._show_settings_window()
-        # Keep the no-focus window flags in sync with settings visibility.
-        # The main window keeps NOACTIVATE either way (settings use their own
-        # top-level window) — toggling them here would let this window steal
-        # the drawing app's foreground and cost the next stroke its pressure.
-        self.update_window_flags()
-        self.update_no_focus_policies()
+        # Sidebar show/hide events own the NOACTIVATE refresh for all entry points.
 
     def _schedule_module_layout_refresh(self):
         """Coalesce slider reordering and geometry work during rapid module clicks."""
@@ -1197,6 +1204,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         """Batch config writes so a click burst performs one disk write."""
         self._module_save_pending = True
         self._module_save_timer.start(120)
+        queue_history(self)
 
     def _flush_module_config_save(self):
         if not self._module_save_pending:
@@ -1204,7 +1212,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self._module_save_pending = False
         config.save_hotkey_config(self.cfg)
 
-    def _apply_module(self, module_name: str):
+    def _apply_module(self, module_name: str, *, initializing=False):
         """Apply a color-space module without blocking the click handler."""
         if module_name not in _MODULE_DEFS:
             module_name = "hsv"
@@ -1213,11 +1221,13 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         self.cfg["colorSpaceModule"] = module_name
         # Persist and reflow on coalesced timers: rapid clicks update the wheel
         # and button immediately, while one final layout pass handles the burst.
-        self._schedule_module_config_save()
+        if not initializing:
+            self._schedule_module_config_save()
         # Switch the page's own wheel. Each module keeps a separate wheel so a
         # floating page does not have to share one with the docked view.
         wheel_mode = _MODULE_DEFS[module_name]["wheel"]
-        panel = getattr(self, "wheel_panels", {}).get(module_name)
+        ensure = getattr(self, 'ensure_wheel', None)
+        panel = ensure(module_name) if callable(ensure) else getattr(self, "wheel_panels", {}).get(module_name)
         if panel is not None:
             self.color_wheel = panel.wheel
             self.color_wheel.set_wheel_mode(wheel_mode)
@@ -1227,7 +1237,8 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         else:
             self.color_wheel.set_wheel_mode(wheel_mode)
         self.color_wheel.schedule_slice_prewarm(350)
-        self._schedule_module_layout_refresh()
+        if not initializing:
+            self._schedule_module_layout_refresh()
         # Update module button label & the page stack
         self._update_module_button_label()
         sync_stack = getattr(self, "_sync_wheel_stack", None)
@@ -1245,7 +1256,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if getattr(self, '_float_editors', None) and not self._workspace_restoring:
             self._refresh_editor_libraries()
         # Notify sidebar if it's open
-        if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+        if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
             self.settings_sidebar.notify_module_changed()
 
     def refresh_slider_visibility_and_order(self, defer: bool = False):
@@ -1281,7 +1292,37 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if getattr(self, "_panel_refresh_pending", False):
             self._run_panel_refresh()
 
-    def _run_panel_refresh(self):
+    def _run_panel_refresh(self, *, grips_only=False):
+        # Tab, grip and panel visibility all affect the same height and swatch
+        # placement. Only measure the settled layout, never intermediate states.
+        nested = getattr(self, '_laying_out_panels', False)
+        self._laying_out_panels = True
+        try:
+            self._refresh_panel_tree(grips_only=grips_only)
+        finally:
+            self._laying_out_panels = nested
+        if not nested:
+            # Resizing to the measured height can re-enter apply_layout. The
+            # control state was already reconciled against this exact tree.
+            self._panel_controls_current = True
+            try:
+                if grips_only:
+                    # A synchronous height change already runs update_geometries
+                    # in resizeEvent. Measure before laying out the old height.
+                    old_size = self.size()
+                    self._adjust_content_height()
+                    if self.size() == old_size or getattr(self, '_dpi_transition', False):
+                        self.update_geometries()
+                else:
+                    self.update_geometries()
+                    self._adjust_content_height()
+            finally:
+                self._panel_controls_current = False
+            sync_hist = getattr(self, "_sync_history_commit_mode", None)
+            if callable(sync_hist):
+                sync_hist()
+
+    def _refresh_panel_tree(self, *, grips_only=False):
         self._panel_refresh_pending = False
         apply_vis = getattr(self, "apply_slider_channel_visibility", None)
         if callable(apply_vis):
@@ -1316,7 +1357,7 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
             host.set_floating_panels(placement.off_main, remount=False)
             # Grips first: switching drag mode re-mounts, so doing it after
             # set_tree would throw the fresh arrangement away and rebuild it.
-            host.set_drag_enabled(bool(self.cfg.get("panelDrag", False)))
+            host.set_drag_enabled(bool(self.cfg.get("panelDrag", False)), remount=False)
             configure_tab_drops(self, host)
             existing_saved, mounted = column_plan(self, groups, desired_visibility)
             host.set_hidden_panels(self._disabled_slider_panel_ids(desired_visibility), remount=False)
@@ -1389,17 +1430,14 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
         if callable(refresh_floating):
             refresh_floating()
 
-        # The picker grip follows the same 面板抓手 switch as the sliders.
-        _sync_tabs = getattr(self, "_sync_picker_tab_bar", None)
-        if callable(_sync_tabs):
-            _sync_tabs()
-
-        # Recalculate layout geometries since height changed
-        self.update_geometries()
-        self._adjust_content_height()
-        sync_hist = getattr(self, "_sync_history_commit_mode", None)
-        if callable(sync_hist):
-            sync_hist()
+        # Opening the editor changes only panelDrag. With a live picker tab
+        # there is no return strip to create and no reason to reconstruct the
+        # wheel stack or re-style all its buttons. Still reconcile the docks.
+        if grips_only and getattr(self, '_picker_tab_source', None) in ('wheel', 'lab'):
+            self._sync_wheel_grip()
+            self._sync_main_picker_visibility()
+        else:
+            self.update_mode_buttons_visibility()
 
     def _slider_column_tree_for(self, groups):
         """Read the same resolved layout the host will mount."""
@@ -1478,13 +1516,18 @@ class PickerActionsMixin(ForegroundMixin, GrayscaleMixin):
     def on_settings_saved(self):
         prev_wheel_enabled = PickerActionsMixin._is_wheel_enabled(self)
         prev_lab_enabled = PickerActionsMixin._is_lab_enabled(self)
-        # Reload configs
-        self.cfg = config.load_hotkey_config()
+        # A direct call is the explicit external-file reload entry point.
+        # Sidebar notifications already refer to the live model.
+        if not config.queued_writes_enabled() and (not callable(getattr(self, 'sender', None)) or self.sender() is None):
+            loaded = config.load_hotkey_config()
+            if loaded is not self.cfg:
+                self.cfg.clear()
+                self.cfg.update(loaded)
         from ui.picker_renderer import renderer
         renderer.configure(self.cfg.get("pickerRenderer", "auto"))
         from ui.panels import transitions as _transitions
         _transitions.set_animation_mode(self.cfg.get("uiAnimationMode", "standard"))
-        if hasattr(self, "picker_overlay"):
+        if mounted(self, 'picker_overlay') is not None:
             self.picker_overlay.set_zoom(self.cfg.get("pickerZoom", 6))
             self.picker_overlay.set_sample_size(self.cfg.get("pickerSampleSize", 1))
             self.picker_overlay.set_shortcuts_hint_visible(

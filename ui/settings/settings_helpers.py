@@ -111,6 +111,13 @@ class NonScrollSpinBox(QSpinBox):
         event.ignore()
 
 
+class _ClickableRow(QWidget):
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and isinstance(self.control, QCheckBox):
+            self.control.click()
+        super().mouseReleaseEvent(event)
+
+
 class SettingsHelpersMixin:
     @staticmethod
     def _clear_layout(layout):
@@ -170,10 +177,10 @@ class SettingsHelpersMixin:
         ``state`` is one of: None (default text color), "muted", "success",
         "warning", "danger" — the colors are defined in ``apply_theme``.
         """
-        if state:
-            lbl.setObjectName(f"Status{state.capitalize()}")
-        else:
-            lbl.setObjectName("")
+        name = f"Status{state.capitalize()}" if state else ''
+        if lbl.objectName() == name:
+            return
+        lbl.setObjectName(name)
         style = lbl.style()
         style.unpolish(lbl)
         style.polish(lbl)
@@ -209,13 +216,8 @@ class SettingsHelpersMixin:
 
     def _make_setting_row(self, title_text: str, subtitle_text: str = "", control_widget: QWidget | None = None) -> QWidget:
         """Create a standardized settings row with left title+subtitle and right control."""
-        class _ClickableRow(QWidget):
-            def mouseReleaseEvent(self, event):
-                if event.button() == Qt.MouseButton.LeftButton and isinstance(control_widget, QCheckBox):
-                    control_widget.click()
-                super().mouseReleaseEvent(event)
-
         row_widget = _ClickableRow()
+        row_widget.control = control_widget
         row_widget.setObjectName("SettingRow")
         row_layout = QHBoxLayout(row_widget)
         row_layout.setContentsMargins(2, 3, 2, 3)
@@ -252,7 +254,7 @@ class SettingsHelpersMixin:
     # ── Rail icons ────────────────────────────────────────────────────────
 
     @staticmethod
-    def _nav_icon(kind: str, color: str) -> QIcon:
+    def _nav_icon(kind: str, color: str, dpr=2.0) -> QIcon:
         """Draw a crisp monochrome rail glyph with QPainter.
 
         ``kind`` is one of: hotkeys, interface, picker, panels, filter, software,
@@ -261,8 +263,15 @@ class SettingsHelpersMixin:
         (devicePixelRatio 2.0), so the painter coordinates below match
         the drawing code exactly while the glyph stays sharp on HiDPI.
         """
-        pm = QPixmap(72, 72)
-        pm.setDevicePixelRatio(2.0)  # logical 36×36 canvas → painter coords = drawing units
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        icons = vars(app).setdefault('_colorink_nav_icons', {})
+        key = (kind, color, dpr)
+        if key in icons:
+            return icons[key]
+        side = round(36 * dpr)
+        pm = QPixmap(side, side)
+        pm.setDevicePixelRatio(dpr)  # logical 36×36 canvas → painter coords = drawing units
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -365,7 +374,8 @@ class SettingsHelpersMixin:
             p.drawEllipse(QPointF(cx, cy - 7), 1.8, 1.8)
             p.drawLine(QPointF(cx, cy - 2), QPointF(cx, cy + 9))
         p.end()
-        return QIcon(pm)
+        icons[key] = QIcon(pm)
+        return icons[key]
 
     def _refresh_nav_icons(self):
         """Re-render rail glyphs in the current theme (white when selected)."""
@@ -376,9 +386,14 @@ class SettingsHelpersMixin:
         # panel ink — the body ink can be the wrong end of the scale.
         text = colors.get("bar_text") or colors["text"]
         selected = self.nav.currentRow()
-        for i in range(self.nav.count()):
+        dpr = self.nav.devicePixelRatioF()
+        previous = getattr(self, '_nav_state', None)
+        self._nav_state = (text, dpr, selected)
+        indices = (range(self.nav.count()) if previous is None or previous[:2] != (text, dpr)
+                   else {previous[2], selected})
+        for i in indices:
             item = self.nav.item(i)
             if item is None:
                 continue
             kind = item.data(Qt.ItemDataRole.UserRole) or "about"
-            item.setIcon(self._nav_icon(kind, "#ffffff" if i == selected else text))
+            item.setIcon(self._nav_icon(kind, "#ffffff" if i == selected else text, dpr))

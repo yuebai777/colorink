@@ -78,6 +78,9 @@ def _bundle() -> tuple[Path, bytes]:
             raise StartupError("missing")
         data = source.read_bytes()
         expected = marker.read_text(encoding="ascii").strip()
+        from core import perf_trace
+        if perf_trace.ENABLED:
+            perf_trace.mark('watcher_sha')
         if data and hashlib.sha256(data).hexdigest() == expected:
             return source, data
     except (OSError, ValueError, RuntimeError):
@@ -229,8 +232,14 @@ def _apply(cfg: dict, *, explicit: bool, save=None, register=True) -> dict:
         if save is not None:
             code = "save"
             path, raw = save
-            config.save_hotkey_config_checked(cfg)
-            undo.callback(_restore, path, raw)
+            document = config.startup_document(cfg)
+            config.save_hotkey_config_checked(document)
+            undo.callback(config.rollback_settings, path, raw)
+            # If an edit arrived during I/O its commit belongs to this same
+            # rollback scope, before changing the Windows Run registration.
+            while (latest := config.startup_document(cfg)) != document:
+                config.save_hotkey_config_checked(latest)
+                document = latest
         if register:
             code = "registry"
             if watcher is not None:
@@ -254,6 +263,8 @@ def _apply(cfg: dict, *, explicit: bool, save=None, register=True) -> dict:
         raise StartupError(code) from None
     if remove_directory:
         _empty_dir(_sidecar().parent)
+    # Returning the target is the commit boundary: the file and Run entry
+    # now agree. Later GUI edits are a separate, retryable revision.
     return cfg
 
 

@@ -77,7 +77,7 @@ def _app_icon(app, dirty=False):
             p.setPen(QPen(QColor('#ffa453'), 2, cap=Qt.PenCapStyle.RoundCap))
             p.drawLine(10, 13, 18, 3)
         else:
-            font = QFont('Segoe UI')
+            font = QFont('Microsoft YaHei UI' if app == 'udm' else 'Segoe UI')
             font.setPixelSize(13)
             font.setBold(True)
             p.setFont(font)
@@ -268,7 +268,8 @@ class WorkspaceSwitcher(QFrame):
                              (self.expand, _tr('展开或收起预设', 'Show or hide presets'))):
             button.setToolTip(text)
             button.setAccessibleName(text)
-        self.refresh()
+        if self.session is not None:
+            self.refresh()
 
     def toggle(self):
         self.drawer.setVisible(self.drawer.isHidden())
@@ -303,7 +304,6 @@ class WorkspaceSwitcher(QFrame):
     def select_preset(self, key):
         if self.session and not is_panel_drag_active():
             self.session.switch(self.session.app, key, choose=True)
-            self.refresh()
 
     def commit(self):
         if self.session and not is_panel_drag_active():

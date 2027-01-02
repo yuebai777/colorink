@@ -23,7 +23,7 @@ class WheelModulePanel(QWidget):
     #: that would leave it small at the top of a tab page.
     fill_holder = True
 
-    def __init__(self, key: str, wheel_mode: str, parent=None):
+    def __init__(self, key: str, wheel_mode: str, parent=None, *, cfg=None):
         super().__init__(parent)
         self.key = str(key).lower()
         self.setObjectName(f"WheelModulePanel_{self.key}")
@@ -32,7 +32,7 @@ class WheelModulePanel(QWidget):
         layout.setSpacing(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Expanding)
-        self.wheel = ColorWheel(self)
+        self.wheel = ColorWheel(self, cfg=cfg)
         self.wheel.setSizePolicy(QSizePolicy.Policy.Expanding,
                                  QSizePolicy.Policy.Expanding)
         self.wheel.set_wheel_mode(wheel_mode)

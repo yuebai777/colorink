@@ -9,6 +9,7 @@ import os
 import sys
 import webbrowser
 
+from ui.window.exit_state import editable
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -40,6 +41,7 @@ class UpdatePanelMixin:
         self._update_worker = worker
         worker.start()
 
+    @editable
     def _on_update_result(self, result: dict):
         self.btn_check_update.setEnabled(True)
         self.btn_check_update.setText(i18n.tr("检查更新"))
@@ -69,6 +71,7 @@ class UpdatePanelMixin:
                 return cand, asset
         return None, None
 
+    @editable
     def prompt_update(self, result: dict):
         """Show the "new version available" dialog and act on the choice.
 
@@ -210,21 +213,10 @@ class UpdatePanelMixin:
             self.btn_check_update.setText(f"{label} {downloaded // 1024}KB")
 
     def _flush_state_before_update(self):
-        """Commit active edits and save state before the updater can close us."""
-        parent = getattr(self, "_parent", None)
-        if getattr(parent, "_workspace_active", False):
-            parent.finish_all_workspaces()
+        from ui.window.exit_state import prepare_exit
+        prepare_exit(self._parent or self, self)
 
-        flush = getattr(parent, "_flush_module_config_save", None)
-        if callable(flush):
-            flush()
-        # The sidebar may predate the finished layout. Patch only its pending
-        # edits onto the latest config, after the main window's full writes.
-        self._persist_config()
-        save_geom = getattr(parent, "save_window_geometry", None)
-        if callable(save_geom):
-            save_geom()
-
+    @editable
     def _on_download_done(self, result: dict):
         self.btn_check_update.setText(i18n.tr("检查更新"))
         self.btn_check_update.setEnabled(True)
@@ -284,12 +276,14 @@ class UpdatePanelMixin:
                     self, i18n.tr("更新并重启"), i18n.tr("保存失败：{detail}", detail=exc)
                 )
                 return
-            if downloaded_flavor == "installer":
-                launched = updater.launch_installer_update(path, sys.executable)
-            elif downloaded_flavor == "onedir":
-                launched = updater.launch_onedir_update(path, sys.executable)
-            else:
-                launched = updater.launch_self_replace(path, sys.executable)
+            from ui.window.exit_state import cancel_exit
+            launch = {'installer': updater.launch_installer_update, 'onedir': updater.launch_onedir_update}
+            try:
+                launched = launch.get(downloaded_flavor, updater.launch_self_replace)(path, sys.executable)
+            except Exception as exc:
+                cancel_exit(self._parent or self)
+                QMessageBox.warning(self, i18n.tr("更新并重启"), str(exc))
+                return
             if launched:
                 import logging as _logging
                 for _name in ("colorink", ""):
@@ -298,8 +292,17 @@ class UpdatePanelMixin:
                             _h.flush()
                         except Exception:
                             pass
+                from core.system_state import current
+                if (service := current()) is not None:
+                    service.shutdown()
+                from core import perf_trace
+                if perf_trace.ENABLED:
+                    perf_trace.flush()
+                from ui import window_events
+                window_events.shutdown()
                 os._exit(0)
                 return
+            cancel_exit(self._parent or self)
             os.startfile(path)
         elif clicked is folder_btn:
             os.startfile(os.path.dirname(path))
@@ -352,10 +355,12 @@ class UpdatePanelMixin:
         dialog.raise_()
         dialog.activateWindow()
 
+    @editable
     def _on_check_updates_toggled(self, checked: bool):
         self.cfg["checkUpdatesOnStartup"] = bool(checked)
         self._persist_config()
 
+    @editable
     def _on_language_changed(self, _index=None):
         # Read currentData() rather than the signal argument: PyQt6's
         # currentIndexChanged is overloaded (int / str) and the bound overload
@@ -382,6 +387,7 @@ class UpdatePanelMixin:
         except Exception as e:
             QMessageBox.warning(self, i18n.tr("导出配置"), i18n.tr("导出失败：{e}", e=e))
 
+    @editable
     def import_config(self):
         path, _ = QFileDialog.getOpenFileName(self, i18n.tr("导入配置"), os.path.expanduser("~"), i18n.tr("JSON 文件 (*.json)"))
         if not path:
@@ -405,12 +411,15 @@ class UpdatePanelMixin:
         # Older backups stored the grip switch. Import the layout, not an
         # active edit session without its editor.
         imported["panelDrag"] = False
-        if self._commit_startup(drawing_startup.import_config, imported=imported):
+        def imported_notice():
             message = (i18n.tr("配置已导入。已保留本机的随绘画软件启动设置。")
                        if drawing_startup.startup_mode(self.cfg) == "drawing"
                        else i18n.tr("配置已导入并生效。"))
             QMessageBox.information(self, i18n.tr("导入配置"), message)
 
+        self._commit_startup(drawing_startup.import_config, imported=imported, on_success=imported_notice)
+
+    @editable
     def reset_config(self):
         answer = QMessageBox.question(
             self,
@@ -423,8 +432,8 @@ class UpdatePanelMixin:
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        if self._commit_startup(drawing_startup.reset_config):
-            QMessageBox.information(self, i18n.tr("恢复默认"), i18n.tr("设置已恢复为默认值。"))
+        self._commit_startup(drawing_startup.reset_config, on_success=lambda:
+                             QMessageBox.information(self, i18n.tr("恢复默认"), i18n.tr("设置已恢复为默认值。")))
 
 
     def _show_onboarding(self):
@@ -451,6 +460,8 @@ class UpdatePanelMixin:
             if owner is not None:
                 owner._onboarding_open = False
         if saved:
+            self.cfg.clear()
+            self.cfg.update(cfg)
             self.refresh_ui()
             self.settingChanged.emit()
 
@@ -523,6 +534,10 @@ class UpdatePanelMixin:
         return card_config
 
     def _build_about_page(self, page_about):
+        # Keep 150% titles, version labels and paired actions within the viewport.
+        # Forcing Segoe UI across CJK pages triggers expensive glyph fallback.
+        if i18n.get_language() == i18n.LANG_EN:
+            page_about.parentWidget().setObjectName("EnglishSystemPage")
         if hasattr(self, "_build_system_env_card"):
             self._build_system_env_card(page_about)
         self._build_config_card(page_about)

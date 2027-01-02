@@ -47,11 +47,11 @@ class ColorWheel(
         "hsv-square", "vhsv-square", "hls-triangle", "rgb-slice", "oklch-slice",
     )
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, cfg=None):
         super().__init__(parent)
         self.setMinimumSize(120, 120)
         self.setCursor(Qt.CursorShape.CrossCursor)
-        self.cfg = config.load_hotkey_config()
+        self.cfg = config.load_hotkey_config() if cfg is None else cfg
 
         # Color state (HSV)
         self.h = 0.0

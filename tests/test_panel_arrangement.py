@@ -358,8 +358,7 @@ def test_reset_panel_arrangement_keeps_runtime_config(
     assert "pickerDocks" not in reloaded
     assert reloaded["floatingPanels"] == live["floatingPanels"]
     assert reloaded["historyColors"] == live["historyColors"]
-    assert sidebar._last_persisted == json.dumps(
-        sidebar.cfg, sort_keys=True, ensure_ascii=False, indent=2)
+    assert json.loads((tmp_path / config.HOTKEY_CFG_NAME).read_bytes()) == sidebar.cfg
 
 
 def test_layout_query_agrees_with_the_view_even_for_unsaved_tabs(host):

@@ -1,8 +1,8 @@
-import json
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 
 from PyQt6 import sip
+from ui.window.exit_state import editable
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                       GroupHotkeysMixin, SettingsHelpersMixin, QWidget):
     settingChanged = pyqtSignal()
+    startupCompleted = pyqtSignal(object)
     pickingThemePoint = pyqtSignal(bool)
     
     def __init__(self, parent=None):
@@ -51,16 +52,38 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self._parent = cast("MainWindow", parent)
         self._workspace_pages: dict[tuple[int, str], WorkspaceProperties] = {}
         self._load_config()
-        self._last_persisted = ""
+        self._transaction = None
+        self.startupCompleted.connect(self._startup_completed, Qt.ConnectionType.QueuedConnection)
         self._last_settings_tab = 0
+        self._page_fields = set()
+        from core.system_state import subscribe
+        subscribe(self._attach_service)
+        # Install the sheet before building descendants. Setting it on an
+        # already populated tree polishes every control a second time.
+        self.apply_theme()
         self.init_ui()
-        self.refresh_ui()
+
+    def _attach_service(self, service):
+        service.watcherChanged.connect(self._watcher_changed)
+        service.displaysChanged.connect(self._displays_changed, Qt.ConnectionType.QueuedConnection)
+
+    def _watcher_changed(self):
+        if 'about' in self._built_pages:
+            self._refresh_autostart_status()
+
+    def _displays_changed(self):
+        if 'filter' in self._built_pages:
+            self._refresh_filter_page()
 
     def retranslate(self):
         """Rebuild the sidebar UI to reflect the newly active language."""
         row = self.nav.currentRow() if hasattr(self, "nav") else 0
         target_app = (self._current_appearance_target()
-                      if hasattr(self, "cb_per_app_appearance") else None)
+                      if "interface" in self._built_pages else None)
+        for name in self._page_fields:
+            vars(self).pop(name, None)
+        self._page_fields.clear()
+        self._applied_sidebar_theme_key = None
         self.init_ui()
         for key, page in list(self._workspace_pages.items()):
             if sip.isdeleted(page):
@@ -108,15 +131,20 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.nav.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.nav.setFrameShape(QFrame.Shape.NoFrame)
-        for text, kind in [
-            ("快捷键", "hotkeys"),
-            ("界面", "interface"),
-            ("窗口", "window"),
-            ("屏幕取色", "eyedropper"),
-            ("灰度滤镜", "filter"),
-            ("同步", "software"),
-            ("系统", "about"),
-        ]:
+        # page_id, (localized title key, icon kind), factory. Page refresh
+        # functions use the same id, with no dependency on the rail order.
+        self._pages = (
+            ('hotkeys', ('快捷键', 'hotkeys'), self._build_hotkeys_page),
+            ('interface', ('界面', 'interface'), self._build_interface_page),
+            ('window', ('窗口', 'window'), self._build_window_page),
+            ('eyedropper', ('屏幕取色', 'eyedropper'), self._build_eyedropper_page),
+            ('filter', ('灰度滤镜', 'filter'), self._build_filter_page),
+            ('sync', ('同步', 'software'), self._build_sync_page),
+            ('about', ('系统', 'about'), self._build_about_page),
+        )
+        self._built_pages = set()
+        self._nav_state = None
+        for _, (text, kind), _factory in self._pages:
             item = QListWidgetItem(i18n.tr(text))
             item.setData(Qt.ItemDataRole.UserRole, kind)
             item.setSizeHint(QSize(0, 30))
@@ -128,46 +156,55 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
         self._layout.addLayout(body)
-        self.stack.currentChanged.connect(self._on_page_changed)
-
         self._page_layouts = {}
+        for _, (title, _), _factory in self._pages:
+            self._make_page(title)
+        self.stack.currentChanged.connect(self._on_page_changed)
+        self.nav.setCurrentRow(0)
 
-        page_hotkeys    = self._make_page("快捷键")
-        page_interface  = self._make_page("界面")
-        page_window     = self._make_page("窗口")
-        page_eyedropper = self._make_page("屏幕取色")
-        page_filter     = self._make_page("灰度滤镜")
-        page_sync       = self._make_page("同步")
-        page_about      = self._make_page("系统")
+    def ensure_page(self, index):
+        page_id, (title, _), factory = self._pages[index]
+        if page_id not in self._built_pages:
+            self._built_pages.add(page_id)
+            before = set(vars(self))
+            layout = self._page_layouts[title]
+            factory(layout)
+            layout.addStretch(1)
+            self._page_fields.update(set(vars(self)) - before)
+            apply_settings_tooltips(self)
+            self._refresh_page(page_id)
+        return self.stack.widget(index)
 
-        # ═══════════════════ Page 1: 快捷键 ═══════════════════
-        self._build_hotkeys_page(page_hotkeys)
+    # Compatibility for programmatic access to a control (e.g. tray actions).
+    # Refresh and save never walk this mapping to instantiate other views.
+    _controls = {
+        'interface': ('cb_per_app_appearance combo_appearance_target combo_animation_mode combo_picker_renderer '
+                      'combo_theme combo_border_style combo_slider_style lbl_font_size lbl_theme_status lbl_zoom '
+                      'lbl_opacity opacity_slider zoom_slider row_app_appearance_scope btn_reset_app_appearance '
+                      'btn_font_dec btn_font_inc _eye_hint_lbl').split(),
+        'window': ('cb_hide_on_menu cb_lock_position cb_lock_size cb_no_focus cb_only_drawing '
+                   'cb_show_title_bar cb_show_window_border').split(),
+        'eyedropper': 'btn_zoom_dec btn_zoom_inc cb_picker_shortcuts_hint combo_picker_sample_size lbl_picker_zoom'.split(),
+        'filter': ('combo_grayscale_backend combo_grayscale_mode combo_grayscale_present_mode combo_grayscale_screen '
+                   'combo_region_grayscale_mode lbl_grayscale_backend_note btn_reset_grayscale_region '
+                   'btn_select_grayscale_region lbl_grayscale_region _grayscale_regions_layout').split(),
+        'sync': ('cb_companion_auto_prompt combo_csp combo_ps combo_sai combo_sai_panel combo_software combo_udm '
+                 'lbl_sync_status lbl_csp_hint lbl_companion_status btn_companion_forget row_sai_panel_widget btn_copy_diagnostics').split(),
+        'about': ('btn_autostart_repair btn_edit_drawing btn_restore_ws_backup btn_wait_drawing cb_autostart '
+                  'cb_drawing_startup cb_taskbar_icon cmb_language lbl_autostart_status lbl_drawing_details '
+                  '_autostart_status_row row_restore_ws_backup btn_about_author btn_check_update btn_onboarding btn_sponsors btn_view_source '
+                  'cb_check_updates lbl_version_value btn_export_config btn_import_config btn_reset_config').split(),
+    }
+    _field_pages = {field: page for page, names in _controls.items() for field in names}
 
-        # ═══════════════════ Page 2: 界面 ═══════════════════
-        self._build_interface_page(page_interface)
-
-        # ═══════════════════ Page 3: 窗口 ═══════════════════
-        self._build_window_page(page_window)
-
-        # ═══════════════════ Page 4: 屏幕取色 ═══════════════════
-        self._build_eyedropper_page(page_eyedropper)
-
-        # ═══════════════════ Page 5: 灰度滤镜 ═══════════════════
-        self._build_filter_page(page_filter)
-
-        # ═══════════════════ Page 6: 同步 ═══════════════════
-        self._build_sync_page(page_sync)
-
-        # ═══════════════════ Page 7: 系统 ═══════════════════
-        self._build_about_page(page_about)
-        # Keep section cards at their natural size, top-aligned: one trailing
-        # stretch absorbs the fixed window's leftover height on short pages.
-        for page_layout in self._page_layouts.values():
-            page_layout.addStretch(1)
-
-        # Re-apply the static hover-tooltip catalog after every (re)build so
-        # language changes / retranslate() keep the Chinese/English tips in sync.
-        apply_settings_tooltips(self)
+    def __getattr__(self, name):
+        page = self._field_pages.get(name)
+        if page and page not in vars(self).get('_built_pages', ()):
+            for i, (key, _, _) in enumerate(vars(self).get('_pages', ())):
+                if key == page:
+                    self.ensure_page(i)
+                    return vars(self)[name]
+        raise AttributeError(name)
 
     @staticmethod
     def _hotkey_line(label, controls, button, clear, scope='', detail='', elide_title=False):
@@ -323,6 +360,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
     def _on_nav_changed(self, row):
         """Rail selection → switch the stacked page."""
         self._last_settings_tab = row
+        if 0 <= row < self.stack.count():
+            self.ensure_page(row)
         if 0 <= row < self.stack.count() and self.stack.currentIndex() != row:
             self.stack.setCurrentIndex(row)
         self._refresh_nav_icons()
@@ -333,10 +372,32 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         if 0 <= index < self.nav.count() and self.nav.currentRow() != index:
             self.nav.setCurrentRow(index)
 
+    def sync_from_main(self):
+        if self.cfg != self._loaded_cfg:
+            self.refresh_ui()
+
+    def reload_external_settings(self):
+        """Explicit file import for standalone editors (not a view refresh)."""
+        live = config.load_hotkey_config()
+        self.cfg.clear()
+        self.cfg.update(live)
+        self.refresh_ui()
+
     def refresh_ui(self):
-        self._load_config()
+        """Render the model; a view refresh never publishes an older snapshot."""
+        self._loaded_cfg = deepcopy(self.cfg)
         self._refresh_workspace_pages()
-        
+
+        for page_id in self._built_pages.copy():
+            self._refresh_page(page_id)
+        self.apply_theme()
+
+    def _refresh_page(self, page_id):
+        refresh = getattr(self, '_refresh_' + page_id + '_page', None)
+        if refresh:
+            refresh()
+
+    def _refresh_hotkeys_page(self):
         # 1. Hotkeys
         for name, (key, _, _) in _HOTKEYS.items():
             button = getattr(self, f'btn_{name}')
@@ -350,6 +411,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
         self._sync_hotkey_none_buttons()
         self.refresh_floating_hotkeys_ui()
+        self.cb_zone_filter.blockSignals(True)
+        self.cb_zone_filter.setChecked(self.cfg.get("mouseHotkeyZoneFilter", True))
+        self.cb_zone_filter.blockSignals(False)
+
+    def _refresh_interface_page(self):
         self.combo_picker_renderer.blockSignals(True)
         self._select_combo_data(self.combo_picker_renderer, self.cfg.get("pickerRenderer", "auto"))
         self.combo_picker_renderer.blockSignals(False)
@@ -359,7 +425,33 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 self.combo_animation_mode, self.cfg.get("uiAnimationMode", "standard")
             )
             self.combo_animation_mode.blockSignals(False)
+        # 2. Interface — per-app appearance controls first, then the three
+        # combos rebuilt for the current target (global or one app).
+        self.cb_per_app_appearance.blockSignals(True)
+        self.cb_per_app_appearance.setChecked(
+            bool(self.cfg.get("perAppAppearanceEnabled", False)))
+        self.cb_per_app_appearance.blockSignals(False)
+        self.row_app_appearance_scope.setVisible(
+            self.cb_per_app_appearance.isChecked())
+        self._refresh_appearance_target_items()
+        self._rebuild_appearance_combos_for_target(
+            self._current_appearance_target())
+        self._refresh_theme_status()
         
+        font_val = self.cfg.get("fontSize", 100)
+        self.lbl_font_size.setText(f"{font_val}%")
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(self.cfg.get("uiScale", 100))
+        self.zoom_slider.blockSignals(False)
+        self.lbl_zoom.setText(f"{self.zoom_slider.value()}%")
+
+        opacity_val = resolve_chrome_opacity(self.cfg)
+        self.opacity_slider.blockSignals(True)
+        self.opacity_slider.setValue(opacity_val)
+        self.opacity_slider.blockSignals(False)
+        self.lbl_opacity.setText(f"{opacity_val}%")
+
+    def _refresh_filter_page(self):
         self.combo_grayscale_mode.blockSignals(True)
         if hasattr(self, "combo_region_grayscale_mode"):
             self.combo_region_grayscale_mode.blockSignals(True)
@@ -389,32 +481,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self._refresh_grayscale_status_ui()
         self._update_grayscale_backend_note()
 
-        self.cb_zone_filter.blockSignals(True)
-        self.cb_zone_filter.setChecked(self.cfg.get("mouseHotkeyZoneFilter", True))
-        self.cb_zone_filter.blockSignals(False)
-        
-        # 2. Interface — per-app appearance controls first, then the three
-        # combos rebuilt for the current target (global or one app).
-        self.cb_per_app_appearance.blockSignals(True)
-        self.cb_per_app_appearance.setChecked(
-            bool(self.cfg.get("perAppAppearanceEnabled", False)))
-        self.cb_per_app_appearance.blockSignals(False)
-        self.row_app_appearance_scope.setVisible(
-            self.cb_per_app_appearance.isChecked())
-        self._refresh_appearance_target_items()
-        self._rebuild_appearance_combos_for_target(
-            self._current_appearance_target())
-
-        _lang_idx = self.cmb_language.findData(self.cfg.get("language", "auto"))
-        self.cmb_language.blockSignals(True)
-        self.cmb_language.setCurrentIndex(_lang_idx if _lang_idx >= 0 else 0)
-        self.cmb_language.blockSignals(False)
-
-        self._refresh_theme_status()
-        
-        font_val = self.cfg.get("fontSize", 100)
-        self.lbl_font_size.setText(f"{font_val}%")
-        
+    def _refresh_eyedropper_page(self):
         zoom_val = self.cfg.get("pickerZoom", 6)
         self.lbl_picker_zoom.setText(f"{zoom_val}×")
 
@@ -434,27 +501,15 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 bool(self.cfg.get("pickerShowShortcutsHint", True))
             )
             self.cb_picker_shortcuts_hint.blockSignals(False)
-        
-        self.zoom_slider.blockSignals(True)
-        self.zoom_slider.setValue(self.cfg.get("uiScale", 100))
-        self.zoom_slider.blockSignals(False)
-        self.lbl_zoom.setText(f"{self.zoom_slider.value()}%")
 
-        opacity_val = resolve_chrome_opacity(self.cfg)
-        self.opacity_slider.blockSignals(True)
-        self.opacity_slider.setValue(opacity_val)
-        self.opacity_slider.blockSignals(False)
-        self.lbl_opacity.setText(f"{opacity_val}%")
-        
+    def _refresh_window_page(self):
         # Checkboxes
         for cb, key, default in [
-            (self.cb_taskbar_icon, "showTaskbarIcon", False),
             (self.cb_lock_size, "lockWindowSize", False),
             (self.cb_lock_position, "lockWindowPosition", False),
             (self.cb_only_drawing, "onlyShowInCsp", True),
             (self.cb_hide_on_menu, "hideOnPopupMenu", False),
             (self.cb_no_focus, "noFocusMode", True),
-            (self.cb_companion_auto_prompt, "companionAutoPrompt", True),
         ]:
             cb.blockSignals(True)
             cb.setChecked(self.cfg.get(key, default))
@@ -467,7 +522,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.cb_show_window_border.blockSignals(True)
         self.cb_show_window_border.setChecked(self.cfg.get("showWindowBorder", True))
         self.cb_show_window_border.blockSignals(False)
-            
+
+    def _refresh_sync_page(self):
+        self.cb_companion_auto_prompt.blockSignals(True)
+        self.cb_companion_auto_prompt.setChecked(self.cfg.get("companionAutoPrompt", True))
+        self.cb_companion_auto_prompt.blockSignals(False)
         # 3. Software Version
         _idx = self.combo_software.findData(self.cfg.get("syncSoftware", "auto"))
         self.combo_software.blockSignals(True)
@@ -505,7 +564,18 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         self.combo_ps.blockSignals(False)
         
         self.update_version_visibility()
-        self.apply_theme()
+
+    def _refresh_about_page(self):
+        _lang_idx = self.cmb_language.findData(self.cfg.get("language", "auto"))
+        self.cmb_language.blockSignals(True)
+        self.cmb_language.setCurrentIndex(_lang_idx if _lang_idx >= 0 else 0)
+        self.cmb_language.blockSignals(False)
+        self.cb_taskbar_icon.blockSignals(True)
+        self.cb_taskbar_icon.setChecked(self.cfg.get('showTaskbarIcon', False))
+        self.cb_taskbar_icon.blockSignals(False)
+        self.cb_check_updates.blockSignals(True)
+        self.cb_check_updates.setChecked(self.cfg.get('checkUpdatesOnStartup', True))
+        self.cb_check_updates.blockSignals(False)
         self._refresh_autostart_status()
 
     def _sync_hotkey_none_buttons(self):
@@ -689,12 +759,10 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             return " / ".join(titles)
         return (win.windowTitle() if hasattr(win, "windowTitle") else "") or win_id
 
+    @editable
     def _set_floating_hotkey_pref(self, window_id: str, field: str, value,
                                   none_btn=None) -> None:
         config.set_floating_window_hotkey_field(self.cfg, window_id, field, value)
-        mv = getattr(self, "_parent", None)
-        if mv is not None and isinstance(getattr(mv, "cfg", None), dict):
-            config.set_floating_window_hotkey_field(mv.cfg, window_id, field, value)
         if none_btn is not None:
             bound = bool(value)
             none_btn.setEnabled(bound)
@@ -772,15 +840,6 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
         if not hasattr(self, "card_floating_hotkeys"):
             return
         mv = getattr(self, "_parent", None)
-        if mv is not None and isinstance(getattr(mv, "cfg", None), dict):
-            parent_fh = mv.cfg.get("floatingWindowHotkeys")
-            if isinstance(parent_fh, dict):
-                self.cfg["floatingWindowHotkeys"] = {
-                    k: dict(v) if isinstance(v, dict) else v
-                    for k, v in parent_fh.items()
-                }
-            elif "floatingWindowHotkeys" in self.cfg:
-                self.cfg["floatingWindowHotkeys"] = {}
         self._clear_floating_hotkeys_rows()
         windows = self._open_floating_windows_for_hotkeys()
         # Group shortcuts stay bound for live windows, even if the current
@@ -823,6 +882,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             self._lbl_popup_empty_hint.setVisible(popup_rendered == 0)
         self._refresh_hotkey_conflict_ui()
 
+    @editable
     def save_hotkeys(self, new_val=None):
         active = self.sender()
         for name, (key, _, _) in _HOTKEYS.items():
@@ -865,106 +925,101 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             "grayscaleDcompPresentMode": present_mode,
         }
 
+    @editable
     def save_settings(self):
-        self.cfg["pickerRenderer"] = self.combo_picker_renderer.currentData() or "auto"
-        if hasattr(self, "combo_animation_mode"):
-            anim_mode = self.combo_animation_mode.currentData()
-            self.cfg["uiAnimationMode"] = (
-                anim_mode if anim_mode in ("standard", "fast", "off") else "standard"
-            )
-        target_app = self._current_appearance_target()
-        self.cfg["perAppAppearanceEnabled"] = bool(
-            self.cb_per_app_appearance.isChecked())
+        if 'interface' in self._built_pages:
+            self.cfg["pickerRenderer"] = self.combo_picker_renderer.currentData() or "auto"
+            if hasattr(self, "combo_animation_mode"):
+                anim_mode = self.combo_animation_mode.currentData()
+                self.cfg["uiAnimationMode"] = (
+                    anim_mode if anim_mode in ("standard", "fast", "off") else "standard"
+                )
+            target_app = self._current_appearance_target()
+            self.cfg["perAppAppearanceEnabled"] = bool(
+                self.cb_per_app_appearance.isChecked())
 
-        theme_key = self.combo_theme.currentData() or "auto"
+            theme_key = self.combo_theme.currentData() or "auto"
 
-        # Slider visual theme (key stored as combo item data)
-        slider_key = self.combo_slider_style.currentData()
-        slider_key = slider_key if slider_key else "default"
+            # Slider visual theme (key stored as combo item data)
+            slider_key = self.combo_slider_style.currentData()
+            slider_key = slider_key if slider_key else "default"
 
-        # Border visual theme ("auto" = follow the slider theme's pairing)
-        border_key = self.combo_border_style.currentData()
-        border_key = border_key if border_key else "auto"
+            # Border visual theme ("auto" = follow the slider theme's pairing)
+            border_key = self.combo_border_style.currentData()
+            border_key = border_key if border_key else "auto"
 
-        if target_app is not None:
-            # Per-app editing: "inherit" removes just that field so the app
-            # follows the global value for it (partial overrides stay partial).
-            config.set_app_appearance_field(
-                self.cfg, target_app, "ui-theme", theme_key)
-            config.set_app_appearance_field(
-                self.cfg, target_app, "sliderStyle", slider_key)
-            config.set_app_appearance_field(
-                self.cfg, target_app, "borderStyle", border_key)
-        else:
-            self.cfg["ui-theme"] = theme_key
-            self.cfg["sliderStyle"] = slider_key
-            self.cfg["borderStyle"] = border_key
+            if target_app is not None:
+                # Per-app editing: "inherit" removes just that field so the app
+                # follows the global value for it (partial overrides stay partial).
+                config.set_app_appearance_field(
+                    self.cfg, target_app, "ui-theme", theme_key)
+                config.set_app_appearance_field(
+                    self.cfg, target_app, "sliderStyle", slider_key)
+                config.set_app_appearance_field(
+                    self.cfg, target_app, "borderStyle", border_key)
+            else:
+                self.cfg["ui-theme"] = theme_key
+                self.cfg["sliderStyle"] = slider_key
+                self.cfg["borderStyle"] = border_key
+            self.cfg["uiScale"] = self.zoom_slider.value()
+            self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
+        self.cfg['followMouseEnabled'] = self.cb_follow_mouse.isChecked()
+        self.cfg['mouseHotkeyZoneFilter'] = self.cb_zone_filter.isChecked()
+        if 'window' in self._built_pages:
+            self.cfg["lockWindowSize"] = self.cb_lock_size.isChecked()
+            if self.cfg.get("lockWindowPosition", False) != self.cb_lock_position.isChecked():
+                self.cfg["lockWindowPosition"] = self.cb_lock_position.isChecked()
 
         
-        refresh_visibility = False
-        if self.cfg.get("followMouseEnabled", False) != self.cb_follow_mouse.isChecked():
-            self.cfg["followMouseEnabled"] = self.cb_follow_mouse.isChecked()
-            refresh_visibility = True
-        else:
-            self.cfg["followMouseEnabled"] = self.cb_follow_mouse.isChecked()
-        # settingChanged → on_settings_saved → update_hotkey_bindings 会把
-        # 该开关写进 global_hotkeys 的模块级闸门，改动即时生效、无需重启。
-        self.cfg["mouseHotkeyZoneFilter"] = self.cb_zone_filter.isChecked()
-        self.cfg["lockWindowSize"] = self.cb_lock_size.isChecked()
-        if self.cfg.get("lockWindowPosition", False) != self.cb_lock_position.isChecked():
-            self.cfg["lockWindowPosition"] = self.cb_lock_position.isChecked()
-            refresh_visibility = True
-        if refresh_visibility:
-            self._refresh_hotkey_conflict_ui()
+            self.cfg["onlyShowInCsp"] = self.cb_only_drawing.isChecked()
+            self.cfg["hideOnPopupMenu"] = self.cb_hide_on_menu.isChecked()
+            self.cfg["showTitleBar"] = self.cb_show_title_bar.isChecked()
+            self.cfg["showWindowBorder"] = self.cb_show_window_border.isChecked()
+            self.cfg["noFocusMode"] = self.cb_no_focus.isChecked()
+        self._refresh_hotkey_conflict_ui()
+        if 'about' in self._built_pages:
+            self.cfg['showTaskbarIcon'] = self.cb_taskbar_icon.isChecked()
+        if 'sync' in self._built_pages:
+            self.cfg["syncSoftware"] = self.combo_software.currentData() or "auto"
+            if hasattr(self, "cb_companion_auto_prompt"):
+                self.cfg["companionAutoPrompt"] = self.cb_companion_auto_prompt.isChecked()
         
-        self.cfg["onlyShowInCsp"] = self.cb_only_drawing.isChecked()
-        self.cfg["hideOnPopupMenu"] = self.cb_hide_on_menu.isChecked()
-        self.cfg["showTaskbarIcon"] = self.cb_taskbar_icon.isChecked()
-        self.cfg["showTitleBar"] = self.cb_show_title_bar.isChecked()
-        self.cfg["showWindowBorder"] = self.cb_show_window_border.isChecked()
-        self.cfg["noFocusMode"] = self.cb_no_focus.isChecked()
-        
-        self.cfg["syncSoftware"] = self.combo_software.currentData() or "auto"
-        if hasattr(self, "cb_companion_auto_prompt"):
-            self.cfg["companionAutoPrompt"] = self.cb_companion_auto_prompt.isChecked()
-        
-        self.cfg["cspVersion"] = self.combo_csp.currentData() or "auto"
-        self.cfg["sai2Version"] = self.combo_sai.currentText()
-        self.cfg["sai2PanelMode"] = self.combo_sai_panel.currentText()
+            self.cfg["cspVersion"] = self.combo_csp.currentData() or "auto"
+            self.cfg["sai2Version"] = self.combo_sai.currentText()
+            self.cfg["sai2PanelMode"] = self.combo_sai_panel.currentText()
 
-        udm_val_map = {"auto": "auto", "udm4.0pro": "udm4.0", "udm4.0ex": "udm4.0-ex"}
-        self.cfg["udmVersion"] = udm_val_map.get(self.combo_udm.currentText(), "auto")
-        self.cfg["psVersion"] = self.combo_ps.currentText()
-        
-        self.cfg["uiScale"] = self.zoom_slider.value()
-        self.cfg[CHROME_OPACITY_KEY] = clamp_chrome_opacity(self.opacity_slider.value())
-        if hasattr(self, "combo_picker_sample_size"):
-            _sample_data = self.combo_picker_sample_size.currentData()
-            self.cfg["pickerSampleSize"] = int(_sample_data) if _sample_data in (1, 3, 5) else 1
-        if hasattr(self, "cb_picker_shortcuts_hint"):
-            self.cfg["pickerShowShortcutsHint"] = self.cb_picker_shortcuts_hint.isChecked()
-        
-        self.cfg.update(self._grayscale_filter_config())
-        if hasattr(self, "combo_region_grayscale_mode"):
-            from core.dcomp_grayscale import VALID_INSPECTION_MODES
+            udm_val_map = {"auto": "auto", "udm4.0pro": "udm4.0", "udm4.0ex": "udm4.0-ex"}
+            self.cfg["udmVersion"] = udm_val_map.get(self.combo_udm.currentText(), "auto")
+            self.cfg["psVersion"] = self.combo_ps.currentText()
+        if 'eyedropper' in self._built_pages:
+            if hasattr(self, "combo_picker_sample_size"):
+                _sample_data = self.combo_picker_sample_size.currentData()
+                self.cfg["pickerSampleSize"] = int(_sample_data) if _sample_data in (1, 3, 5) else 1
+            if hasattr(self, "cb_picker_shortcuts_hint"):
+                self.cfg["pickerShowShortcutsHint"] = self.cb_picker_shortcuts_hint.isChecked()
+        if 'filter' in self._built_pages:
+            self.cfg.update(self._grayscale_filter_config())
+            if hasattr(self, "combo_region_grayscale_mode"):
+                from core.dcomp_grayscale import VALID_INSPECTION_MODES
 
-            rg_mode = self.combo_region_grayscale_mode.currentData() or "oklch"
-            use_mag = self.cfg.get("grayscaleFilterBackend") == "mag"
-            self.cfg["regionGrayscaleFilterMode"] = (
-                "luma"
-                if use_mag
-                else (rg_mode if rg_mode in VALID_INSPECTION_MODES else "oklch")
-            )
-
+                rg_mode = self.combo_region_grayscale_mode.currentData() or "oklch"
+                use_mag = self.cfg.get("grayscaleFilterBackend") == "mag"
+                self.cfg["regionGrayscaleFilterMode"] = (
+                    "luma"
+                    if use_mag
+                    else (rg_mode if rg_mode in VALID_INSPECTION_MODES else "oklch")
+                )
         self._persist_and_emit()
-        self.update_version_visibility()
-        # Mark apps that have overrides, keep the edited target selected, and
-        # rebuild the combos against the values just saved (an app entry may
-        # have been pruned by "inherit").
-        target_app = self._current_appearance_target()
-        self._refresh_appearance_target_items()
-        self._rebuild_appearance_combos_for_target(target_app)
-        self._refresh_theme_status()
+        if 'sync' in self._built_pages:
+            self.update_version_visibility()
+        if 'interface' in self._built_pages:
+            # Mark apps that have overrides, keep the edited target selected, and
+            # rebuild the combos against the values just saved (an app entry may
+            # have been pruned by "inherit").
+            target_app = self._current_appearance_target()
+            self._refresh_appearance_target_items()
+            self._rebuild_appearance_combos_for_target(target_app)
+            self._refresh_theme_status()
         self.apply_theme()
 
     def _workspace_config(self):
@@ -1004,14 +1059,14 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
     def notify_module_changed(self):
         """Synchronize editor controls without rebuilding the preferences form."""
-        self._load_config()
         self._refresh_workspace_pages()
 
     def notify_lab_settings_changed(self):
         self.notify_module_changed()
 
     def _load_config(self):
-        self.cfg = config.load_hotkey_config()
+        live = getattr(self._parent, 'cfg', None)
+        self.cfg = live if isinstance(live, dict) else config.load_hotkey_config()
         self._loaded_cfg = deepcopy(self.cfg)
 
     def _write_config(self, cfg, *, checked=False):
@@ -1019,56 +1074,144 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             config.save_hotkey_config_checked(cfg)
         else:
             config.save_hotkey_config(cfg)
-        self.cfg = cfg
         self._loaded_cfg = deepcopy(cfg)
-        self._last_persisted = json.dumps(cfg, sort_keys=True, ensure_ascii=False, indent=2)
 
     def _persist_config(self, *, checked=False):
-        """Patch only edits since refresh onto the current on-disk configuration.
+        if self.cfg == self._loaded_cfg:
+            return
+        # Standalone dialogs may be attached to an owner after construction.
+        live = getattr(self._parent, 'cfg', None)
+        if isinstance(live, dict) and live is not self.cfg:
+            merged = config.rebase_fields(self._loaded_cfg, self.cfg, live)
+            live.clear()
+            live.update(merged)
+            self.cfg = live
+        if not config.queued_writes_enabled():
+            # Standalone file editors may have independent external writers.
+            merged = config.rebase_fields(self._loaded_cfg, self.cfg, config.load_hotkey_config())
+            self.cfg.clear()
+            self.cfg.update(merged)
+        self._write_config(self.cfg, checked=checked)
 
-        The preferences window is modeless. A list of protected workspace keys
-        would miss new panels, extension data and keys removed by a layout reset.
-        """
-        changes = {k: v for k, v in self.cfg.items()
-                   if k not in self._loaded_cfg or self._loaded_cfg[k] != v}
-        removed = self._loaded_cfg.keys() - self.cfg.keys()
-        if changes or removed:
-            latest = config.load_hotkey_config()
-            latest.update(changes)
-            for key in removed:
-                latest.pop(key, None)
-            self._write_config(latest, checked=checked)
-
-    def _commit_startup(self, operation, **kwargs):
-        """Flush pending edits, then let one transaction own both startup fields."""
+    @editable
+    def _commit_startup(self, operation, *, on_success=None, **kwargs):
+        """Serialize disk/registry work; only the GUI thread publishes a receipt."""
+        if self._transaction is not None:
+            return False
         try:
-            # A modeless panel may outlive its on-disk snapshot. Never let a
-            # pending edit overwrite a damaged or newer file with defaults.
+            config.retry_settings()
             config._checked_settings()
-            flush = getattr(self._parent, "_flush_module_config_save", None)
+            flush = getattr(self._parent, '_flush_module_config_save', None)
             if callable(flush):
                 flush()
             self._persist_config(checked=True)
-            operation(**kwargs)
+            from core.system_state import current
+            service = current()
+            baseline = deepcopy(self.cfg)
+            if service is None:
+                result = operation(**kwargs)
+                return self._publish_startup(baseline, result, on_success)
+            args = deepcopy(kwargs)
+            token = object()
+            emit = self.startupCompleted.emit
+            receipt = config.begin_startup_edit(baseline)
+            self._transaction = token, baseline, on_success
+
+            def complete(result):
+                config.complete_startup_edit(result)
+                self._startup_result = result
+                emit(token)
+
+            def commit():
+                with config.write_scope(receipt):
+                    return operation(**args)
+
+            try:
+                service.submit(commit, complete)
+            except RuntimeError as exc:
+                complete(exc)
+            self.setEnabled(False)
+            return False  # accepted, not committed
         except drawing_startup.StartupError as exc:
-            error = exc.code
+            return self._finish_startup(exc.code)
+        except config.ConfigConflictError:
+            return self._finish_startup('conflict')
         except (config.StartupConfigError, OSError, TypeError, ValueError):
-            error = "save"
-        else:
+            return self._finish_startup('save')
+
+    def _startup_completed(self, token):
+        if not self._transaction or token is not self._transaction[0]:
+            return
+        from core.system_state import current
+        self.setEnabled(True)
+        current().refresh_watcher()
+        self._consume_transaction()
+
+    def _consume_transaction(self, *, exiting=False):
+        if not self._transaction:
+            return True
+        _, baseline, success = self._transaction
+        self._transaction = None
+        return self._publish_startup(baseline, self._startup_result, None if exiting else success,
+                                     exiting=exiting)
+
+    def _publish_startup(self, baseline, result, success, *, exiting=False):
+        if not isinstance(result, dict):
+            config.acknowledge_startup_edit()
+        if isinstance(result, Exception):
+            return self._finish_startup(getattr(result, 'code', 'save'))
+        if isinstance(result, dict):
+            merged = config.rebase_fields(baseline, self.cfg, result)
+            # A dict means the registry and primary file have committed. The
+            # following receipt is solely for changes made since that commit.
             error = None
-        if error != "save":
-            # A failed rollback may have left a different mode on disk.
-            self.refresh_ui()
-            self.settingChanged.emit()
-        if error:
-            self._refresh_autostart_status(error)
-            self.stack.currentWidget().ensureWidgetVisible(self.lbl_autostart_status)
-        return error is None
+            try:
+                config.confirm_startup_document(merged)
+            except config.ConfigConflictError:
+                error = 'conflict'
+            except (OSError, TypeError, ValueError):
+                error = 'late_save'
+            finally:
+                config.acknowledge_startup_edit()
+            owner = self._parent
+            replace = getattr(owner, 'replace_committed_floats', None)
+            layout_changed = callable(replace) and any(
+                self.cfg.get(key, {}) != merged.get(key, {})
+                for key in ('floatingPanels', 'floatingWheelPageOptions', 'floatingWorkspaces'))
+            self.cfg.clear()
+            self.cfg.update(merged)
+            # The launch itself may still fail. Keep mounted views consistent
+            # even when delivery is consumed synchronously during a handoff.
+            if baseline.get('language') != merged.get('language'):
+                i18n.set_language(i18n.resolve_language(merged.get('language', 'auto')))
+                self.retranslate()
+                if hasattr(self._parent, 'retranslate'):
+                    self._parent.retranslate()
+            else:
+                self.refresh_ui()
+            if layout_changed:
+                replace(self.settingChanged.emit)
+                self.refresh_floating_hotkeys_ui()
+            else:
+                self.settingChanged.emit()
+            if error:
+                return self._finish_startup(error)
+        elif not exiting:
+            self._watcher_changed()
+        if success:
+            success()
+        return True
+
+    def _finish_startup(self, error):
+        self._refresh_autostart_status(error)
+        self.stack.currentWidget().ensureWidgetVisible(self.lbl_autostart_status)
+        return False
 
     def _persist_and_emit(self):
         self._persist_config()
         self.settingChanged.emit()
 
+    @editable
     def _save_workspace(self, *, reset_layout=False, **changes):
         """Apply one local edit, including any dependent wheel changes, atomically."""
         window = self._parent
@@ -1077,7 +1220,11 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             before = window._is_wheel_enabled(), window._is_lab_enabled()
             latest = window.cfg
         else:
-            latest = config.load_hotkey_config()
+            latest = self.cfg
+            if not config.queued_writes_enabled():
+                disk = config.load_hotkey_config()
+                latest.clear()
+                latest.update(disk)
         if reset_layout:
             store.clear(latest)
             latest.pop("pickerDocks", None)
@@ -1118,6 +1265,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 if callable(restore):
                     restore()
 
+    @editable
     def reset_panel_arrangement(self):
         parent = self._parent
         if getattr(parent, "_main_workspace_open", False):
@@ -1137,6 +1285,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
                 continue
             page.refresh(self._workspace_config())
 
+    @editable
     def dock_all_floating_panels(self):
         parent = self._parent
         dock_all = getattr(parent, "dock_all_floating_panels", None)
@@ -1165,16 +1314,13 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.refresh_floating_hotkeys_ui()
-        self._refresh_grayscale_region_ui()
-        self._refresh_grayscale_status_ui()
         # Settings are open.  The main window deliberately keeps its no-focus
         # extension styles while this sidebar is up (the sidebar lives in its
         # own top-level SettingsWindow, so the main window never needs to
         # accept focus on its behalf).  Re-apply them anyway so every
         # show/hide path (close button, hamburger, eyedropper theme-pick
         # re-show) leaves the picker window in a consistent state.
-        mv = self._parent
+        mv = vars(self).get('_parent')
         if mv is None:
             return
         try:
@@ -1190,7 +1336,7 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
     def hideEvent(self, event):
         super().hideEvent(event)
         # Settings are closed: re-apply the no-focus window state if enabled.
-        mv = self._parent
+        mv = vars(self).get('_parent')
         if mv is None:
             return
         try:
@@ -1201,3 +1347,8 @@ class SettingsSidebar(UpdatePanelMixin, SyncPanelMixin, AppearancePanelMixin,
             # See showEvent: teardown ordering can destroy the main window
             # before the settings window closes.
             pass
+
+
+from core import perf_trace as _perf
+if _perf.ENABLED:
+    _perf.instrument(SettingsSidebar, "__init__ refresh_ui _load_config _on_page_changed showEvent refresh_floating_hotkeys_ui")

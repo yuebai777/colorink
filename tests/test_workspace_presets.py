@@ -672,6 +672,8 @@ with (patch("core.memory_sync.MemorySyncThread.start"), patch("core.global_hotke
         assert current["workspacePresets"] == presets and current["workspaceByApp"] == bindings
         assert not current.get("workspaceHiddenBuiltins")
     w.hide()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 """
     result = subprocess.run([sys.executable, "-c", scenario], cwd=Path(__file__).resolve().parents[1],
                             env=dict(os.environ, QT_QPA_PLATFORM="offscreen", APPDATA=str(tmp_path),

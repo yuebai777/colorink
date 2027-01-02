@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ui.lazy_views import mounted
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QPoint, QRect, Qt
@@ -214,7 +215,7 @@ class PopupPanelMixin:
         if self._is_popup_window_dead(win) or not win.isVisible():
             self.dismiss_active_popup(restore_pos=False)
             return
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None and getattr(picker, "is_active", False):
             return
         if self._window_contains_global_pos(win, pos):

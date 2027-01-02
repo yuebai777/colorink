@@ -107,7 +107,7 @@ def _end_panel_drag(panel_id: str | None = None) -> None:
                 _ACTIVE_PANEL_QDRAG_STACK.pop(i)
                 break
         _notify_panel_drag_change(bool(_ACTIVE_PANEL_QDRAG_STACK))
-    elif _ACTIVE_PANEL_DRAG_COUNT == 0 and _ACTIVE_PANEL_QDRAG_STACK:
+    elif _ACTIVE_PANEL_DRAG_COUNT == 0:
         _ACTIVE_PANEL_QDRAG_STACK.clear()
         _notify_panel_drag_change(False)
 
@@ -830,6 +830,8 @@ class PanelFrame(PanelHolder, QWidget):
         if self._panel is None:
             return QSize(0, self.title_bar.height())
         hint = self._panel.sizeHint()
+        if self.title_bar.isHidden():
+            return hint
         return QSize(hint.width(),
                      hint.height() + self.title_bar.height()
                      + self.layout().spacing())
@@ -838,6 +840,8 @@ class PanelFrame(PanelHolder, QWidget):
         if self._panel is None:
             return QSize(0, self.title_bar.height())
         hint = self._panel.minimumSizeHint()
+        if self.title_bar.isHidden():
+            return hint
         return QSize(hint.width(), hint.height() + self.title_bar.height()
                      + self.layout().spacing())
 

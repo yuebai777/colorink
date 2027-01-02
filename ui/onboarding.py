@@ -367,7 +367,7 @@ class OnboardingDialog(QDialog):
             self._page(1)
             return
         try:
-            onboarding.save(self.initial, self.draft)
+            self.initial.update(onboarding.save(self.initial, self.draft))
         except drawing_startup.StartupError as exc:
             message = ("未能完整还原启动设置。请在「设置 → 系统」检查启动项。"
                        if exc.code == "rollback" else STARTUP_ERRORS.get(exc.code, STARTUP_ERRORS["save"]))

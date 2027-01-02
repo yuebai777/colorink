@@ -21,9 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+from urllib.parse import urlsplit
 
 # Bump this when shipping a new release. Must match the Windows file version
 # major.minor.patch (trailing build component is ignored for comparison).
@@ -52,10 +50,18 @@ _TRUSTED_DOWNLOAD_HOSTS = frozenset({
 _TRUSTED_MIRROR_HOSTS = frozenset(
     h.lower()
     for p in RELEASE_MIRRORS
-    for h in (urllib.parse.urlsplit(p).hostname,)
+    for h in (urlsplit(p).hostname,)
     if h
 )
-_REAL_URLOPEN = urllib.request.urlopen
+
+
+def __getattr__(name):
+    # Keep the historical network API, without importing HTTP/TLS just to
+    # display the installed version in Settings.
+    if name in ('urllib', '_TrustedRedirectHandler', '_open_trusted_url'):
+        from core import update_http
+        return getattr(update_http, name)
+    raise AttributeError(name)
 
 
 def _is_trusted_url(url: str, *, allow_mirrors: bool = False) -> bool:
@@ -63,7 +69,7 @@ def _is_trusted_url(url: str, *, allow_mirrors: bool = False) -> bool:
     if not isinstance(url, str) or not url.strip():
         return False
     try:
-        parsed = urllib.parse.urlsplit(url.strip())
+        parsed = urlsplit(url.strip())
     except ValueError:
         return False
     if parsed.scheme.lower() != "https":
@@ -74,29 +80,6 @@ def _is_trusted_url(url: str, *, allow_mirrors: bool = False) -> bool:
     if allow_mirrors and host in _TRUSTED_MIRROR_HOSTS:
         return True
     return False
-
-
-class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject HTTP downgrades, non-HTTPS schemes, and untrusted redirect hosts."""
-
-    def __init__(self, *, allow_mirrors: bool = False):
-        super().__init__()
-        self._allow_mirrors = bool(allow_mirrors)
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        if not _is_trusted_url(resolved, allow_mirrors=self._allow_mirrors):
-            raise urllib.error.URLError(f"Blocked untrusted redirect target: {resolved}")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-def _open_trusted_url(req: urllib.request.Request, *, timeout: float, allow_mirrors: bool = False):
-    if not _is_trusted_url(req.full_url, allow_mirrors=allow_mirrors):
-        raise urllib.error.URLError(f"Blocked untrusted URL: {req.full_url}")
-    if urllib.request.urlopen is not _REAL_URLOPEN:
-        return urllib.request.urlopen(req, timeout=timeout)
-    opener = urllib.request.build_opener(_TrustedRedirectHandler(allow_mirrors=allow_mirrors))
-    return opener.open(req, timeout=timeout)
 
 
 def _normalize_version(v: str) -> list[int]:
@@ -154,6 +137,7 @@ def check_for_update(timeout: float = 8.0) -> dict:
     On failure returns ``{"error": "<message>"}`` so the caller never has to
     catch exceptions.
     """
+    import urllib.request
     req = urllib.request.Request(RELEASES_API, headers=_github_headers())
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -313,6 +297,7 @@ def find_installer_asset(assets: list[dict], name_hint: str = "colorink", flavor
 
 def _ranked_sources(url: str, size: int, timeout: float):
     """Yield sources as they finish the same bounded sample, including connection time."""
+    import urllib.request
     sources = [url, *(prefix + url for prefix in RELEASE_MIRRORS)]
     sample = min(size, 128 * 1024)
     probe_timeout = min(timeout, 8.0)
@@ -415,6 +400,8 @@ def download_release(
 
 def _download_once(url, part_path, total_size, progress_cb, timeout, *, allow_mirrors: bool = False):
     """Return network errors for retry, letting file errors propagate to the caller."""
+    import urllib.request
+    from core.update_http import _open_trusted_url
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Colorink-Updater"},

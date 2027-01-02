@@ -154,7 +154,8 @@ def test_panel_widgets_are_painted_with_the_panel_ink(sidebar):
     _eyedropper(sidebar, bar="#3a3a3a", body="#f0f0f0")
     css = sidebar.styleSheet()
 
-    for selector in ("QWidget", "QLabel", "QLabel#SectionHeader", "QCheckBox"):
+    assert not re.search(r"(?m)^\s*QWidget\s*\{", css)
+    for selector in ("SettingsSidebar", "QLabel", "QLabel#SectionHeader", "QCheckBox"):
         assert LIGHT_INK in _rule(css, selector), selector
 
 
@@ -203,7 +204,7 @@ def test_settings_window_chrome_uses_the_panel_ink(sidebar, qapp):
         window._apply_window_theme()
 
         assert "background-color: #3a3a3a" in window.styleSheet()
-        assert f"color: {LIGHT_INK}" in _rule(window.styleSheet(), "QWidget")
+        assert f"color: {LIGHT_INK}" in _rule(window.styleSheet(), "SettingsWindow")
         assert LIGHT_INK in window._title_bar.styleSheet()
     finally:
         window.hide()

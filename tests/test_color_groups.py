@@ -680,8 +680,8 @@ def teardown(app, w):
     for t in w.findChildren(QTimer):
         t.stop()
     w.hide()
-    w.deleteLater()
-    app.processEvents()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 
 
 app = QApplication([])

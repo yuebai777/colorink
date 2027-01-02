@@ -97,6 +97,6 @@ with patch('core.memory_sync.MemorySyncThread.start'), patch('core.global_hotkey
     for timer in w.findChildren(QTimer):
         timer.stop()
     w.hide()
-    w.deleteLater()
-    app.processEvents()
+    from tests.qt_cleanup import destroy_window
+    destroy_window(w)
 '''

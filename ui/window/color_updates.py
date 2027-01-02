@@ -46,11 +46,8 @@ from core.color_modules import (
 from ui.color_history import ColorHistoryWidget
 from ui.panels import registry as _panel_registry
 from ui.color_mixer import ColorMixerWidget
-from ui.color_mixing_pad import ColorMixingPadWidget
 from ui.color_model import Color
 from ui.color_wheel import ColorWheel, hsv_to_rgb, rgb_to_hsv
-from ui.shading_ramp import ShadingRampWidget
-from ui.swatch_bar import SwatchBarPanel
 from ui.widgets import GradientSlider, SliderValueLabel
 from ui.window.lab_pages import standalone_lab_pages, sync_lab_color
 from ui.window.module_defs import _C_FRACTION_STEPS, _C_SCALE, _C_SLIDER_MAX
@@ -148,6 +145,12 @@ class _SliderGroupContainer(QWidget):
         super().showEvent(event)
         owner = self._owner_ref()
         if owner is not None:
+            if self._group_name in getattr(owner, '_tool_panels', ()):
+                owner.ensure_panel(self._group_name)
+                # A child added during its parent's Show event missed Qt's
+                # recursive show pass. Reveal it before the first paint.
+                getattr(owner, owner._tool_panels[self._group_name]).show()
+                return
             on_shown = getattr(owner, "_on_slider_group_shown", None)
             if callable(on_shown):
                 on_shown(self._group_name)
@@ -257,6 +260,10 @@ def lab_lightness_range(mode, a, b, lightness, include_current=False):
 
     return ColorUpdatesMixin._compute_L_gamut_range(
         in_gamut, current_L=lightness, as_int=False, include_current=include_current)
+
+
+from functools import cached_property
+from ui.lazy_views import mounted
 
 
 class ColorUpdatesMixin:
@@ -411,78 +418,10 @@ class ColorUpdatesMixin:
         mixer_lay.addWidget(self.color_mixer)
         self.sliders_layout.addWidget(self.slider_containers["Mixer"])
 
-        # 9. Standalone fg/bg swatch bar — its own dockable panel. The
-        # container is the layout unit the panel host mounts; the bar itself
-        # stays a compact content-sized row.
-        self.slider_containers["SwatchBar"] = QWidget()
-        bar_lay = QVBoxLayout(self.slider_containers["SwatchBar"])
-        bar_lay.setContentsMargins(0, 0, 0, 0)
-        bar_lay.setSpacing(0)
-        bar_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.swatch_bar = SwatchBarPanel(
-            self, self.slider_containers["SwatchBar"])
-        self.swatch_bar.set_colors(
-            QColor(*self.current_rgb), QColor(255, 255, 255))
-        self.swatch_bar.readout.set_mode(
-            self.cfg.get("colorValueReadoutMode", "rgb"))
-        self.swatch_bar.readout.modeChanged.connect(
-            self._on_readout_mode_changed)
-        self.swatch_bar.readout.colorInputSubmitted.connect(
-            self._on_readout_color_input)
-        self.swatch_bar.btn_sv_lock.clicked.connect(self.toggle_sv_lock)
-        bar_lay.addWidget(self.swatch_bar)
-        self.sliders_layout.addWidget(self.slider_containers["SwatchBar"])
-
-        # 9b. OKLCh Shading / Hue-Shift Ramp
-        self.slider_containers["ShadingRamp"] = QWidget()
-        ramp_lay = QVBoxLayout(self.slider_containers["ShadingRamp"])
-        ramp_lay.setContentsMargins(0, 0, 0, 0)
-        ramp_lay.setSpacing(0)
-        ramp_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.shading_ramp = ShadingRampWidget(self.slider_containers["ShadingRamp"])
-        self.shading_ramp.configure(
-            steps=self.cfg.get("shadingRampSteps", 7),
-            preset=self.cfg.get("shadingRampPreset", "warm_light"),
-            hue_shift_deg=self.cfg.get("shadingRampHueShift", 28),
-            lightness_span=self.cfg.get("shadingRampLightnessSpan", 0.36),
-            chroma_curve=self.cfg.get("shadingRampChromaCurve", 0.15),
-        )
-        self.shading_ramp.set_base_color(*self.current_rgb, force=True)
-        self.shading_ramp.color_picked.connect(self.on_shading_ramp_color_picked)
-        self.shading_ramp.config_changed.connect(self.on_shading_ramp_config_changed)
-        self.shading_ramp.save_ramp_requested.connect(self.on_shading_ramp_save_group)
-        self.shading_ramp.send_endpoints_to_mixer_requested.connect(self.on_shading_ramp_send_to_mixer)
-        self.shading_ramp.interactionFinished.connect(self.on_interaction_finished)
-        if session is not None:
-            self.shading_ramp.interactionStarted.connect(session.begin_interaction)
-            self.shading_ramp.interactionFinished.connect(session.end_interaction)
-        ramp_lay.addWidget(self.shading_ramp)
-        self.sliders_layout.addWidget(self.slider_containers["ShadingRamp"])
-
-        # 9c. 2D 4-corner Color Mixing Pad
-        self.slider_containers["MixingPad"] = QWidget()
-        pad_lay = QVBoxLayout(self.slider_containers["MixingPad"])
-        pad_lay.setContentsMargins(0, 0, 0, 0)
-        pad_lay.setSpacing(0)
-        pad_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        self.mixing_pad = ColorMixingPadWidget(self.slider_containers["MixingPad"])
-        self.mixing_pad.configure(
-            color_space=self.cfg.get("mixingPadColorSpace", "pigment"),
-            stepped=bool(self.cfg.get("mixingPadStepped", False)),
-            grid_size=self.cfg.get("mixingPadGridSize", 5),
-            corners=self.cfg.get("mixingPadCorners"),
-        )
-        self.mixing_pad.color_picked.connect(self.on_mixing_pad_color_picked)
-        self.mixing_pad.corner_fill_requested.connect(self.on_mixing_pad_corner_fill)
-        self.mixing_pad.corners_changed.connect(self.on_mixing_pad_corners_changed)
-        self.mixing_pad.config_changed.connect(self.on_mixing_pad_config_changed)
-        self.mixing_pad.save_palette_requested.connect(self.on_mixing_pad_save_palette)
-        self.mixing_pad.interactionFinished.connect(self.on_interaction_finished)
-        if session is not None:
-            self.mixing_pad.interactionStarted.connect(session.begin_interaction)
-            self.mixing_pad.interactionFinished.connect(session.end_interaction)
-        pad_lay.addWidget(self.mixing_pad)
-        self.sliders_layout.addWidget(self.slider_containers["MixingPad"])
+        # Empty layout slots carry visibility/order without constructing hidden tools.
+        for group in self._tool_panels:
+            self.slider_containers[group] = _SliderGroupContainer(self, group)
+            self.sliders_layout.addWidget(self.slider_containers[group])
 
         # 10. Independent named color-group panels — one real workspace module
         # per user-created group, backed by standalone color_groups.json.
@@ -492,6 +431,105 @@ class ColorUpdatesMixin:
         _panel_registry.register_color_groups(self.color_groups_store.groups)
         self.color_groups_store.subscribe(self._on_color_groups_store_changed)
         self._sync_color_group_panels(refresh_layout=False)
+
+    _tool_panels = {'SwatchBar': 'swatch_bar', 'ShadingRamp': 'shading_ramp', 'MixingPad': 'mixing_pad'}
+
+    def ensure_panel(self, group):
+        """A provider request, not a passive color/theme update, owns first construction."""
+        name = self._tool_panels.get(group)
+        if name is not None and name not in vars(self):
+            getattr(self, name)
+            if hasattr(self, '_style_ratio'):
+                from ui.window.theme import _apply_title_bar_and_control_styles, resolve_style_tokens
+                _apply_title_bar_and_control_styles(self, resolve_style_tokens(self))
+        return self.slider_containers[group]
+
+    @cached_property
+    def swatch_bar(self):
+        from ui.swatch_bar import SwatchBarPanel
+        bar_lay = QVBoxLayout(self.slider_containers["SwatchBar"])
+        bar_lay.setContentsMargins(0, 0, 0, 0)
+        bar_lay.setSpacing(0)
+        bar_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        panel = SwatchBarPanel(
+            self, self.slider_containers["SwatchBar"])
+        preview = self.preview_box
+        panel.set_colors(QColor(preview.fg_color), QColor(preview.bg_color))
+        panel.update_slot_borders(self.active_slot)
+        panel.set_transparent('fg', self._fg_transparent)
+        panel.set_transparent('bg', self._bg_transparent)
+        color, active = self.color_compare.get_slot_compare(self.active_slot)
+        panel.set_compare_state(color, active, animate=False)
+        panel.set_sv_lock_state(self.sv_lock.enabled, self.btn_sv_lock.toolTip())
+        panel.readout.set_compare_bg(preview.bg_color if self.active_slot == 'fg' else preview.fg_color)
+        current = self.color_state.current
+        if current is not None:
+            panel.readout.set_color_deferred(current, display_hsv(self, current))
+        panel.readout.set_mode(
+            self.cfg.get("colorValueReadoutMode", "rgb"))
+        panel.readout.modeChanged.connect(
+            self._on_readout_mode_changed)
+        panel.readout.colorInputSubmitted.connect(
+            self._on_readout_color_input)
+        panel.btn_sv_lock.clicked.connect(self.toggle_sv_lock)
+        bar_lay.addWidget(panel)
+        return panel
+
+    @cached_property
+    def shading_ramp(self):
+        from ui.shading_ramp import ShadingRampWidget
+        session = getattr(self, "color_session", None)
+        ramp_lay = QVBoxLayout(self.slider_containers["ShadingRamp"])
+        ramp_lay.setContentsMargins(0, 0, 0, 0)
+        ramp_lay.setSpacing(0)
+        ramp_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        panel = ShadingRampWidget(self.slider_containers["ShadingRamp"])
+        panel.configure(
+            steps=self.cfg.get("shadingRampSteps", 7),
+            preset=self.cfg.get("shadingRampPreset", "warm_light"),
+            hue_shift_deg=self.cfg.get("shadingRampHueShift", 28),
+            lightness_span=self.cfg.get("shadingRampLightnessSpan", 0.36),
+            chroma_curve=self.cfg.get("shadingRampChromaCurve", 0.15),
+        )
+        panel.set_base_color(*self.current_rgb, force=True)
+        panel.color_picked.connect(self.on_shading_ramp_color_picked)
+        panel.config_changed.connect(self.on_shading_ramp_config_changed)
+        panel.save_ramp_requested.connect(self.on_shading_ramp_save_group)
+        panel.send_endpoints_to_mixer_requested.connect(self.on_shading_ramp_send_to_mixer)
+        panel.interactionFinished.connect(self.on_interaction_finished)
+        if session is not None:
+            panel.interactionStarted.connect(session.begin_interaction)
+            panel.interactionFinished.connect(session.end_interaction)
+        ramp_lay.addWidget(panel)
+        return panel
+
+    @cached_property
+    def mixing_pad(self):
+        from ui.color_mixing_pad import ColorMixingPadWidget
+        session = getattr(self, "color_session", None)
+        pad_lay = QVBoxLayout(self.slider_containers["MixingPad"])
+        pad_lay.setContentsMargins(0, 0, 0, 0)
+        pad_lay.setSpacing(0)
+        pad_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        panel = ColorMixingPadWidget(self.slider_containers["MixingPad"])
+        panel.configure(
+            color_space=self.cfg.get("mixingPadColorSpace", "pigment"),
+            stepped=bool(self.cfg.get("mixingPadStepped", False)),
+            grid_size=self.cfg.get("mixingPadGridSize", 5),
+            corners=self.cfg.get("mixingPadCorners"),
+        )
+        panel.color_picked.connect(self.on_mixing_pad_color_picked)
+        panel.corner_fill_requested.connect(self.on_mixing_pad_corner_fill)
+        panel.corners_changed.connect(self.on_mixing_pad_corners_changed)
+        panel.config_changed.connect(self.on_mixing_pad_config_changed)
+        panel.save_palette_requested.connect(self.on_mixing_pad_save_palette)
+        panel.interactionFinished.connect(self.on_interaction_finished)
+        if session is not None:
+            panel.interactionStarted.connect(session.begin_interaction)
+            panel.interactionFinished.connect(session.end_interaction)
+        pad_lay.addWidget(panel)
+        panel.sync_external_color(*self.current_rgb)
+        return panel
 
     def create_group_sliders(self, group, channels, layout):
         slider_rows = getattr(self, "slider_rows", None)
@@ -1748,7 +1786,7 @@ class ColorUpdatesMixin:
             _ro = getattr(self, _ro_attr, None)
             if _ro is not None:
                 yield _ro
-        _swatch_ro = getattr(getattr(self, "swatch_bar", None), "readout", None)
+        _swatch_ro = getattr(mounted(self, "swatch_bar"), "readout", None)
         if _swatch_ro is not None:
             yield _swatch_ro
         for page in (*decorated_wheels(self), *standalone_lab_pages(self)):
@@ -1933,7 +1971,7 @@ class ColorUpdatesMixin:
         # sets a color that no longer matches it.
         if source != "mixer" and hasattr(self, "color_mixer"):
             self.color_mixer.sync_external_color(r_i, g_i, b_i)
-        if hasattr(self, "shading_ramp"):
+        if mounted(self, "shading_ramp") is not None:
             if source == "init":
                 self.shading_ramp.set_base_color(r_i, g_i, b_i, force=True)
             elif source != "shading_ramp":
@@ -1941,7 +1979,7 @@ class ColorUpdatesMixin:
                     self.shading_ramp.sync_external_color(r_i, g_i, b_i)
                 else:
                     self.shading_ramp._pending_external_rgb = (r_i, g_i, b_i)
-        if source != "mixing_pad" and hasattr(self, "mixing_pad"):
+        if source != "mixing_pad" and mounted(self, "mixing_pad") is not None:
             self.mixing_pad.sync_external_color(r_i, g_i, b_i)
         for cg_panel in getattr(self, "color_group_panels", {}).values():
             cg_panel.sync_external_color(r_i, g_i, b_i)

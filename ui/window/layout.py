@@ -6,6 +6,7 @@ handling, ringless layout propagation and the local view-switch event paths
 switches page, the picker pane flips wheel ⇄ LAB).
 """
 
+from ui.lazy_views import mounted
 import math
 import os
 import time
@@ -488,6 +489,15 @@ def _compute_content_height_state(win):
     return required, visualizer_h, ringless, (stack_visible and show_picker), avail_kwargs
 
 
+_INPUT_EVENTS = frozenset((
+    QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease,
+    QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.KeyPress,
+    QEvent.Type.TabletPress, QEvent.Type.TabletRelease, QEvent.Type.TabletMove, QEvent.Type.TabletLeaveProximity,
+))
+_GEOMETRY_EVENTS = frozenset((QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show,
+                              QEvent.Type.Hide, QEvent.Type.LayoutRequest))
+
+
 class LayoutMixin:
 
     @staticmethod
@@ -793,7 +803,7 @@ class LayoutMixin:
             self._adjusting_content_height = False
 
     def _adjust_content_height(self):
-        if getattr(self, "_adjusting_content_height", False):
+        if getattr(self, '_laying_out_panels', False) or getattr(self, "_adjusting_content_height", False):
             return
         if getattr(self, "_in_native_move", False):
             # showEvent's queued first measurement can run inside SC_MOVE.
@@ -1349,7 +1359,7 @@ class LayoutMixin:
             self.pane_lab.set_readout_clearance(
                 left_clear=left_clear, right_inset=lab_inset, overhang_y=overhang_y,
             )
-        sb = getattr(self, "settings_sidebar", None)
+        sb = mounted(self, 'settings_sidebar')
         if sb is not None and sb.isVisible():
             sb.raise_()
 
@@ -2065,13 +2075,36 @@ class LayoutMixin:
             # Qt routes a tablet packet through QWindow before QWidget. Only
             # the widget knows whether its slider still has a commit pending.
             kind = event.type()
+            # The application filter sees thousands of child polish, palette and
+            # layout events during reparenting. They cannot be pen/shortcut input.
+            if kind not in _INPUT_EVENTS:
+                if kind not in _GEOMETRY_EVENTS:
+                    return False
+                if watched is not self.sliders_container and not self.__dict__.get('_active_popup'):
+                    return False
+            elif self.__dict__.get('_exiting'):
+                # Local shortcuts and tablet packets can bypass disabled widgets.
+                return False
+            # Filters are application-wide. Only the owner may capture or restore
+            # pen focus for a live slider (another window can be awaiting deletion).
+            if kind in (QEvent.Type.TabletPress, QEvent.Type.TabletRelease) and isinstance(
+                    watched, (GradientSlider, LabSlider)):
+                owner = watched.window()
+                if owner is watched:
+                    # A standalone slider has no MainWindow ancestor. The most
+                    # recent application input filter handles it exactly once.
+                    active = getattr(QApplication.instance(), '_colorink_input_owner', None)
+                    if active is not None and active() not in (self, None):
+                        return False
+                elif owner is not self and owner not in getattr(self, '_floating_windows_map', {}).values():
+                    return False
             # Entering a torn-off panel never calls the main window's enterEvent.
             if (kind == QEvent.Type.Enter and isinstance(watched, QWidget)
                     and watched.isWindow()
                     and watched in getattr(self, "_floating_windows_map", {}).values()):
                 self._recover_lost_release()
             if (kind in (QEvent.Type.TabletPress, QEvent.Type.TabletRelease, QEvent.Type.TabletMove)
-                    and getattr(getattr(self, "picker_overlay", None), "is_active", False)):
+                    and getattr(mounted(self, 'picker_overlay'), "is_active", False)):
                 # The picker owns the blank cursor and the delayed hand-back.
                 # Do not overwrite its captured window or restore on pen-up.
                 return super().eventFilter(watched, event)
@@ -2143,7 +2176,7 @@ class LayoutMixin:
             # geometry so it returns to its natural circle-anchored spot; the
             # fit's own clearance keeps it off the tab strip.
             if (watched is getattr(self, "sliders_container", None)
-                    and event.type() in (QEvent.Type.Resize, QEvent.Type.Move,
+                    and kind in (QEvent.Type.Resize, QEvent.Type.Move,
                                          QEvent.Type.Show,
                                          QEvent.Type.LayoutRequest)
                     and getattr(self, "preview_box", None) is not None):
@@ -2154,10 +2187,11 @@ class LayoutMixin:
             # (next page) or the color wheel / LAB pane (wheel ⇄ LAB).
             # Skipped while a settings hotkey capture is active so the
             # recorded press wins.
-            if not capture_active() and not getattr(self, "_onboarding_open", False):
-                if event.type() == QEvent.Type.KeyPress and self._maybe_handle_local_view_key(event):
+            if (kind in (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.TabletPress)
+                    and not capture_active() and not getattr(self, "_onboarding_open", False)):
+                if kind == QEvent.Type.KeyPress and self._maybe_handle_local_view_key(event):
                     return True
-                if event.type() == QEvent.Type.MouseButtonPress:
+                if kind == QEvent.Type.MouseButtonPress:
                     if self._maybe_handle_local_view_mouse(event):
                         return True
                     if (event.button() == Qt.MouseButton.LeftButton
@@ -2170,18 +2204,18 @@ class LayoutMixin:
                 # Pen (tablet) button presses — e.g. a pen side-button bound
                 # to right-click — arrive as tablet events. Same handling as
                 # mouse buttons; the synthetic mouse twin is deduplicated.
-                if event.type() == QEvent.Type.TabletPress and self._maybe_handle_local_view_tablet(event):
+                if kind == QEvent.Type.TabletPress and self._maybe_handle_local_view_tablet(event):
                     return True
             # Keep the resize cursor in sync even over widgets that do not
             # enable mouse tracking. MouseMove alone can miss those areas and
             # leave a stale size cursor after leaving the 8px border zone.
             if (
-                event.type() in (QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave)
+                kind in (QEvent.Type.MouseMove, QEvent.Type.Enter, QEvent.Type.Leave)
                 and isinstance(watched, QWidget)
                 and self.window() == watched.window()
             ):
                 if not getattr(self, "resizing", False):
-                    if event.type() in (QEvent.Type.MouseMove, QEvent.Type.Enter):
+                    if kind in (QEvent.Type.MouseMove, QEvent.Type.Enter):
                         self._sync_resize_cursor(event.globalPosition().toPoint())
                     else:
                         self.unsetCursor()
@@ -2194,7 +2228,7 @@ class LayoutMixin:
             # pen position, so it works no matter whether Qt routes the
             # tablet event to the child widget or to the application.
             elif (
-                event.type() == QEvent.Type.TabletMove
+                kind == QEvent.Type.TabletMove
                 and not getattr(self, "resizing", False)
             ):
                 self._sync_tablet_cursor(event.globalPosition().toPoint())

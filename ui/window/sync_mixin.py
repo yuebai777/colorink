@@ -1,8 +1,10 @@
 """Drawing-software color sync (CSP/SAI/UDM/PS/PhotoCraft/companion) for MainWindow."""
 
+from ui.lazy_views import mounted
 import os
 import sys
 
+from ui.window.exit_state import editable
 from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QApplication
@@ -38,7 +40,7 @@ def _defer_setup_prompt(window) -> bool:
     if not (getattr(app, "started_automatically", False)
             or getattr(app, "started_from_drawing_app", False)):
         return False
-    settings = getattr(window, "settings_sidebar", None)
+    settings = mounted(window, 'settings_sidebar')
     return settings is None or not settings.isVisible()
 
 
@@ -64,7 +66,7 @@ def _show_without_stealing_focus(widget, *, raise_win: bool = True) -> None:
 
 
 class SyncMixin:
-    def init_memory_sync(self):
+    def init_memory_sync(self, *, deferred=False):
         # Start background memory syncing thread
         self.sync_thread = memory_sync.MemorySyncThread(self)
         self.sync_thread.signals.session_event.connect(self._on_sync_session_event)
@@ -98,13 +100,18 @@ class SyncMixin:
         except Exception:
             pass
 
+        if not deferred:
+            from core.foreground import find_running_drawing_software
+            running = find_running_drawing_software() if self.cfg.get('syncSoftware', 'auto') == 'auto' else None
+            SyncMixin.start_memory_sync(self, running)
+
+    def start_memory_sync(self, running):
         # Set active software mode
         mode = self.cfg.get("syncSoftware", "auto")
         if mode not in ("auto", "csp", "sai", "udm", "ps", "photocraft", "companion"):
             mode = "auto"
         if mode == "auto":
-            from core.foreground import find_running_drawing_software, resolve_auto_sync_mode
-            running = find_running_drawing_software()
+            from core.foreground import resolve_auto_sync_mode
             c_sync = getattr(self.sync_thread, "companion_sync", None)
             has_session = (
                 getattr(c_sync, "has_session", None) or getattr(c_sync, "_has_session", None)
@@ -159,6 +166,7 @@ class SyncMixin:
         self.sync_thread.start()
 
     @pyqtSlot(int, str, str, object)
+    @editable
     def _on_sync_session_event(self, generation, mode, kind, payload):
         st = getattr(self, "sync_thread", None)
         if st is None:
@@ -464,9 +472,9 @@ class SyncMixin:
                     self.title_bar.title_label.setToolTip(
                         i18n.tr("CSP 智能手机连接已断开：请在 CSP 中点击「文件 → 连接智能手机」重新连接")
                     )
-            if hasattr(self, 'settings_sidebar'):
+            if mounted(self, 'settings_sidebar') is not None:
                 self.settings_sidebar._refresh_companion_status()
-        if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+        if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
             self.settings_sidebar._refresh_sync_status()
 
     @pyqtSlot(str, str, bool)
@@ -479,7 +487,7 @@ class SyncMixin:
         self._sync_error = (mode, error, permission_issue) if error else None
         if hasattr(self, 'title_bar'):
             self.title_bar.title_label.setToolTip(error if error else "")
-        if hasattr(self, 'settings_sidebar') and self.settings_sidebar.isVisible():
+        if mounted(self, 'settings_sidebar') is not None and self.settings_sidebar.isVisible():
             self.settings_sidebar._refresh_sync_status()
         if _defer_setup_prompt(self):
             return
@@ -522,7 +530,16 @@ class SyncMixin:
         from ctypes import wintypes
 
         exe = sys.executable
-        args = subprocess.list2cmdline(sys.argv[1:])
+        from ui.window.exit_state import prepare_exit, cancel_exit
+        try:
+            prepare_exit(self)
+        except Exception as exc:
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, 'Colorink', i18n.tr('保存失败：{detail}', detail=exc))
+            return
+        # A source launch needs the script too; frozen builds pass only arguments.
+        argv = sys.argv[1:] if getattr(sys, 'frozen', False) else sys.argv
+        args = subprocess.list2cmdline(argv)
         try:
             shell32 = ctypes.WinDLL("shell32", use_last_error=True)
             shell32.ShellExecuteW.argtypes = (
@@ -539,10 +556,12 @@ class SyncMixin:
             )
         except Exception as exc:
             from PyQt6.QtWidgets import QMessageBox
+            cancel_exit(self)
             QMessageBox.warning(self, "提权失败", f"无法以管理员身份启动: {exc}")
             return
         if ret <= 32:
             from PyQt6.QtWidgets import QMessageBox
+            cancel_exit(self)
             QMessageBox.warning(self, "提权失败", f"无法以管理员身份启动 (错误码 {ret})")
             return
         # ShellExecute returned OK — cleanly stop sync backends before handing over.
@@ -552,6 +571,14 @@ class SyncMixin:
                 st.stop()
             except Exception:
                 pass
+        from core.system_state import current
+        if (service := current()) is not None:
+            service.shutdown()
+        from core import perf_trace
+        if perf_trace.ENABLED:
+            perf_trace.flush()
+        from ui import window_events
+        window_events.shutdown()
         os._exit(0)
 
     def _unique_floating_windows_for_qr(self) -> list:
@@ -614,7 +641,7 @@ class SyncMixin:
     def _restore_windows_after_qr_scan(self, snapshot: dict, dialog=None) -> None:
         """Restore Colorink windows that were visible prior to QR screen capture."""
         self._qr_scan_hiding = False
-        if not isinstance(snapshot, dict):
+        if getattr(self, "_exiting", False) or not isinstance(snapshot, dict):
             return
 
         if (
@@ -801,16 +828,17 @@ class SyncMixin:
             self.title_bar.title_label.setToolTip("")
         self._companion_reconnect_prompted = False
         self._companion_reconnect_pending = False
-        if hasattr(self, 'settings_sidebar'):
+        if mounted(self, 'settings_sidebar') is not None:
             self.settings_sidebar._refresh_companion_status()
             self.settings_sidebar._refresh_sync_status()
 
     def _on_companion_dialog_dismissed(self, accepted: bool):
         self._companion_dialog = None
         self._qr_hidden_dialog = False
-        if not accepted and hasattr(self, 'settings_sidebar'):
+        if not accepted and mounted(self, 'settings_sidebar') is not None:
             self.settings_sidebar._refresh_companion_status()
 
+    @editable
     def set_companion_auto_prompt(self, enabled: bool) -> None:
         """Persist whether Colorink may auto-prompt the CSP Companion wizard."""
         flag = bool(enabled)
@@ -822,12 +850,12 @@ class SyncMixin:
         config.save_hotkey_config(cfg)
         if not flag:
             self._companion_reconnect_pending = False
-        sidebar = getattr(self, "settings_sidebar", None)
+        sidebar = mounted(self, 'settings_sidebar')
         if sidebar is not None:
             sidebar_cfg = getattr(sidebar, "cfg", None)
             if isinstance(sidebar_cfg, dict):
                 sidebar_cfg["companionAutoPrompt"] = flag
-            cb = getattr(sidebar, "cb_companion_auto_prompt", None)
+            cb = mounted(sidebar, "cb_companion_auto_prompt")
             if cb is not None:
                 try:
                     cb.blockSignals(True)
@@ -844,7 +872,7 @@ class SyncMixin:
         if not hasattr(self, 'sync_thread'):
             return
         if auto_prompt:
-            picker = getattr(self, "picker_overlay", None)
+            picker = mounted(self, 'picker_overlay')
             if picker is not None and getattr(picker, "is_active", False):
                 if reconnect_mode:
                     self._companion_reconnect_prompted = False
@@ -927,7 +955,7 @@ class SyncMixin:
             self._companion_reconnect_pending = True
             return
 
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None and getattr(picker, "is_active", False):
             self._companion_reconnect_pending = True
             return
@@ -969,7 +997,7 @@ class SyncMixin:
             return
         if getattr(self, "_user_hidden", False):
             return
-        picker = getattr(self, "picker_overlay", None)
+        picker = mounted(self, 'picker_overlay')
         if picker is not None and getattr(picker, "is_active", False):
             return
         if getattr(self, "_csp_companion_prompted", False):
@@ -1074,7 +1102,7 @@ class SyncMixin:
                     self, i18n.tr("PhotoCraft 同步"),
                     i18n.tr("写入 PhotoCraft 配置失败：{e}", e=info),
                 )
-            if hasattr(self, "settings_sidebar"):
+            if mounted(self, 'settings_sidebar') is not None:
                 refresh = getattr(self.settings_sidebar, "_refresh_photocraft_bridge_status", None)
                 if callable(refresh):
                     refresh()
@@ -1088,7 +1116,7 @@ class SyncMixin:
                         i18n.tr("写入 PhotoCraft 配置失败：{e}", e=info),
                     )
                     return
-            sidebar = getattr(self, "settings_sidebar", None)
+            sidebar = mounted(self, 'settings_sidebar')
             restart_fn = getattr(sidebar, "_restart_photocraft_process", None) if sidebar is not None else None
             if callable(restart_fn):
                 restart_fn(confirm=False)
@@ -1338,6 +1366,7 @@ class SyncMixin:
             pass
         return None
 
+    @editable
     def switch_sync_software_mode(self, new_mode: str):
         """Switch active software sync channel and immediately synchronize
         Colorink's current palette state (both slots) to the new software.

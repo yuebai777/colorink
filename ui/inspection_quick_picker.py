@@ -23,11 +23,13 @@ from PyQt6.QtWidgets import (
 )
 
 from core import i18n
+from ui.surface_policy import SurfacePolicy
 from core.dcomp_grayscale import INSPECTION_MODE_GROUPS
 
 _WM_MOUSEACTIVATE = 0x0021
 _MA_NOACTIVATE = 3
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_USER32 = ctypes.WinDLL("user32", use_last_error=True) if sys.platform == "win32" else None
 
 
 class _ModePillButton(QPushButton):
@@ -65,7 +67,7 @@ class InspectionQuickPicker(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.WindowDoesNotAcceptFocus,
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        SurfacePolicy.apply(self, holes=True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -106,6 +108,7 @@ class InspectionQuickPicker(QWidget):
         self.btn_scope_fs = QPushButton(i18n.tr("全屏"))
         self.btn_scope_rg = QPushButton(i18n.tr("区域"))
         for btn, scope in ((self.btn_scope_fs, "fullscreen"), (self.btn_scope_rg, "region")):
+            btn.setObjectName("scope")
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, s=scope: self.set_scope(s))
@@ -114,6 +117,7 @@ class InspectionQuickPicker(QWidget):
         header.addStretch(1)
 
         self.btn_turn_off = QPushButton(i18n.tr("关闭滤镜"))
+        self.btn_turn_off.setObjectName("turnOff")
         self.btn_turn_off.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_turn_off.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_turn_off.clicked.connect(self.turnOffRequested.emit)
@@ -146,6 +150,7 @@ class InspectionQuickPicker(QWidget):
             root.addLayout(row)
 
         self._lbl_hint = QLabel(i18n.tr("右键可设为当前范围默认模式"))
+        self._lbl_hint.setObjectName("hint")
         root.addWidget(self._lbl_hint)
 
     def _on_default_requested(self, mode_key: str) -> None:
@@ -217,79 +222,44 @@ class InspectionQuickPicker(QWidget):
         danger_fg = "#ff9090" if dark else "#b42318"
         disabled_fg = "rgba(230,232,236,0.32)" if dark else "rgba(31,35,40,0.32)"
 
-        for lbl, _ in self._group_labels:
-            lbl.setStyleSheet(f"QLabel {{ color: {muted}; font-size: 11px; background: transparent; }}")
-        self._lbl_hint.setStyleSheet(f"QLabel {{ color: {muted}; font-size: 10px; background: transparent; }}")
+        sheet = f"""
+            QLabel {{ color: {muted}; font-size: 11px; background: transparent; }}
+            QLabel#hint {{ font-size: 10px; }}
+            QPushButton {{ background: {pill_bg}; color: {fg}; border: 1px solid {pill_border};
+                border-radius: 5px; padding: 4px 8px; font-size: 11px; }}
+            QPushButton#scope {{ padding: 3px 10px; }}
+            QPushButton:hover {{ background: {pill_hover}; }}
+            QPushButton[mode="default"] {{ border: 1.5px solid {accent}; }}
+            QPushButton[mode="active"] {{ background: {accent}; color: white;
+                border: 1px solid {accent}; font-weight: bold; }}
+            QPushButton#turnOff {{ padding: 3px 8px; }}
+            QPushButton#turnOff:enabled {{ background: {danger_bg}; color: {danger_fg};
+                border: 1px solid rgba(220,76,76,0.35); }}
+            QPushButton#turnOff:enabled:hover {{ background: rgba(220,76,76,0.28); }}
+            QPushButton:disabled {{ background: transparent; color: {disabled_fg}; }}
+        """
+        if self.styleSheet() != sheet:
+            self.setStyleSheet(sheet)
 
-        def _scope_css(selected: bool) -> str:
-            if selected:
-                return (
-                    f"QPushButton {{ background: {accent}; color: #ffffff; border: 1px solid {accent}; "
-                    f"border-radius: 5px; padding: 3px 10px; font-size: 11px; font-weight: 600; }}"
-                )
-            return (
-                f"QPushButton {{ background: {pill_bg}; color: {fg}; border: 1px solid {pill_border}; "
-                f"border-radius: 5px; padding: 3px 10px; font-size: 11px; }}"
-                f"QPushButton:hover {{ background: {pill_hover}; }}"
-            )
+        def state(button, value):
+            if button.property('mode') != value:
+                button.setProperty('mode', value)
+                if button.testAttribute(Qt.WidgetAttribute.WA_WState_Polished):
+                    button.style().unpolish(button)
+                    button.style().polish(button)
+                    button.update()
 
-        self.btn_scope_fs.setStyleSheet(_scope_css(self._scope == "fullscreen"))
-        self.btn_scope_rg.setStyleSheet(_scope_css(self._scope == "region"))
-
-        any_active = self._fs_active or self._rg_active
-        self.btn_turn_off.setEnabled(any_active)
-        if any_active:
-            self.btn_turn_off.setStyleSheet(
-                f"QPushButton {{ background: {danger_bg}; color: {danger_fg}; "
-                f"border: 1px solid rgba(220,76,76,0.35); border-radius: 5px; "
-                f"padding: 3px 8px; font-size: 11px; }}"
-                f"QPushButton:hover {{ background: rgba(220,76,76,0.28); }}"
-            )
-        else:
-            self.btn_turn_off.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {disabled_fg}; "
-                f"border: 1px solid {pill_border}; border-radius: 5px; "
-                f"padding: 3px 8px; font-size: 11px; }}"
-            )
-
-        scope_active = self._rg_active if self._scope == "region" else self._fs_active
-        default_mode = self._rg_mode if self._scope == "region" else self._fs_mode
-        active_mode = default_mode if scope_active else None
-        is_mag = self._backend == "mag"
-
-        for key, btn in self._mode_buttons.items():
-            allowed = (not is_mag) or key in ("oklch", "luma")
-            btn.setEnabled(allowed)
-            if not allowed:
-                btn.setToolTip(i18n.tr("仅 DComp 显存直通支持"))
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: transparent; color: {disabled_fg}; "
-                    f"border: 1px solid {pill_border}; border-radius: 5px; "
-                    f"padding: 4px 8px; font-size: 11px; }}"
-                )
-            elif key == active_mode:
-                btn.setToolTip(i18n.tr("右键可设为当前范围默认模式"))
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {accent}; color: #ffffff; "
-                    f"border: 1px solid {accent}; border-radius: 5px; "
-                    f"padding: 4px 8px; font-size: 11px; font-weight: 600; }}"
-                )
-            elif key == default_mode:
-                btn.setToolTip(i18n.tr("右键可设为当前范围默认模式"))
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {pill_bg}; color: {fg}; "
-                    f"border: 1.5px solid {accent}; border-radius: 5px; "
-                    f"padding: 4px 8px; font-size: 11px; }}"
-                    f"QPushButton:hover {{ background: {pill_hover}; }}"
-                )
-            else:
-                btn.setToolTip(i18n.tr("右键可设为当前范围默认模式"))
-                btn.setStyleSheet(
-                    f"QPushButton {{ background: {pill_bg}; color: {fg}; "
-                    f"border: 1px solid {pill_border}; border-radius: 5px; "
-                    f"padding: 4px 8px; font-size: 11px; }}"
-                    f"QPushButton:hover {{ background: {pill_hover}; }}"
-                )
+        region = self._scope == 'region'
+        state(self.btn_scope_fs, '' if region else 'active')
+        state(self.btn_scope_rg, 'active' if region else '')
+        self.btn_turn_off.setEnabled(self._fs_active or self._rg_active)
+        active = self._rg_active if region else self._fs_active
+        default = self._rg_mode if region else self._fs_mode
+        for key, button in self._mode_buttons.items():
+            allowed = self._backend != 'mag' or key in ('oklch', 'luma')
+            button.setEnabled(allowed)
+            button.setToolTip(i18n.tr("右键可设为当前范围默认模式" if allowed else "仅 DComp 显存直通支持"))
+            state(button, ('active' if active else 'default') if allowed and key == default else '')
 
     def retranslate(self) -> None:
         self.btn_scope_fs.setText(i18n.tr("全屏"))
@@ -331,8 +301,7 @@ class InspectionQuickPicker(QWidget):
             if app is None or app.platformName().lower() != "offscreen":
                 try:
                     hwnd = int(self.winId())
-                    user32 = ctypes.WinDLL("user32", use_last_error=True)
-                    fn = user32.SetWindowDisplayAffinity
+                    fn = _USER32.SetWindowDisplayAffinity
                     fn.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.DWORD]
                     fn.restype = ctypes.wintypes.BOOL
                     fn(ctypes.wintypes.HWND(hwnd), ctypes.wintypes.DWORD(_WDA_EXCLUDEFROMCAPTURE))

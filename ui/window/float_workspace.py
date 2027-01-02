@@ -179,7 +179,10 @@ class FloatSession:
     def __init__(self, owner, window):
         self.owner = owner
         self._workspace_window = window
-        self.claimed = set(window.panel_ids)
+        self.reset()
+
+    def reset(self):
+        self.claimed = set(self._workspace_window.panel_ids)
         self.initial = self._workspace_state()
 
     @property
@@ -280,7 +283,8 @@ class FloatSession:
                   'options': wheel_elements.snapshot(self.cfg, self.claimed),
                   'slider_channels': snapshot_slider_channels(self.cfg, self.claimed),
                   'presets': deepcopy(self.cfg.get(PRESETS_KEY, {})),
-                  'local': local_options(self.cfg, window) is not None}
+                  'local': local_options(self.cfg, window) is not None,
+                  'rect': window.geometry_record(), 'manual': window._user_resized}
         return snap, extras, None
 
     def _restore_workspace_state(self, state):
@@ -316,6 +320,9 @@ class FloatSession:
                 self.owner.sync_floating_picker_visibility()
             if changed:
                 self.owner._apply_workspace_settings(self.owner._is_wheel_enabled(), self.owner._is_lab_enabled())
+            # Geometry belongs to this edit only, not exported float layouts.
+            window._user_resized = extras['manual']
+            window.setGeometry(*extras['rect'])
             self.owner._save_floating_state()
         finally:
             self._workspace_restoring = False
@@ -407,7 +414,7 @@ class FloatWorkspaceMixin:
             self.refresh_slider_visibility_and_order()
         finally:
             self._float_mutating = False
-        self._save_floating_state()
+        self._save_floating_state(persist=False)
         self._refresh_floating_hotkeys_state(settled=True)
         self._workspace_changed()
 
@@ -606,7 +613,7 @@ class FloatWorkspaceMixin:
                 window.show_without_stealing_focus()
         finally:
             self._float_mutating = False
-        self._save_floating_state()
+        self._save_floating_state(persist=False)
         self._workspace_changed()
         return True
 
