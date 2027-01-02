@@ -52,6 +52,50 @@ assert not app._colorink_window_events.listeners
     assert result.returncode == 0, (result.returncode, result.stderr)
 
 
+def test_companion_watch_before_deferred_delete(tmp_path):
+    code = '''
+import gc
+import threading
+import weakref
+from PyQt6.QtCore import QEvent
+from PyQt6.QtTest import QSignalSpy
+from PyQt6.QtWidgets import QApplication
+from ui.companion_dialog import create_companion_dialog
+from ui.window_events import WindowWatch
+app = QApplication([])
+ticks = []
+dlg = create_companion_dialog(find_qr_window_cb=lambda: ticks.append(1))
+watch = dlg.findChild(WindowWatch)
+watch.timeout.emit()
+assert ticks == [1, 1]  # initial lookup and live watch
+watch.setInterval(0)  # make the next real timer event due without waiting
+refs = [weakref.ref(obj) for obj in (dlg, watch, dlg.watch_tick)]
+spy = QSignalSpy(watch.timeout)
+owners = [dlg]
+del dlg, watch
+
+def release():
+    owners.clear()  # drop the last external reference on the collecting thread
+    gc.collect()
+
+worker = threading.Thread(target=release)
+worker.start()
+worker.join()
+assert all(ref() is None for ref in refs)
+assert app._colorink_window_events.listeners  # native timer still pending deletion
+app.processEvents()
+assert len(spy) == 1  # native timeout fired, but no call into the dead closure
+assert ticks == [1, 1]
+app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+assert not app._colorink_window_events.listeners
+'''
+    env = dict(os.environ, QT_QPA_PLATFORM='offscreen', APPDATA=str(tmp_path),
+               LOCALAPPDATA=str(tmp_path), USERPROFILE=str(tmp_path))
+    result = subprocess.run([sys.executable, '-X', 'faulthandler', '-c', code],
+                            env=env, capture_output=True)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+
+
 def test_dialog_job_thread_affinity_supersession_and_owner_teardown(tmp_path):
     code = '''
 from threading import current_thread, main_thread, Event

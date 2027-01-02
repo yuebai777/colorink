@@ -276,6 +276,26 @@ class _ScanCleanup(QObject):
         _restore_scan(state, None)
 
 
+class _CompanionDialog(QDialog):
+    _state: dict[str, object]
+    watch_tick: Callable[[], None]
+
+    def closeEvent(self, event) -> None:
+        # QDialog only rejects visible dialogs on close. A hidden dialog still
+        # owns the QR watch and may have a scan awaiting restoration.
+        if not self.isVisible() and not self._state["closed"]:
+            event.accept()
+            self.reject()
+            return
+        super().closeEvent(event)
+
+    @pyqtSlot()
+    def _watch_timeout(self) -> None:
+        # Use a QObject receiver rather than a PyQt proxy for the closure:
+        # cyclic GC can clear it before the GUI thread runs DeferredDelete.
+        self.watch_tick()
+
+
 def create_companion_dialog(
     parent: QWidget | None = None,
     *,
@@ -293,7 +313,7 @@ def create_companion_dialog(
     """Build the CSP Companion setup / reconnect dialog with QR auto-watch."""
     from core.csp_companion_sync import CSPCompanionSync
 
-    dlg = QDialog(parent)
+    dlg = _CompanionDialog(parent)
     dlg.setWindowTitle(
         i18n.tr("CSP 智能手机需要重新连接")
         if reconnect_mode
@@ -444,6 +464,7 @@ def create_companion_dialog(
         "qr_first_seen_ts": 0.0,
         "last_qr_rect": None,
     }
+    dlg._state = state
     instance = CSPCompanionSync()
     bridge = _CompanionConnectBridge(dlg)
     scanner = DialogJob(dlg, 'companion.scan')
@@ -878,7 +899,7 @@ def create_companion_dialog(
     setattr(dlg, "is_scanning", lambda: bool(state["scanning"]))
     setattr(dlg, "trigger_scan", lambda: do_scan(auto_triggered=False))
     setattr(dlg, "trigger_clipboard_import", do_clipboard_import)
-    setattr(dlg, "watch_tick", _watch_tick)
+    dlg.watch_tick = _watch_tick
     setattr(dlg, "mark_connected_externally", _mark_connected_externally)
     setattr(dlg, "_status_label", status_lbl)
 
@@ -890,7 +911,7 @@ def create_companion_dialog(
     _ = dlg.destroyed.connect(cleanup.finish)
     _ = dlg.finished.connect(_on_finished)
 
-    watch_timer.timeout.connect(_watch_tick)
+    watch_timer.timeout.connect(dlg._watch_timeout)
     watch_timer.start()
 
     _watch_tick()

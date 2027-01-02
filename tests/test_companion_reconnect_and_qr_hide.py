@@ -799,6 +799,21 @@ class TestMainWindowQrTemporaryHiding:
         finally:
             dlg.close()
 
+    def test_hidden_dialog_close_finishes_once_and_releases_watch(self, qapp):
+        from ui.window_events import WindowWatch
+
+        dismissed = []
+        dlg = CSPCompanionSync.create_companion_dialog(
+            None, find_qr_window_cb=lambda: None, on_dismissed_cb=dismissed.append,
+        )
+        watch = dlg.findChild(WindowWatch)
+        assert watch.isActive() and not dlg.isVisible()
+        assert dlg.close()
+        assert not watch.isActive()
+        assert watch._token not in watch._events.listeners
+        assert dlg.close()
+        assert dismissed == [False]
+
     def test_dialog_diagnoses_flashing_vanished_qr_window(self, qapp, monkeypatch):
         i18n.set_language(i18n.LANG_ZH)
         qr_state = {"hit": (7777, (500, 200, 900, 600))}

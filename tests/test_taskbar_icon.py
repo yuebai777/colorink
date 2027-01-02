@@ -12,8 +12,11 @@ window visible.
 import sys
 
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtWidgets import QApplication
+
+from tests.qt_cleanup import destroy_window
 
 
 @pytest.fixture(scope="module")
@@ -37,7 +40,11 @@ def win(qapp, tmp_path_factory):
         yield w
         w.sync_thread.stop()
         w.sync_thread.wait(500)
-        w.close()
+        watch = w.foreground_timer
+        w.close()  # hides to tray; the test still owns the Qt tree
+        destroy_window(w)
+        assert sip.isdeleted(watch)
+        assert watch._token not in qapp._colorink_window_events.listeners
     finally:
         _config.get_user_data_dir = orig_dir_fn
 

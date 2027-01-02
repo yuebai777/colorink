@@ -6,11 +6,13 @@ import os
 from unittest.mock import patch
 
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QPoint, QSize, Qt
 from PyQt6.QtGui import QColor, QImage, QPainter
 from PyQt6.QtWidgets import QTabWidget, QWidget
 
 from core import config
+from tests.qt_cleanup import destroy_window
 from ui.border_themes import (
     AUTO,
     BORDER_THEMES,
@@ -34,7 +36,7 @@ from ui.theme_contrast import (
 from ui.widgets.color_value_readout import ColorValueReadout
 from ui.widgets.gradient_slider import GradientSlider
 
-from .test_ringless_support import qapp  # noqa: F401
+from .test_ringless_support import qapp as qapp
 
 
 def _luma_gap(c1: str, c2: str) -> float:
@@ -460,4 +462,8 @@ def test_main_window_switches_all_themes_and_backgrounds_cleanly(qapp):
                     expected_corner = 0.0 if style == "ps" else 3.5
                     assert win.readout_wheel._corner_radius == expected_corner
         finally:
-            win.close()
+            watch = win.foreground_timer
+            win.close()  # hides to tray; the test still owns the Qt tree
+            destroy_window(win)
+            assert sip.isdeleted(watch)
+            assert watch._token not in qapp._colorink_window_events.listeners
